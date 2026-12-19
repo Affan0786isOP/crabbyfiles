@@ -2072,3 +2072,363 @@ mod tests {
         assert!(!features.contains(&"agent_access"));
     }
 }
+
+// ---------------------------------------------------------------------
+// Backend executor: apply accessibility settings to the host
+// ---------------------------------------------------------------------
+//
+// Linux: GNOME a11y/interface/wm gsettings with read-back.
+// Windows: the HKCU values that are documented and user-scoped
+// (text scale, cursor base size, transparency, sticky-keys flags);
+// narrator/magnifier/captions have no stock command and are refused
+// by name. macOS: com.apple.universalaccess defaults where a real
+// key exists; TCC-protected features are refused, never scripted
+// around. Crabby's own chrome (contrast palette, captions, dwell
+// click) is painted/applied by the shell regardless.
+
+use crate::settings_backends::{CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+pub fn apply_accessibility_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &AccessibilitySettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    let v = &s.vision;
+    let h = &s.hearing;
+    let m = &s.mobility;
+    match os {
+        OsKind::Linux => {
+            let apps = "org.gnome.desktop.a11y.applications";
+            a.gsettings_bool(
+                runner,
+                "screen magnifier",
+                apps,
+                "screen-magnifier-enabled",
+                v.magnifier.enabled,
+            );
+            a.gsettings_bool(
+                runner,
+                "screen reader",
+                apps,
+                "screen-reader-enabled",
+                v.narrator.enabled,
+            );
+            a.gsettings_bool(
+                runner,
+                "on-screen keyboard",
+                apps,
+                "screen-keyboard-enabled",
+                m.on_screen_keyboard,
+            );
+            let iface = "org.gnome.desktop.interface";
+            a.gsettings(
+                runner,
+                "text scaling",
+                iface,
+                "text-scaling-factor",
+                &format!("{:.2}", f64::from(v.text_scale_pct) / 100.0),
+            );
+            a.gsettings(
+                runner,
+                "cursor size",
+                iface,
+                "cursor-size",
+                &v.cursor_size_px.to_string(),
+            );
+            a.gsettings_bool(
+                runner,
+                "animations",
+                iface,
+                "enable-animations",
+                !v.reduce_motion,
+            );
+            a.gsettings_bool(
+                runner,
+                "high contrast",
+                "org.gnome.desktop.a11y.interface",
+                "high-contrast",
+                v.contrast_mode == ContrastMode::High,
+            );
+            if v.contrast_mode == ContrastMode::Custom {
+                a.leg_refused(
+                    "custom contrast colours",
+                    "GNOME high-contrast is a fixed theme; custom palette stays Crabby chrome",
+                );
+            }
+            a.gsettings(
+                runner,
+                "magnifier zoom",
+                "org.gnome.desktop.a11y.magnifier",
+                "mag-factor",
+                &format!("{:.2}", f64::from(v.magnifier.zoom_pct) / 100.0),
+            );
+            let kb = "org.gnome.desktop.a11y.keyboard";
+            a.gsettings_bool(
+                runner,
+                "sticky keys",
+                kb,
+                "stickykeys-enable",
+                m.sticky_keys.enabled,
+            );
+            a.gsettings_bool(
+                runner,
+                "slow keys",
+                kb,
+                "slowkeys-enable",
+                m.filter_keys.enabled && m.filter_keys.slow_keys_delay_ms > 0,
+            );
+            a.gsettings_bool(
+                runner,
+                "bounce keys",
+                kb,
+                "bouncekeys-enable",
+                m.filter_keys.enabled && m.filter_keys.bounce_keys_delay_ms > 0,
+            );
+            a.gsettings_bool(
+                runner,
+                "mouse keys",
+                kb,
+                "mousekeys-enable",
+                m.mouse_keys.enabled,
+            );
+            a.gsettings_bool(
+                runner,
+                "visual bell",
+                "org.gnome.desktop.wm.preferences",
+                "visual-bell",
+                h.visual_alerts,
+            );
+            if h.visual_alerts {
+                a.gsettings(
+                    runner,
+                    "visual bell type",
+                    "org.gnome.desktop.wm.preferences",
+                    "visual-bell-type",
+                    if h.flash_for_alerts {
+                        "fullscreen-flash"
+                    } else {
+                        "frame-flash"
+                    },
+                );
+            }
+            a.leg_refused(
+                "captions",
+                "no stock GNOME caption setting; Crabby renders captions itself",
+            );
+            a.leg_refused(
+                "colour filter",
+                "GNOME colour filters need a compositor shader; Crabby applies its own",
+            );
+            a.leg_refused(
+                "mono audio / balance",
+                "audio routing belongs to Sound settings, not duplicated here",
+            );
+            a.leg_refused(
+                "voice control / dwell click",
+                "no stock host setting; Crabby shell applies them",
+            );
+        }
+        OsKind::Windows => {
+            a.reg_dword(
+                runner,
+                "text scale",
+                r"HKCU\Software\Microsoft\Accessibility",
+                "TextScaleFactor",
+                u32::from(v.text_scale_pct),
+            );
+            a.reg_dword(
+                runner,
+                "cursor base size",
+                r"HKCU\Control Panel\Cursors",
+                "CursorBaseSize",
+                u32::from(v.cursor_size_px),
+            );
+            a.reg_dword(
+                runner,
+                "transparency effects",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "EnableTransparency",
+                u32::from(!v.reduce_transparency),
+            );
+            // StickyKeys Flags: 510 = on (with shortcut), 506 = off.
+            a.reg_string(
+                runner,
+                "sticky keys",
+                r"HKCU\Control Panel\Accessibility\StickyKeys",
+                "Flags",
+                if m.sticky_keys.enabled { "510" } else { "506" },
+            );
+            a.leg_refused(
+                "narrator",
+                "no stock command; Narrator is configured in Windows Settings",
+            );
+            a.leg_refused(
+                "magnifier",
+                "no stock command; Magnifier is configured in Windows Settings",
+            );
+            a.leg_refused(
+                "high contrast",
+                "Windows high contrast is a theme file switch; Crabby does not rewrite themes",
+            );
+            a.leg_refused(
+                "captions / colour filter / mono audio",
+                "no stock unprivileged command; Crabby applies its own where it renders",
+            );
+            a.leg_refused(
+                "filter/mouse keys",
+                "Flags bitfields are undocumented; not rewritten blind",
+            );
+        }
+        OsKind::MacOs => {
+            let ua = "com.apple.universalaccess";
+            a.defaults_bool(runner, "reduce motion", ua, "reduceMotion", v.reduce_motion);
+            a.defaults_bool(
+                runner,
+                "reduce transparency",
+                ua,
+                "reduceTransparency",
+                v.reduce_transparency,
+            );
+            a.defaults_bool(
+                runner,
+                "increase contrast",
+                ua,
+                "increaseContrast",
+                v.contrast_mode == ContrastMode::High,
+            );
+            if v.contrast_mode == ContrastMode::Custom {
+                a.leg_refused(
+                    "custom contrast colours",
+                    "macOS contrast is a fixed palette; custom colours stay Crabby chrome",
+                );
+            }
+            a.defaults(
+                runner,
+                "cursor size",
+                ua,
+                "mouseDriverCursorSize",
+                "-float",
+                &format!(
+                    "{:.2}",
+                    (f64::from(v.cursor_size_px) / 32.0).clamp(1.0, 4.0)
+                ),
+            );
+            a.defaults_bool(
+                runner,
+                "sticky keys",
+                ua,
+                "stickyKey",
+                m.sticky_keys.enabled,
+            );
+            a.defaults_bool(
+                runner,
+                "slow keys",
+                ua,
+                "slowKey",
+                m.filter_keys.enabled && m.filter_keys.slow_keys_delay_ms > 0,
+            );
+            a.defaults_bool(
+                runner,
+                "mouse keys",
+                ua,
+                "mouseDriver",
+                m.mouse_keys.enabled,
+            );
+            a.leg_refused(
+                "voice-over / narrator",
+                "VoiceOver is TCC/System-Settings controlled; not scripted around",
+            );
+            a.leg_refused(
+                "magnifier zoom",
+                "macOS zoom is protected accessibility state; not rewritten",
+            );
+            a.leg_refused(
+                "captions / colour filter / mono audio",
+                "no verifiable defaults key; Crabby applies its own where it renders",
+            );
+            a.leg_refused(
+                "text scaling",
+                "macOS has no global text-scale defaults key; per-app only",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "accessibility settings",
+                "no host accessibility backend known for this OS",
+            );
+        }
+    }
+    a.finish("Accessibility")
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn linux_a11y_legs_apply_and_refuse_honestly() {
+        let mut s = AccessibilitySettings::default();
+        s.vision.text_scale_pct = 125;
+        s.mobility.sticky_keys.enabled = true;
+        let probe = apply_accessibility_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_accessibility_with(&mock, OsKind::Linux, &s);
+        assert_eq!(out.status, HostStatus::Partial, "{}", out.message);
+        assert!(out.applied_legs >= 12, "{}", out.message);
+        assert!(out.message.contains("captions"), "{}", out.message);
+        // The 125% text scale really went out as 1.25.
+        assert!(out
+            .attempted
+            .iter()
+            .any(|a| a.contains(&"1.25".to_string())));
+    }
+
+    #[test]
+    fn windows_and_mac_a11y() {
+        let s = AccessibilitySettings::default();
+        let out = apply_accessibility_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out.message.contains("narrator"), "{}", out.message);
+        let mock = MockRunner::new().on(
+            &[
+                "reg",
+                "add",
+                r"HKCU\Software\Microsoft\Accessibility",
+                "/v",
+                "TextScaleFactor",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                &s.vision.text_scale_pct.to_string(),
+                "/f",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = apply_accessibility_with(&mock, OsKind::Windows, &s);
+        assert_eq!(out.applied_legs, 1, "{}", out.message);
+
+        let out = apply_accessibility_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "defaults"));
+        assert!(out.message.contains("voice-over"), "{}", out.message);
+
+        let out = apply_accessibility_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+    }
+}

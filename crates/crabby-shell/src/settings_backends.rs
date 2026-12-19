@@ -1542,3 +1542,487 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------- host executor core (shared by Settings surfaces) ----------
+//
+// The model-only Settings surfaces (input, accessibility, time &
+// language, multitasking, privacy, search, storage, apps) apply to
+// the host through this accumulator: every leg is one stock
+// unprivileged argv from an allowlist, GNOME legs are read back and
+// verified, Windows/macOS legs trust the tool exit code (same
+// precedent as personalization), and legs with no honest stock
+// command are recorded as refused with the reason instead of being
+// silently dropped or faked. Never sudo, never a shell string.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostStatus {
+    /// Every leg applied.
+    Applied,
+    /// Some legs applied, others refused/failed (message lists both).
+    Partial,
+    /// No leg applied and at least one tool was tried and failed.
+    Unavailable,
+    /// No leg was even attempted: every leg is honestly impossible
+    /// through a stock unprivileged command on this OS.
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostOutcome {
+    pub status: HostStatus,
+    pub message: String,
+    pub attempted: Vec<Vec<String>>,
+    pub applied_legs: usize,
+    pub total_legs: usize,
+}
+
+impl HostOutcome {
+    pub fn applied(&self) -> bool {
+        self.status == HostStatus::Applied
+    }
+    pub fn any_applied(&self) -> bool {
+        self.applied_legs > 0
+    }
+}
+
+/// Programs any Settings host executor may spawn. Runtime-checked in
+/// [`HostApply::run`], not just debug-asserted, so a future caller
+/// cannot widen the surface by accident.
+pub const HOST_BACKEND_PROGRAMS: &[&str] = &[
+    "gsettings",
+    "kwriteconfig6",
+    "kwriteconfig5",
+    "reg",
+    "defaults",
+    "timedatectl",
+    "localectl",
+    "tzutil",
+    "setxkbmap",
+    "xset",
+    "xdg-mime",
+    "xdg-settings",
+    "xdg-user-dirs-update",
+    "gio",
+    "tracker3",
+    "systemctl",
+    "mdutil",
+    "df",
+    "lsblk",
+    "diskutil",
+    "fsutil",
+    "duti",
+    "flatpak",
+    "winget",
+    "osascript",
+];
+
+/// A token safe to place in an argv for a host tool: bounded, no
+/// leading dash (option injection), no whitespace/control/quotes.
+pub fn valid_host_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'@'))
+}
+
+/// An absolute path safe for argv / GVariant string contexts.
+pub fn valid_host_path(s: &str) -> bool {
+    (s.starts_with('/') || (s.len() > 3 && s.as_bytes()[1] == b':'))
+        && s.len() <= 1024
+        && !s.chars().any(|c| c.is_control() || c == '\'' || c == '"')
+}
+
+fn host_last_line(text: &str) -> String {
+    let t = text.trim();
+    if t.is_empty() {
+        "no output".into()
+    } else {
+        t.lines().last().unwrap_or(t).trim().to_string()
+    }
+}
+
+/// Does a `gsettings get` answer match the value we set? Handles
+/// quoted strings, `@as []` empty arrays, and float formatting
+/// (`0.5` set vs `0.50000000000000004` read back, etc.).
+pub fn host_value_matches(want: &str, got: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_start_matches("@as ")
+            .trim()
+            .trim_matches('\'')
+            .trim()
+            .to_string()
+    };
+    let (w, g) = (norm(want), norm(got));
+    if w == g {
+        return true;
+    }
+    match (w.parse::<f64>(), g.parse::<f64>()) {
+        (Ok(a), Ok(b)) => (a - b).abs() < 1e-6,
+        _ => false,
+    }
+}
+
+/// Parse `reg query <key> /v <name>` output for the value column.
+pub fn parse_reg_query_value(text: &str, name: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix(name) {
+            let rest = rest.trim();
+            for ty in ["REG_DWORD", "REG_SZ", "REG_EXPAND_SZ", "REG_BINARY"] {
+                if let Some(v) = rest.strip_prefix(ty) {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Accumulates executor legs. See module comment above.
+#[derive(Default)]
+pub struct HostApply {
+    attempted: Vec<Vec<String>>,
+    applied: Vec<String>,
+    refused: Vec<String>,
+    failed: Vec<String>,
+}
+
+impl HostApply {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn attempted(&self) -> &[Vec<String>] {
+        &self.attempted
+    }
+
+    /// Spawn one allowlisted argv. Non-allowlisted programs are
+    /// refused before anything runs.
+    pub fn run(
+        &mut self,
+        runner: &dyn CommandRunner,
+        argv: &[&str],
+    ) -> Result<CommandOutput, String> {
+        if argv.is_empty() || !HOST_BACKEND_PROGRAMS.contains(&argv[0]) {
+            return Err(format!(
+                "{} is not an allowlisted host backend program",
+                argv.first().copied().unwrap_or("<empty>")
+            ));
+        }
+        // Privilege guard: systemctl is only ever for the user
+        // manager; system units need admin and are refused here so
+        // no caller can widen it.
+        if argv[0] == "systemctl" && !argv.contains(&"--user") {
+            return Err("systemctl without --user refused (privileged)".into());
+        }
+        let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        self.attempted.push(owned.clone());
+        runner.run(&owned)
+    }
+
+    pub fn leg_applied(&mut self, label: impl Into<String>) {
+        self.applied.push(label.into());
+    }
+    pub fn leg_refused(&mut self, label: &str, reason: &str) {
+        self.refused.push(format!("{label}: {reason}"));
+    }
+    pub fn leg_failed(&mut self, label: &str, reason: &str) {
+        self.failed.push(format!("{label}: {reason}"));
+    }
+
+    /// One plain command leg: applied iff it exits successfully.
+    pub fn command(&mut self, runner: &dyn CommandRunner, label: &str, argv: &[&str]) {
+        match self.run(runner, argv) {
+            Ok(out) if out.success => self.leg_applied(label),
+            Ok(out) => self.leg_failed(label, &host_last_line(&out.stderr)),
+            Err(e) => self.leg_failed(label, &e),
+        }
+    }
+
+    /// Try alternatives in order; applied iff any one succeeds.
+    pub fn command_any(
+        &mut self,
+        runner: &dyn CommandRunner,
+        label: &str,
+        alternatives: &[&[&str]],
+    ) {
+        let mut last = "no alternative".to_string();
+        for argv in alternatives {
+            match self.run(runner, argv) {
+                Ok(out) if out.success => {
+                    self.leg_applied(label);
+                    return;
+                }
+                Ok(out) => last = host_last_line(&out.stderr),
+                Err(e) => last = e,
+            }
+        }
+        self.leg_failed(label, &last);
+    }
+
+    /// GNOME leg with read-back verification.
+    pub fn gsettings(
+        &mut self,
+        runner: &dyn CommandRunner,
+        label: &str,
+        schema: &str,
+        key: &str,
+        value: &str,
+    ) {
+        match self.run(runner, &["gsettings", "set", schema, key, value]) {
+            Ok(out) if out.success => match self.run(runner, &["gsettings", "get", schema, key]) {
+                Ok(back) if back.success && host_value_matches(value, &back.stdout) => {
+                    self.leg_applied(label)
+                }
+                Ok(back) => self.leg_failed(
+                    label,
+                    &format!(
+                        "read-back mismatch: wanted {value}, got {}",
+                        back.stdout.trim()
+                    ),
+                ),
+                Err(e) => self.leg_failed(label, &format!("read-back unavailable: {e}")),
+            },
+            Ok(out) => self.leg_failed(label, &host_last_line(&out.stderr)),
+            Err(e) => self.leg_failed(label, &e),
+        }
+    }
+
+    pub fn gsettings_bool(
+        &mut self,
+        runner: &dyn CommandRunner,
+        label: &str,
+        schema: &str,
+        key: &str,
+        value: bool,
+    ) {
+        self.gsettings(
+            runner,
+            label,
+            schema,
+            key,
+            if value { "true" } else { "false" },
+        );
+    }
+
+    /// Windows HKCU DWORD leg (exit-code trusted, per precedent).
+    pub fn reg_dword(
+        &mut self,
+        runner: &dyn CommandRunner,
+        label: &str,
+        key: &str,
+        name: &str,
+        value: u32,
+    ) {
+        let v = value.to_string();
+        self.command(
+            runner,
+            label,
+            &[
+                "reg",
+                "add",
+                key,
+                "/v",
+                name,
+                "/t",
+                "REG_DWORD",
+                "/d",
+                &v,
+                "/f",
+            ],
+        );
+    }
+
+    pub fn reg_string(
+        &mut self,
+        runner: &dyn CommandRunner,
+        label: &str,
+        key: &str,
+        name: &str,
+        value: &str,
+    ) {
+        if value.chars().any(|c| c.is_control()) {
+            self.leg_refused(label, "value contains control characters");
+            return;
+        }
+        self.command(
+            runner,
+            label,
+            &[
+                "reg", "add", key, "/v", name, "/t", "REG_SZ", "/d", value, "/f",
+            ],
+        );
+    }
+
+    pub fn reg_delete(&mut self, runner: &dyn CommandRunner, label: &str, key: &str, name: &str) {
+        // Deleting an absent value exits non-zero; that state is
+        // already the desired one, so report it as applied with the
+        // label saying so rather than a spurious failure.
+        match self.run(runner, &["reg", "delete", key, "/v", name, "/f"]) {
+            Ok(out) if out.success => self.leg_applied(label),
+            Ok(_) => self.leg_applied(format!("{label} (already absent)")),
+            Err(e) => self.leg_failed(label, &e),
+        }
+    }
+
+    /// macOS `defaults write <domain> <key> -<type> <value>` leg.
+    pub fn defaults(
+        &mut self,
+        runner: &dyn CommandRunner,
+        label: &str,
+        domain: &str,
+        key: &str,
+        ty: &str,
+        value: &str,
+    ) {
+        if value.chars().any(|c| c.is_control()) {
+            self.leg_refused(label, "value contains control characters");
+            return;
+        }
+        self.command(
+            runner,
+            label,
+            &["defaults", "write", domain, key, ty, value],
+        );
+    }
+
+    pub fn defaults_bool(
+        &mut self,
+        runner: &dyn CommandRunner,
+        label: &str,
+        domain: &str,
+        key: &str,
+        value: bool,
+    ) {
+        self.defaults(
+            runner,
+            label,
+            domain,
+            key,
+            "-bool",
+            if value { "true" } else { "false" },
+        );
+    }
+
+    pub fn finish(self, what: &str) -> HostOutcome {
+        let total = self.applied.len() + self.refused.len() + self.failed.len();
+        let status = if total > 0 && self.applied.len() == total {
+            HostStatus::Applied
+        } else if !self.applied.is_empty() {
+            HostStatus::Partial
+        } else if self.failed.is_empty() {
+            HostStatus::Refused
+        } else {
+            HostStatus::Unavailable
+        };
+        let mut message = format!("{what}: {}/{} host legs applied", self.applied.len(), total);
+        if !self.applied.is_empty() {
+            message.push_str(&format!(" [{}]", self.applied.join(", ")));
+        }
+        let mut not_applied = self.refused.clone();
+        not_applied.extend(self.failed.iter().cloned());
+        if !not_applied.is_empty() {
+            message.push_str(&format!("; not applied: {}", not_applied.join("; ")));
+        }
+        HostOutcome {
+            status,
+            message,
+            attempted: self.attempted,
+            applied_legs: self.applied.len(),
+            total_legs: total,
+        }
+    }
+}
+
+#[cfg(test)]
+mod host_core_tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_and_privilege_guards_refuse_before_spawn() {
+        let mock = MockRunner::new();
+        let mut a = HostApply::new();
+        assert!(a.run(&mock, &["sudo", "true"]).is_err());
+        assert!(a.run(&mock, &["systemctl", "enable", "x"]).is_err());
+        assert!(a.attempted().is_empty());
+        assert!(mock.calls().is_empty());
+    }
+
+    #[test]
+    fn gsettings_leg_requires_read_back_match() {
+        let mock = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.interface",
+                    "clock-format",
+                    "24h",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.interface",
+                    "clock-format",
+                ],
+                CommandOutput::ok("'12h'\n"),
+            );
+        let mut a = HostApply::new();
+        a.gsettings(
+            &mock,
+            "clock format",
+            "org.gnome.desktop.interface",
+            "clock-format",
+            "24h",
+        );
+        let out = a.finish("Time");
+        assert_eq!(out.status, HostStatus::Unavailable);
+        assert!(
+            out.message.contains("read-back mismatch"),
+            "{}",
+            out.message
+        );
+    }
+
+    #[test]
+    fn finish_statuses_are_honest() {
+        let mut a = HostApply::new();
+        a.leg_refused("timezone", "needs administrator");
+        assert_eq!(a.finish("Time").status, HostStatus::Refused);
+
+        let mock = MockRunner::new().on(&["tzutil", "/s", "UTC"], CommandOutput::ok(""));
+        let mut a = HostApply::new();
+        a.command(&mock, "timezone", &["tzutil", "/s", "UTC"]);
+        a.leg_refused("ntp", "needs administrator");
+        let out = a.finish("Time");
+        assert_eq!(out.status, HostStatus::Partial);
+        assert_eq!((out.applied_legs, out.total_legs), (1, 2));
+        assert!(out.any_applied() && !out.applied());
+    }
+
+    #[test]
+    fn value_matching_and_reg_parse() {
+        assert!(host_value_matches("true", "true\n"));
+        assert!(host_value_matches("24h", "'24h'"));
+        assert!(host_value_matches("0.5", "0.50000000000000004"));
+        assert!(host_value_matches("@as []", "[]"));
+        assert!(!host_value_matches("true", "false"));
+        let text = "\r\nHKEY_CURRENT_USER\\Control Panel\\Mouse\r\n    SwapMouseButtons    REG_SZ    1\r\n";
+        assert_eq!(
+            parse_reg_query_value(text, "SwapMouseButtons").as_deref(),
+            Some("1")
+        );
+        assert_eq!(parse_reg_query_value(text, "Nope"), None);
+        assert!(valid_host_token("en-US"));
+        assert!(!valid_host_token("-rf"));
+        assert!(!valid_host_token("a b"));
+        assert!(valid_host_path("/home/ros/Documents"));
+        assert!(!valid_host_path("relative/path"));
+        assert!(!valid_host_path("/tmp/it's"));
+    }
+}
