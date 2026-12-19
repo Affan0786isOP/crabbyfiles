@@ -39,8 +39,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub const MAX_ELEMENTS: usize = 200_000;
 /// Cap on causally-buffered (not yet integrable) ops.
 pub const MAX_PENDING: usize = 10_000;
-/// Cap on distinct actors tracked.
+/// Cap on distinct actors tracked (including this replica's
+/// own id, whose slot is always reserved, and actors that so
+/// far appear only in the pending buffer).
 pub const MAX_ACTORS: usize = 1_024;
+/// Cap on non-contiguous integrated op ids retained for
+/// duplicate detection (`seen`/`ahead`). Contiguous ops are
+/// covered by the version-vector frontier and pruned from
+/// `seen`, so in-order streams never grow it; only ops that
+/// arrive with a seq gap occupy it, and those are refused past
+/// this cap instead of growing memory without bound (distinct
+/// `Delete` ops included — deletes have no element cap).
+pub const MAX_SEEN: usize = MAX_ELEMENTS;
 /// Cap on chars in one local insert batch.
 pub const MAX_BATCH: usize = 10_000;
 
@@ -268,7 +278,9 @@ impl Crdt {
     /// `at` is out of range / a cap refuses the batch whole.
     pub fn insert_local(&mut self, at: usize, text: &str) -> Option<Vec<Op>> {
         let chars: Vec<char> = text.chars().take(MAX_BATCH + 1).collect();
-        if chars.len() > MAX_BATCH || self.elements.len().saturating_add(chars.len()) > MAX_ELEMENTS
+        if chars.len() > MAX_BATCH
+            || self.elements.len().saturating_add(chars.len()) > MAX_ELEMENTS
+            || self.seen.len().saturating_add(chars.len()) > MAX_SEEN
         {
             return None;
         }
@@ -295,6 +307,9 @@ impl Crdt {
     /// Delete the visible char at index `at`. Returns the op to
     /// broadcast, or `None` if out of range.
     pub fn delete_local(&mut self, at: usize) -> Option<Op> {
+        if self.seen.len() >= MAX_SEEN {
+            return None;
+        }
         let target = self
             .ordered_ids()
             .into_iter()
@@ -312,7 +327,10 @@ impl Crdt {
 
     /// Delete a visible char range `[start, end)`.
     pub fn delete_range_local(&mut self, start: usize, end: usize) -> Option<Vec<Op>> {
-        if start > end || end > self.live_len() {
+        if start > end
+            || end > self.live_len()
+            || self.seen.len().saturating_add(end - start) > MAX_SEEN
+        {
             return None;
         }
         let targets: Vec<Id> = self
@@ -337,8 +355,15 @@ impl Crdt {
         Some(ops)
     }
 
+    /// Already integrated? Contiguous seqs are covered by the
+    /// version-vector frontier; `seen` only retains the
+    /// non-contiguous remainder, so it stays bounded by
+    /// [`MAX_SEEN`] instead of growing with every applied op.
+    fn is_seen(&self, id: Id) -> bool {
+        self.seen.contains(&id) || self.vector.get(&id.actor).is_some_and(|&f| id.seq <= f)
+    }
+
     fn note_integrated(&mut self, id: Id) {
-        self.seen.insert(id);
         self.stats.applied_ops = self.stats.applied_ops.saturating_add(1);
         let frontier = self.vector.entry(id.actor).or_insert(0);
         if id.seq == frontier.saturating_add(1) {
@@ -346,9 +371,17 @@ impl Crdt {
             if let Some(set) = self.ahead.get_mut(&id.actor) {
                 while set.remove(&frontier.saturating_add(1)) {
                     *frontier += 1;
+                    // Now covered by the frontier; prune `seen`.
+                    // Each seq is pruned once, so this is
+                    // amortized O(1) per integrated op.
+                    self.seen.remove(&Id {
+                        actor: id.actor,
+                        seq: *frontier,
+                    });
                 }
             }
         } else if id.seq > *frontier {
+            self.seen.insert(id);
             self.ahead.entry(id.actor).or_default().insert(id.seq);
         }
         // Keep local seq ahead of anything echoed back to us.
@@ -410,22 +443,83 @@ impl Crdt {
         }
     }
 
+    /// Would applying `op` right now breach a cap? Checked both
+    /// at admission and again when a buffered op drains, so the
+    /// pending buffer can never smuggle ops past the caps.
+    fn apply_cap_refused(&self, op: &Op) -> bool {
+        let actor = op.id().actor;
+        if actor != self.actor
+            && !self.vector.contains_key(&actor)
+            && self.vector.len() + usize::from(!self.vector.contains_key(&self.actor)) >= MAX_ACTORS
+        {
+            return true;
+        }
+        if matches!(op, Op::Insert { .. }) && self.elements.len() >= MAX_ELEMENTS {
+            return true;
+        }
+        // A non-contiguous op occupies `seen`/`ahead` until its
+        // gap fills; refuse past the cap (deletes included).
+        let frontier = self.vector.get(&actor).copied().unwrap_or(0);
+        op.id().seq > frontier.saturating_add(1) && self.seen.len() >= MAX_SEEN
+    }
+
+    /// Admission check for an incoming op, reserving room for
+    /// everything already buffered: pending actors count toward
+    /// [`MAX_ACTORS`], pending inserts toward [`MAX_ELEMENTS`],
+    /// and pending ops toward [`MAX_SEEN`], so a later drain
+    /// cannot overshoot any cap. The exact pending scans only
+    /// run near a cap, keeping the common path O(1).
+    fn admission_cap_refused(&self, op: &Op) -> bool {
+        if self.apply_cap_refused(op) {
+            return true;
+        }
+        let actor = op.id().actor;
+        if actor != self.actor
+            && !self.vector.contains_key(&actor)
+            && self.vector.len() + self.pending.len() + 1 >= MAX_ACTORS
+        {
+            // Distinct actors that exist only in the buffer.
+            let mut pending_actors: BTreeSet<u32> = BTreeSet::new();
+            for p in &self.pending {
+                let a = p.id().actor;
+                if a != self.actor && !self.vector.contains_key(&a) {
+                    pending_actors.insert(a);
+                }
+            }
+            let tracked = self.vector.len()
+                + usize::from(!self.vector.contains_key(&self.actor))
+                + pending_actors.len();
+            if !pending_actors.contains(&actor) && tracked >= MAX_ACTORS {
+                return true;
+            }
+        }
+        if matches!(op, Op::Insert { .. })
+            && self.elements.len() + self.pending.len() >= MAX_ELEMENTS
+        {
+            let pending_inserts = self
+                .pending
+                .iter()
+                .filter(|p| matches!(p, Op::Insert { .. }))
+                .count();
+            if self.elements.len() + pending_inserts >= MAX_ELEMENTS {
+                return true;
+            }
+        }
+        let frontier = self.vector.get(&actor).copied().unwrap_or(0);
+        op.id().seq > frontier.saturating_add(1) && self.seen.len() + self.pending.len() >= MAX_SEEN
+    }
+
     /// Integrate a remote (or echoed) op with causal buffering.
     pub fn integrate(&mut self, op: Op) -> Integrated {
         if op.id().seq == 0 || op.id().seq == u64::MAX {
             self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
             return Integrated::Refused;
         }
-        if self.seen.contains(&op.id()) || self.pending.iter().any(|p| p.id() == op.id()) {
+        if self.is_seen(op.id()) || self.pending.iter().any(|p| p.id() == op.id()) {
             self.stats.duplicate_ops = self.stats.duplicate_ops.saturating_add(1);
             return Integrated::Duplicate;
         }
-        let known_actor = self.vector.contains_key(&op.id().actor) || op.id().actor == self.actor;
-        if !known_actor && self.vector.len() >= MAX_ACTORS {
-            self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
-            return Integrated::Refused;
-        }
-        if matches!(op, Op::Insert { .. }) && self.elements.len() >= MAX_ELEMENTS {
+        if self.admission_cap_refused(&op) {
             self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
             return Integrated::Refused;
         }
@@ -444,18 +538,25 @@ impl Crdt {
 
     /// Retry buffered ops until none can progress. Each pass
     /// applies at least one op or stops, so this terminates.
+    /// Caps are rechecked per op: a buffered op that would now
+    /// breach [`MAX_ACTORS`]/[`MAX_ELEMENTS`]/[`MAX_SEEN`] is
+    /// dropped and counted refused rather than applied.
     fn drain_pending(&mut self) {
         loop {
             let mut progressed = false;
             let mut i = 0;
             while i < self.pending.len() {
                 let op = self.pending[i];
-                if self.seen.contains(&op.id()) {
+                if self.is_seen(op.id()) {
                     self.pending.swap_remove(i);
                     progressed = true;
                 } else if self.dependency_met(&op) {
                     self.pending.swap_remove(i);
-                    self.apply(op);
+                    if self.apply_cap_refused(&op) {
+                        self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+                    } else {
+                        self.apply(op);
+                    }
                     progressed = true;
                 } else {
                     i += 1;
@@ -848,6 +949,183 @@ mod tests {
         let mut other = Crdt::new(3);
         other.merge_state(&c);
         assert_eq!(other.integrate(d1), Integrated::Duplicate);
+    }
+
+    #[test]
+    fn pending_actor_flood_cannot_bypass_actor_cap() {
+        // Regression: buffered inserts from 2,000 distinct
+        // actors used to drain past MAX_ACTORS (actors=2001)
+        // because pending actors weren't counted and drain
+        // didn't recheck. Pending actors now reserve slots.
+        let mut c = Crdt::new(1);
+        let anchor = Id { actor: 100, seq: 1 };
+        let mut refused = 0;
+        for actor in 100..2100u32 {
+            let op = Op::Insert {
+                id: Id {
+                    actor,
+                    seq: if actor == 100 { 2 } else { 1 },
+                },
+                after: Some(anchor),
+                ch: 'x',
+                ts: 1,
+            };
+            if c.integrate(op) == Integrated::Refused {
+                refused += 1;
+            }
+        }
+        assert!(refused > 0, "actor flood was not refused");
+        assert!(c.stats().pending <= MAX_ACTORS);
+        // The anchor (an already-reserved pending actor) lands
+        // and drains the buffer without breaching the cap.
+        assert_eq!(
+            c.integrate(Op::Insert {
+                id: anchor,
+                after: None,
+                ch: 'a',
+                ts: 1,
+            }),
+            Integrated::Applied
+        );
+        assert_eq!(c.stats().pending, 0);
+        assert!(
+            c.stats().actors <= MAX_ACTORS,
+            "actors={}",
+            c.stats().actors
+        );
+    }
+
+    #[test]
+    fn drain_pending_rechecks_caps() {
+        // Even if ops reach the buffer without admission checks
+        // (defense in depth), drain must not overshoot caps.
+        let mut c = Crdt::new(1);
+        c.insert_local(0, "a").unwrap();
+        let anchor = Id { actor: 1, seq: 1 };
+        for actor in 1000..3000u32 {
+            c.pending.push(Op::Insert {
+                id: Id { actor, seq: 1 },
+                after: Some(anchor),
+                ch: 'x',
+                ts: 1,
+            });
+        }
+        c.drain_pending();
+        assert_eq!(c.stats().pending, 0);
+        assert_eq!(c.stats().actors, MAX_ACTORS);
+        assert!(c.stats().refused_ops > 0);
+
+        // Element cap on drain.
+        let mut c = Crdt::new(1);
+        c.insert_local(0, "a").unwrap();
+        for seq in 1..=(MAX_ELEMENTS - 3) as u64 {
+            let id = Id { actor: 50, seq };
+            c.elements.insert(
+                id,
+                Element {
+                    id,
+                    after: None,
+                    ch: 'y',
+                    ts: 1,
+                    deleted_by: None,
+                },
+            );
+        }
+        for seq in 1..=10u64 {
+            c.pending.push(Op::Insert {
+                id: Id { actor: 60, seq },
+                after: Some(anchor),
+                ch: 'x',
+                ts: 1,
+            });
+        }
+        c.drain_pending();
+        assert_eq!(c.stats().elements, MAX_ELEMENTS);
+        assert_eq!(c.stats().pending, 0);
+        assert!(c.stats().refused_ops > 0);
+    }
+
+    #[test]
+    fn pending_inserts_reserve_element_cap() {
+        let mut c = Crdt::new(1);
+        for seq in 1..=(MAX_ELEMENTS - 10) as u64 {
+            let id = Id { actor: 50, seq };
+            c.elements.insert(
+                id,
+                Element {
+                    id,
+                    after: None,
+                    ch: 'y',
+                    ts: 1,
+                    deleted_by: None,
+                },
+            );
+        }
+        let anchor = Id { actor: 61, seq: 1 };
+        let mut buffered = 0;
+        for seq in 1..=20u64 {
+            if c.integrate(Op::Insert {
+                id: Id { actor: 60, seq },
+                after: Some(anchor),
+                ch: 'x',
+                ts: 1,
+            }) == Integrated::Buffered
+            {
+                buffered += 1;
+            }
+        }
+        // Admission reserves element slots for buffered inserts.
+        assert!(buffered < 20, "buffered={buffered}");
+        assert!(c.stats().elements + c.stats().pending <= MAX_ELEMENTS);
+    }
+
+    #[test]
+    fn delete_flood_seen_set_is_bounded() {
+        // Regression: applied deletes grew `seen` without any
+        // cap. Contiguous deletes are now covered by the
+        // version-vector frontier (seen stays empty, duplicates
+        // still detected); gapped deletes occupy `seen` only up
+        // to MAX_SEEN and are then refused.
+        let mut c = Crdt::new(1);
+        c.insert_local(0, "a").unwrap();
+        let target = Id { actor: 1, seq: 1 };
+        for seq in 1..=1000u64 {
+            assert_eq!(
+                c.integrate(Op::Delete {
+                    id: Id { actor: 2, seq },
+                    target,
+                }),
+                Integrated::Applied
+            );
+        }
+        assert_eq!(c.seen.len(), 0);
+        assert_eq!(c.version_vector().get(&2), Some(&1000));
+        assert_eq!(
+            c.integrate(Op::Delete {
+                id: Id { actor: 2, seq: 500 },
+                target,
+            }),
+            Integrated::Duplicate
+        );
+
+        let mut c = Crdt::new(1);
+        c.insert_local(0, "a").unwrap();
+        let mut refused = 0;
+        for i in 0..(MAX_SEEN as u64 + 5) {
+            // Even seqs only: frontier stuck at 0, all gapped.
+            if c.integrate(Op::Delete {
+                id: Id {
+                    actor: 2,
+                    seq: 2 * (i + 1),
+                },
+                target,
+            }) == Integrated::Refused
+            {
+                refused += 1;
+            }
+        }
+        assert_eq!(c.seen.len(), MAX_SEEN);
+        assert!(refused > 0, "gapped delete flood was not refused");
     }
 
     #[test]

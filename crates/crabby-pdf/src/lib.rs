@@ -79,6 +79,7 @@ pub mod i18n;
 pub mod json;
 pub mod linearized;
 pub mod locale;
+pub mod merge;
 pub mod optional_content;
 pub mod outline_nav;
 pub mod pages;
@@ -115,6 +116,11 @@ pub use linearized::{
     SharedObjectHintTable, SharedReference,
 };
 pub use locale::{detect_os_locale, detect_os_locale_from, parse_posix_locale};
+pub use merge::{
+    merge_pdfs, merge_selected, parse_page_groups, split_every_page, split_pdf, MergeError,
+    MergeOutcome, MergeSource, SplitOutcome, MAX_MERGE_DOCUMENTS, MAX_MERGE_PAGES,
+    MAX_SPLIT_OUTPUTS,
+};
 pub use optional_content::{
     parse_layer_identity_input, parse_layer_language_input, LayerConfiguration, LayerDisplayRow,
     LayerEvent, LayerUsageContext, LayerUser, LayerUserType, OptionalContent, OptionalContentGroup,

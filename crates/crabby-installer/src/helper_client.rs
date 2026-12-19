@@ -10,10 +10,11 @@
 //! (`auth_admin`) authorises it and the helper learns the
 //! authorised uid from `PKEXEC_UID` — with a one-shot Unix
 //! socket inside a private 0700 directory. The request
-//! envelope travels over that socket; a LUKS passphrase, when
-//! the plan needs one, travels only on an inherited pipe fd
-//! (`--secret-fd 3`), never in argv, the request, events, or
-//! logs. The helper's structured event stream is parsed
+//! envelope travels over that socket; the two secrets travel
+//! only on inherited pipe fds — user password always at
+//! execute (`--user-password-fd 3`), LUKS passphrase iff the
+//! plan encrypts (`--luks-passphrase-fd 4`) — never in argv,
+//! the request, events, or logs. Validation carries neither. The helper's structured event stream is parsed
 //! strictly and bounded; the verdict and refusal codes are
 //! the outcome the GUI renders. The GUI cannot steer the
 //! helper beyond the one sealed request.
@@ -36,8 +37,8 @@
 //! is allowed to write a disk.
 
 use crate::helper::{
-    parse_manifest, render_request, secret_presence_refusal, validate_binding, HelperRequest,
-    ParsedManifest, Secret,
+    parse_manifest, render_request, secret_presence_refusals, validate_binding, HelperRequest,
+    InstallSecrets, ParsedManifest, Secret, SecretPresence,
 };
 use crate::manifest::Refusal;
 use std::path::{Path, PathBuf};
@@ -85,8 +86,11 @@ impl HelperMode {
     }
 }
 
-/// One helper invocation. `secret` is consumed by the call
-/// and dropped (overwritten) afterwards.
+/// One helper invocation. Both secrets are consumed by the
+/// call and dropped (overwritten) afterwards. `secret` is
+/// the LUKS passphrase (legacy field name); `user_password`
+/// is required for every execute dispatch and forbidden for
+/// validation, exactly as the helper enforces.
 pub struct HelperInvocation {
     pub mode: HelperMode,
     /// Absolute path to `crabby-installer-helper`. pkexec
@@ -98,6 +102,8 @@ pub struct HelperInvocation {
     /// still applies either way.
     pub use_pkexec: bool,
     pub audit_log: Option<PathBuf>,
+    pub user_password: Option<Secret>,
+    /// LUKS passphrase (legacy name `secret`).
     pub secret: Option<Secret>,
     /// Parent for the private socket directory. Defaults to
     /// `$XDG_RUNTIME_DIR`, else the system temp dir.
@@ -112,6 +118,7 @@ impl HelperInvocation {
             helper_path,
             use_pkexec: true,
             audit_log: None,
+            user_password: None,
             secret: None,
             socket_parent: None,
             timeout: Duration::from_secs(120),
@@ -154,17 +161,18 @@ impl HelperOutcome {
 /// binding and secret-presence rules the helper applies,
 /// checked before any polkit prompt. A refusal here means
 /// the helper is never launched.
-pub fn preflight(
+pub fn preflight_secrets(
     request: &HelperRequest,
     mode: HelperMode,
-    secret_present: bool,
+    supplied: SecretPresence,
 ) -> Result<ParsedManifest, Vec<Refusal>> {
     let manifest = parse_manifest(&request.manifest_text)?;
     let mut refusals = validate_binding(request, &manifest);
-    if let Some(r) = secret_presence_refusal(&manifest, secret_present, mode == HelperMode::Execute)
-    {
-        refusals.push(r);
-    }
+    refusals.extend(secret_presence_refusals(
+        &manifest,
+        supplied,
+        mode == HelperMode::Execute,
+    ));
     if refusals.is_empty() {
         Ok(manifest)
     } else {
@@ -172,9 +180,31 @@ pub fn preflight(
     }
 }
 
-/// The exact argv the invocation will run (secret material is
-/// never part of it; `--secret-fd 3` names the inherited pipe
-/// only). Pure, so the GUI can show/log the plan safely.
+/// Legacy single-boolean preflight (LUKS presence only, user
+/// password assumed absent). Execute through this shape now
+/// refuses `user-password-missing` — that is the point:
+/// callers must supply the user password via
+/// [`preflight_secrets`].
+#[deprecated(note = "two-secret protocol: use preflight_secrets")]
+pub fn preflight(
+    request: &HelperRequest,
+    mode: HelperMode,
+    luks_present: bool,
+) -> Result<ParsedManifest, Vec<Refusal>> {
+    preflight_secrets(
+        request,
+        mode,
+        SecretPresence {
+            user_password: false,
+            luks_passphrase: luks_present,
+        },
+    )
+}
+
+/// The exact argv the invocation will run (secret material
+/// is never part of it; the fd flags name inherited pipes
+/// only: user password fd 3, LUKS passphrase fd 4). Pure, so
+/// the GUI can show/log the plan safely.
 pub fn plan_argv(inv: &HelperInvocation, socket_path: &Path) -> Vec<String> {
     let mut argv: Vec<String> = Vec::new();
     if inv.use_pkexec {
@@ -188,9 +218,13 @@ pub fn plan_argv(inv: &HelperInvocation, socket_path: &Path) -> Vec<String> {
         argv.push("--audit-log".to_string());
         argv.push(log.display().to_string());
     }
-    if inv.secret.is_some() {
-        argv.push("--secret-fd".to_string());
+    if inv.user_password.is_some() {
+        argv.push("--user-password-fd".to_string());
         argv.push("3".to_string());
+    }
+    if inv.secret.is_some() {
+        argv.push("--luks-passphrase-fd".to_string());
+        argv.push("4".to_string());
     }
     argv
 }
@@ -407,7 +441,15 @@ pub fn invoke(request: &HelperRequest, mut inv: HelperInvocation) -> Result<Help
             ));
         }
     }
-    preflight(request, inv.mode, inv.secret.is_some()).map_err(|rs| {
+    preflight_secrets(
+        request,
+        inv.mode,
+        SecretPresence {
+            user_password: inv.user_password.is_some(),
+            luks_passphrase: inv.secret.is_some(),
+        },
+    )
+    .map_err(|rs| {
         rs.iter()
             .map(|r| format!("[{}] {}", r.code, r.message))
             .collect::<Vec<_>>()
@@ -701,22 +743,24 @@ mod unix {
                 socket_path.display()
             ));
         }
-        // Take the secret out of the invocation now: it is
-        // dropped right after the pipe write, not held for
-        // the whole exchange.
-        let mut secret = inv.secret.take();
-        let mut argv = plan_argv(&inv, &socket_path);
-        if secret.is_some() && !argv.iter().any(|a| a == "--secret-fd") {
-            argv.push("--secret-fd".to_string());
-            argv.push("3".to_string());
-        }
+        // Take both secrets out of the invocation now: each
+        // is dropped right after its pipe write, not held for
+        // the whole exchange. User password -> fd 3, LUKS
+        // passphrase -> fd 4 (plan_argv names the same fds).
+        let argv = plan_argv(&inv, &socket_path);
+        let mut secrets = InstallSecrets::new(inv.user_password.take(), inv.secret.take());
         let deadline = Instant::now() + inv.timeout;
 
-        let secret_pipe = if secret.is_some() {
-            Some(make_secret_pipe()?)
-        } else {
-            None
-        };
+        // One pipe per supplied secret: (target fd, read, write).
+        let mut secret_pipes: Vec<(i32, OwnedFd, OwnedFd)> = Vec::new();
+        if secrets.user_password.is_some() {
+            let (read_end, write_end) = make_secret_pipe()?;
+            secret_pipes.push((3, read_end, write_end));
+        }
+        if secrets.luks_passphrase.is_some() {
+            let (read_end, write_end) = make_secret_pipe()?;
+            secret_pipes.push((4, read_end, write_end));
+        }
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .stdin(Stdio::null())
@@ -730,33 +774,49 @@ mod unix {
             // or the helper. HOME is not needed by either.
             .env_clear()
             .env("PATH", "/usr/bin:/bin");
-        if let Some((read_end, write_end)) = &secret_pipe {
-            let read_fd = read_end.as_raw_fd();
-            let write_fd = write_end.as_raw_fd();
+        if !secret_pipes.is_empty() {
+            let fds: Vec<(i32, i32, i32)> = secret_pipes
+                .iter()
+                .map(|(target, read_end, write_end)| {
+                    (*target, read_end.as_raw_fd(), write_end.as_raw_fd())
+                })
+                .collect();
             // SAFETY: pre_exec runs in the forked child before
             // exec; only async-signal-safe fd calls are made.
-            // The secret read end becomes fd 3 (what
-            // --secret-fd names; dup2 clears CLOEXEC there);
-            // both pipe originals close so EOF arrives when
-            // the parent closes its write end.
+            // Each read end is first staged to a fresh fd >= 10
+            // via F_DUPFD_CLOEXEC, so dup2 onto targets 3/4 can
+            // never clobber the other secret's pipe (the read
+            // ends may themselves be 3 and 4, in either order).
+            // Originals and write ends then close, staged ends
+            // dup2 onto their targets (clearing CLOEXEC) and
+            // close, so EOF arrives when the parent closes its
+            // write ends.
             unsafe {
                 cmd.pre_exec(move || {
-                    if read_fd == 3 {
-                        // dup2(3,3) would keep CLOEXEC: clear
-                        // it explicitly (F_GETFD=1, F_SETFD=2,
-                        // FD_CLOEXEC=1).
-                        let flags = libc_fcntl(3, 1);
-                        if flags < 0 || libc_fcntl(3, 2, flags & !1) < 0 {
+                    #[cfg(target_os = "macos")]
+                    const F_DUPFD_CLOEXEC: i32 = 67;
+                    #[cfg(not(target_os = "macos"))]
+                    const F_DUPFD_CLOEXEC: i32 = 1030;
+                    let mut staged: [(i32, i32); 2] = [(-1, -1), (-1, -1)];
+                    for (i, (target, read_fd, _)) in fds.iter().enumerate() {
+                        let fd = libc_fcntl(*read_fd, F_DUPFD_CLOEXEC, 10);
+                        if fd < 0 {
                             return Err(std::io::Error::last_os_error());
                         }
-                    } else if libc_dup2(read_fd, 3) < 0 {
-                        return Err(std::io::Error::last_os_error());
+                        staged[i] = (*target, fd);
                     }
-                    if read_fd != 3 {
-                        libc_close(read_fd);
+                    for (_, read_fd, write_fd) in &fds {
+                        libc_close(*read_fd);
+                        libc_close(*write_fd);
                     }
-                    if write_fd != 3 {
-                        libc_close(write_fd);
+                    for (target, fd) in staged {
+                        if fd < 0 {
+                            continue;
+                        }
+                        if libc_dup2(fd, target) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        libc_close(fd);
                     }
                     Ok(())
                 });
@@ -767,12 +827,15 @@ mod unix {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("launch {}: {e}", argv.join(" ")))?;
-        // Parent keeps only the write end; dropping the read
-        // end is required for the helper to see EOF.
-        let secret_write: Option<std::fs::File> = secret_pipe.map(|(read_end, write_end)| {
-            drop(read_end);
-            std::fs::File::from(write_end)
-        });
+        // Parent keeps only the write ends, keyed by target
+        // fd; dropping the read ends is required for EOF.
+        let secret_writes: Vec<(i32, std::fs::File)> = secret_pipes
+            .into_iter()
+            .map(|(target, read_end, write_end)| {
+                drop(read_end);
+                (target, std::fs::File::from(write_end))
+            })
+            .collect();
 
         // Drain stderr on a thread into a bounded tail
         // buffer so the helper can never block on a full
@@ -804,13 +867,14 @@ mod unix {
             &socket_path,
             request,
             inv.use_pkexec,
-            secret_write,
-            &mut secret,
+            secret_writes,
+            &mut secrets,
             deadline,
         );
-        // Whatever happened, the secret does not outlive the
+        // Whatever happened, the secrets do not outlive the
         // exchange attempt.
-        drop(secret);
+        secrets.clear();
+        drop(secrets);
         let exit_code = match &result {
             Ok(_) => {
                 // Helper answered; reap within the same total
@@ -870,7 +934,7 @@ mod unix {
         .map_err(|e| with_stderr(e, &stderr_buf))
     }
 
-    /// Connect, authenticate the peer, send request + secret,
+    /// Connect, authenticate the peer, send request + secrets,
     /// read the event stream. Returns the raw event text;
     /// reaping and verdict binding are the caller's job. On
     /// error the socket is dropped (closed) here and the
@@ -880,8 +944,8 @@ mod unix {
         socket_path: &Path,
         request: &HelperRequest,
         use_pkexec: bool,
-        secret_write: Option<std::fs::File>,
-        secret: &mut Option<Secret>,
+        secret_writes: Vec<(i32, std::fs::File)>,
+        secrets: &mut InstallSecrets,
         deadline: Instant,
     ) -> Result<String, String> {
         // Wait for the helper to bind its socket (pkexec may
@@ -932,23 +996,33 @@ mod unix {
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
             Err(e) => return Err(format!("send request to helper: {e}")),
         }
-        // Secret next, mirroring the helper's read order.
-        // Taken and dropped immediately after the write; the
-        // write-end File drops (single close) for EOF. EPIPE
-        // (helper already refused/exited) proceeds to events.
-        if let Some(secret_value) = secret.take() {
-            let write_end = secret_write.ok_or("secret pipe missing")?;
-            let result = write_secret(&write_end, &secret_value, deadline);
-            drop(write_end);
-            drop(secret_value);
-            match result {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-                Err(e) => return Err(format!("write secret to helper: {e}")),
+        // Secrets next, mirroring the helper's read order
+        // (user password fd, then LUKS passphrase fd). Each
+        // is taken, written, cleared and dropped immediately;
+        // the write-end File drops (single close) for EOF.
+        // EPIPE (helper already refused/exited) proceeds to
+        // events rather than failing blind.
+        let mut writes = secret_writes.into_iter();
+        for (label, slot) in [
+            ("user password", &mut secrets.user_password),
+            ("LUKS passphrase", &mut secrets.luks_passphrase),
+        ] {
+            if let Some(mut secret_value) = slot.take() {
+                let (_, write_end) = writes
+                    .next()
+                    .ok_or_else(|| format!("{label} pipe missing"))?;
+                let result = write_secret(&write_end, &secret_value, deadline);
+                drop(write_end);
+                secret_value.clear();
+                drop(secret_value);
+                match result {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    Err(e) => return Err(format!("write {label} to helper: {e}")),
+                }
             }
-        } else {
-            drop(secret_write);
         }
+        drop(writes);
         // Read events to EOF, recomputing the remaining
         // deadline before every read so the total bound
         // holds however the helper dribbles bytes.
@@ -1124,28 +1198,59 @@ mod tests {
 
     #[test]
     fn preflight_refuses_before_any_prompt() {
-        // Valid plan passes.
-        assert!(preflight(&request(false), HelperMode::Execute, false).is_ok());
+        let presence = |user: bool, luks: bool| SecretPresence {
+            user_password: user,
+            luks_passphrase: luks,
+        };
+        // Plain execute: user password required, LUKS forbidden.
+        assert!(
+            preflight_secrets(&request(false), HelperMode::Execute, presence(true, false)).is_ok()
+        );
+        let rs = preflight_secrets(&request(false), HelperMode::Execute, presence(false, false))
+            .unwrap_err();
+        assert!(
+            rs.iter().any(|r| r.code == "user-password-missing"),
+            "{rs:?}"
+        );
+        let rs = preflight_secrets(&request(false), HelperMode::Execute, presence(true, true))
+            .unwrap_err();
+        assert!(
+            rs.iter().any(|r| r.code == "luks-passphrase-unexpected"),
+            "{rs:?}"
+        );
+        // LUKS execute: both required.
+        assert!(
+            preflight_secrets(&request(true), HelperMode::Execute, presence(true, true)).is_ok()
+        );
+        let rs = preflight_secrets(&request(true), HelperMode::Execute, presence(true, false))
+            .unwrap_err();
+        assert!(
+            rs.iter().any(|r| r.code == "luks-passphrase-missing"),
+            "{rs:?}"
+        );
+        // Validation: neither secret, ever.
+        assert!(
+            preflight_secrets(&request(true), HelperMode::Validate, presence(false, false)).is_ok()
+        );
+        let rs = preflight_secrets(&request(false), HelperMode::Validate, presence(true, false))
+            .unwrap_err();
+        assert!(
+            rs.iter().any(|r| r.code == "user-password-unexpected"),
+            "{rs:?}"
+        );
         // Wrong typed device: binding refusal, no spawn.
         let mut bad = request(false);
         bad.typed_device = "/dev/sdz".into();
-        let rs = preflight(&bad, HelperMode::Validate, false).unwrap_err();
+        let rs = preflight_secrets(&bad, HelperMode::Validate, presence(false, false)).unwrap_err();
         assert!(rs.iter().any(|r| r.code.contains("typed")), "{rs:?}");
-        // Encrypting execute without secret: secret-missing.
-        let rs = preflight(&request(true), HelperMode::Execute, false).unwrap_err();
-        assert!(rs.iter().any(|r| r.code == "secret-missing"), "{rs:?}");
-        // Validate without secret is allowed (told it will be
-        // required); secret for a plain plan refuses.
-        assert!(preflight(&request(true), HelperMode::Validate, false).is_ok());
-        let rs = preflight(&request(false), HelperMode::Validate, true).unwrap_err();
-        assert!(rs.iter().any(|r| r.code == "secret-unexpected"), "{rs:?}");
     }
 
     #[test]
     fn plan_argv_never_carries_secret_material() {
         let mut inv = HelperInvocation::new(HelperMode::Execute, PathBuf::from(POLICY_HELPER_PATH));
         inv.audit_log = Some(PathBuf::from("/var/log/crabby-helper.log"));
-        inv.secret = Some(Secret::from_bytes(b"hunter2".to_vec()).unwrap());
+        inv.user_password = Some(Secret::from_bytes(b"user-hunter2".to_vec()).unwrap());
+        inv.secret = Some(Secret::from_bytes(b"luks-hunter2".to_vec()).unwrap());
         let argv = plan_argv(
             &inv,
             Path::new("/run/user/1000/crabby-helper-1-0/helper.sock"),
@@ -1160,16 +1265,21 @@ mod tests {
                 "/run/user/1000/crabby-helper-1-0/helper.sock",
                 "--audit-log",
                 "/var/log/crabby-helper.log",
-                "--secret-fd",
+                "--user-password-fd",
                 "3",
+                "--luks-passphrase-fd",
+                "4",
             ]
         );
         assert!(!argv.join(" ").contains("hunter2"));
         inv.use_pkexec = false;
+        inv.user_password = None;
         inv.secret = None;
         let argv = plan_argv(&inv, Path::new("/tmp/x/helper.sock"));
         assert_eq!(argv[0], "/usr/local/bin/crabby-installer-helper");
-        assert!(!argv.iter().any(|a| a == "--secret-fd"));
+        assert!(!argv
+            .iter()
+            .any(|a| a.contains("password-fd") || a.contains("passphrase-fd")));
     }
 
     #[test]
@@ -1435,6 +1545,7 @@ mod tests {
             let helper = write_script(&dir, "helper", &script);
             let mut inv = direct_inv(helper, &dir);
             inv.mode = HelperMode::Execute;
+            inv.user_password = Some(Secret::from_bytes(b"user correct horse".to_vec()).unwrap());
             inv.secret = Some(Secret::from_bytes(b"correct horse battery".to_vec()).unwrap());
             let outcome = invoke(&req, inv).unwrap();
             assert!(outcome.refused(), "{outcome:?}");

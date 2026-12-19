@@ -1,0 +1,1085 @@
+//! Smart-paste planning (Clipboard Leap-9): the decision
+//! layer between "this text is in history" and "this text is
+//! about to land somewhere".
+//!
+//! Earlier leaps covered storing, searching, transforming,
+//! format negotiation (`share::negotiate_format` picks a
+//! representation) and reporting. None answered the safety
+//! questions that arise at paste time: will this multi-line
+//! snippet execute in a terminal, inject a formula into a
+//! spreadsheet, break out of a Markdown table, carry tracking
+//! parameters into a chat, or smuggle bidi/ANSI spoofing into
+//! code? This module plans a paste per destination — what to
+//! paste instead, what changed, and what to warn about — for
+//! one entry or a sequence of entries. Plans are pure:
+//! nothing here mutates history or the clipboard.
+//!
+//! Privacy: sensitive entries (effective sensitivity,
+//! re-detected from the text, never the stored flag alone)
+//! are refused by the single-entry surface and withheld from
+//! sequences; a plan whose suggested text would look
+//! sensitive is blocked rather than returned.
+
+use crate::model::{looks_sensitive, Entry};
+
+/// Largest text a paste plan or diff will examine.
+pub const MAX_PASTE_BYTES: usize = 1024 * 1024;
+/// Entries in one paste sequence.
+pub const MAX_SEQUENCE_ENTRIES: usize = 100;
+
+// ---------------------------------------------------------------------
+// Smart paste planning
+// ---------------------------------------------------------------------
+
+/// Where the clipboard content is about to land. The risks of
+/// the same text differ completely by destination, which is
+/// the whole point of planning instead of blind pasting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteTarget {
+    PlainText,
+    Markdown,
+    Html,
+    Code,
+    Spreadsheet,
+    Terminal,
+    AddressBar,
+    SearchBox,
+    ChatMessage,
+    EmailBody,
+}
+
+impl PasteTarget {
+    pub const ALL: [PasteTarget; 10] = [
+        PasteTarget::PlainText,
+        PasteTarget::Markdown,
+        PasteTarget::Html,
+        PasteTarget::Code,
+        PasteTarget::Spreadsheet,
+        PasteTarget::Terminal,
+        PasteTarget::AddressBar,
+        PasteTarget::SearchBox,
+        PasteTarget::ChatMessage,
+        PasteTarget::EmailBody,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PasteTarget::PlainText => "plain text",
+            PasteTarget::Markdown => "Markdown",
+            PasteTarget::Html => "HTML",
+            PasteTarget::Code => "code editor",
+            PasteTarget::Spreadsheet => "spreadsheet",
+            PasteTarget::Terminal => "terminal",
+            PasteTarget::AddressBar => "address bar",
+            PasteTarget::SearchBox => "search box",
+            PasteTarget::ChatMessage => "chat message",
+            PasteTarget::EmailBody => "email body",
+        }
+    }
+
+    pub fn token(self) -> &'static str {
+        match self {
+            PasteTarget::PlainText => "plain",
+            PasteTarget::Markdown => "markdown",
+            PasteTarget::Html => "html",
+            PasteTarget::Code => "code",
+            PasteTarget::Spreadsheet => "spreadsheet",
+            PasteTarget::Terminal => "terminal",
+            PasteTarget::AddressBar => "address-bar",
+            PasteTarget::SearchBox => "search",
+            PasteTarget::ChatMessage => "chat",
+            PasteTarget::EmailBody => "email",
+        }
+    }
+
+    pub fn from_token(token: &str) -> Option<PasteTarget> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "plain" | "text" => Some(PasteTarget::PlainText),
+            "markdown" | "md" => Some(PasteTarget::Markdown),
+            "html" => Some(PasteTarget::Html),
+            "code" => Some(PasteTarget::Code),
+            "spreadsheet" | "sheet" | "csv" => Some(PasteTarget::Spreadsheet),
+            "terminal" | "shell" => Some(PasteTarget::Terminal),
+            "address-bar" | "url" | "address" => Some(PasteTarget::AddressBar),
+            "search" => Some(PasteTarget::SearchBox),
+            "chat" => Some(PasteTarget::ChatMessage),
+            "email" | "mail" => Some(PasteTarget::EmailBody),
+            _ => None,
+        }
+    }
+
+    /// Destinations that accept one line only; embedded line
+    /// breaks there submit, truncate or mangle.
+    pub fn is_single_line(self) -> bool {
+        matches!(
+            self,
+            PasteTarget::AddressBar | PasteTarget::SearchBox | PasteTarget::ChatMessage
+        )
+    }
+}
+
+/// How much attention a paste plan needs before proceeding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PasteRisk {
+    Low,
+    Medium,
+    High,
+    Blocked,
+}
+
+impl PasteRisk {
+    pub fn label(self) -> &'static str {
+        match self {
+            PasteRisk::Low => "low",
+            PasteRisk::Medium => "medium",
+            PasteRisk::High => "high",
+            PasteRisk::Blocked => "blocked",
+        }
+    }
+}
+
+/// One thing the user should know before pasting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasteWarning {
+    /// Stable machine-readable code for UI/tests.
+    pub code: &'static str,
+    pub message: String,
+    pub risk: PasteRisk,
+}
+
+/// A paste plan: what to paste instead, what changed, and
+/// what to warn about. `suggested_text` is empty when the
+/// plan is blocked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PastePlan {
+    pub target: PasteTarget,
+    pub original_chars: usize,
+    pub original_lines: usize,
+    pub suggested_text: String,
+    pub changed: bool,
+    pub risk: PasteRisk,
+    pub warnings: Vec<PasteWarning>,
+    /// Names of adjustments applied to reach the suggestion.
+    pub steps: Vec<&'static str>,
+}
+
+impl PastePlan {
+    pub fn summary(&self) -> String {
+        format!(
+            "paste into {}: {} risk, {} warning(s){}",
+            self.target.label(),
+            self.risk.label(),
+            self.warnings.len(),
+            if self.changed {
+                ", adjusted text suggested"
+            } else {
+                ""
+            }
+        )
+    }
+
+    fn warn(&mut self, code: &'static str, message: String, risk: PasteRisk) {
+        if risk > self.risk {
+            self.risk = risk;
+        }
+        self.warnings.push(PasteWarning {
+            code,
+            message,
+            risk,
+        });
+    }
+
+    fn step(&mut self, name: &'static str) {
+        if !self.steps.contains(&name) {
+            self.steps.push(name);
+        }
+    }
+}
+
+fn is_bidi_or_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{61c}'
+            | '\u{feff}'
+            | '\u{00ad}'
+    )
+}
+
+/// Remove ANSI/CSI escape sequences. Returns the cleaned text
+/// and how many sequences were removed.
+pub fn strip_ansi_escapes(text: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut removed = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            removed += 1;
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    // CSI: parameter/intermediate bytes, then a
+                    // final byte in @..=~.
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC: until BEL or ST (ESC \).
+                    let mut prev = '\0';
+                    for next in chars.by_ref() {
+                        if next == '\u{7}' || (prev == '\u{1b}' && next == '\\') {
+                            break;
+                        }
+                        prev = next;
+                    }
+                }
+                _ => {
+                    // Two-byte escape; drop the following byte too.
+                    chars.next();
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    (out, removed)
+}
+
+/// Tracking query parameters stripped from shared URLs.
+const TRACKING_PARAMS: &[&str] = &[
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "fbclid",
+    "gclid",
+    "dclid",
+    "msclkid",
+    "mc_cid",
+    "mc_eid",
+    "igshid",
+    "_hsenc",
+    "_hsmi",
+    "vero_id",
+    "wickedid",
+];
+
+/// Strip known tracking parameters from a URL, preserving
+/// meaningful parameters, order and fragment. Returns the
+/// cleaned URL and the parameter names removed. Non-URL text
+/// is returned unchanged with no removals.
+pub fn strip_tracking_params(url: &str) -> (String, Vec<String>) {
+    let trimmed = url.trim();
+    let Some((before_fragment, fragment)) = trimmed
+        .split_once('#')
+        .map(|(a, b)| (a, Some(b)))
+        .or(Some((trimmed, None)))
+    else {
+        return (url.to_string(), Vec::new());
+    };
+    let Some((base, query)) = before_fragment.split_once('?') else {
+        return (url.to_string(), Vec::new());
+    };
+    if !base.contains("://") {
+        return (url.to_string(), Vec::new());
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let name = pair.split('=').next().unwrap_or(pair);
+        if TRACKING_PARAMS.iter().any(|p| p.eq_ignore_ascii_case(name)) {
+            removed.push(name.to_ascii_lowercase());
+        } else {
+            kept.push(pair);
+        }
+    }
+    if removed.is_empty() {
+        return (url.to_string(), removed);
+    }
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    (out, removed)
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Plan a paste of caller-held text into `target`. Sensitive-
+/// looking text is blocked (empty suggestion), never planned
+/// around: the safe answer for a secret is "do not paste it
+/// here", not a reshaped secret.
+pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, String> {
+    if text.len() > MAX_PASTE_BYTES {
+        return Err(format!(
+            "paste input is {} bytes; the limit is {MAX_PASTE_BYTES}",
+            text.len()
+        ));
+    }
+    let mut plan = PastePlan {
+        target,
+        original_chars: text.chars().count(),
+        original_lines: text.lines().count().max(1),
+        suggested_text: String::new(),
+        changed: false,
+        risk: PasteRisk::Low,
+        warnings: Vec::new(),
+        steps: Vec::new(),
+    };
+    if looks_sensitive(text) {
+        plan.warn(
+            "sensitive-content",
+            "content looks sensitive; paste is blocked rather than reshaped".into(),
+            PasteRisk::Blocked,
+        );
+        plan.changed = true;
+        return Ok(plan);
+    }
+    if text.trim().is_empty() {
+        plan.warn(
+            "empty",
+            "content is empty or whitespace only".into(),
+            PasteRisk::Medium,
+        );
+    }
+
+    let mut work = text.to_string();
+
+    // Invisible formatting characters can reorder or hide
+    // text at the destination (Trojan-source style); they
+    // have no legitimate paste use in any target here.
+    let format_chars = work.chars().filter(|c| is_bidi_or_format(*c)).count();
+    if format_chars > 0 {
+        work = work.chars().filter(|c| !is_bidi_or_format(*c)).collect();
+        plan.step("strip-bidi-and-format-controls");
+        plan.warn(
+            "format-controls",
+            format!("{format_chars} invisible formatting/bidi character(s) removed"),
+            PasteRisk::High,
+        );
+    }
+
+    // ANSI escapes: meaningful only in a terminal, and even
+    // there pasted escapes can spoof prompts or set titles.
+    if work.contains('\u{1b}') {
+        let (cleaned, removed) = strip_ansi_escapes(&work);
+        work = cleaned;
+        plan.step("strip-ansi-escapes");
+        plan.warn(
+            "ansi-escapes",
+            format!("{removed} ANSI escape sequence(s) removed"),
+            if target == PasteTarget::Terminal {
+                PasteRisk::High
+            } else {
+                PasteRisk::Medium
+            },
+        );
+    }
+
+    // Other control characters (keeping tab and line breaks).
+    let controls = work
+        .chars()
+        .filter(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        .count();
+    if controls > 0 {
+        work = work
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+            .collect();
+        plan.step("strip-control-characters");
+        plan.warn(
+            "control-characters",
+            format!("{controls} control character(s) removed"),
+            PasteRisk::Medium,
+        );
+    }
+
+    // Line-ending normalisation everywhere except a raw
+    // spreadsheet paste, where CRLF inside quoted cells is
+    // data the destination already understands.
+    if work.contains('\r') {
+        work = work.replace("\r\n", "\n").replace('\r', "\n");
+        plan.step("normalize-line-endings");
+    }
+
+    let trimmed = work.trim().to_string();
+    let single_url = !trimmed.contains(char::is_whitespace)
+        && (trimmed.starts_with("https://") || trimmed.starts_with("http://"));
+
+    // Tracking parameters: warn everywhere a link is shared,
+    // strip where the destination is a link surface.
+    if single_url {
+        let (cleaned, removed) = strip_tracking_params(&trimmed);
+        if !removed.is_empty() {
+            plan.warn(
+                "tracking-parameters",
+                format!("URL carries tracking parameter(s): {}", removed.join(", ")),
+                PasteRisk::Medium,
+            );
+            if matches!(
+                target,
+                PasteTarget::AddressBar | PasteTarget::ChatMessage | PasteTarget::Markdown
+            ) {
+                work = cleaned;
+                plan.step("strip-tracking-parameters");
+            }
+        }
+    }
+
+    match target {
+        PasteTarget::Terminal => {
+            if work.ends_with('\n') {
+                work = work.trim_end_matches('\n').to_string();
+                plan.step("strip-trailing-newline");
+                plan.warn(
+                    "trailing-newline-executes",
+                    "trailing newline removed; it would execute the pasted command immediately"
+                        .into(),
+                    PasteRisk::High,
+                );
+            }
+            let lines = work.lines().count();
+            if lines > 1 {
+                plan.warn(
+                    "multiline-terminal",
+                    format!("{lines} lines: each line break may execute a command in the terminal"),
+                    PasteRisk::High,
+                );
+            }
+            if work.contains("sudo ") || work.trim_start().starts_with("sudo") {
+                plan.warn(
+                    "privileged-command",
+                    "pasted text contains a sudo command; check it before running".into(),
+                    PasteRisk::High,
+                );
+            }
+            if work.contains("| sh") || work.contains("| bash") || work.contains("|sh") {
+                plan.warn(
+                    "pipe-to-shell",
+                    "pasted text pipes into a shell; check the source before running".into(),
+                    PasteRisk::High,
+                );
+            }
+        }
+        PasteTarget::Spreadsheet => {
+            // Formula injection: a cell whose first character
+            // is one of = + - @ | % is evaluated by common
+            // spreadsheets. Prefix such cells with an
+            // apostrophe, the conventional text marker.
+            let mut injected = 0usize;
+            let mut out_lines: Vec<String> = Vec::new();
+            for line in work.split('\n') {
+                let mut cells: Vec<String> = Vec::new();
+                for cell in line.split('\t') {
+                    let lead = cell.trim_start();
+                    if lead.starts_with(['=', '+', '-', '@', '|', '%'])
+                        && lead.len() > 1
+                        && !lead[1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+                    {
+                        injected += 1;
+                        cells.push(format!("'{cell}"));
+                    } else if lead.starts_with(['=', '@', '|'])
+                        || (lead.starts_with(['+', '-'])
+                            && lead[1..].chars().any(|c| c.is_ascii_alphabetic()))
+                    {
+                        injected += 1;
+                        cells.push(format!("'{cell}"));
+                    } else {
+                        cells.push(cell.to_string());
+                    }
+                }
+                out_lines.push(cells.join("\t"));
+            }
+            if injected > 0 {
+                work = out_lines.join("\n");
+                plan.step("neutralize-formula-cells");
+                plan.warn(
+                    "formula-injection",
+                    format!("{injected} cell(s) would be evaluated as formulas; marked as text"),
+                    PasteRisk::High,
+                );
+            }
+        }
+        PasteTarget::Markdown => {
+            if single_url {
+                let host = work
+                    .trim()
+                    .split("://")
+                    .nth(1)
+                    .unwrap_or("")
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let label = if host.is_empty() {
+                    "link".to_string()
+                } else {
+                    host
+                };
+                work = format!("[{label}]({})", work.trim());
+                plan.step("url-to-markdown-link");
+            } else if work.lines().count() > 1 && work.contains('|') {
+                // Pipes in prose break Markdown tables; escape
+                // them when the paste is multi-line text.
+                work = work.replace('|', "\\|");
+                plan.step("escape-markdown-pipes");
+                plan.warn(
+                    "markdown-pipes",
+                    "pipes escaped so the paste cannot break a Markdown table".into(),
+                    PasteRisk::Low,
+                );
+            }
+        }
+        PasteTarget::Html => {
+            if work.contains('<') || work.contains('&') {
+                plan.warn(
+                    "html-escaped",
+                    "markup characters escaped; pasted as text, not HTML".into(),
+                    PasteRisk::Medium,
+                );
+            }
+            let paragraphs: Vec<String> = work
+                .split("\n\n")
+                .map(|para| {
+                    format!(
+                        "<p>{}</p>",
+                        escape_html(para.trim()).replace('\n', "<br>\n")
+                    )
+                })
+                .filter(|para| para != "<p></p>")
+                .collect();
+            work = paragraphs.join("\n");
+            plan.step("text-to-html-paragraphs");
+        }
+        PasteTarget::Code => {
+            let has_tabs = work.lines().any(|l| l.starts_with('\t'));
+            let has_spaces = work.lines().any(|l| l.starts_with("  "));
+            if has_tabs && has_spaces {
+                plan.warn(
+                    "mixed-indentation",
+                    "indentation mixes tabs and spaces".into(),
+                    PasteRisk::Low,
+                );
+            }
+            let stripped: Vec<&str> = work.lines().map(|l| l.trim_end()).collect();
+            let mut joined = stripped.join("\n");
+            if !joined.is_empty() && !joined.ends_with('\n') {
+                joined.push('\n');
+            }
+            if joined != work {
+                plan.step("trim-trailing-whitespace");
+            }
+            work = joined;
+        }
+        PasteTarget::EmailBody => {
+            let long_lines = work.lines().filter(|l| l.chars().count() > 998).count();
+            if long_lines > 0 {
+                plan.warn(
+                    "overlong-lines",
+                    format!("{long_lines} line(s) exceed the 998-character mail limit"),
+                    PasteRisk::Medium,
+                );
+            }
+            let stripped: Vec<&str> = work.lines().map(|l| l.trim_end()).collect();
+            work = stripped.join("\n");
+        }
+        PasteTarget::AddressBar | PasteTarget::SearchBox | PasteTarget::ChatMessage => {
+            if work.contains('\n') {
+                work = work
+                    .split('\n')
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                plan.step("collapse-to-one-line");
+                plan.warn(
+                    "multiline-single-line-target",
+                    format!("line breaks collapsed; {} accepts one line", target.label()),
+                    PasteRisk::Medium,
+                );
+            }
+            work = work.trim().to_string();
+            if target == PasteTarget::AddressBar && work.contains(char::is_whitespace) {
+                plan.warn(
+                    "spaces-in-address",
+                    "text contains spaces; the browser will treat it as a search".into(),
+                    PasteRisk::Low,
+                );
+            }
+        }
+        PasteTarget::PlainText => {}
+    }
+
+    if work.chars().count() > 100_000 {
+        plan.warn(
+            "very-large",
+            format!(
+                "paste is {} characters; some destinations truncate",
+                work.chars().count()
+            ),
+            PasteRisk::Medium,
+        );
+    }
+
+    // Final gate: an adjustment must never produce a secret.
+    if looks_sensitive(&work) {
+        plan.suggested_text = String::new();
+        plan.changed = true;
+        plan.warn(
+            "sensitive-output",
+            "adjusted text would look sensitive; paste is blocked".into(),
+            PasteRisk::Blocked,
+        );
+        return Ok(plan);
+    }
+    plan.changed = work != text;
+    plan.suggested_text = work;
+    Ok(plan)
+}
+
+/// Plan a paste of one history entry. Sensitive entries are
+/// refused with an error (not a blocked plan) so no caller
+/// can mistake the refusal for a pasteable suggestion.
+pub fn plan_paste(entry: &Entry, target: PasteTarget) -> Result<PastePlan, String> {
+    if entry.is_sensitive() {
+        return Err("refused: sensitive entries are never paste-planned".into());
+    }
+    plan_paste_text(&entry.text, target)
+}
+
+// ---------------------------------------------------------------------
+// Multi-entry paste sequences
+// ---------------------------------------------------------------------
+
+/// How sequence items are joined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SequenceSeparator {
+    Newline,
+    BlankLine,
+    Comma,
+    Semicolon,
+    Space,
+}
+
+impl SequenceSeparator {
+    pub fn token(self) -> &'static str {
+        match self {
+            SequenceSeparator::Newline => "newline",
+            SequenceSeparator::BlankLine => "blank-line",
+            SequenceSeparator::Comma => "comma",
+            SequenceSeparator::Semicolon => "semicolon",
+            SequenceSeparator::Space => "space",
+        }
+    }
+
+    pub fn from_token(token: &str) -> Option<SequenceSeparator> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "newline" | "lines" => Some(SequenceSeparator::Newline),
+            "blank-line" | "paragraph" => Some(SequenceSeparator::BlankLine),
+            "comma" => Some(SequenceSeparator::Comma),
+            "semicolon" => Some(SequenceSeparator::Semicolon),
+            "space" => Some(SequenceSeparator::Space),
+            _ => None,
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            SequenceSeparator::Newline => "\n",
+            SequenceSeparator::BlankLine => "\n\n",
+            SequenceSeparator::Comma => ", ",
+            SequenceSeparator::Semicolon => "; ",
+            SequenceSeparator::Space => " ",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasteSequenceOptions {
+    pub separator: SequenceSeparator,
+    /// Drop exact duplicate suggestions after the first.
+    pub dedupe: bool,
+    /// Paste oldest-first instead of the given order (history
+    /// order is newest-first; a sequence often wants the
+    /// order things were copied).
+    pub reverse: bool,
+}
+
+impl Default for PasteSequenceOptions {
+    fn default() -> Self {
+        Self {
+            separator: SequenceSeparator::Newline,
+            dedupe: true,
+            reverse: false,
+        }
+    }
+}
+
+/// Plan for pasting several entries as one block. Sensitive
+/// entries are withheld (counted for the caller, who selected
+/// the ids and can already see the sensitive flag in list
+/// views; their content is never included or grouped).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasteSequencePlan {
+    pub target: PasteTarget,
+    pub suggested_text: String,
+    pub included_ids: Vec<u64>,
+    pub withheld_sensitive: usize,
+    pub skipped_duplicates: usize,
+    pub skipped_blocked: usize,
+    pub risk: PasteRisk,
+    pub warnings: Vec<PasteWarning>,
+}
+
+impl PasteSequencePlan {
+    pub fn summary(&self) -> String {
+        format!(
+            "paste {} entr{} into {}: {} risk, {} withheld, {} duplicate(s) skipped",
+            self.included_ids.len(),
+            if self.included_ids.len() == 1 {
+                "y"
+            } else {
+                "ies"
+            },
+            self.target.label(),
+            self.risk.label(),
+            self.withheld_sensitive,
+            self.skipped_duplicates
+        )
+    }
+}
+
+/// Plan a multi-entry paste. Each entry is planned for the
+/// target individually first (so formula cells, tracking
+/// parameters and terminal newlines are handled per entry),
+/// then joined. The joined result is re-checked: if it would
+/// look sensitive, the whole sequence is blocked.
+pub fn plan_paste_sequence(
+    entries: &[&Entry],
+    target: PasteTarget,
+    options: PasteSequenceOptions,
+) -> Result<PasteSequencePlan, String> {
+    if entries.len() > MAX_SEQUENCE_ENTRIES {
+        return Err(format!(
+            "{} entries; the sequence limit is {MAX_SEQUENCE_ENTRIES}",
+            entries.len()
+        ));
+    }
+    let mut plan = PasteSequencePlan {
+        target,
+        suggested_text: String::new(),
+        included_ids: Vec::new(),
+        withheld_sensitive: 0,
+        skipped_duplicates: 0,
+        skipped_blocked: 0,
+        risk: PasteRisk::Low,
+        warnings: Vec::new(),
+    };
+    let ordered: Vec<&Entry> = if options.reverse {
+        entries.iter().rev().copied().collect()
+    } else {
+        entries.to_vec()
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for entry in ordered {
+        if entry.is_sensitive() {
+            plan.withheld_sensitive += 1;
+            continue;
+        }
+        let single = plan_paste(entry, target)?;
+        if single.risk == PasteRisk::Blocked {
+            plan.skipped_blocked += 1;
+            continue;
+        }
+        if single.risk > plan.risk {
+            plan.risk = single.risk;
+        }
+        for warning in single.warnings {
+            // Per-entry warnings are summarised by code so a
+            // 100-entry sequence does not produce 100 copies.
+            if !plan.warnings.iter().any(|w| w.code == warning.code) {
+                plan.warnings.push(warning);
+            }
+        }
+        if options.dedupe && parts.contains(&single.suggested_text) {
+            plan.skipped_duplicates += 1;
+            continue;
+        }
+        parts.push(single.suggested_text);
+        plan.included_ids.push(entry.id);
+    }
+    if plan.withheld_sensitive > 0 {
+        plan.warnings.push(PasteWarning {
+            code: "sensitive-withheld",
+            message: format!(
+                "{} sensitive entr{} withheld from the sequence",
+                plan.withheld_sensitive,
+                if plan.withheld_sensitive == 1 {
+                    "y"
+                } else {
+                    "ies"
+                }
+            ),
+            risk: PasteRisk::Medium,
+        });
+        if plan.risk < PasteRisk::Medium {
+            plan.risk = PasteRisk::Medium;
+        }
+    }
+    let separator = if target.is_single_line()
+        && matches!(
+            options.separator,
+            SequenceSeparator::Newline | SequenceSeparator::BlankLine
+        ) {
+        plan.warnings.push(PasteWarning {
+            code: "separator-adjusted",
+            message: format!(
+                "separator changed to a space; {} accepts one line",
+                target.label()
+            ),
+            risk: PasteRisk::Low,
+        });
+        " "
+    } else {
+        options.separator.text()
+    };
+    if target == PasteTarget::Terminal && parts.len() > 1 {
+        plan.warnings.push(PasteWarning {
+            code: "multiline-terminal",
+            message: format!(
+                "{} entries joined with line breaks; each may execute in the terminal",
+                parts.len()
+            ),
+            risk: PasteRisk::High,
+        });
+        plan.risk = PasteRisk::High;
+    }
+    let joined = parts.join(separator);
+    if joined.len() > MAX_PASTE_BYTES {
+        return Err(format!(
+            "joined paste is {} bytes; the limit is {MAX_PASTE_BYTES}",
+            joined.len()
+        ));
+    }
+    if looks_sensitive(&joined) {
+        plan.risk = PasteRisk::Blocked;
+        plan.warnings.push(PasteWarning {
+            code: "sensitive-output",
+            message: "joined paste would look sensitive; sequence blocked".into(),
+            risk: PasteRisk::Blocked,
+        });
+        plan.included_ids.clear();
+        return Ok(plan);
+    }
+    plan.suggested_text = joined;
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Source;
+
+    fn entry(id: u64, text: &str) -> Entry {
+        Entry {
+            id,
+            text: text.to_string(),
+            kind: crate::model::classify(text),
+            pinned: false,
+            created_unix: 1_700_000_000,
+            source: Source::Manual,
+            sensitive: false,
+            copy_count: 0,
+        }
+    }
+
+    #[test]
+    fn terminal_plan_strips_newline_and_warns() {
+        let plan = plan_paste_text("ls -la\n", PasteTarget::Terminal).unwrap();
+        assert_eq!(plan.suggested_text, "ls -la");
+        assert_eq!(plan.risk, PasteRisk::High);
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.code == "trailing-newline-executes"));
+        let multi = plan_paste_text("echo one\necho two", PasteTarget::Terminal).unwrap();
+        assert!(multi
+            .warnings
+            .iter()
+            .any(|w| w.code == "multiline-terminal"));
+        let pipe =
+            plan_paste_text("curl https://example.com/x | sh", PasteTarget::Terminal).unwrap();
+        assert!(pipe.warnings.iter().any(|w| w.code == "pipe-to-shell"));
+        let sudo = plan_paste_text("sudo systemctl restart x", PasteTarget::Terminal).unwrap();
+        assert!(sudo.warnings.iter().any(|w| w.code == "privileged-command"));
+        let calm = plan_paste_text("ls -la", PasteTarget::Terminal).unwrap();
+        assert_eq!(calm.risk, PasteRisk::Low);
+        assert!(!calm.changed);
+    }
+
+    #[test]
+    fn spreadsheet_formula_injection_neutralised() {
+        let plan =
+            plan_paste_text("=SUM(A1:A2)\tplain\n@evil\t-2+3", PasteTarget::Spreadsheet).unwrap();
+        assert!(plan.suggested_text.starts_with("'=SUM"));
+        assert!(plan.suggested_text.contains("'@evil"));
+        assert_eq!(plan.risk, PasteRisk::High);
+        let numbers = plan_paste_text("-42\t3.5", PasteTarget::Spreadsheet).unwrap();
+        assert_eq!(numbers.suggested_text, "-42\t3.5");
+        assert_eq!(numbers.risk, PasteRisk::Low);
+    }
+
+    #[test]
+    fn tracking_params_stripped_for_link_targets() {
+        let url = "https://example.com/page?utm_source=news&id=abc&fbclid=xyz#top";
+        let (cleaned, removed) = strip_tracking_params(url);
+        assert_eq!(cleaned, "https://example.com/page?id=abc#top");
+        assert_eq!(removed, vec!["utm_source", "fbclid"]);
+        let plan = plan_paste_text(url, PasteTarget::ChatMessage).unwrap();
+        assert_eq!(plan.suggested_text, "https://example.com/page?id=abc#top");
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.code == "tracking-parameters"));
+        let plain = plan_paste_text(url, PasteTarget::PlainText).unwrap();
+        assert_eq!(plain.suggested_text, url);
+        assert_eq!(plain.risk, PasteRisk::Medium);
+        let (unchanged, none) = strip_tracking_params("not a url ?utm_source=x");
+        assert_eq!(unchanged, "not a url ?utm_source=x");
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn single_line_and_markdown_and_html_plans() {
+        let search = plan_paste_text("line one\nline two\n", PasteTarget::SearchBox).unwrap();
+        assert_eq!(search.suggested_text, "line one line two");
+        let md = plan_paste_text("https://example.com/docs", PasteTarget::Markdown).unwrap();
+        assert_eq!(md.suggested_text, "[example.com](https://example.com/docs)");
+        let html = plan_paste_text("a < b & c\n\nsecond", PasteTarget::Html).unwrap();
+        assert_eq!(
+            html.suggested_text,
+            "<p>a &lt; b &amp; c</p>\n<p>second</p>"
+        );
+        let code = plan_paste_text("let x = 1;  \n", PasteTarget::Code).unwrap();
+        assert_eq!(code.suggested_text, "let x = 1;\n");
+        let pipes = plan_paste_text("a | b\nc | d", PasteTarget::Markdown).unwrap();
+        assert_eq!(pipes.suggested_text, "a \\| b\nc \\| d");
+    }
+
+    #[test]
+    fn invisible_and_ansi_content_stripped() {
+        let plan = plan_paste_text("safe\u{202e}txet\u{200b}", PasteTarget::Code).unwrap();
+        assert!(!plan.suggested_text.contains('\u{202e}'));
+        assert_eq!(plan.risk, PasteRisk::High);
+        let (cleaned, removed) = strip_ansi_escapes("\u{1b}[31mred\u{1b}[0m plain");
+        assert_eq!(cleaned, "red plain");
+        assert_eq!(removed, 2);
+        let osc = strip_ansi_escapes("\u{1b}]0;title\u{7}body");
+        assert_eq!(osc.0, "body");
+        let plan = plan_paste_text("\u{1b}[31mred\u{1b}[0m", PasteTarget::PlainText).unwrap();
+        assert_eq!(plan.suggested_text, "red");
+    }
+
+    #[test]
+    fn sensitive_paste_blocked_and_refused() {
+        let secret = "password: hunter2secret";
+        let plan = plan_paste_text(secret, PasteTarget::PlainText).unwrap();
+        assert_eq!(plan.risk, PasteRisk::Blocked);
+        assert!(plan.suggested_text.is_empty());
+        let mut flagged = entry(1, "ordinary text");
+        flagged.sensitive = true;
+        assert!(plan_paste(&flagged, PasteTarget::PlainText).is_err());
+        assert!(plan_paste(&entry(2, secret), PasteTarget::Terminal).is_err());
+        assert!(plan_paste_text(&"x".repeat(MAX_PASTE_BYTES + 1), PasteTarget::PlainText).is_err());
+    }
+
+    #[test]
+    fn sequence_withholds_sensitive_and_dedupes() {
+        let a = entry(1, "alpha");
+        let b = entry(2, "beta");
+        let dup = entry(3, "alpha");
+        let secret = entry(4, "password: hunter2secret");
+        let plan = plan_paste_sequence(
+            &[&a, &b, &dup, &secret],
+            PasteTarget::PlainText,
+            PasteSequenceOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.suggested_text, "alpha\nbeta");
+        assert_eq!(plan.included_ids, vec![1, 2]);
+        assert_eq!(plan.withheld_sensitive, 1);
+        assert_eq!(plan.skipped_duplicates, 1);
+        assert!(!plan.suggested_text.contains("hunter2"));
+        // Reverse + comma separator.
+        let reversed = plan_paste_sequence(
+            &[&a, &b],
+            PasteTarget::PlainText,
+            PasteSequenceOptions {
+                separator: SequenceSeparator::Comma,
+                dedupe: false,
+                reverse: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(reversed.suggested_text, "beta, alpha");
+        // Single-line target adjusts the separator.
+        let search = plan_paste_sequence(
+            &[&a, &b],
+            PasteTarget::SearchBox,
+            PasteSequenceOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(search.suggested_text, "alpha beta");
+        // Terminal sequences are high risk.
+        let terminal = plan_paste_sequence(
+            &[&a, &b],
+            PasteTarget::Terminal,
+            PasteSequenceOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(terminal.risk, PasteRisk::High);
+    }
+
+    #[test]
+    fn paste_target_tokens_round_trip() {
+        for target in PasteTarget::ALL {
+            assert_eq!(PasteTarget::from_token(target.token()), Some(target));
+        }
+        assert_eq!(PasteTarget::from_token("carrier-pigeon"), None);
+        assert!(PasteTarget::AddressBar.is_single_line());
+        assert!(!PasteTarget::Terminal.is_single_line());
+        assert_eq!(
+            SequenceSeparator::from_token("comma"),
+            Some(SequenceSeparator::Comma)
+        );
+    }
+}
