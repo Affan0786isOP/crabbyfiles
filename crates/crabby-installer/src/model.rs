@@ -101,7 +101,14 @@ pub const KEYBOARDS: [(&str, &str); 7] = [
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExistingPartition {
     pub name: String,
+    /// Whole-GiB floor of `size_mib`, kept for legacy display
+    /// surfaces. Never use it for geometry: a 512 MiB ESP
+    /// floors to 0 GiB here and is still a valid ESP.
     pub size_gib: u32,
+    /// Exact probed size in MiB (512-byte sectors / 2048).
+    /// Zero means a legacy/demo constructor only supplied
+    /// `size_gib`; `effective_size_mib` then falls back.
+    pub size_mib: u64,
     /// Filesystem type, or "unknown" when probing could not
     /// determine it read-only. Never invented.
     pub fs: String,
@@ -109,6 +116,27 @@ pub struct ExistingPartition {
     /// Filesystem UUID from /dev/disk/by-uuid when probed;
     /// empty when unknown.
     pub uuid: String,
+}
+
+impl ExistingPartition {
+    pub fn new(name: &str, size_mib: u64, fs: &str, label: &str, uuid: &str) -> Self {
+        Self {
+            name: name.into(),
+            size_gib: (size_mib / 1024) as u32,
+            size_mib,
+            fs: fs.into(),
+            label: label.into(),
+            uuid: uuid.into(),
+        }
+    }
+    /// MiB-precision size for layout/geometry decisions.
+    pub fn effective_size_mib(&self) -> u64 {
+        if self.size_mib > 0 {
+            self.size_mib
+        } else {
+            u64::from(self.size_gib) * 1024
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -151,6 +179,7 @@ pub fn demo_disks() -> Vec<Disk> {
                 ExistingPartition {
                     name: "/dev/nvme0n1p1".into(),
                     size_gib: 1,
+                    size_mib: 1024,
                     fs: "fat32".into(),
                     label: "EFI".into(),
                     uuid: String::new(),
@@ -158,6 +187,7 @@ pub fn demo_disks() -> Vec<Disk> {
                 ExistingPartition {
                     name: "/dev/nvme0n1p2".into(),
                     size_gib: 400,
+                    size_mib: 400 * 1024,
                     fs: "ntfs".into(),
                     label: "Windows".into(),
                     uuid: String::new(),
@@ -165,6 +195,7 @@ pub fn demo_disks() -> Vec<Disk> {
                 ExistingPartition {
                     name: "/dev/nvme0n1p3".into(),
                     size_gib: 111,
+                    size_mib: 111 * 1024,
                     fs: "ext4".into(),
                     label: "data".into(),
                     uuid: String::new(),
@@ -182,6 +213,7 @@ pub fn demo_disks() -> Vec<Disk> {
             partitions: vec![ExistingPartition {
                 name: "/dev/sda1".into(),
                 size_gib: 256,
+                size_mib: 256 * 1024,
                 fs: "ext4".into(),
                 label: "old-linux".into(),
                 uuid: String::new(),
@@ -200,6 +232,7 @@ pub fn demo_disks() -> Vec<Disk> {
             partitions: vec![ExistingPartition {
                 name: "/dev/sdb1".into(),
                 size_gib: 4,
+                size_mib: 4 * 1024,
                 fs: "iso9660".into(),
                 label: "CRABBY_LIVE".into(),
                 uuid: String::new(),
@@ -262,17 +295,50 @@ impl RootFs {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedPartition {
     pub mount: String,
+    /// Whole-GiB floor of `size_mib` for legacy display.
     pub size_gib: u32,
+    /// Exact planned size in MiB; geometry uses this.
+    pub size_mib: u64,
     pub fs: String,
     pub format: bool,
     pub note: String,
+    /// Existing device node in manual mode (the partition the
+    /// user actually chose); `None` for partitions the plan
+    /// creates, whose node follows from disk + number.
+    pub device: Option<String>,
+}
+
+impl PlannedPartition {
+    pub fn new(mount: &str, size_mib: u64, fs: &str, format: bool, note: String) -> Self {
+        Self {
+            mount: mount.into(),
+            size_gib: (size_mib / 1024) as u32,
+            size_mib,
+            fs: fs.into(),
+            format,
+            note,
+            device: None,
+        }
+    }
+    pub fn effective_size_mib(&self) -> u64 {
+        if self.size_mib > 0 {
+            self.size_mib
+        } else {
+            u64::from(self.size_gib) * 1024
+        }
+    }
 }
 
 pub const ESP_GIB: u32 = 1;
+pub const ESP_MIB: u64 = 1024;
+/// GPT BIOS boot partition (EF02): GRUB core.img lives here
+/// on BIOS+GPT; 2 MiB leaves headroom over the 1 MiB minimum.
+pub const BIOS_GRUB_MIB: u64 = 2;
 pub const SWAP_GIB: u32 = 4;
+pub const SWAP_MIB: u64 = 4096;
 pub const MIN_INSTALL_GIB: u32 = 16;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct UserAccount {
     pub full_name: String,
     pub username: String,
@@ -281,6 +347,23 @@ pub struct UserAccount {
     pub password_confirm: String,
     pub autologin: bool,
     pub admin: bool,
+}
+
+/// Manual Debug: password fields are always redacted (no
+/// value, no length), so a stray `{:?}` of the account or of
+/// the whole installer state can never leak the password.
+impl std::fmt::Debug for UserAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserAccount")
+            .field("full_name", &self.full_name)
+            .field("username", &self.username)
+            .field("hostname", &self.hostname)
+            .field("password", &"<redacted>")
+            .field("password_confirm", &"<redacted>")
+            .field("autologin", &self.autologin)
+            .field("admin", &self.admin)
+            .finish()
+    }
 }
 
 impl Default for UserAccount {
@@ -314,6 +397,80 @@ pub fn derive_username(full_name: &str) -> String {
     out
 }
 
+/// Reserved system account names, shared verbatim by the
+/// wizard and the privileged helper (`helper::valid_username`
+/// delegates here) so the two can never drift: Debian system
+/// users/groups, privilege-bearing names (`sudo`, `admin`),
+/// the live-session user (`crabby`), and — via
+/// [`is_reserved_username`] — the `systemd-*` dynamic-user
+/// namespace.
+pub const RESERVED_USERNAMES: &[&str] = &[
+    "root",
+    "daemon",
+    "bin",
+    "sys",
+    "sync",
+    "games",
+    "man",
+    "lp",
+    "mail",
+    "news",
+    "uucp",
+    "proxy",
+    "www-data",
+    "backup",
+    "list",
+    "irc",
+    "gnats",
+    "nobody",
+    "sshd",
+    "polkitd",
+    "messagebus",
+    "crabby",
+    "sudo",
+    "admin",
+    "adm",
+    "cdrom",
+    "dip",
+    "plugdev",
+    "netdev",
+    "audio",
+    "video",
+    "staff",
+    "users",
+    "nogroup",
+    "shadow",
+    "operator",
+    "ftp",
+    "dbus",
+    "avahi",
+    "colord",
+    "geoclue",
+    "gdm",
+    "lightdm",
+    "pulse",
+    "rtkit",
+    "saned",
+    "usbmux",
+    "whoopsie",
+    "dnsmasq",
+    "dhcpcd",
+    "ntp",
+    "postgres",
+    "mysql",
+    "redis",
+    "mongodb",
+    "_apt",
+    "systemd-network",
+    "systemd-resolve",
+    "systemd-timesync",
+    "systemd-coredump",
+];
+
+pub fn is_reserved_username(u: &str) -> bool {
+    RESERVED_USERNAMES.contains(&u) || u.starts_with("systemd-")
+}
+
 pub fn valid_username(u: &str) -> bool {
     !u.is_empty()
         && u.len() <= 32
@@ -322,8 +479,7 @@ pub fn valid_username(u: &str) -> bool {
             .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && u.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
-        && u != "root"
-        && u != "crabby" // live user; installed user must differ
+        && !is_reserved_username(u)
 }
 
 pub fn valid_hostname(h: &str) -> bool {
@@ -384,7 +540,7 @@ impl UserAccount {
         }
         if !valid_username(&self.username) {
             e.push(
-                "username must start with a lowercase letter, use a-z 0-9 _ -, and not be root/crabby"
+                "username must start with a lowercase letter, use a-z 0-9 _ -, and not be a reserved system name (root, sudo, admin, systemd-*, crabby, ...)"
                     .into(),
             );
         }
@@ -457,7 +613,7 @@ impl Requirements {
                 if self.uefi {
                     "UEFI (EFI system partition will be created)".into()
                 } else {
-                    "BIOS (GRUB will install to the MBR)".into()
+                    "BIOS (GRUB core in a GPT bios_grub/EF02 partition, boot code in the protective MBR)".into()
                 },
             ),
             (
@@ -485,7 +641,7 @@ impl Requirements {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct InstallerState {
     pub step: Step,
     pub language: usize,
@@ -502,8 +658,17 @@ pub struct InstallerState {
     /// Alongside: GiB to give Crabby Linux.
     pub alongside_gib: u32,
     /// Manual: indices into the selected disk's partitions.
+    /// Every selection must name a distinct partition; home
+    /// and swap are optional, root always, ESP on UEFI,
+    /// bios_grub (EF02) on BIOS+GPT.
     pub manual_root: Option<usize>,
     pub manual_esp: Option<usize>,
+    pub manual_home: Option<usize>,
+    pub manual_swap: Option<usize>,
+    pub manual_bios_grub: Option<usize>,
+    /// Manual home: format it (fresh home) vs keep existing
+    /// contents. Default keep; the wizard UI row is main.rs.
+    pub manual_home_format: bool,
     pub user: UserAccount,
     /// Optional live-persistence enable plan (separate from the
     /// installed system; see persistence.rs).
@@ -517,6 +682,36 @@ pub struct InstallerState {
     pub probe_notes: Vec<String>,
     /// Summary step: user ticked "I understand this erases...".
     pub erase_acknowledged: bool,
+}
+
+/// Manual Debug: delegates to `UserAccount`'s redacted Debug
+/// for the password fields; everything else is plan data.
+impl std::fmt::Debug for InstallerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallerState")
+            .field("step", &self.step)
+            .field("language", &self.language)
+            .field("timezone", &self.timezone)
+            .field("keyboard", &self.keyboard)
+            .field("disk", &self.disk)
+            .field("mode", &self.mode)
+            .field("root_fs", &self.root_fs)
+            .field("encrypt_root", &self.encrypt_root)
+            .field("separate_home", &self.separate_home)
+            .field("swap", &self.swap)
+            .field("alongside_gib", &self.alongside_gib)
+            .field("manual_root", &self.manual_root)
+            .field("manual_esp", &self.manual_esp)
+            .field("manual_home", &self.manual_home)
+            .field("manual_swap", &self.manual_swap)
+            .field("manual_bios_grub", &self.manual_bios_grub)
+            .field("manual_home_format", &self.manual_home_format)
+            .field("user", &self.user)
+            .field("requirements", &self.requirements)
+            .field("data_source", &self.data_source)
+            .field("erase_acknowledged", &self.erase_acknowledged)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for InstallerState {
@@ -554,6 +749,10 @@ impl InstallerState {
             alongside_gib: 64,
             manual_root: None,
             manual_esp: None,
+            manual_home: None,
+            manual_swap: None,
+            manual_bios_grub: None,
+            manual_home_format: false,
             user,
             persistence: None,
             requirements: Requirements::default(),
@@ -567,119 +766,205 @@ impl InstallerState {
         self.disks.get(self.disk)
     }
 
-    /// Computed partition layout for the current choices.
+    /// Boot partition for the firmware: ESP on UEFI,
+    /// bios_grub (EF02, no filesystem, never mounted) on
+    /// BIOS+GPT. A BIOS plan with an ESP (or vice versa) is
+    /// unbootable, so layout never emits the wrong one.
+    fn boot_partition(&self, format: bool, note: &str) -> PlannedPartition {
+        if self.requirements.uefi {
+            PlannedPartition::new("/boot/efi", ESP_MIB, "fat32", format, note.into())
+        } else {
+            PlannedPartition::new(
+                "bios_grub",
+                BIOS_GRUB_MIB,
+                "none",
+                false,
+                "BIOS boot partition (GPT EF02, GRUB core.img)".into(),
+            )
+        }
+    }
+
+    /// Computed partition layout for the current choices, at
+    /// MiB precision (`size_mib` is authoritative).
     pub fn layout(&self) -> Vec<PlannedPartition> {
         let Some(disk) = self.selected_disk() else {
             return Vec::new();
         };
-        let swap = if self.swap { SWAP_GIB } else { 0 };
+        let swap_mib = if self.swap { SWAP_MIB } else { 0 };
         match self.mode {
             PartitionMode::EraseDisk => {
-                let total = disk.size_gib;
-                let mut parts = vec![PlannedPartition {
-                    mount: "/boot/efi".into(),
-                    size_gib: ESP_GIB,
-                    fs: "fat32".into(),
-                    format: true,
-                    note: "EFI system partition".into(),
-                }];
-                let rest = total.saturating_sub(ESP_GIB + swap);
-                if self.separate_home && rest > 32 {
+                let total_mib = u64::from(disk.size_gib) * 1024;
+                let boot = self.boot_partition(true, "EFI system partition");
+                let rest = total_mib.saturating_sub(boot.size_mib + swap_mib);
+                let mut parts = vec![boot];
+                if self.separate_home && rest > 32 * 1024 {
                     let home = rest / 2;
-                    parts.push(PlannedPartition {
-                        mount: "/".into(),
-                        size_gib: rest - home,
-                        fs: self.root_fs.label().into(),
-                        format: true,
-                        note: root_note(self.encrypt_root),
-                    });
-                    parts.push(PlannedPartition {
-                        mount: "/home".into(),
-                        size_gib: home,
-                        fs: self.root_fs.label().into(),
-                        format: true,
-                        note: "separate home (kept across reinstalls)".into(),
-                    });
+                    parts.push(PlannedPartition::new(
+                        "/",
+                        rest - home,
+                        self.root_fs.label(),
+                        true,
+                        root_note(self.encrypt_root),
+                    ));
+                    parts.push(PlannedPartition::new(
+                        "/home",
+                        home,
+                        self.root_fs.label(),
+                        true,
+                        "separate home (kept across reinstalls)".into(),
+                    ));
                 } else {
-                    parts.push(PlannedPartition {
-                        mount: "/".into(),
-                        size_gib: rest,
-                        fs: self.root_fs.label().into(),
-                        format: true,
-                        note: root_note(self.encrypt_root),
-                    });
+                    parts.push(PlannedPartition::new(
+                        "/",
+                        rest,
+                        self.root_fs.label(),
+                        true,
+                        root_note(self.encrypt_root),
+                    ));
                 }
-                if swap > 0 {
-                    parts.push(PlannedPartition {
-                        mount: "swap".into(),
-                        size_gib: swap,
-                        fs: "swap".into(),
-                        format: true,
-                        note: "swap".into(),
-                    });
+                if swap_mib > 0 {
+                    parts.push(PlannedPartition::new(
+                        "swap",
+                        swap_mib,
+                        "swap",
+                        true,
+                        "swap".into(),
+                    ));
                 }
                 parts
             }
             PartitionMode::Alongside => {
-                let total = self.alongside_gib;
-                let mut parts = vec![
-                    PlannedPartition {
-                        mount: "/boot/efi".into(),
-                        size_gib: ESP_GIB,
-                        fs: "fat32".into(),
-                        format: false,
-                        note: "reuse existing EFI partition".into(),
-                    },
-                    PlannedPartition {
-                        mount: "/".into(),
-                        size_gib: total.saturating_sub(swap),
-                        fs: self.root_fs.label().into(),
-                        format: true,
-                        note: format!(
-                            "new partition in space freed by shrinking {}",
-                            disk.partitions
-                                .iter()
-                                .max_by_key(|p| p.size_gib)
-                                .map(|p| p.name.as_str())
-                                .unwrap_or("existing partition")
-                        ),
-                    },
-                ];
-                if swap > 0 {
-                    parts.push(PlannedPartition {
-                        mount: "swap".into(),
-                        size_gib: swap,
-                        fs: "swap".into(),
-                        format: true,
-                        note: "swap".into(),
-                    });
+                let total_mib = u64::from(self.alongside_gib) * 1024;
+                let mut parts = Vec::new();
+                let mut boot_mib = 0;
+                if self.requirements.uefi {
+                    // Reused shared ESP: its real size is the
+                    // existing fat partition's when probed,
+                    // else the ESP_MIB placeholder the helper
+                    // re-checks against its own probe.
+                    let esp_mib = disk
+                        .partitions
+                        .iter()
+                        .find(|p| matches!(p.fs.as_str(), "fat32" | "vfat"))
+                        .map(|p| p.effective_size_mib())
+                        .filter(|m| *m > 0)
+                        .unwrap_or(ESP_MIB);
+                    let mut esp = PlannedPartition::new(
+                        "/boot/efi",
+                        esp_mib,
+                        "fat32",
+                        false,
+                        "reuse existing EFI partition".into(),
+                    );
+                    esp.device = disk
+                        .partitions
+                        .iter()
+                        .find(|p| matches!(p.fs.as_str(), "fat32" | "vfat"))
+                        .map(|p| p.name.clone());
+                    parts.push(esp);
+                } else {
+                    let boot = self.boot_partition(false, "");
+                    boot_mib = boot.size_mib;
+                    parts.push(boot);
+                }
+                parts.push(PlannedPartition::new(
+                    "/",
+                    total_mib.saturating_sub(boot_mib + swap_mib),
+                    self.root_fs.label(),
+                    true,
+                    format!(
+                        "new partition in space freed by shrinking {}",
+                        disk.partitions
+                            .iter()
+                            .max_by_key(|p| p.effective_size_mib())
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("existing partition")
+                    ),
+                ));
+                if swap_mib > 0 {
+                    parts.push(PlannedPartition::new(
+                        "swap",
+                        swap_mib,
+                        "swap",
+                        true,
+                        "swap".into(),
+                    ));
                 }
                 parts
             }
             PartitionMode::Manual => {
                 let mut parts = Vec::new();
-                if let Some(i) = self.manual_esp {
-                    if let Some(p) = disk.partitions.get(i) {
-                        parts.push(PlannedPartition {
-                            mount: "/boot/efi".into(),
-                            size_gib: p.size_gib,
-                            fs: p.fs.clone(),
-                            format: false,
-                            note: format!("{} (existing, not formatted)", p.name),
-                        });
-                    }
+                let mut push_existing =
+                    |mount: &str, index: Option<usize>, fs: String, format: bool, note: String| {
+                        if let Some(i) = index {
+                            if let Some(part) = disk.partitions.get(i) {
+                                let mut planned = PlannedPartition::new(
+                                    mount,
+                                    part.effective_size_mib(),
+                                    &fs,
+                                    format,
+                                    format!("{} ({note})", part.name),
+                                );
+                                planned.device = Some(part.name.clone());
+                                parts.push(planned);
+                            }
+                        }
+                    };
+                if self.requirements.uefi {
+                    let fs = self
+                        .manual_esp
+                        .and_then(|i| disk.partitions.get(i))
+                        .map(|p| p.fs.clone())
+                        .unwrap_or_else(|| "fat32".into());
+                    push_existing(
+                        "/boot/efi",
+                        self.manual_esp,
+                        fs,
+                        false,
+                        "existing EFI partition (not formatted)".into(),
+                    );
+                } else {
+                    push_existing(
+                        "bios_grub",
+                        self.manual_bios_grub,
+                        "none".into(),
+                        false,
+                        "existing BIOS boot partition (EF02)".into(),
+                    );
                 }
-                if let Some(i) = self.manual_root {
-                    if let Some(p) = disk.partitions.get(i) {
-                        parts.push(PlannedPartition {
-                            mount: "/".into(),
-                            size_gib: p.size_gib,
-                            fs: self.root_fs.label().into(),
-                            format: true,
-                            note: format!("{} (will be formatted)", p.name),
-                        });
-                    }
-                }
+                push_existing(
+                    "/",
+                    self.manual_root,
+                    self.root_fs.label().into(),
+                    true,
+                    "chosen root partition (will be formatted)".into(),
+                );
+                let home_fs = if self.manual_home_format {
+                    self.root_fs.label().into()
+                } else {
+                    self.manual_home
+                        .and_then(|i| disk.partitions.get(i))
+                        .map(|p| p.fs.clone())
+                        .unwrap_or_else(|| self.root_fs.label().into())
+                };
+                push_existing(
+                    "/home",
+                    self.manual_home,
+                    home_fs,
+                    self.manual_home_format,
+                    if self.manual_home_format {
+                        "chosen home partition (will be formatted)".into()
+                    } else {
+                        "chosen home partition (contents kept)".into()
+                    },
+                );
+                push_existing(
+                    "swap",
+                    self.manual_swap,
+                    "swap".into(),
+                    true,
+                    "chosen swap partition (mkswap)".into(),
+                );
                 parts
             }
         }
@@ -731,10 +1016,10 @@ impl InstallerState {
         }
         match self.mode {
             PartitionMode::Alongside => {
-                let biggest = disk
+                let biggest_mib = disk
                     .partitions
                     .iter()
-                    .map(|p| p.size_gib)
+                    .map(|p| p.effective_size_mib())
                     .max()
                     .unwrap_or(0);
                 if self.alongside_gib < MIN_INSTALL_GIB {
@@ -743,30 +1028,155 @@ impl InstallerState {
                         self.alongside_gib, MIN_INSTALL_GIB
                     ));
                 }
-                if self.alongside_gib + 16 > biggest {
+                if u64::from(self.alongside_gib + 16) * 1024 > biggest_mib {
                     e.push(format!(
-                        "cannot shrink the largest partition ({biggest} GiB) by {} GiB and leave it usable",
-                        self.alongside_gib
+                        "cannot shrink the largest partition ({} MiB) by {} GiB and leave it usable",
+                        biggest_mib, self.alongside_gib
                     ));
+                }
+                if self.requirements.uefi
+                    && !disk
+                        .partitions
+                        .iter()
+                        .any(|p| matches!(p.fs.as_str(), "fat32" | "vfat"))
+                {
+                    e.push(
+                        "alongside UEFI install needs an existing EFI system partition to reuse"
+                            .into(),
+                    );
                 }
             }
             PartitionMode::Manual => {
-                match self.manual_root {
-                    None => e.push("choose a partition for / (root)".into()),
-                    Some(i) => match disk.partitions.get(i) {
-                        None => e.push("root partition selection is stale".into()),
-                        Some(p) if p.size_gib < MIN_INSTALL_GIB => e.push(format!(
-                            "root partition {} is {} GiB; needs at least {} GiB",
-                            p.name, p.size_gib, MIN_INSTALL_GIB
-                        )),
-                        Some(_) => {}
-                    },
+                // Distinctness across every selection.
+                let selections: [(&str, Option<usize>); 5] = [
+                    ("root", self.manual_root),
+                    ("EFI", self.manual_esp),
+                    ("home", self.manual_home),
+                    ("swap", self.manual_swap),
+                    ("bios_grub", self.manual_bios_grub),
+                ];
+                for (i, (a_name, a)) in selections.iter().enumerate() {
+                    for (b_name, b) in &selections[i + 1..] {
+                        if a.is_some() && a == b {
+                            e.push(format!(
+                                "{a_name} and {b_name} must be different partitions"
+                            ));
+                        }
+                    }
                 }
-                if self.requirements.uefi && self.manual_esp.is_none() {
-                    e.push("UEFI install needs an EFI system partition".into());
+                let check = |e: &mut Vec<String>,
+                             label: &str,
+                             index: Option<usize>,
+                             required: bool|
+                 -> Option<&ExistingPartition> {
+                    match index {
+                        None => {
+                            if required {
+                                e.push(format!("choose a partition for {label}"));
+                            }
+                            None
+                        }
+                        Some(i) => match disk.partitions.get(i) {
+                            None => {
+                                e.push(format!("{label} partition selection is stale"));
+                                None
+                            }
+                            Some(part) => Some(part),
+                        },
+                    }
+                };
+                if let Some(part) = check(&mut e, "/ (root)", self.manual_root, true) {
+                    if part.effective_size_mib() < u64::from(MIN_INSTALL_GIB) * 1024 {
+                        e.push(format!(
+                            "root partition {} is {} MiB; needs at least {} GiB",
+                            part.name,
+                            part.effective_size_mib(),
+                            MIN_INSTALL_GIB
+                        ));
+                    }
                 }
-                if self.manual_root.is_some() && self.manual_root == self.manual_esp {
-                    e.push("root and EFI must be different partitions".into());
+                if self.requirements.uefi {
+                    if let Some(part) =
+                        check(&mut e, "the EFI system partition", self.manual_esp, true)
+                    {
+                        if !matches!(part.fs.as_str(), "fat32" | "vfat") {
+                            e.push(format!(
+                                "EFI partition {} filesystem {:?} is not fat32; choose the existing ESP (it is never reformatted)",
+                                part.name, part.fs
+                            ));
+                        }
+                        if part.effective_size_mib() < 256 {
+                            e.push(format!(
+                                "EFI partition {} is {} MiB; minimum is 256 MiB",
+                                part.name,
+                                part.effective_size_mib()
+                            ));
+                        }
+                    }
+                    if self.manual_bios_grub.is_some() {
+                        e.push(
+                            "bios_grub selection only applies to BIOS installs; clear it for UEFI"
+                                .into(),
+                        );
+                    }
+                } else {
+                    if let Some(part) = check(
+                        &mut e,
+                        "the BIOS boot (bios_grub/EF02) partition",
+                        self.manual_bios_grub,
+                        true,
+                    ) {
+                        if part.effective_size_mib() < 1 {
+                            e.push(format!(
+                                "bios_grub partition {} is {} MiB; GRUB core needs at least 1 MiB",
+                                part.name,
+                                part.effective_size_mib()
+                            ));
+                        }
+                        if !matches!(part.fs.as_str(), "none" | "unknown" | "") {
+                            e.push(format!(
+                                "bios_grub partition {} has filesystem {:?}; EF02 partitions carry no filesystem",
+                                part.name, part.fs
+                            ));
+                        }
+                    }
+                    if self.manual_esp.is_some() {
+                        e.push(
+                            "EFI selection only applies to UEFI installs; clear it for BIOS".into(),
+                        );
+                    }
+                }
+                if let Some(part) = check(&mut e, "/home", self.manual_home, false) {
+                    if part.effective_size_mib() < 1024 {
+                        e.push(format!(
+                            "home partition {} is {} MiB; needs at least 1024 MiB",
+                            part.name,
+                            part.effective_size_mib()
+                        ));
+                    }
+                    if !self.manual_home_format
+                        && !matches!(part.fs.as_str(), "ext4" | "btrfs" | "xfs")
+                    {
+                        e.push(format!(
+                            "home partition {} filesystem {:?} cannot be kept as /home (ext4/btrfs/xfs); format it or choose another",
+                            part.name, part.fs
+                        ));
+                    }
+                }
+                if let Some(part) = check(&mut e, "swap", self.manual_swap, false) {
+                    if part.fs != "swap" {
+                        e.push(format!(
+                            "swap partition {} filesystem {:?} is not swap; choose an existing swap partition",
+                            part.name, part.fs
+                        ));
+                    }
+                    if part.effective_size_mib() < 256 {
+                        e.push(format!(
+                            "swap partition {} is {} MiB; needs at least 256 MiB",
+                            part.name,
+                            part.effective_size_mib()
+                        ));
+                    }
                 }
             }
             PartitionMode::EraseDisk => {}
@@ -778,7 +1188,10 @@ impl InstallerState {
             let parts = crate::configgen::detailed_partitions(self);
             let report = crate::configgen::validate_partition_plan(self, &parts);
             for issue in report.errors() {
-                if !matches!(issue.code, "boot-medium" | "no-disk" | "no-esp" | "no-root") {
+                if !matches!(
+                    issue.code,
+                    "boot-medium" | "no-disk" | "no-esp" | "no-root" | "no-bios-grub"
+                ) {
                     e.push(issue.message.clone());
                 }
             }
@@ -860,10 +1273,15 @@ impl InstallerState {
             .layout()
             .iter()
             .map(|p| {
+                let size = if p.effective_size_mib() < 1024 {
+                    format!("{} MiB", p.effective_size_mib())
+                } else {
+                    format!("{} GiB", p.effective_size_mib() / 1024)
+                };
                 format!(
-                    "{} {} GiB {}{}",
+                    "{} {} {}{}",
                     p.mount,
-                    p.size_gib,
+                    size,
                     p.fs,
                     if p.format { " (format)" } else { "" }
                 )
@@ -964,7 +1382,7 @@ impl InstallerState {
                 format!("Erase {} and create the layout", disk.device),
                 self.layout()
                     .iter()
-                    .map(|p| format!("{} {} GiB {}", p.mount, p.size_gib, p.fs))
+                    .map(|p| format!("{} {} MiB {}", p.mount, p.effective_size_mib(), p.fs))
                     .collect::<Vec<_>>()
                     .join(", "),
                 true,
@@ -982,7 +1400,8 @@ impl InstallerState {
             ),
             PartitionMode::Manual => job(
                 "partition",
-                "Format the chosen root partition".into(),
+                "Format the chosen partitions (root, home/swap as selected; ESP/bios_grub never)"
+                    .into(),
                 self.layout()
                     .iter()
                     .map(|p| format!("{} -> {}", p.note, p.mount))
@@ -1004,7 +1423,12 @@ impl InstallerState {
         job(
             "mount",
             "Mount target partitions".into(),
-            "/, /boot/efi, swap".into(),
+            self.layout()
+                .iter()
+                .filter(|p| p.mount != "bios_grub")
+                .map(|p| p.mount.clone())
+                .collect::<Vec<_>>()
+                .join(", "),
             false,
             2,
         );
@@ -1073,7 +1497,7 @@ impl InstallerState {
             if self.requirements.uefi {
                 "UEFI, EFI system partition".into()
             } else {
-                "BIOS, MBR".into()
+                "BIOS, GPT bios_grub (EF02) core + protective-MBR boot code".into()
             },
             true,
             6,
@@ -1305,7 +1729,8 @@ mod tests {
         let mut s2 = ready();
         s2.separate_home = true;
         let layout2 = s2.layout();
-        assert_eq!(layout2.iter().map(|p| p.size_gib).sum::<u32>(), 512);
+        // MiB is authoritative (odd GiB split floors in GiB).
+        assert_eq!(layout2.iter().map(|p| p.size_mib).sum::<u64>(), 512 * 1024);
         assert!(layout2.iter().any(|p| p.mount == "/home"));
     }
 
@@ -1325,6 +1750,7 @@ mod tests {
         assert!(!s.layout()[0].format, "EFI reused, not formatted");
 
         s.mode = PartitionMode::Manual;
+        s.swap = false;
         assert!(
             !s.step_errors(Step::Partitions).is_empty(),
             "no root chosen"
@@ -1335,7 +1761,11 @@ mod tests {
             "UEFI needs ESP"
         );
         s.manual_esp = Some(0);
-        assert!(s.step_errors(Step::Partitions).is_empty());
+        assert!(
+            s.step_errors(Step::Partitions).is_empty(),
+            "{:?}",
+            s.step_errors(Step::Partitions)
+        );
         s.manual_esp = Some(2);
         assert!(!s.step_errors(Step::Partitions).is_empty(), "root != EFI");
     }
@@ -1491,5 +1921,130 @@ mod tests {
         r.ram_gib = 2;
         assert!(!r.hard_gates_ok());
         assert_eq!(r.checks().len(), 5);
+    }
+    #[test]
+    fn reserved_usernames_shared_list() {
+        for name in [
+            "root",
+            "sudo",
+            "admin",
+            "crabby",
+            "daemon",
+            "www-data",
+            "systemd-network",
+            "systemd-foo",
+            "polkitd",
+            "nobody",
+        ] {
+            assert!(!valid_username(name), "{name} must be reserved");
+            assert!(is_reserved_username(name));
+        }
+        assert!(valid_username("roshan"));
+        assert!(valid_username("demo_user-1"));
+    }
+
+    #[test]
+    fn debug_redacts_passwords_without_length() {
+        let s = ready();
+        let user_dbg = format!("{:?}", s.user);
+        let state_dbg = format!("{s:?}");
+        for dbg in [&user_dbg, &state_dbg] {
+            assert!(!dbg.contains("correct-horse"), "{dbg}");
+            assert!(dbg.contains("<redacted>"), "{dbg}");
+            // No exact-length leak either.
+            assert!(!dbg.contains("15"), "{dbg}");
+        }
+    }
+
+    #[test]
+    fn manual_mib_precision_home_and_swap() {
+        let mut s = ready();
+        s.mode = PartitionMode::Manual;
+        s.swap = false;
+        // 512 MiB ESP (floors to 0 GiB), 64 GiB root,
+        // 32 GiB home, 4 GiB swap.
+        s.disks[0].partitions = vec![
+            ExistingPartition::new("/dev/nvme0n1p1", 512, "fat32", "EFI", ""),
+            ExistingPartition::new("/dev/nvme0n1p2", 64 * 1024, "ext4", "root", ""),
+            ExistingPartition::new("/dev/nvme0n1p3", 32 * 1024, "ext4", "home", ""),
+            ExistingPartition::new("/dev/nvme0n1p4", 4096, "swap", "swap", ""),
+        ];
+        assert_eq!(s.disks[0].partitions[0].size_gib, 0);
+        s.manual_esp = Some(0);
+        s.manual_root = Some(1);
+        s.manual_home = Some(2);
+        s.manual_swap = Some(3);
+        assert!(
+            s.step_errors(Step::Partitions).is_empty(),
+            "{:?}",
+            s.step_errors(Step::Partitions)
+        );
+        let layout = s.layout();
+        let mounts: Vec<&str> = layout.iter().map(|p| p.mount.as_str()).collect();
+        assert_eq!(mounts, ["/boot/efi", "/", "/home", "swap"]);
+        assert_eq!(layout[0].size_mib, 512);
+        assert_eq!(layout[0].device.as_deref(), Some("/dev/nvme0n1p1"));
+        assert!(!layout[2].format, "home kept by default");
+        assert!(layout[3].format, "swap gets mkswap");
+        // Distinctness and fs checks.
+        s.manual_home = Some(1);
+        assert!(s
+            .step_errors(Step::Partitions)
+            .iter()
+            .any(|e| e.contains("different partitions")));
+        s.manual_home = Some(2);
+        s.manual_swap = Some(2);
+        assert!(!s.step_errors(Step::Partitions).is_empty());
+        s.manual_swap = Some(3);
+        s.disks[0].partitions[3].fs = "ext4".into();
+        assert!(s
+            .step_errors(Step::Partitions)
+            .iter()
+            .any(|e| e.contains("not swap")));
+        s.disks[0].partitions[3].fs = "swap".into();
+        s.disks[0].partitions[2].fs = "ntfs".into();
+        assert!(s
+            .step_errors(Step::Partitions)
+            .iter()
+            .any(|e| e.contains("cannot be kept")));
+        s.manual_home_format = true;
+        assert!(s.step_errors(Step::Partitions).is_empty());
+        assert!(s.layout()[2].format);
+    }
+
+    #[test]
+    fn bios_erase_and_manual_layouts_use_bios_grub() {
+        let mut s = ready();
+        s.requirements.uefi = false;
+        let layout = s.layout();
+        assert_eq!(layout[0].mount, "bios_grub");
+        assert_eq!(layout[0].size_mib, BIOS_GRUB_MIB);
+        assert!(!layout.iter().any(|p| p.mount == "/boot/efi"));
+        let total_mib: u64 = layout.iter().map(|p| p.size_mib).sum();
+        assert_eq!(total_mib, 512 * 1024);
+        assert!(
+            s.step_errors(Step::Partitions).is_empty(),
+            "{:?}",
+            s.step_errors(Step::Partitions)
+        );
+        // Manual BIOS needs an EF02 selection, not an ESP.
+        s.mode = PartitionMode::Manual;
+        s.swap = false;
+        s.disks[0].partitions = vec![
+            ExistingPartition::new("/dev/nvme0n1p1", 2, "none", "", ""),
+            ExistingPartition::new("/dev/nvme0n1p2", 64 * 1024, "ext4", "root", ""),
+        ];
+        s.manual_root = Some(1);
+        assert!(s
+            .step_errors(Step::Partitions)
+            .iter()
+            .any(|e| e.contains("bios_grub")));
+        s.manual_bios_grub = Some(0);
+        assert!(
+            s.step_errors(Step::Partitions).is_empty(),
+            "{:?}",
+            s.step_errors(Step::Partitions)
+        );
+        assert_eq!(s.layout()[0].mount, "bios_grub");
     }
 }

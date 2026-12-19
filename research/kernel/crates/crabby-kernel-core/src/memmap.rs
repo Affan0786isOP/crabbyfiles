@@ -93,6 +93,30 @@ pub fn sanitize(regions: &mut [MemoryRegion]) -> Result<usize, SanitizeError> {
         }
     }
     regions.sort_unstable_by_key(|r| (r.start, r.kind));
+    // Overlap precheck before merging: merging overwrites entries,
+    // so discovering an overlap mid-merge would leave the caller's
+    // slice half-merged on error. Sorted by start, a region
+    // overlaps a different kind iff that kind's furthest end so
+    // far passes this region's start. On error the slice is
+    // sorted but every original entry is intact and retryable.
+    let mut max_end = [(0u64, 0u64); 6]; // (furthest end, its start)
+    for r in regions.iter() {
+        if r.len == 0 {
+            continue;
+        }
+        for (kind, &(end, start)) in max_end.iter().enumerate() {
+            if kind != r.kind as usize && end > r.start {
+                return Err(SanitizeError::Overlap {
+                    a_start: start,
+                    b_start: r.start,
+                });
+            }
+        }
+        let slot = &mut max_end[r.kind as usize];
+        if r.end() > slot.0 {
+            *slot = (r.end(), r.start);
+        }
+    }
     let mut out = 0usize;
     for i in 0..regions.len() {
         let r = regions[i];
@@ -125,17 +149,19 @@ pub fn sanitize(regions: &mut [MemoryRegion]) -> Result<usize, SanitizeError> {
 }
 
 pub fn usable_bytes(regions: &[MemoryRegion]) -> u64 {
+    // Saturating: unsanitized/overlapping hostile regions must
+    // not overflow the accounting.
     regions
         .iter()
         .filter(|r| r.kind == MemoryKind::Usable)
-        .map(|r| r.len)
-        .sum()
+        .fold(0u64, |acc, r| acc.saturating_add(r.len))
 }
 
 pub fn largest_usable_region(regions: &[MemoryRegion]) -> Option<MemoryRegion> {
     regions
         .iter()
-        .filter(|r| r.kind == MemoryKind::Usable)
+        // A wrapping region is not a region at all.
+        .filter(|r| r.kind == MemoryKind::Usable && r.start.checked_add(r.len).is_some())
         .max_by_key(|r| r.len)
         .copied()
 }
@@ -155,27 +181,70 @@ pub struct FrameAllocator<'a> {
     region_idx: usize,
     next_frame: u64,
     allocated: u64,
+    /// Highest frame end ever handed out. Overlapping usable
+    /// regions (unsanitized input) must not hand a frame twice.
+    high_water: u64,
 }
 
 impl<'a> FrameAllocator<'a> {
     /// `regions` must already be sanitized (sorted, merged).
+    /// Unsanitized input that could hand out reserved or
+    /// double-allocated frames — unsorted, wrapping, or
+    /// different-kind overlaps — fails closed: the allocator
+    /// simply has no frames.
     pub fn new(regions: &'a [MemoryRegion]) -> Self {
         let mut a = FrameAllocator {
             regions,
             region_idx: 0,
             next_frame: 0,
             allocated: 0,
+            high_water: 0,
         };
+        if !Self::map_is_safe(regions) {
+            a.region_idx = regions.len();
+            return a;
+        }
         a.advance_to_usable();
         a
+    }
+
+    fn map_is_safe(regions: &[MemoryRegion]) -> bool {
+        let mut max_end = [0u64; 6];
+        let mut prev_start = 0u64;
+        for (i, r) in regions.iter().enumerate() {
+            if i > 0 && r.start < prev_start {
+                return false; // not sorted by start
+            }
+            prev_start = r.start;
+            if r.len == 0 {
+                continue;
+            }
+            if r.start.checked_add(r.len).is_none() {
+                return false;
+            }
+            for (kind, &end) in max_end.iter().enumerate() {
+                if kind != r.kind as usize && end > r.start {
+                    return false; // usable overlapping reserved/MMIO
+                }
+            }
+            let slot = &mut max_end[r.kind as usize];
+            *slot = (*slot).max(r.end());
+        }
+        true
     }
 
     fn advance_to_usable(&mut self) {
         while self.region_idx < self.regions.len() {
             let r = self.regions[self.region_idx];
             if r.kind == MemoryKind::Usable {
-                let start = align_up(r.start.max(LOW_MEMORY_RESERVE_END), PAGE_SIZE);
-                if start + PAGE_SIZE <= r.end() {
+                let start = align_up(
+                    r.start.max(LOW_MEMORY_RESERVE_END).max(self.high_water),
+                    PAGE_SIZE,
+                );
+                if start
+                    .checked_add(PAGE_SIZE)
+                    .is_some_and(|end| end <= r.end())
+                {
                     self.next_frame = start;
                     return;
                 }
@@ -192,10 +261,15 @@ impl<'a> FrameAllocator<'a> {
                 return None;
             }
             let r = self.regions[self.region_idx];
-            if self.next_frame + PAGE_SIZE <= r.end() {
+            if self
+                .next_frame
+                .checked_add(PAGE_SIZE)
+                .is_some_and(|end| end <= r.end())
+            {
                 let frame = self.next_frame;
                 self.next_frame += PAGE_SIZE;
-                self.allocated += 1;
+                self.high_water = self.high_water.max(self.next_frame);
+                self.allocated = self.allocated.saturating_add(1);
                 return Some(frame);
             }
             self.region_idx += 1;
@@ -210,7 +284,16 @@ impl<'a> FrameAllocator<'a> {
 
 pub fn align_up(v: u64, align: u64) -> u64 {
     debug_assert!(align.is_power_of_two());
-    (v + align - 1) & !(align - 1)
+    if !align.is_power_of_two() {
+        return v;
+    }
+    // Saturating: aligning an address near u64::MAX must not wrap
+    // to a small address a caller would then trust (e.g. picking
+    // a frame-allocator span at 0 from a hostile memory map).
+    match v.checked_add(align - 1) {
+        Some(sum) => sum & !(align - 1),
+        None => u64::MAX,
+    }
 }
 
 #[cfg(test)]
@@ -297,5 +380,82 @@ mod tests {
             region(0x500_0000, 0x800_0000, MemoryKind::Reserved),
         ];
         assert_eq!(largest_usable_region(&regions).unwrap().start, 0x100_0000);
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    fn region(start: u64, len: u64, kind: MemoryKind) -> MemoryRegion {
+        MemoryRegion { start, len, kind }
+    }
+    #[test]
+    fn align_up_saturates_and_usable_bytes_saturates() {
+        assert_eq!(align_up(u64::MAX - 100, PAGE_SIZE), u64::MAX);
+        let regions = [
+            MemoryRegion {
+                start: 0,
+                len: u64::MAX,
+                kind: MemoryKind::Usable,
+            },
+            MemoryRegion {
+                start: 0,
+                len: u64::MAX,
+                kind: MemoryKind::Usable,
+            },
+        ];
+        assert_eq!(usable_bytes(&regions), u64::MAX);
+    }
+    #[test]
+    fn frame_allocator_top_of_address_space() {
+        let regions = [MemoryRegion {
+            start: u64::MAX - 8191,
+            len: 8191,
+            kind: MemoryKind::Usable,
+        }];
+        let mut a = FrameAllocator::new(&regions);
+        // Only one whole frame fits below the wrap point; no panic.
+        assert_eq!(a.allocate_frame(), Some(u64::MAX - 8191 + 4095 & !4095));
+        assert_eq!(a.allocate_frame(), None);
+    }
+    #[test]
+    fn sanitize_overlap_error_leaves_entries_intact() {
+        // Same-kind overlap would merge, then a different-kind
+        // overlap errors: original entries must survive for retry.
+        let mut regions = [
+            region(0x30_0000, 0x10_0000, MemoryKind::Mmio),
+            region(0x10_0000, 0x20_0000, MemoryKind::Usable),
+            region(0x18_0000, 0x20_0000, MemoryKind::Usable),
+        ];
+        let before = regions;
+        assert!(sanitize(&mut regions).is_err());
+        let mut sorted_before = before;
+        sorted_before.sort_unstable_by_key(|r| (r.start, r.kind));
+        assert_eq!(regions, sorted_before);
+    }
+    #[test]
+    fn frame_allocator_refuses_unsafe_maps_and_never_double_allocates() {
+        // Usable overlapping MMIO: fail closed.
+        let regions = [
+            region(0x10_0000, 0x20_0000, MemoryKind::Usable),
+            region(0x18_0000, 0x10_0000, MemoryKind::Mmio),
+        ];
+        assert_eq!(FrameAllocator::new(&regions).allocate_frame(), None);
+        // Unsorted: fail closed.
+        let regions = [
+            region(0x30_0000, 0x10_0000, MemoryKind::Usable),
+            region(0x10_0000, 0x10_0000, MemoryKind::Usable),
+        ];
+        assert_eq!(FrameAllocator::new(&regions).allocate_frame(), None);
+        // Overlapping usable regions: frames handed out once.
+        let regions = [
+            region(0x10_0000, 0x2000, MemoryKind::Usable),
+            region(0x10_1000, 0x2000, MemoryKind::Usable),
+        ];
+        let mut a = FrameAllocator::new(&regions);
+        assert_eq!(a.allocate_frame(), Some(0x10_0000));
+        assert_eq!(a.allocate_frame(), Some(0x10_1000));
+        assert_eq!(a.allocate_frame(), Some(0x10_2000));
+        assert_eq!(a.allocate_frame(), None);
     }
 }

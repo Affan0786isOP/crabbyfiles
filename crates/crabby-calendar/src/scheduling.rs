@@ -47,8 +47,8 @@
 //! per attendee (no lunch breaks or per-day exceptions); an
 //! attendee whose named zone is outside the embedded tz table
 //! and carries no `VTIMEZONE` definition is reported as
-//! zone-unknown, never silently treated as UTC; holds live in
-//! memory (the store file does not persist them yet).
+//! zone-unknown, never silently treated as UTC; holds persist
+//! in the store file (`meta-holds`) and expire on schedule.
 
 use crate::datetime::{Date, DateTime, TimeZone, TzKind};
 use crate::i18n::LocaleNames;
@@ -1301,9 +1301,9 @@ impl TentativeHold {
     }
 }
 
-/// In-memory hold collection. Not persisted yet (honest gap):
-/// the host owns lifetime, like journal entries in the agent
-/// facade.
+/// Hold collection, persisted in the store file via
+/// `StoreMeta::holds` (swoop) so pencilled-in times survive
+/// restarts; expiry still applies on read paths.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HoldBook {
     holds: Vec<TentativeHold>,
@@ -1477,6 +1477,178 @@ impl HoldBook {
             .collect()
     }
 
+    /// Active (not confirmed/released/expired) hold count.
+    pub fn active_count(&self) -> usize {
+        self.holds
+            .iter()
+            .filter(|h| h.status == HoldStatus::Active)
+            .count()
+    }
+    pub fn confirmed_count(&self) -> usize {
+        self.holds
+            .iter()
+            .filter(|h| h.status == HoldStatus::Confirmed)
+            .count()
+    }
+
+    /// Versioned line format for the store file. Fields are
+    /// percent-encoded so titles/addresses cannot inject
+    /// records; no credentials exist here to leak.
+    pub fn serialize(&self) -> String {
+        fn enc(s: &str) -> String {
+            let mut out = String::new();
+            for b in s.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'@') {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            out
+        }
+        let mut out = format!("crabby-holds v1\nnext-id\t{}\n", self.next_id);
+        for h in &self.holds {
+            out.push_str(&format!(
+                "hold\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                enc(&h.id),
+                enc(&h.title),
+                enc(&h.organizer),
+                enc(&h.attendees.join("\u{1f}")),
+                h.start.epoch_seconds_as_utc(),
+                h.end.epoch_seconds_as_utc(),
+                h.created.epoch_seconds_as_utc(),
+                h.expires.epoch_seconds_as_utc(),
+                h.status.label()
+            ));
+        }
+        out
+    }
+
+    /// Strict bounded inverse of [`HoldBook::serialize`]:
+    /// duplicate ids, out-of-range fields, inverted spans and
+    /// a `next-id` that would reissue an existing id are all
+    /// refused rather than repaired silently.
+    pub fn parse(text: &str) -> Result<HoldBook, String> {
+        fn dec(s: &str) -> Result<String, String> {
+            let bytes = s.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    if i + 2 >= bytes.len() {
+                        return Err("bad percent escape in holds".into());
+                    }
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                        .map_err(|_| "bad percent escape in holds")?;
+                    out.push(
+                        u8::from_str_radix(hex, 16).map_err(|_| "bad percent escape in holds")?,
+                    );
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            String::from_utf8(out).map_err(|_| "holds record is not UTF-8".into())
+        }
+        if text.len() > 4 * 1024 * 1024 {
+            return Err("holds record too large".into());
+        }
+        let mut lines = text.lines();
+        if lines.next() != Some("crabby-holds v1") {
+            return Err("missing crabby-holds v1 header".into());
+        }
+        let mut book = HoldBook::new();
+        let mut seen_next = false;
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            match f.as_slice() {
+                ["next-id", n] if !seen_next => {
+                    seen_next = true;
+                    book.next_id = n.parse().map_err(|_| "bad holds next-id")?;
+                }
+                ["hold", id, title, organizer, attendees, start, end, created, expires, status] => {
+                    if book.holds.len() >= MAX_HOLDS {
+                        return Err(format!("too many holds (max {MAX_HOLDS})"));
+                    }
+                    let id = dec(id)?;
+                    if id.is_empty() || book.holds.iter().any(|h| h.id == id) {
+                        return Err(format!("duplicate or empty hold id {id:?}"));
+                    }
+                    let title = dec(title)?;
+                    let organizer = dec(organizer)?;
+                    let attendees_raw = dec(attendees)?;
+                    let attendees: Vec<String> = if attendees_raw.is_empty() {
+                        Vec::new()
+                    } else {
+                        attendees_raw.split('\u{1f}').map(str::to_string).collect()
+                    };
+                    if title.trim().is_empty()
+                        || title.chars().count() > MAX_HOLD_TITLE_CHARS
+                        || organizer.trim().is_empty()
+                        || organizer.chars().count() > MAX_ADDRESS_CHARS
+                        || attendees.len() > MAX_ATTENDEES
+                        || attendees
+                            .iter()
+                            .any(|a| a.chars().count() > MAX_ADDRESS_CHARS)
+                    {
+                        return Err(format!("hold {id} fields out of range"));
+                    }
+                    let num = |v: &str| {
+                        v.parse::<i64>()
+                            .map(DateTime::from_epoch_seconds_utc)
+                            .map_err(|_| format!("hold {id} has a bad timestamp"))
+                    };
+                    let (start, end, created, expires) =
+                        (num(start)?, num(end)?, num(created)?, num(expires)?);
+                    if end <= start
+                        || expires <= created
+                        || created.seconds_until(expires) > MAX_HOLD_LIFETIME_MINUTES * 60
+                    {
+                        return Err(format!("hold {id} spans are inverted or over-long"));
+                    }
+                    let status = match *status {
+                        "active" => HoldStatus::Active,
+                        "confirmed" => HoldStatus::Confirmed,
+                        "released" => HoldStatus::Released,
+                        "expired" => HoldStatus::Expired,
+                        other => return Err(format!("hold {id} bad status {other:?}")),
+                    };
+                    book.holds.push(TentativeHold {
+                        id,
+                        title,
+                        organizer,
+                        attendees,
+                        start,
+                        end,
+                        created,
+                        expires,
+                        status,
+                    });
+                }
+                _ => return Err("unknown holds record".into()),
+            }
+        }
+        if !seen_next {
+            return Err("holds record missing next-id".into());
+        }
+        // next-id must not reissue an existing hold-N id.
+        for h in &book.holds {
+            if let Some(n) =
+                h.id.strip_prefix("hold-")
+                    .and_then(|v| v.parse::<u64>().ok())
+            {
+                if n > book.next_id {
+                    return Err(format!("holds next-id would reissue {}", h.id));
+                }
+            }
+        }
+        Ok(book)
+    }
+
     /// VFREEBUSY document advertising one person's holds
     /// (active as `BUSY-TENTATIVE`, confirmed as `BUSY`).
     pub fn freebusy_document_for(
@@ -1517,9 +1689,11 @@ pub struct SchedulingRow {
 }
 
 /// UI model for the scheduling assistant: request + attendees
-/// in, scored candidate rows + selection out. The GUI dialog
-/// that paints this is not wired yet; the model is complete
-/// and tested so the dialog is a rendering exercise.
+/// in, scored candidate rows + selection out. Painted by the
+/// Calendar GUI dialog (Find a time in the event form, Chunk
+/// 3): organizer busy time from local calendars + holds,
+/// attendees constrain working hours only until free/busy
+/// import is wired into the dialog.
 #[derive(Clone, Debug)]
 pub struct SchedulingAssistantModel {
     pub attendees: Vec<AttendeeAvailability>,
@@ -1964,6 +2138,64 @@ mod tests {
         assert_eq!(parsed[0].periods.len(), 2); // busy spans merged
         assert_eq!(parsed[0].comment.as_deref(), Some("busy; mostly"));
         assert_eq!(parsed[0].extra, vec!["X-KEPT:1".to_string()]);
+    }
+
+    #[test]
+    fn hold_book_serialize_parse_roundtrip_and_refusals() {
+        let mut book = HoldBook::new();
+        let a = book
+            .place(
+                "Plan\tning; sync",
+                "org@example.com",
+                vec!["alice@example.com".into(), "bob@example.com".into()],
+                dt(2026, 12, 21, 14, 0),
+                dt(2026, 12, 21, 15, 0),
+                dt(2026, 12, 20, 9, 0),
+                dt(2026, 12, 21, 9, 0),
+            )
+            .unwrap();
+        let b = book
+            .place(
+                "Review",
+                "org@example.com",
+                vec![],
+                dt(2026, 12, 22, 14, 0),
+                dt(2026, 12, 22, 15, 0),
+                dt(2026, 12, 20, 9, 0),
+                dt(2026, 12, 21, 9, 0),
+            )
+            .unwrap();
+        book.confirm(&b.id).unwrap();
+        let text = book.serialize();
+        assert!(!text.contains("Plan\tning"), "tabs are encoded: {text}");
+        let back = HoldBook::parse(&text).unwrap();
+        assert_eq!(back, book);
+        assert_eq!(back.active_count(), 1);
+        assert_eq!(back.confirmed_count(), 1);
+        assert_eq!(back.get(&a.id).unwrap().title, "Plan\tning; sync");
+        // A reloaded book never reissues an id.
+        let mut back = back;
+        let c = back
+            .place(
+                "Next",
+                "org@example.com",
+                vec![],
+                dt(2026, 12, 23, 14, 0),
+                dt(2026, 12, 23, 15, 0),
+                dt(2026, 12, 20, 9, 0),
+                dt(2026, 12, 21, 9, 0),
+            )
+            .unwrap();
+        assert_eq!(c.id, "hold-3");
+        // Corrupt records refused, not repaired.
+        assert!(HoldBook::parse("nope\n").is_err());
+        assert!(
+            HoldBook::parse(&text.replace("next-id\t2", "next-id\t1")).is_err(),
+            "next-id reissue refused"
+        );
+        let dup = format!("{text}{}", text.lines().nth(2).unwrap().to_string() + "\n");
+        assert!(HoldBook::parse(&dup).is_err(), "duplicate id refused");
+        assert!(HoldBook::parse(&text.replace("confirmed", "bogus")).is_err());
     }
 
     #[test]

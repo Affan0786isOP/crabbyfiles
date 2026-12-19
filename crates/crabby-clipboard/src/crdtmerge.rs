@@ -27,7 +27,7 @@
 //! tombstones — they never sync, and their absence is
 //! not counted in the report. Reports are counts only.
 
-use crate::model::{Entry, History, Source};
+use crate::model::{classify, Entry, History, Source};
 use crate::syncproto::{ClockOrder, VectorClock};
 use std::collections::HashMap;
 
@@ -109,6 +109,9 @@ pub struct MergeReport {
     pub resurrected: usize,
     pub tombstoned: usize,
     pub tombstones_out: usize,
+    /// Tombstones dropped by the cap (deterministic,
+    /// order-independent selection; never silent).
+    pub tombstones_truncated: usize,
 }
 
 impl MergeReport {
@@ -158,7 +161,9 @@ fn join_entry(a: &Entry, b: &Entry) -> Entry {
     Entry {
         id: a.id.min(b.id),
         text: a.text.clone(),
-        kind: a.kind,
+        // Recomputed, not taken from either side, so a
+        // hand-built kind cannot break commutativity.
+        kind: classify(&a.text),
         pinned: a.pinned || b.pinned,
         created_unix: a.created_unix.max(b.created_unix),
         source,
@@ -167,12 +172,14 @@ fn join_entry(a: &Entry, b: &Entry) -> Entry {
     }
 }
 
-fn join_tombstone(a: &Tombstone, b: &Tombstone) -> Tombstone {
-    Tombstone {
+fn join_tombstone(a: &Tombstone, b: &Tombstone) -> Result<Tombstone, String> {
+    Ok(Tombstone {
         key: a.key.clone(),
         deleted_unix: a.deleted_unix.max(b.deleted_unix),
-        clock: a.clock.merge(&b.clock).unwrap_or_else(|_| a.clock.clone()),
-    }
+        // Clock-merge failure (device cap) is surfaced,
+        // never silently resolved to one side's clock.
+        clock: a.clock.merge(&b.clock)?,
+    })
 }
 
 /// Does this tombstone kill this entry copy? It kills
@@ -191,9 +198,14 @@ fn tombstone_kills(tomb: &Tombstone, entry_clock: &VectorClock) -> bool {
 }
 
 /// Merge two replica states. Commutative, associative,
-/// idempotent. Sensitive entries on either side (however
-/// they got there) are dropped and uncounted.
-pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> MergeOutcome {
+/// idempotent — including at the caps: each side is
+/// capped independently and tombstone-cap selection is
+/// a deterministic function of the joined set, never of
+/// argument order. Sensitive entries on either side
+/// (however they got there) are dropped and uncounted.
+/// Clock-merge failure is an error, not a silent
+/// one-sided fallback.
+pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> Result<MergeOutcome, String> {
     // Index entries by content key, remembering each
     // side's clock as the copy's causal stamp.
     let mut by_key: HashMap<String, (Entry, bool, bool)> = HashMap::new();
@@ -204,36 +216,44 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> MergeOutcome
                 continue;
             }
             let key = content_key(&entry.text);
-            stamps
-                .entry(key.clone())
-                .or_default()
-                .push(state.clock.clone());
             match by_key.get_mut(&key) {
                 Some((existing, seen_left, seen_right)) => {
                     *existing = join_entry(existing, entry);
-                    if is_left {
-                        *seen_left = true;
+                    // One causal stamp per side per key, so
+                    // duplicate copies cannot multiply clock
+                    // clones.
+                    let first_from_side = if is_left {
+                        !std::mem::replace(seen_left, true)
                     } else {
-                        *seen_right = true;
+                        !std::mem::replace(seen_right, true)
+                    };
+                    if first_from_side {
+                        stamps.entry(key).or_default().push(state.clock.clone());
                     }
                 }
                 None => {
+                    stamps
+                        .entry(key.clone())
+                        .or_default()
+                        .push(state.clock.clone());
                     by_key.insert(key, (entry.clone(), is_left, !is_left));
                 }
             }
         }
     }
 
-    // Join tombstones by key.
+    // Join tombstones by key. Each side is capped
+    // independently: capping the concatenation would let
+    // argument order decide whose tombstones survive.
     let mut tombs: HashMap<String, Tombstone> = HashMap::new();
     for tomb in left
         .tombstones
         .iter()
-        .chain(right.tombstones.iter())
-        .take(MAX_TOMBSTONES * 2)
+        .take(MAX_TOMBSTONES)
+        .chain(right.tombstones.iter().take(MAX_TOMBSTONES))
     {
         match tombs.get_mut(&tomb.key) {
-            Some(existing) => *existing = join_tombstone(existing, tomb),
+            Some(existing) => *existing = join_tombstone(existing, tomb)?,
             None => {
                 tombs.insert(tomb.key.clone(), tomb.clone());
             }
@@ -248,6 +268,7 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> MergeOutcome
         resurrected: 0,
         tombstoned: 0,
         tombstones_out: 0,
+        tombstones_truncated: 0,
     };
     let mut entries: Vec<Entry> = Vec::new();
     let mut keys: Vec<String> = by_key.keys().cloned().collect();
@@ -279,10 +300,30 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> MergeOutcome
     }
 
     // Tombstones for entries nobody holds are kept (they
-    // still guard against stale replicas), bounded.
+    // still guard against stale replicas), bounded. Cap
+    // selection is a deterministic function of the joined
+    // set — tombstones guarding a present entry first
+    // (dropping one would resurrect a deletion), then
+    // newest deletions, key as tie-break — so argument
+    // order cannot change which survive. Drops are
+    // counted in the report, never silent.
+    let present: std::collections::HashSet<String> =
+        entries.iter().map(|e| content_key(&e.text)).collect();
+    // Entries killed above are not in `entries`; their
+    // tombstones must also survive or the next merge with
+    // a stale replica resurrects them. `stamps` holds
+    // every entry key either side presented.
     let mut tombstones: Vec<Tombstone> = tombs.into_values().collect();
-    tombstones.sort_by(|a, b| a.key.cmp(&b.key));
+    tombstones.sort_by(|a, b| {
+        let guard = |t: &Tombstone| present.contains(&t.key) || stamps.contains_key(&t.key);
+        guard(b)
+            .cmp(&guard(a))
+            .then_with(|| b.deleted_unix.cmp(&a.deleted_unix))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    report.tombstones_truncated = tombstones.len().saturating_sub(MAX_TOMBSTONES);
     tombstones.truncate(MAX_TOMBSTONES);
+    tombstones.sort_by(|a, b| a.key.cmp(&b.key));
 
     // Newest first, deterministic tie-break by content key.
     entries.sort_by(|a, b| {
@@ -293,16 +334,15 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> MergeOutcome
     report.entries_out = entries.len();
     report.tombstones_out = tombstones.len();
 
-    let clock = left
-        .clock
-        .merge(&right.clock)
-        .unwrap_or_else(|_| left.clock.clone());
-    MergeOutcome {
+    // Surfaced, not swallowed: keeping one side's clock
+    // would lose causal information asymmetrically.
+    let clock = left.clock.merge(&right.clock)?;
+    Ok(MergeOutcome {
         entries,
         tombstones,
         clock,
         report,
-    }
+    })
 }
 
 /// Apply a merge outcome to a history: replace entries,
@@ -311,29 +351,64 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> MergeOutcome
 /// Returns the report. Ids are reallocated sequentially
 /// newest-first to avoid cross-device collisions.
 pub fn apply_merge(history: &mut History, outcome: MergeOutcome) -> MergeReport {
-    let sensitive: Vec<Entry> = history
+    let cap = history.cap.max(1);
+    // Local sensitive entries never synced, so a merge
+    // must not delete them — they get first claim on the
+    // cap (newest first if they alone exceed it), and
+    // outcome entries fill only the remaining slots.
+    let mut sensitive: Vec<Entry> = history
         .entries
         .iter()
         .filter(|e| e.is_sensitive())
         .cloned()
         .collect();
-    let mut merged = outcome.entries;
+    sensitive.sort_by(|a, b| {
+        b.created_unix
+            .cmp(&a.created_unix)
+            .then_with(|| content_key(&a.text).cmp(&content_key(&b.text)))
+    });
+    sensitive.truncate(cap);
+    let slots = cap - sensitive.len();
+    // Re-filter the outcome: `MergeOutcome` fields are
+    // pub, so a hand-built outcome can carry sensitive
+    // entries merge_replicas would never emit. They are
+    // dropped and uncounted, like everywhere else.
+    // Duplicates by content key keep the newest copy.
+    let mut incoming: Vec<Entry> = outcome
+        .entries
+        .into_iter()
+        .filter(|e| !e.is_sensitive())
+        .collect();
+    incoming.sort_by(|a, b| {
+        b.created_unix
+            .cmp(&a.created_unix)
+            .then_with(|| content_key(&a.text).cmp(&content_key(&b.text)))
+    });
+    let mut seen = std::collections::HashSet::new();
+    incoming.retain(|e| seen.insert(content_key(&e.text)));
+    incoming.truncate(slots);
+    let mut report = outcome.report;
+    report.entries_out = incoming.len();
+    let mut merged = incoming;
     merged.extend(sensitive);
-    merged.sort_by(|a, b| b.created_unix.cmp(&a.created_unix));
-    merged.truncate(history.cap.max(1));
+    merged.sort_by(|a, b| {
+        b.created_unix
+            .cmp(&a.created_unix)
+            .then_with(|| content_key(&a.text).cmp(&content_key(&b.text)))
+    });
     for (i, entry) in merged.iter_mut().enumerate() {
         entry.id = (i + 1) as u64;
     }
     history.entries = merged;
-    outcome.report
+    report
 }
 
 /// Counts-only dry-run: what would merging these two
 /// histories do, without applying it.
-pub fn merge_preview(left: &History, right: &History) -> MergeReport {
+pub fn merge_preview(left: &History, right: &History) -> Result<MergeReport, String> {
     let l = ReplicaState::from_history("left", left, VectorClock::new(), Vec::new());
     let r = ReplicaState::from_history("right", right, VectorClock::new(), Vec::new());
-    merge_replicas(&l, &r).report
+    Ok(merge_replicas(&l, &r)?.report)
 }
 
 #[cfg(test)]
@@ -385,7 +460,7 @@ mod tests {
                 entry(8, "only b", 80, false, 0),
             ],
         );
-        let out = merge_replicas(&a, &b);
+        let out = merge_replicas(&a, &b).unwrap();
         assert_eq!(out.report.entries_out, 3);
         assert_eq!(out.report.both, 1);
         assert_eq!(out.report.only_left, 1);
@@ -411,8 +486,8 @@ mod tests {
             &[("b", 1)],
             vec![entry(1, "y", 25, false, 3), entry(2, "z", 5, false, 0)],
         );
-        let ab = merge_replicas(&a, &b);
-        let ba = merge_replicas(&b, &a);
+        let ab = merge_replicas(&a, &b).unwrap();
+        let ba = merge_replicas(&b, &a).unwrap();
         assert_eq!(texts(&ab), texts(&ba));
         assert_eq!(ab.entries, ba.entries);
         // Idempotent: merging the result with b again is a no-op.
@@ -422,10 +497,10 @@ mod tests {
             entries: ab.entries.clone(),
             tombstones: ab.tombstones.clone(),
         };
-        let again = merge_replicas(&merged_state, &b);
+        let again = merge_replicas(&merged_state, &b).unwrap();
         assert_eq!(again.entries, ab.entries);
         // Self-merge is identity.
-        let self_merge = merge_replicas(&a, &a);
+        let self_merge = merge_replicas(&a, &a).unwrap();
         assert_eq!(self_merge.report.entries_out, 2);
     }
 
@@ -438,7 +513,7 @@ mod tests {
         let mut a = state("a", &[("a", 2)], vec![]);
         a.tombstones = vec![tomb.clone()];
         let b = state("b", &[("b", 1)], vec![entry(1, "gone", 150, false, 0)]);
-        let out = merge_replicas(&a, &b);
+        let out = merge_replicas(&a, &b).unwrap();
         assert_eq!(out.report.resurrected, 1);
         assert_eq!(texts(&out), vec!["gone"]);
 
@@ -456,7 +531,7 @@ mod tests {
             200,
             VectorClock::from_pairs(&[("a", 2), ("b", 1)]).unwrap(),
         )];
-        let out2 = merge_replicas(&a2, &b2);
+        let out2 = merge_replicas(&a2, &b2).unwrap();
         assert_eq!(out2.report.tombstoned, 1);
         assert!(out2.entries.is_empty());
         assert_eq!(out2.report.tombstones_out, 1);
@@ -469,7 +544,7 @@ mod tests {
         sneaky.sensitive = false; // cleared flag
         let a = state("a", &[("a", 1)], vec![entry(1, "ok", 10, false, 0), sneaky]);
         let b = state("b", &[("b", 1)], vec![entry(1, "ok2", 20, false, 0)]);
-        let out = merge_replicas(&a, &b);
+        let out = merge_replicas(&a, &b).unwrap();
         assert_eq!(out.report.entries_out, 2);
         assert!(out.entries.iter().all(|e| !e.text.contains("PRIVATE")));
     }
@@ -484,7 +559,7 @@ mod tests {
         ];
         let a = ReplicaState::from_history("a", &history, VectorClock::new(), Vec::new());
         let b = state("b", &[("b", 1)], vec![entry(1, "new from b", 60, false, 0)]);
-        let outcome = merge_replicas(&a, &b);
+        let outcome = merge_replicas(&a, &b).unwrap();
         let report = apply_merge(&mut history, outcome);
         assert_eq!(report.entries_out, 2);
         assert!(history.entries.iter().any(|e| e.text.contains("PRIVATE")));
@@ -502,10 +577,134 @@ mod tests {
         l.entries = vec![entry(1, "a", 1, false, 0), entry(2, "b", 2, false, 0)];
         let mut r = History::new(10);
         r.entries = vec![entry(1, "b", 3, false, 0), entry(2, "c", 4, false, 0)];
-        let report = merge_preview(&l, &r);
+        let report = merge_preview(&l, &r).unwrap();
         assert_eq!(report.entries_out, 3);
         assert_eq!(report.both, 1);
         assert_ne!(content_key("a"), content_key("b"));
         assert_eq!(content_key("same"), content_key("same"));
+    }
+
+    #[test]
+    fn tombstone_cap_commutative_and_reported() {
+        // Each side alone exceeds half the cap; combined
+        // they exceed it, so selection must not depend on
+        // argument order and drops must be counted.
+        let mk = |prefix: &str, base: i64| -> Vec<Tombstone> {
+            (0..MAX_TOMBSTONES / 2 + 100)
+                .map(|i| Tombstone {
+                    key: format!("{prefix}-{i:06}"),
+                    deleted_unix: base + i as i64,
+                    clock: VectorClock::new(),
+                })
+                .collect()
+        };
+        let mut a = state("a", &[("a", 1)], vec![]);
+        a.tombstones = mk("a", 0);
+        let mut b = state("b", &[("b", 1)], vec![]);
+        b.tombstones = mk("b", 1_000_000);
+        let ab = merge_replicas(&a, &b).unwrap();
+        let ba = merge_replicas(&b, &a).unwrap();
+        let keys = |o: &MergeOutcome| {
+            o.tombstones
+                .iter()
+                .map(|t| t.key.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&ab), keys(&ba));
+        assert_eq!(ab.tombstones.len(), MAX_TOMBSTONES);
+        assert_eq!(ab.report.tombstones_truncated, 200);
+        assert_eq!(ba.report.tombstones_truncated, 200);
+        // Newest deletions survive the cap.
+        assert!(keys(&ab).iter().any(|k| k.starts_with("b-")));
+    }
+
+    #[test]
+    fn clock_merge_failure_surfaced() {
+        // 20 + 20 distinct devices exceeds the 32-device
+        // clock cap: error in both argument orders, never
+        // a silent one-sided clock.
+        let pairs = |prefix: &str| -> Vec<(String, u64)> {
+            (0..20).map(|i| (format!("{prefix}{i}"), 1)).collect()
+        };
+        let clock = |prefix: &str| {
+            let owned = pairs(prefix);
+            let refs: Vec<(&str, u64)> = owned.iter().map(|(d, c)| (d.as_str(), *c)).collect();
+            VectorClock::from_pairs(&refs).unwrap()
+        };
+        let a = ReplicaState {
+            device: "a".into(),
+            clock: clock("a"),
+            entries: vec![],
+            tombstones: vec![],
+        };
+        let b = ReplicaState {
+            device: "b".into(),
+            clock: clock("b"),
+            entries: vec![],
+            tombstones: vec![],
+        };
+        assert!(merge_replicas(&a, &b).is_err());
+        assert!(merge_replicas(&b, &a).is_err());
+        // Same failure inside a tombstone join.
+        let mut a2 = state("a", &[("a", 1)], vec![]);
+        a2.tombstones = vec![Tombstone {
+            key: "k".into(),
+            deleted_unix: 1,
+            clock: clock("a"),
+        }];
+        let mut b2 = state("b", &[("b", 1)], vec![]);
+        b2.tombstones = vec![Tombstone {
+            key: "k".into(),
+            deleted_unix: 2,
+            clock: clock("b"),
+        }];
+        assert!(merge_replicas(&a2, &b2).is_err());
+    }
+
+    #[test]
+    fn apply_refilters_handbuilt_outcome_and_preserves_sensitive_at_cap() {
+        let secret = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----";
+        let mut history = History::new(3);
+        history.entries = vec![entry(1, secret, 10, false, 0)];
+        // Hand-built outcome (pub fields): a sensitive
+        // entry merge_replicas would never emit, plus
+        // enough fresh entries to overflow the cap. The
+        // local sensitive entry is the oldest and must
+        // still survive; the smuggled one must not land.
+        let mut smuggled = entry(9, secret, 999, false, 0);
+        smuggled.sensitive = false;
+        let outcome = MergeOutcome {
+            entries: vec![
+                smuggled,
+                entry(2, "fresh one", 100, false, 0),
+                entry(3, "fresh two", 90, false, 0),
+                entry(4, "fresh three", 80, false, 0),
+            ],
+            tombstones: vec![],
+            clock: VectorClock::new(),
+            report: MergeReport {
+                entries_out: 4,
+                only_left: 0,
+                only_right: 4,
+                both: 0,
+                resurrected: 0,
+                tombstoned: 0,
+                tombstones_out: 0,
+                tombstones_truncated: 0,
+            },
+        };
+        let report = apply_merge(&mut history, outcome);
+        assert_eq!(history.entries.len(), 3);
+        // Exactly one PRIVATE KEY entry: the preserved local.
+        assert_eq!(
+            history
+                .entries
+                .iter()
+                .filter(|e| e.text.contains("PRIVATE"))
+                .count(),
+            1
+        );
+        assert!(history.entries.iter().any(|e| e.created_unix == 10));
+        assert_eq!(report.entries_out, 2);
     }
 }

@@ -492,7 +492,7 @@ pub fn add_business_days(date: CivilDate, n: i64, holidays: &[CivilDate]) -> Opt
         return Some(date);
     }
     let step: i64 = if n > 0 { 1 } else { -1 };
-    let mut remaining = n.abs();
+    let mut remaining = n.unsigned_abs() as i64;
     let mut cursor = date;
     let mut guard = 0;
     while remaining > 0 {
@@ -522,7 +522,7 @@ pub fn business_days_between(
         return None;
     }
     let span = from.days_until(to);
-    if span.abs() > 36_600 {
+    if span.unsigned_abs() > 36_600 {
         return None;
     }
     if span == 0 {

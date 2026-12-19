@@ -71,6 +71,10 @@ use crabby_media::analysis::{
 use crabby_media::demo::demo_library;
 use crabby_media::i18n::Locale;
 use crabby_media::persist;
+use crabby_media::playlist_io::{
+    export_m3u, export_pls, export_xspf, parse_playlist, playlist_from_import, resolve_import,
+    PlaylistFormat,
+};
 use crabby_media::settings::{EqPreset, NormalizeMode};
 use crabby_media::smart::{
     presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats,
@@ -574,6 +578,8 @@ impl App {
                     "Playlist created - use Add to playlist from any view to fill it.".into();
                 self.mark_state_dirty();
             }
+            5 if self.view == View::Playlists => self.export_selected_playlist(PlaylistFormat::M3u),
+            6 if self.view == View::Playlists => self.export_selected_playlist(PlaylistFormat::Xspf),
             4 if self.view == View::Playlists && !self.playlists.is_empty() => {
                 self.playlist_selected = (self.playlist_selected + 1) % self.playlists.len();
                 self.scroll = 0;
@@ -582,6 +588,50 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Export the selected playlist (Playlists-view chips) to
+    /// a new file in the working directory: paths relative to
+    /// it so the file stays portable, never overwriting an
+    /// existing file (numeric suffix instead).
+    fn export_selected_playlist(&mut self, format: PlaylistFormat) {
+        if self.playlists.is_empty() {
+            self.status = "No playlist to export yet.".into();
+            return;
+        }
+        let idx = self.selected_playlist();
+        let playlist = self.playlists[idx].clone();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let report = match format {
+            PlaylistFormat::M3u => export_m3u(&playlist, &self.library, Some(&cwd)),
+            PlaylistFormat::Pls => export_pls(&playlist, &self.library, Some(&cwd)),
+            PlaylistFormat::Xspf => export_xspf(&playlist, &self.library, Some(&cwd)),
+        };
+        let stem: String = playlist
+            .name
+            .chars()
+            .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
+            .collect();
+        let stem = if stem.trim_matches('-').is_empty() { "playlist".to_string() } else { stem };
+        let mut out = cwd.join(format!("{stem}.{}", format.extension()));
+        let mut n = 1;
+        while out.exists() {
+            out = cwd.join(format!("{stem}-{n}.{}", format.extension()));
+            n += 1;
+        }
+        self.status = match std::fs::write(&out, &report.text) {
+            Ok(()) => format!(
+                "Exported {} tracks to {}{}",
+                report.written,
+                out.display(),
+                if report.skipped_dangling > 0 {
+                    format!(" ({} dangling skipped)", report.skipped_dangling)
+                } else {
+                    String::new()
+                }
+            ),
+            Err(e) => format!("Playlist export failed: {e}"),
+        };
     }
 
     fn stats(&self) -> StatsMap {
@@ -1053,6 +1103,8 @@ fn action_labels(locale: Locale, view: View) -> Vec<&'static str> {
             locale.tr("remove"),
             locale.tr("new_playlist"),
             locale.tr("next_playlist"),
+            "Export M3U",
+            "Export XSPF",
         ]
     } else {
         vec![
@@ -1066,8 +1118,10 @@ fn action_labels(locale: Locale, view: View) -> Vec<&'static str> {
 fn action_chip_rect(main: Rect, i: usize) -> Rect {
     // Chip widths stay fixed: labels still fit at 150% (checked
     // in the scale renders) and growing them would push the
-    // fifth Playlists chip out of the main column.
-    let widths = [76.0f32, 104.0, 148.0, 128.0, 132.0];
+    // last Playlists chip out of the main column.
+    // Seven Playlists chips share the row; widths trimmed so
+    // the export chips stay inside the main column at 1280.
+    let widths = [64.0f32, 92.0, 84.0, 104.0, 104.0, 104.0, 110.0];
     let mut x = main.x() + 24.0 * layout_s();
     for w in &widths[..i] {
         x += w + 8.0;
@@ -3590,6 +3644,9 @@ Usage: crabby-media [folder ...] [--state PATH] [--no-state] [--locale en|fr|de|
                   $CRABBY_MEDIA_STATE or ~/.local/share/crabby-media)
   --no-state      Do not load or save session state
   --probe <file>  Decode headlessly and print codec/duration/stats
+  --playlist <f>  Parse an M3U/M3U8/PLS/XSPF playlist and report
+                  how its entries resolve against scanned folders;
+                  --export <out> also converts matched tracks
   --help          This text
 
 In the window: click a row, double-click plays; action chips play,
@@ -3831,11 +3888,115 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
     }
 }
 
+/// `--playlist <file> [--export <out.m3u8|.pls|.xspf>] [folder ...]`: parse a playlist
+/// file and resolve it against a scan of the given folders
+/// (default: the playlist's own folder). Read-only report:
+/// matched, missing and remote entries are all named.
+fn playlist_cli(args: &[String]) -> i32 {
+    let Some(file) = args.get(1) else {
+        eprintln!("usage: crabby-media --playlist <file.m3u8|file.pls|file.xspf> [--export <out>] [folder ...]");
+        return 2;
+    };
+    let path = std::path::Path::new(file);
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("crabby-media: reading {file}: {e}");
+            return 1;
+        }
+    };
+    let Some(format) = PlaylistFormat::detect(path, &text) else {
+        eprintln!("crabby-media: {file} is not an M3U/M3U8, PLS or XSPF playlist");
+        return 1;
+    };
+    let parsed = parse_playlist(&text, format);
+    let base = path.parent().unwrap_or(std::path::Path::new("."));
+    let mut export_out: Option<PathBuf> = None;
+    let mut folder_args: Vec<PathBuf> = Vec::new();
+    let mut rest = args[2..].iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--export" {
+            match rest.next() {
+                Some(out) => export_out = Some(PathBuf::from(out)),
+                None => {
+                    eprintln!("crabby-media: --export needs an output file");
+                    return 2;
+                }
+            }
+        } else {
+            folder_args.push(PathBuf::from(arg));
+        }
+    }
+    let folders: Vec<PathBuf> = if folder_args.is_empty() {
+        vec![base.to_path_buf()]
+    } else {
+        folder_args
+    };
+    let mut library = Library::new();
+    let scan = library.scan(&folders, &ScanOptions::default());
+    let report = resolve_import(&parsed, base, &library);
+    println!(
+        "playlist {}{}: {} entries ({} scanned tracks)",
+        parsed.name.as_deref().unwrap_or(file),
+        if parsed.truncated {
+            " (truncated at cap)"
+        } else {
+            ""
+        },
+        parsed.entries.len(),
+        scan.audio + scan.video
+    );
+    for id in &report.track_ids {
+        if let Some(track) = library.get(*id) {
+            println!("  matched {} - {}", track.artist, track.title);
+        }
+    }
+    for missing in &report.missing_paths {
+        println!("  missing {}", missing.display());
+    }
+    for remote in &report.remote_locations {
+        println!("  remote (not fetched) {remote}");
+    }
+    println!("{}", report.summary());
+    if let Some(out) = export_out {
+        // Convert: only matched tracks are written (missing and
+        // remote entries were named above, never faked), paths
+        // relative to the output file's folder.
+        let out_format = PlaylistFormat::detect(&out, "");
+        let Some(out_format) = out_format else {
+            eprintln!("crabby-media: --export output must end .m3u8, .pls or .xspf");
+            return 2;
+        };
+        if out.exists() {
+            eprintln!("crabby-media: {} already exists; not overwriting", out.display());
+            return 1;
+        }
+        let playlist = playlist_from_import(file, &parsed, &report);
+        let out_base = out.parent().filter(|p| !p.as_os_str().is_empty());
+        let exported = match out_format {
+            PlaylistFormat::M3u => export_m3u(&playlist, &library, out_base),
+            PlaylistFormat::Pls => export_pls(&playlist, &library, out_base),
+            PlaylistFormat::Xspf => export_xspf(&playlist, &library, out_base),
+        };
+        match std::fs::write(&out, &exported.text) {
+            Ok(()) => println!("exported {} tracks to {}", exported.written, out.display()),
+            Err(e) => {
+                eprintln!("crabby-media: writing {}: {e}", out.display());
+                return 1;
+            }
+        }
+    }
+    0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{HELP}");
         return;
+    }
+    if args.first().map(|a| a == "--playlist").unwrap_or(false) {
+        std::process::exit(playlist_cli(&args));
     }
     if args.first().map(|a| a == "--probe").unwrap_or(false) {
         match args.get(1) {
