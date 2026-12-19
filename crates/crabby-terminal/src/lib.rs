@@ -38,6 +38,7 @@ pub mod keybindings;
 pub mod keyboard;
 pub mod leap15;
 pub mod leap16;
+pub mod leap17;
 pub mod link_policy;
 pub mod links;
 pub mod macro_plan;
