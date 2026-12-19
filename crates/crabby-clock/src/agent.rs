@@ -902,6 +902,108 @@ impl AgentApi {
         Ok(crate::leap9::habit_strength(days, half_life_days))
     }
 
+    /// Prayer times for a named city on a local date under a
+    /// named calculation method (Leap-10), read-gated. The
+    /// offset is the city's effective offset at `now_unix`;
+    /// the date is the city's local date at that instant.
+    pub fn prayer_times(
+        &self,
+        city_name: &str,
+        method_name: &str,
+        now_unix: i64,
+    ) -> Result<Option<crate::leap10::PrayerTimes>, String> {
+        self.read_gate()?;
+        let Some(city) = WORLD_CITIES.iter().find(|c| c.name == city_name) else {
+            return Ok(None);
+        };
+        let Some(method) = crate::leap10::PrayerMethod::from_name(method_name) else {
+            return Ok(None);
+        };
+        let (offset_min, _) = effective_offset(city, now_unix);
+        let local = civil_from_unix(now_unix, offset_min);
+        let Some(date) = CivilDate::new(local.year, local.month, local.day) else {
+            return Ok(None);
+        };
+        let options = crate::leap10::PrayerOptions {
+            method,
+            ..Default::default()
+        };
+        Ok(crate::leap10::prayer_times(
+            city, date, offset_min, &options,
+        ))
+    }
+
+    /// Qibla bearing/distance for a named city (Leap-10),
+    /// read-gated: (bearing degrees, distance km, compass).
+    pub fn qibla(&self, city_name: &str) -> Result<Option<(f64, f64, &'static str)>, String> {
+        self.read_gate()?;
+        let Some(city) = WORLD_CITIES.iter().find(|c| c.name == city_name) else {
+            return Ok(None);
+        };
+        let Some(bearing) = crate::leap10::qibla_bearing_deg(city.lat_deg, city.lon_deg) else {
+            return Ok(None);
+        };
+        let Some(distance) = crate::leap10::qibla_distance_km(city.lat_deg, city.lon_deg) else {
+            return Ok(None);
+        };
+        let Some(point) = crate::leap10::compass_point(bearing) else {
+            return Ok(None);
+        };
+        Ok(Some((bearing, distance, point)))
+    }
+
+    /// Every catalogue meaning of a time-zone abbreviation
+    /// (Leap-10), read-gated — ambiguity stays explicit.
+    pub fn tz_abbrev(
+        &self,
+        abbrev: &str,
+    ) -> Result<Vec<&'static crate::leap10::AbbrevMeaning>, String> {
+        self.read_gate()?;
+        Ok(crate::leap10::abbrev_meanings(abbrev))
+    }
+
+    /// Curated sample offset history for a named zone
+    /// (Leap-10), read-gated.
+    pub fn zone_history(
+        &self,
+        zone_name: &str,
+    ) -> Result<Option<crate::leap10::ZoneHistory>, String> {
+        self.read_gate()?;
+        Ok(crate::leap10::sample_zone_history(zone_name))
+    }
+
+    /// Fatigue evaluation of caller-supplied shifts against
+    /// the default rules (Leap-10), read-gated.
+    pub fn roster_fatigue(
+        &self,
+        shifts: &[crate::leap10::ShiftSpan],
+    ) -> Result<Option<crate::leap10::RosterFatigue>, String> {
+        self.read_gate()?;
+        Ok(crate::leap10::evaluate_roster(
+            shifts,
+            &crate::leap10::FatigueRules::default(),
+        ))
+    }
+
+    /// Deep analytics over the stopwatch's recorded laps
+    /// (Leap-10), read-gated.
+    pub fn lap_analytics(&self) -> Result<Option<crate::leap10::LapAnalytics>, String> {
+        self.read_gate()?;
+        let laps: Vec<i64> = self.stopwatch.laps.iter().map(|l| l.lap_ms).collect();
+        Ok(crate::leap10::lap_analytics(&laps))
+    }
+
+    /// Countdown parts to a target instant (Leap-10),
+    /// read-gated.
+    pub fn countdown(
+        &self,
+        target_unix: i64,
+        now_unix: i64,
+    ) -> Result<crate::leap10::CountdownParts, String> {
+        self.read_gate()?;
+        Ok(crate::leap10::countdown_parts(target_unix, now_unix))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -1115,6 +1217,31 @@ impl AgentApi {
                 "habit_strength",
                 "Exponential-decay habit strength over a caller-supplied day log",
             ),
+            read(
+                "prayer_times",
+                "Prayer times for a named city under a named calculation method",
+            ),
+            read(
+                "qibla",
+                "Qibla bearing, distance and compass point for a named city",
+            ),
+            read(
+                "tz_abbrev",
+                "Every catalogue meaning of a time-zone abbreviation (ambiguity explicit)",
+            ),
+            read(
+                "zone_history",
+                "Curated sample offset history for a named zone",
+            ),
+            read(
+                "roster_fatigue",
+                "Shift-roster fatigue evaluation against the default rules",
+            ),
+            read(
+                "lap_analytics",
+                "Deep stopwatch lap analytics (regression, segments, outliers)",
+            ),
+            read("countdown", "Countdown parts to a target instant"),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
                 "update_alarm",
@@ -2013,6 +2140,13 @@ mod tests {
                     "ics_import",
                     "weighted_schedule",
                     "habit_strength",
+                    "prayer_times",
+                    "qibla",
+                    "tz_abbrev",
+                    "zone_history",
+                    "roster_fatigue",
+                    "lap_analytics",
+                    "countdown",
                 ]
                 .contains(&a.name)
             {
@@ -2703,5 +2837,73 @@ mod leap3_tests {
         assert!(denied.ics_import("BEGIN:VCALENDAR").is_err());
         assert!(denied.weighted_schedule(&[]).is_err());
         assert!(denied.habit_strength(&[], 13.0).is_err());
+    }
+
+    #[test]
+    fn leap10_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], -300, AgentPermissions::default());
+        // Prayer times + qibla for a catalogue city.
+        let times = api
+            .prayer_times("New York", "isna", DEMO_NOW)
+            .unwrap()
+            .unwrap();
+        assert!(times.fajr_min.is_some() && times.maghrib_min.is_some());
+        assert!(api
+            .prayer_times("Nowhere", "isna", DEMO_NOW)
+            .unwrap()
+            .is_none());
+        assert!(api
+            .prayer_times("New York", "bogus", DEMO_NOW)
+            .unwrap()
+            .is_none());
+        let (bearing, distance, _point) = api.qibla("New York").unwrap().unwrap();
+        assert!((bearing - 58.5).abs() < 2.0 && distance > 10_000.0);
+        // Abbreviation ambiguity stays explicit.
+        assert_eq!(api.tz_abbrev("IST").unwrap().len(), 3);
+        assert!(api.zone_history("Pacific/Apia").unwrap().is_some());
+        assert!(api.zone_history("Nowhere/Special").unwrap().is_none());
+        // Roster fatigue + countdown.
+        let shifts = [crate::leap10::ShiftSpan {
+            start_min: 9 * 60,
+            end_min: 17 * 60,
+            night: false,
+        }];
+        assert!(api.roster_fatigue(&shifts).unwrap().unwrap().is_compliant());
+        let parts = api.countdown(DEMO_NOW + 90_061, DEMO_NOW).unwrap();
+        assert_eq!(
+            (parts.days, parts.hours, parts.minutes, parts.seconds),
+            (1, 1, 1, 1)
+        );
+        // No laps recorded yet.
+        assert!(api.lap_analytics().unwrap().is_none());
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "prayer_times",
+            "qibla",
+            "tz_abbrev",
+            "zone_history",
+            "roster_fatigue",
+            "lap_analytics",
+            "countdown",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.prayer_times("New York", "isna", DEMO_NOW).is_err());
+        assert!(denied.qibla("New York").is_err());
+        assert!(denied.tz_abbrev("EST").is_err());
+        assert!(denied.zone_history("Pacific/Apia").is_err());
+        assert!(denied.roster_fatigue(&shifts).is_err());
+        assert!(denied.lap_analytics().is_err());
+        assert!(denied.countdown(DEMO_NOW, DEMO_NOW).is_err());
     }
 }

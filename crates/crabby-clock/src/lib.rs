@@ -59,6 +59,15 @@
 //! WSPT, preemptive EDF, focus packing, CPM), and habit
 //! strength / focus analytics.
 //!
+//! Leap-10 adds `leap10`: prayer/astronomical times with
+//! named calculation methods, high-latitude rules and qibla
+//! bearing, a time-zone abbreviation catalogue with explicit
+//! ambiguity plus an offset-history model with curated sample
+//! zones, shift-roster fatigue rules and fairness, deep
+//! stopwatch lap analytics (regression projection, segments,
+//! outliers), and countdown/event planning with checkpoints
+//! and task readiness.
+//!
 //! Leap-8 adds `leap8`: world-calendar conversion (Julian,
 //! Coptic, Ethiopic, tabular Islamic, Hebrew, arithmetic
 //! Jalali, Maya Long Count, sexagenary years), computing-
@@ -76,6 +85,7 @@
 pub mod agent;
 pub mod analytics;
 pub mod dst;
+pub mod leap10;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -220,4 +230,23 @@ pub use leap9::{
     WeekdayHabit, WeightedInterval, WeightedSchedule, MAX_FOCUS_SAMPLES, MAX_HABIT_DAYS,
     MAX_ICS_CHARS, MAX_ICS_EVENTS, MAX_ICS_LINE_CHARS, MAX_POSIX_TZ_CHARS, MAX_SCHEDULE_JOBS,
     MAX_TZIF_BYTES, MAX_TZIF_LEAPS, MAX_TZIF_TRANSITIONS, MAX_TZIF_TYPES,
+};
+
+pub use leap10::{
+    abbrev_is_ambiguous, abbrev_meanings, abbrevs_at_offset, business_days_until,
+    checkpoint_schedule, compass_point, countdown_parts, current_prayer, evaluate_roster,
+    event_clashes, event_readiness, event_timeline, fastest_segment, fraction_checkpoints,
+    great_circle_km, lap_analytics, lap_deltas, lap_histogram, lap_pace, lap_percentile,
+    lap_rolling_mean_ms, lap_splits_ms, local_mean_time_offset_min, longest_event_gap, next_event,
+    next_prayer, offset_vs_mean_time_min, prayer_calendar_at, prayer_times, prayer_times_at,
+    project_finish, qibla_bearing_deg, qibla_distance_km, recovery_days_after_nights,
+    required_pace, resolve_abbrev, roster_fairness, roster_pattern, roster_spans,
+    rotation_direction, sample_zone_history, schedule_event_tasks, slowest_segment, split_kind,
+    AbbrevMeaning, AsrFactor, Checkpoint, CountdownParts, EventReadiness, EventTask, FatigueRules,
+    HighLatitudeRule, LapAnalytics, OffsetEra, PlannedEvent, Prayer, PrayerMethod, PrayerOptions,
+    PrayerTimes, RosterFairness, RosterFatigue, RosterViolation, Rotation, ScheduledTask,
+    ShiftSpan, SplitKind, TwilightRule, ViolationKind, WorkerLoad, ZoneHistory,
+    DEFAULT_REMINDER_OFFSETS_SECS, KAABA_LAT_DEG, KAABA_LON_DEG, MAX_ABBREV_CHARS, MAX_CHECKPOINTS,
+    MAX_EVENTS, MAX_EVENT_NAME_CHARS, MAX_EVENT_TASKS, MAX_LAP_SAMPLES, MAX_PRAYER_CALENDAR_DAYS,
+    MAX_ROSTER_SHIFTS, MAX_ZONE_ERAS, SAMPLE_ZONE_HISTORIES, TZ_ABBREVIATIONS,
 };
