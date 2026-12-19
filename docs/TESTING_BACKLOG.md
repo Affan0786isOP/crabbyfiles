@@ -1085,6 +1085,41 @@ app, the testing still owed before the app can be called done.
       binding end to end, incl. a same-model disk swap
       refusing; devices exposing neither serial nor WWN
       characterised (current evidence is fixtures only)
+- [x] Interrupted-install recovery journal + classifier
+      (2026-12-18, glint): journal records sealed manifest
+      digest, device+serial binding, mode, journal phase
+      and per-job module/destructive/phase (no secrets);
+      guarded storage (atomic 0600 writes, symlink/fifo/
+      corrupt refusal on load); classifier verdicts
+      (not-started / resume-from-job / completed / manual
+      intervention / identity mismatch) with the
+      never-guess rule (started/failed destructive-class
+      or unknown job is manual intervention, identity
+      mismatch refuses);
+      read-only `crabby-installer --journal-status PATH`
+      (strict rc2 args, identity labelled not re-probed);
+      installer 206 lib + 17 bin tests, offline.
+      Fixture evidence only; see docs/DISTRO_HELPER.md
+      "Interrupted-install recovery journal"
+- [x] Journal-wired sandbox execution (2026-12-18,
+      glint): `execute_sandbox_journaled` + helper
+      `--journal PATH` (sandbox-only, strict rc2) create
+      the journal validated/dispatched after preflight
+      (preflight refusal leaves none), save per job
+      start/done/failure, complete at end; pre-existing
+      journal refused with classifier verdict, corrupt
+      refused untouched, mid-run failure records the
+      failed job with partition still pending; installer
+      210 lib + 17 bin tests, offline. Fixture evidence
+      only; real-execution journaling below stays owed
+- [ ] Helper writes the recovery journal during real
+      execution + recovery resume proof: journal placement
+      (target vs live medium) settled, resume after
+      interruption proven on QEMU (gate 3) and real
+      hardware (gate 5), incl. power loss mid-destructive-
+      job classifying as manual intervention and a swapped
+      disk refusing on identity mismatch (current evidence
+      is fixtures only; execution still gate-refused)
 - [x] Helper implementation + security review landed
       (#559-#593): validation/IPC/audit/polkit staging,
       sandbox execution backend, GUI polkit client,
@@ -1609,17 +1644,47 @@ app, the testing still owed before the app can be called done.
       0600 create); unit pins + mutation fixtures in
       test-packaging. Fixture/seam evidence only, no systemd
       user session run
+- [x] Complete-OS applet consumers round 9 (2026-12-18,
+      glint): family-gate seam — `crabby-shell family-gate
+      --child NAME [--publish]` publishes the
+      `family_decision_now` verdict to guarded strict-format
+      `applets/family-gate.txt` (atomic 0600, symlink refusal,
+      strict rc2 CLI, report-only default); crabby-auth shared
+      bounded parser + guarded loader + fail-closed stale
+      evaluation; crabby-login/crabby-lock consult
+      `CRABBY_FAMILY_GATE_FILE` and refuse the model auth
+      attempt with the family reason before lockout/
+      authenticator (no lockout penalty, preview honesty
+      kept). Fixture/model evidence only
+- [x] Session-services DST timezone database (2026-12-18,
+      glint): `LoopOptions.tz_database` resolves the family
+      date/hour offset per tick via `TzDatabase::offset_at`
+      (fixed `tz_offset_secs` remains the fallback), CLI
+      `--tz-file PATH` opt-in (conflicts with
+      `--tz-offset-secs`/`--touch-activity`, duplicate/
+      value-less rc2, unreadable/invalid file rc2 at
+      startup, never re-read, no system-zone discovery).
+      Synthetic TZif v1 fixture: spring-forward tick flips
+      local 18:59 to 20:00 and the family decision to
+      Bedtime, fixed-offset control stays allowed.
+      Fixture evidence only; live real-tzdata proof stays
+      in the applet-backends live-session item below
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade
-      consulting `policy_gate`, login/lock consulting
-      `family_decision_now` (usage accounting landed round 3,
-      `family_usage`), shell file views consuming
+      consulting `policy_gate`, a real greeter/session-lock
+      consuming the round-9 family-gate seam (login/lock
+      previews consult it; enforcement in a real session
+      owed), shell file views consuming
       `explorer_view_defaults`, session loop driving
       `session_services` with real input-device activity
       and blank/lock/suspend on a live session (runner +
       CLI landed round 7, packaged dry-run unit + touch
-      producer round 8, activity is seam-file only), family session
+      producer round 8, activity is seam-file only;
+      `--tz-file` DST offset resolution is synthetic-TZif
+      fixture evidence only — a real system tzdata file
+      across a live DST transition, incl. tzdata-update/
+      zone-change restart behavior, is still owed), family session
       watcher observing a real login, policy audit written
       by the real agent facade,
       per-module rendered proof that backend state shows
@@ -1656,6 +1721,17 @@ app, the testing still owed before the app can be called done.
       next connection; fixture/socket evidence. Live guest
       reconnect across snapshot revert still owed (item
       above)
+- [x] Managed guest channel bridge (`vm guest
+      <registry> <name> plan|status|serve`, 2026-12-18,
+      glint): resolves the saved spec's guest-agent socket
+      and clipboard policy (`--no-clipboard` honoured, raw
+      serve cannot), status probes without connecting
+      (absent/present/regular-file/symlink, victims
+      intact), serve dry-run default and executed serve
+      against the real `guest-agent client` over the saved
+      socket; strict rc2 args, no-socket spec refused with
+      remedy. Fixture/socket evidence; live guest item
+      above still owed
 
 ## Chief Leap-14 bundles + integration catalog wiring (2026-12-18, catalog 674 bundle -> 691 union)
 - [ ] Explorer Leap-14 transfer planner: transfer dialog
@@ -1865,11 +1941,29 @@ app, the testing still owed before the app can be called done.
       + test-packaging fake-agent argv/unapplied fixtures;
       fixture evidence only, live guest proof still owed
       below
+- [x] Hyprland window-control apply (2026-12-18,
+      glint): `crabby-guest-agent window-control --apply
+      hyprland --request focus:ID|close:ID --title TITLE
+      [--hyprctl-bin PATH] --execute` (re-reads `hyprctl
+      clients -j`, dispatches focuswindow/closewindow by
+      address matched by exact unique title, since feed
+      ids are folded 64-bit addresses; zero/duplicate
+      title matches refused still rc0, dry-run plan
+      default, hyprctl failure non-zero), sync loop
+      hyprland feed resolves id -> exact feed title
+      (absent/empty counted unapplied, agent not called),
+      checker pins + test-packaging fake-agent argv/
+      unapplied fixtures (wmctrl/swaymsg not called);
+      fixture evidence only, live Hyprland guest proof
+      still owed below
 - [ ] Window control against a live guest session (real
       native-X11/wmctrl/swaymsg focus+close against a
-      real window manager and title-matched Wayland
+      real window manager, title-matched Wayland
       foreign-toplevel activate/close against a real
-      compositor, host confirmation via announcements)
+      compositor, and title-matched Hyprland hyprctl
+      focuswindow/closewindow dispatch in a live
+      Hyprland guest, host confirmation via
+      announcements)
 - [ ] Drag-drop seam against a real guest file manager /
       host drop target inside a live guest (fixture hosts
       only so far); real drag start/drop event capture
