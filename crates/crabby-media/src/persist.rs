@@ -213,8 +213,12 @@ pub struct RestoreReport {
 }
 
 /// Apply a saved state to fresh app objects. Playback restores
-/// paused at the saved position (never auto-plays on launch).
-/// Returns counts of dropped entries for an honest status line.
+/// paused at the saved position when `resume_on_launch` is on
+/// (the default); with it off the saved queue/position are
+/// not restored (playlists/recent/settings still are).
+/// Autoplay is the caller's step (`Player::start_restored`)
+/// so this stays a pure restore. Returns counts of dropped
+/// entries for an honest status line.
 pub fn apply(
     state: &MediaState,
     library: &Library,
@@ -276,7 +280,7 @@ pub fn apply(
             }
         })
         .collect();
-    if !queue.is_empty() {
+    if !queue.is_empty() && player.settings.resume_on_launch {
         let current = state.current.as_deref().and_then(id_of);
         player.restore_queue(library, queue, current);
         // restore_queue pauses at 0; seek keeps it paused. Only

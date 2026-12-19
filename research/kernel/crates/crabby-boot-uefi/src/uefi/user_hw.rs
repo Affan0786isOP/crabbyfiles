@@ -57,6 +57,12 @@ pub struct UserTestConfig {
     pub nmi_stack_phys: u64,
     pub lapic_addr: u64,
     pub ioapic_addr: u64,
+    /// Identity-mapped ranges the kernel touches under a
+    /// process CR3 (pool, heap, stacks, framebuffer, ECAM/BAR
+    /// windows): an image/brk page claiming one would shadow
+    /// the kernel's own mapping with a user frame.
+    pub reserved: [(u64, u64); 8],
+    pub reserved_count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +72,8 @@ struct Proc {
     space: AddressSpace,
     ctx: UserContext,
     brk_mapped_end: u64,
+    reserved: [(u64, u64); 10],
+    reserved_count: usize,
     exit_code: Option<i32>,
     killed_by: Option<u8>,
     writes: u64,
@@ -301,13 +309,12 @@ fn build_proc(
     // the LAPIC would turn timer EOI into a user-frame write.
     let lapic_page = cfg.lapic_addr & !(pg::PAGE_SIZE - 1);
     let ioapic_page = cfg.ioapic_addr & !(pg::PAGE_SIZE - 1);
-    if process::image_conflicts_with_reserved(
-        &image,
-        &[
-            (lapic_page, lapic_page + pg::PAGE_SIZE),
-            (ioapic_page, ioapic_page + pg::PAGE_SIZE),
-        ],
-    ) {
+    let mut reserved = [(0u64, 0u64); 10];
+    reserved[0] = (lapic_page, lapic_page + pg::PAGE_SIZE);
+    reserved[1] = (ioapic_page, ioapic_page + pg::PAGE_SIZE);
+    let extra = cfg.reserved_count.min(8);
+    reserved[2..2 + extra].copy_from_slice(&cfg.reserved[..extra]);
+    if process::image_conflicts_with_reserved(&image, &reserved[..2 + extra]) {
         let _ = writeln!(
             serial,
             "user: ELF image overlaps stack/guard/MMIO; refusing {name}"
@@ -324,7 +331,13 @@ fn build_proc(
     // IRQ handler EOIs the LAPIC while a process CR3 is loaded.
     for mmio in [cfg.lapic_addr, cfg.ioapic_addr] {
         let page = mmio & !(pg::PAGE_SIZE - 1);
-        let _ = pg::map_page_4k(&mut store, root, page, page, pg::flags::MMIO_UC);
+        if pg::map_page_4k(&mut store, root, page, page, pg::flags::MMIO_UC).is_err()
+            || pg::translate(&store, root, page)
+                .is_none_or(|t| t.flags & pg::flags::CACHE_DISABLE == 0)
+        {
+            let _ = writeln!(serial, "user: UC MMIO mapping failed for {page:#x}");
+            return None;
+        }
     }
     // Image pages: zeroed frame, file copies in, W^X leaf flags.
     let mut va = image.map_start;
@@ -399,9 +412,11 @@ fn build_proc(
     Some(Proc {
         name,
         root_phys: root,
-        space: AddressSpace::from_image(&image),
+        space: AddressSpace::from_image_checked(&image)?,
         ctx: UserContext::for_entry(image.entry, rsp),
         brk_mapped_end: image.map_end,
+        reserved,
+        reserved_count: 2 + extra,
         exit_code: None,
         killed_by: None,
         writes: 0,
@@ -575,6 +590,14 @@ fn sync_brk_mappings(proc: &mut Proc) -> u64 {
         .brk_current
         .div_ceil(pg::PAGE_SIZE)
         .saturating_mul(pg::PAGE_SIZE);
+    // brk must not grow into a kernel identity range either.
+    if proc.reserved[..proc.reserved_count]
+        .iter()
+        .any(|&(rstart, rend)| rstart < rend && proc.space.brk_start < rend && rstart < target)
+    {
+        proc.space.brk_current = proc.brk_mapped_end;
+        return proc.space.brk_current;
+    }
     let mut store = PoolStore;
     while proc.brk_mapped_end < target {
         let Some(frame) = pool_alloc_frame() else {
@@ -637,12 +660,20 @@ pub fn handle_syscall(frame: &mut cpu::InterruptFrame) {
             let mut buf = [0u8; process::WRITE_MAX as usize];
             if copy_from_user(root, ptr, len, &mut buf) {
                 let serial = Serial;
+                // Prefix every user line with "user| " so a
+                // process cannot forge smoke markers
+                // (CRABBY-KERNEL-*-OK) at line granularity.
+                for &b in b"user| " {
+                    serial.write_byte(b);
+                }
                 for &b in &buf[..len as usize] {
-                    // Console sanitization: printable + \n/\t only.
                     match b {
                         b'\n' => {
                             serial.write_byte(b'\r');
                             serial.write_byte(b'\n');
+                            for &p in b"user| " {
+                                serial.write_byte(p);
+                            }
                         }
                         b'\t' | 0x20..=0x7E => serial.write_byte(b),
                         _ => serial.write_byte(b'.'),

@@ -384,6 +384,13 @@ fn parse_comment(data: &[u8], framing: bool) -> Option<(String, Vec<(String, Str
                 // cap instead of a display-sized one.
                 let value_cap = if key.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE") {
                     8_388_608
+                } else if matches!(
+                    key.to_ascii_uppercase().as_str(),
+                    "LYRICS" | "UNSYNCEDLYRICS" | "UNSYNCED LYRICS"
+                ) {
+                    // Lyrics are long-form text; the display
+                    // cap would silently truncate them.
+                    262_144
                 } else {
                     4096
                 };

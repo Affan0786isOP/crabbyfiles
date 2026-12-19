@@ -59,6 +59,8 @@ pub struct Task {
     pub effective_priority: u8,
     pub slice_remaining: u32,
     pub sleep_until_tick: u64,
+    /// Deadline overflowed u64: sleep until explicit wake.
+    pub sleep_forever: bool,
     pub runtime_ticks: u64,
     pub wait_ticks: u64,
     pub switches_in: u64,
@@ -72,6 +74,7 @@ impl Task {
         effective_priority: PRIORITY_IDLE,
         slice_remaining: 0,
         sleep_until_tick: 0,
+        sleep_forever: false,
         runtime_ticks: 0,
         wait_ticks: 0,
         switches_in: 0,
@@ -142,8 +145,10 @@ impl<const N: usize> Scheduler<N> {
         if priority >= PRIORITY_LEVELS {
             return Err(SchedError::InvalidPriority);
         }
+        // Reuse empty or exited slots: exited tasks must not
+        // permanently exhaust the table.
         for (i, slot) in self.tasks.iter_mut().enumerate() {
-            if slot.is_none() {
+            if slot.is_none() || slot.as_ref().is_some_and(|t| t.state == TaskState::Exited) {
                 *slot = Some(Task {
                     name,
                     state: TaskState::Ready,
@@ -207,7 +212,9 @@ impl<const N: usize> Scheduler<N> {
         }
         for slot in self.tasks.iter_mut().flatten() {
             match slot.state {
-                TaskState::Sleeping if !saturated && slot.sleep_until_tick <= self.ticks => {
+                TaskState::Sleeping
+                    if !slot.sleep_forever && !saturated && slot.sleep_until_tick <= self.ticks =>
+                {
                     slot.state = TaskState::Ready;
                     slot.wait_ticks = 0;
                 }
@@ -322,13 +329,16 @@ impl<const N: usize> Scheduler<N> {
     /// Current task sleeps for `ticks` ticks (at least 1).
     pub fn sleep_current(&mut self, ticks: u64) -> Result<Option<TaskId>, SchedError> {
         let cur = self.current.ok_or(SchedError::NoCurrentTask)?;
-        let until = self.ticks.saturating_add(ticks.max(1));
+        let deadline = self.ticks.checked_add(ticks.max(1));
         let t = self.tasks[cur].as_mut().ok_or(SchedError::InvalidTask)?;
         if t.state != TaskState::Running {
             return Err(SchedError::InvalidTask);
         }
         t.state = TaskState::Sleeping;
-        t.sleep_until_tick = until;
+        // Overflowed deadline sleeps until explicit wake, not
+        // until the saturated u64::MAX tick (next tick).
+        t.sleep_forever = deadline.is_none();
+        t.sleep_until_tick = deadline.unwrap_or(u64::MAX);
         Ok(self.pick_next())
     }
 
@@ -385,7 +395,7 @@ impl<const N: usize> Scheduler<N> {
         }
         let was_current = self.current == Some(id);
         t.state = TaskState::Exited;
-        if was_current {
+        if was_current || self.current.is_none() {
             Ok(self.pick_next())
         } else {
             Ok(self.current)
@@ -399,13 +409,29 @@ impl<const N: usize> Scheduler<N> {
         // an empty table, a bogus id, or a dead idle reporting
         // "all done" is a false completion for the shell loop.
         match self.task(except) {
-            Some(t) if t.state != TaskState::Exited => {}
+            Some(t) if matches!(t.state, TaskState::Ready | TaskState::Running) => {}
             _ => return false,
         }
         self.tasks
             .iter()
             .enumerate()
             .all(|(i, t)| i == except || t.as_ref().is_none_or(|t| t.state == TaskState::Exited))
+    }
+
+    /// Free an exited task's slot explicitly.
+    pub fn reap(&mut self, id: TaskId) -> Result<(), SchedError> {
+        match self.tasks.get(id).and_then(|t| t.as_ref()) {
+            Some(t) if t.state == TaskState::Exited => {}
+            _ => return Err(SchedError::InvalidTask),
+        }
+        self.tasks[id] = None;
+        if self.last_picked == Some(id) {
+            self.last_picked = None;
+        }
+        if self.current == Some(id) {
+            self.current = None;
+        }
+        Ok(())
     }
 
     pub fn runnable_count(&self) -> usize {

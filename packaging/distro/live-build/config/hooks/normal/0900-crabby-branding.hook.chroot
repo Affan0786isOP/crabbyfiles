@@ -4,6 +4,18 @@ set -e
 # ROOT is empty in the build chroot; the validator sets it to a fixture
 # tree so the hook can be exercised without touching the host /etc.
 ROOT="${CRABBY_BRANDING_ROOT:-}"
+# A fixture root must be a plain absolute directory: a relative
+# or symlinked root would aim these root writes at whatever the
+# caller's cwd/link target happens to be.
+if [ -n "$ROOT" ]; then
+  case "$ROOT" in
+    /*) ;;
+    *) echo "branding hook: CRABBY_BRANDING_ROOT must be absolute" >&2; exit 1 ;;
+  esac
+  if [ "$ROOT" = "/" ] || [ -L "$ROOT" ] || [ ! -d "$ROOT" ]; then
+    echo "branding hook: refusing CRABBY_BRANDING_ROOT $ROOT" >&2; exit 1
+  fi
+fi
 # Never write through a symlink: Debian ships /etc/os-release as a link
 # to ../usr/lib/os-release, so a plain `cat >` would overwrite Debian's
 # own file instead of replacing the link, and a planted link at any
@@ -12,6 +24,14 @@ ROOT="${CRABBY_BRANDING_ROOT:-}"
 write_plain() {
   if [ -L "$1" ]; then
     rm -f "$1"
+  fi
+  # A directory/fifo/device at the destination is not a file to
+  # brand: refuse instead of blocking on a fifo or failing
+  # halfway through the hook with earlier files already written
+  # is still possible, but never write through a special file.
+  if [ -e "$1" ] && [ ! -f "$1" ]; then
+    echo "branding hook: refusing non-regular destination $1" >&2
+    exit 1
   fi
   cat > "$1"
 }
@@ -55,22 +75,36 @@ write_plain "$ROOT/etc/lightdm/lightdm.conf.d/10-crabby-autologin.conf" <<'LDM'
 autologin-user=crabby
 autologin-session=crabby
 LDM
+# Every shipped live script must exist as a plain executable
+# file. The old `chmod +x ... || true` let an image missing
+# first-boot/boot-smoke (or carrying a symlink in their place)
+# build green and fail only on the user's first login.
 for f in "$ROOT/etc/skel/.config/openbox/autostart" \
          "$ROOT/usr/local/bin/crabby-first-boot" \
-         "$ROOT/usr/local/bin/crabby-boot-smoke"; do
-  if [ ! -L "$f" ]; then
-    chmod +x "$f" || true
+         "$ROOT/usr/local/bin/crabby-boot-smoke" \
+         "$ROOT/usr/local/bin/crabby-persistence-setup" \
+         "$ROOT/usr/local/bin/crabby-recovery-status" \
+         "$ROOT/usr/local/bin/crabby-snapshot-setup" \
+         "$ROOT/usr/local/bin/crabby-update" \
+         "$ROOT/usr/local/bin/crabby-update-check"; do
+  if [ -L "$f" ] || [ ! -f "$f" ]; then
+    echo "branding hook: missing or non-regular live script $f" >&2
+    exit 1
   fi
+  chmod +x "$f"
+  [ -x "$f" ] || { echo "branding hook: $f not executable" >&2; exit 1; }
 done
 # Register the suite desktop entries + icon with freedesktop caches so
 # launchers (Crabby Shell reads the .desktop files directly; others use
 # the cache) and mime defaults resolve on first boot. Chroot only:
 # these tools write caches into the tree they are pointed at.
 if [ -z "$ROOT" ]; then
+  # A cache tool that runs and fails means broken desktop/icon
+  # files in the image; that is a build failure, not a shrug.
   if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database /usr/share/applications || true
+    update-desktop-database /usr/share/applications
   fi
   if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-    gtk-update-icon-cache -f /usr/share/icons/hicolor || true
+    gtk-update-icon-cache -f /usr/share/icons/hicolor
   fi
 fi

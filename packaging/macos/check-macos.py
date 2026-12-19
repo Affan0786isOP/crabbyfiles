@@ -11,8 +11,11 @@ Pins the macOS bundle surface against drift:
   scheme / Bonjour service / local-network usage description
   stay as shipped;
 - Info-suite.plist.in keeps its __DISPLAY__/__BINARY__/
-  __BUNDLE_ID__/__VERSION__ tokens and agrees with the core
-  plist on icon and minimum system version;
+  __BUNDLE_ID__/__VERSION__/__CATEGORY__/__HANDLER_TYPES__ tokens
+  and agrees with the core plist on icon and minimum system
+  version; make-app.sh generates Alternate-role document/URL
+  handler types from the catalog MimeType (unmapped MIME types
+  refuse) and the app category from catalog Categories;
 - make-app.sh reads the version from crates/app/Cargo.toml
   and refuses (no hardcoded fallback) when it cannot parse
   one, substitutes __VERSION__ for the core bundle too with
@@ -166,7 +169,8 @@ def main():
 
     suite_text = read_text_bounded((macos / "Info-suite.plist.in"))
     for token in ("__DISPLAY__", "__BINARY__", "__BUNDLE_ID__",
-                  "__VERSION__"):
+                  "__VERSION__", "__CATEGORY__",
+                  "__HANDLER_TYPES__"):
         check(token in suite_text,
               f"suite plist template keeps the {token} token")
     suite = load_plist(macos / "Info-suite.plist.in")
@@ -191,6 +195,18 @@ def main():
           and "check_macho" in make_app,
           "make-app.sh gates binaries on Mach-O magic/CPU with "
           "an explicit stub escape")
+    check("mime_uti_exts" in make_app
+          and "handler_fragment" in make_app
+          and "CFBundleDocumentTypes" in make_app
+          and "CFBundleURLTypes" in make_app
+          and "Alternate" in make_app
+          and "no macOS UTI mapping" in make_app,
+          "make-app.sh generates Alternate-role handler types "
+          "from the catalog, refusing unmapped MIME types")
+    check("app_category" in make_app
+          and "public.app-category." in make_app,
+          "make-app.sh derives LSApplicationCategoryType from "
+          "catalog Categories")
     check('bundle_id="com.crabbyfiles.' in make_app,
           "suite bundle ids derive under com.crabbyfiles.")
     check("NOT Developer ID signed or notarized" in make_app,
