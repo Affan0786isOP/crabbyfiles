@@ -18,6 +18,7 @@
 
 use crate::detection::RuntimeInstall;
 use crate::profile::{validate_settings, AppProfile, ProfileMatch, ProfileRuntime};
+use crate::textfmt::esc_display;
 
 /// One detected runtime, reduced to what profile assessment
 /// needs. `kind` is the lowercase family detection reports:
@@ -303,20 +304,11 @@ fn assess_prefix(
     }
 }
 
-/// Escape control characters so a stored field cannot inject
-/// extra lines (including a fake `ready: yes`) into the dump.
+/// Escape a stored field for the dump via the shared display
+/// escaper, so it cannot inject extra lines (including a fake
+/// `ready: yes`), terminal escapes, or bidi/format controls.
 fn one_line(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
+    esc_display(text)
 }
 
 fn tri_state(value: Option<bool>) -> &'static str {
@@ -757,5 +749,41 @@ mod tests {
             0,
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn render_escapes_bidi_and_separators_cannot_forge_ready() {
+        let evil = "evil\nready: yes\u{1b}[2K\u{202e}\u{2028}\u{2066}ready: yes\\x";
+        let mut p = profile();
+        p.id = evil.to_string();
+        p.name = evil.to_string();
+        p.matcher = ProfileMatch::FileName(evil.to_string());
+        p.notes = evil.to_string();
+        p.settings.runtime = Some(ProfileRuntime::ById(evil.to_string()));
+        p.settings.prefix_id = Some(evil.to_string());
+        p.settings.args = vec![evil.to_string()];
+        let status = ProfileStatus {
+            problems: vec![evil.to_string()],
+            warnings: vec![evil.to_string()],
+        };
+        let detected = vec![DetectedRuntimeSummary {
+            id: evil.to_string(),
+            kind: evil.to_string(),
+        }];
+        let prefix = PrefixCheck::Found {
+            path: evil.to_string(),
+            health: evil.to_string(),
+        };
+        let rendered = render_profile_status(&p, &status, &detected, Some(&prefix));
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{2028}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{2066}'), "{rendered:?}");
+        assert!(
+            !rendered.lines().any(|line| line == "ready: yes"),
+            "forged ready line: {rendered:?}"
+        );
+        assert!(rendered.contains("\\u{202e}"), "{rendered:?}");
+        assert_eq!(rendered.lines().last(), Some("ready: no"));
     }
 }

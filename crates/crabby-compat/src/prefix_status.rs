@@ -20,6 +20,7 @@
 //! must keep their own checks.
 
 use crate::prefix::{inspect_prefix, ManagedPrefix, PrefixHealth, PrefixInspection};
+use crate::textfmt::esc_display;
 
 /// A registered prefix, its live inspection, and the assessed
 /// problems/warnings. Ready means exactly "no problems";
@@ -126,20 +127,34 @@ impl PrefixStatus {
         let prefix = &self.prefix;
         let inspection = &self.inspection;
         let mut out = String::new();
-        out.push_str(&format!("prefix: {} ({})\n", prefix.id, prefix.name));
-        out.push_str(&format!("path: {}\n", prefix.path.display()));
+        // Every stored/observed string goes through esc_display:
+        // a name, path, runtime, version, target, problem, or
+        // warning carrying a newline/ESC/bidi control must not
+        // forge extra lines (above all a fake `status: ready`).
+        out.push_str(&format!(
+            "prefix: {} ({})\n",
+            esc_display(&prefix.id),
+            esc_display(&prefix.name)
+        ));
+        out.push_str(&format!(
+            "path: {}\n",
+            esc_display(&prefix.path.to_string_lossy())
+        ));
         out.push_str(&format!(
             "registered: kind={} arch={} runtime={} created_unix={} last_used_unix={}\n",
             prefix.kind.label(),
             prefix.arch.label(),
-            prefix.runtime_id.as_deref().unwrap_or("unknown"),
+            esc_display(prefix.runtime_id.as_deref().unwrap_or("unknown")),
             prefix.created_unix,
             prefix
                 .last_used_unix
                 .map(|t| t.to_string())
                 .unwrap_or_else(|| "never".to_string()),
         ));
-        out.push_str(&format!("health: {}\n", inspection.health.label()));
+        out.push_str(&format!(
+            "health: {}\n",
+            esc_display(&inspection.health.label())
+        ));
         if let Some(kind) = inspection.kind {
             out.push_str(&format!("observed kind: {}\n", kind.label()));
         }
@@ -147,16 +162,16 @@ impl PrefixStatus {
             out.push_str(&format!("observed arch (inferred): {}\n", arch.label()));
         }
         if let Some(version) = &inspection.windows_version {
-            out.push_str(&format!("windows version: {version}\n"));
+            out.push_str(&format!("windows version: {}\n", esc_display(version)));
         }
         if let Some(version) = &inspection.proton_version {
-            out.push_str(&format!("proton version: {version}\n"));
+            out.push_str(&format!("proton version: {}\n", esc_display(version)));
         }
         for mapping in &inspection.drive_mappings {
             out.push_str(&format!(
                 "drive {}: -> {}{}\n",
                 mapping.letter,
-                mapping.target.display(),
+                esc_display(&mapping.target.to_string_lossy()),
                 if mapping.target_exists {
                     ""
                 } else {
@@ -174,10 +189,10 @@ impl PrefixStatus {
             },
         ));
         for problem in &self.problems {
-            out.push_str(&format!("problem: {problem}\n"));
+            out.push_str(&format!("problem: {}\n", esc_display(problem)));
         }
         for warning in &self.warnings {
-            out.push_str(&format!("warning: {warning}\n"));
+            out.push_str(&format!("warning: {}\n", esc_display(warning)));
         }
         if self.is_ready() {
             out.push_str("status: ready\n");
@@ -476,5 +491,51 @@ mod tests {
         assert!(rendered.contains("problem: one\nproblem: two\n"));
         assert!(rendered.contains("warning: careful\n"));
         assert!(rendered.ends_with("status: not-ready (2 problem(s), 1 warning(s))\n"));
+    }
+
+    #[test]
+    fn render_escapes_stored_text_cannot_forge_ready() {
+        let evil = "evil\nstatus: ready\u{1b}[2K\u{202e}\u{2028}status: ready";
+        let mut prefix = registered(Path::new("/tmp/pfx"), PrefixKind::Wine, PrefixArch::Win64);
+        prefix.id = evil.to_string();
+        prefix.name = evil.to_string();
+        prefix.path = PathBuf::from(format!("/tmp/{evil}"));
+        prefix.runtime_id = Some(evil.to_string());
+        let status = PrefixStatus {
+            prefix,
+            inspection: PrefixInspection {
+                path: PathBuf::from("/tmp/pfx"),
+                kind: Some(PrefixKind::Wine),
+                health: PrefixHealth::Partial {
+                    missing: vec!["user.reg"],
+                },
+                arch: None,
+                windows_version: Some(evil.to_string()),
+                proton_version: Some(evil.to_string()),
+                drive_mappings: vec![crate::prefix::DriveMapping {
+                    letter: 'd',
+                    target: PathBuf::from(format!("/tmp/{evil}")),
+                    target_exists: false,
+                }],
+                size_bytes: 0,
+                size_truncated: false,
+                warnings: vec![evil.to_string()],
+            },
+            problems: vec![evil.to_string()],
+            warnings: vec![evil.to_string()],
+        };
+        let rendered = status.render();
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{2028}'), "{rendered:?}");
+        assert!(
+            !rendered.lines().any(|line| line == "status: ready"),
+            "forged ready line: {rendered:?}"
+        );
+        assert!(rendered.contains("\\u{202e}"), "{rendered:?}");
+        assert!(
+            rendered.contains("status: not-ready (1 problem(s), 1 warning(s))\n"),
+            "{rendered:?}"
+        );
     }
 }

@@ -29,6 +29,25 @@ use crate::vm::SeamlessVmSpec;
 use crate::vmimage::{inspect_image, ImageInspection, Snapshot, VmImage, VmImageRegistry};
 use std::path::PathBuf;
 
+/// Escape a stored name/path/reason for rendered output:
+/// control characters (including ESC), DEL, and bidi
+/// overrides become `\u{...}`; backslash doubles.
+fn render_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\\' {
+            out.push_str("\\\\");
+        } else if c.is_control()
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{feff}')
+        {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// What probing the spec's disk path found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VmDiskState {
@@ -82,7 +101,7 @@ pub fn probe_vm_disk(spec: &SeamlessVmSpec) -> VmDiskReport {
         Err(e) => {
             report.state = VmDiskState::Refused(format!(
                 "cannot stat disk {}: {e}",
-                spec.disk_path.display()
+                render_escape(&spec.disk_path.display().to_string())
             ));
             return report;
         }
@@ -92,7 +111,7 @@ pub fn probe_vm_disk(spec: &SeamlessVmSpec) -> VmDiskReport {
         report.state = VmDiskState::Refused(format!(
             "disk path {} is a symlink; refusing to follow it \
              (replace it with the real disk file or fix the spec)",
-            spec.disk_path.display()
+            render_escape(&spec.disk_path.display().to_string())
         ));
         return report;
     }
@@ -104,7 +123,14 @@ pub fn probe_vm_disk(spec: &SeamlessVmSpec) -> VmDiskReport {
         };
         report.state = VmDiskState::Refused(format!(
             "disk path {} is {kind}; refusing to treat it as a VM disk",
-            spec.disk_path.display()
+            render_escape(&spec.disk_path.display().to_string())
+        ));
+        return report;
+    }
+    if meta.len() == 0 {
+        report.state = VmDiskState::Refused(format!(
+            "disk path {} is zero-size (empty); refusing to treat it as a VM disk",
+            render_escape(&render_escape(&spec.disk_path.display().to_string()).to_string())
         ));
         return report;
     }
@@ -120,13 +146,16 @@ pub fn probe_vm_disk(spec: &SeamlessVmSpec) -> VmDiskReport {
 /// this proves the VM is stopped.
 pub fn render_vm_disk_status(report: &VmDiskReport) -> String {
     let mut out = String::new();
-    out.push_str(&format!("vm disk: {}\n", report.name));
-    out.push_str(&format!("disk path: {}\n", report.disk_path.display()));
+    out.push_str(&format!("vm disk: {}\n", render_escape(&report.name)));
+    out.push_str(&format!(
+        "disk path: {}\n",
+        render_escape(&report.disk_path.display().to_string())
+    ));
     match &report.state {
         VmDiskState::Ready => out.push_str("state: ready\n"),
         VmDiskState::Missing => out.push_str("state: missing\n"),
         VmDiskState::Refused(reason) => {
-            out.push_str(&format!("state: refused: {reason}\n"));
+            out.push_str(&format!("state: refused: {}\n", render_escape(reason)));
         }
     }
     match report.size_bytes {
@@ -156,7 +185,7 @@ pub fn render_vm_disk_status(report: &VmDiskReport) -> String {
             ));
         }
         for warning in &inspection.warnings {
-            out.push_str(&format!("warning: {warning}\n"));
+            out.push_str(&format!("warning: {}\n", render_escape(warning)));
         }
     }
     out.push_str(
@@ -175,7 +204,7 @@ pub fn render_vm_disk_status(report: &VmDiskReport) -> String {
 /// is executed.
 pub fn render_vm_disk_plan(spec: &SeamlessVmSpec, report: &VmDiskReport) -> String {
     let mut out = render_vm_disk_status(report);
-    let disk = shell_escape_posix(&spec.disk_path.to_string_lossy());
+    let disk = render_escape(&shell_escape_posix(&spec.disk_path.to_string_lossy()));
     out.push_str("equivalent raw command:\n");
     out.push_str(&format!("  crabby-compat image inspect {disk}\n"));
     out.push_str(&format!(
@@ -184,7 +213,7 @@ pub fn render_vm_disk_plan(spec: &SeamlessVmSpec, report: &VmDiskReport) -> Stri
          --image-registry <registry.txt>; they require --state stopped \
          (assert the VM really is stopped first — this probe cannot \
          prove it)\n",
-        spec.disk_path.display(),
+        render_escape(&spec.disk_path.display().to_string()),
     ));
     out.push_str(&format!(
         "if no exact-path entry exists, register the disk first: \
@@ -231,13 +260,13 @@ pub fn resolve_registered_image<'a>(
          refusing to guess which one is {}'s disk — remove the \
          duplicate registry entries first",
         matches.len(),
-        spec.disk_path.display(),
+        render_escape(&spec.disk_path.display().to_string()),
         matches
             .iter()
             .map(|image| format!("{:?}", image.id))
             .collect::<Vec<_>>()
             .join(", "),
-        spec.name,
+        render_escape(&spec.name),
     );
     unique_match(
         matches,
@@ -246,8 +275,8 @@ pub fn resolve_registered_image<'a>(
              match only; similar names/paths are never guessed); \
              register it first: crabby-compat image registry add \
              <registry.txt> {}",
-            spec.disk_path.display(),
-            shell_escape_posix(&spec.disk_path.to_string_lossy()),
+            render_escape(&spec.disk_path.display().to_string()),
+            render_escape(&shell_escape_posix(&spec.disk_path.to_string_lossy())),
         ),
         ambiguous,
     )
@@ -531,5 +560,40 @@ mod tests {
         let missing = render_vm_disk_status(&probe_vm_disk(&missing_spec));
         assert!(missing.contains("state: missing"), "{missing}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_empty_disk_is_refused_not_ready() {
+        let dir = fixture_dir("vm-disk-empty");
+        let disk = dir.join("win.qcow2");
+        std::fs::write(&disk, b"").unwrap();
+        let report = probe_vm_disk(&spec_at(&disk));
+        match &report.state {
+            VmDiskState::Refused(reason) => {
+                assert!(reason.contains("zero-size"), "{reason}")
+            }
+            other => panic!("empty disk must be refused, got {other:?}"),
+        }
+        assert_eq!(report.size_bytes, None);
+        assert!(report.inspection.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_escapes_terminal_bidi_and_newline_injection() {
+        let report = VmDiskReport {
+            name: "bad\u{1b}[31m\nname\u{202e}".into(),
+            disk_path: PathBuf::from("/vm/a\nb\u{202e}.qcow2"),
+            disk_gib: 64,
+            state: VmDiskState::Refused("nope\u{1b}[2J\ninjected".into()),
+            size_bytes: None,
+            inspection: None,
+        };
+        let rendered = render_vm_disk_status(&report);
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
+        assert!(rendered.contains("\\u{1b}"), "{rendered:?}");
+        assert!(rendered.contains("\\u{202e}"), "{rendered:?}");
+        assert!(!rendered.lines().any(|l| l == "injected"), "{rendered:?}");
     }
 }
