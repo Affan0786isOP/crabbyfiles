@@ -257,12 +257,57 @@ pub fn parse_days(spec: &str) -> Option<u8> {
 /// (weekday 0=Mon, minute of day). Pure arithmetic; the
 /// caller supplies the offset, so DST is the caller's job.
 pub fn weekday_minute_from_unix(unix_secs: i64, offset_min: i32) -> (u8, u16) {
+    let offset_min = offset_min.clamp(-14 * 60, 14 * 60);
     let local = unix_secs.saturating_add(i64::from(offset_min) * 60);
     let days = local.div_euclid(86_400);
     let minute = (local.rem_euclid(86_400) / 60) as u16;
     // 1970-01-01 was a Thursday (weekday 3 with Mon = 0).
     let weekday = days.saturating_add(3).rem_euclid(7) as u8;
     (weekday, minute)
+}
+
+/// Parse `+HHMM` / `-HHMM` (the `date +%z` shape).
+pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
+    let s = s.trim();
+    let (sign, rest) = match s.strip_prefix('-') {
+        Some(r) => (-1, r),
+        None => (1, s.strip_prefix('+').unwrap_or(s)),
+    };
+    if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hh: i32 = rest[..2].parse().ok()?;
+    let mm: i32 = rest[2..].parse().ok()?;
+    if hh > 14 || mm > 59 || (hh == 14 && mm > 0) || (sign < 0 && hh > 12) {
+        return None;
+    }
+    Some(sign * (hh * 60 + mm))
+}
+
+/// Discover the local fixed UTC offset in minutes (suite
+/// pattern): `CRABBY_TZ_OFFSET_SECS` env (range-checked),
+/// else `/bin/date +%z` on Unix, else UTC. No timezone
+/// database, so DST transitions are not applied; callers
+/// may override with `--offset-min`.
+pub fn discover_offset_min() -> i32 {
+    if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
+        if let Ok(secs) = v.trim().parse::<i64>() {
+            if (-14 * 3600..=14 * 3600).contains(&secs) {
+                return (secs / 60) as i32;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(out) = std::process::Command::new("/bin/date").arg("+%z").output() {
+            if let Ok(text) = String::from_utf8(out.stdout) {
+                if let Some(min) = parse_offset_hhmm(&text) {
+                    return min;
+                }
+            }
+        }
+    }
+    0
 }
 
 /// A validated collection of focus schedules.
@@ -587,5 +632,20 @@ mod tests {
         let (wd, min) = weekday_minute_from_unix(i64::MIN, i32::MIN);
         assert!(wd < 7 && min < 1440);
         assert_eq!(parse_days(&"mon,".repeat(10_000)), None);
+    }
+
+    #[test]
+    fn offset_discovery_helpers_and_clamps() {
+        assert_eq!(parse_offset_hhmm("-0500"), Some(-300));
+        assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+        assert_eq!(parse_offset_hhmm("+1430"), None);
+        assert_eq!(parse_offset_hhmm("-1300"), None);
+        assert_eq!(parse_offset_hhmm("garbage"), None);
+        // Extreme offsets clamp to the real-world range.
+        assert_eq!(
+            weekday_minute_from_unix(0, i32::MAX),
+            weekday_minute_from_unix(0, 840)
+        );
+        assert_eq!(weekday_minute_from_unix(i64::MAX, i32::MIN).0 <= 6, true);
     }
 }

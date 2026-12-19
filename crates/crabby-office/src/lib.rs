@@ -44,6 +44,7 @@ pub mod i18n;
 pub mod import;
 pub mod lint;
 pub mod pivot;
+pub mod regress;
 pub mod sheet;
 pub mod slides;
 pub mod spill;

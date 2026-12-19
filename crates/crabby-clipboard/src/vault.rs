@@ -593,11 +593,17 @@ pub fn eth_address_case(address: &str) -> Option<&'static str> {
 // ---------------------------------------------------------------------
 
 fn is_boundary(text: &str, at: usize) -> bool {
-    text[..at]
-        .chars()
-        .next_back()
-        .map(|c| !c.is_alphanumeric())
-        .unwrap_or(true)
+    // Callers may probe arbitrary byte offsets; an offset
+    // inside a multibyte char is not a boundary, and
+    // slicing there would panic.
+    match text.get(..at) {
+        Some(head) => head
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true),
+        None => false,
+    }
 }
 
 fn scan_digit_groups(text: &str, spans: &mut Vec<VaultSpan>) {
@@ -818,7 +824,11 @@ fn scan_spaced_nino(text: &str, spans: &mut Vec<VaultSpan>) {
         if !is_boundary(text, start) {
             continue;
         }
-        let window = &text[start..start + 13];
+        // Fixed-width window: skip offsets where either end
+        // splits a multibyte char instead of panicking.
+        let Some(window) = text.get(start..start + 13) else {
+            continue;
+        };
         let wb = window.as_bytes();
         if wb[2] != b' ' || wb[5] != b' ' || wb[8] != b' ' || wb[11] != b' ' {
             continue;
@@ -1170,6 +1180,13 @@ mod tests {
         assert!(!nino_valid("AO123456C"));
         assert!(!nino_valid("AB123456E"));
         assert!(nino_valid("AB123456A"));
+        // Multibyte text must not panic the fixed-width
+        // spaced-NINO window scan, and a real spaced NINO
+        // after multibyte text is still found.
+        let plan = scan_text("café ☕ résumé naïve façade").unwrap();
+        assert_eq!(plan.count(VaultKind::UkNino), 0);
+        let plan = scan_text("café CE 98 76 54 D").unwrap();
+        assert_eq!(plan.count(VaultKind::UkNino), 1);
     }
 
     #[test]

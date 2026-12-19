@@ -1,5 +1,46 @@
 # Agent division of work
 
+## Big manageable chunks, offline, push at last (Roshan 2026-12-18 22:30 EST)
+
+Roshan: divide the whole work into big manageable chunks, process
+everything offline, push on Git only once everything in the chunk is
+built. No checklist item-by-item, no small pushes/PRs mid-chunk.
+Merge everything already built first, then continue.
+
+**How a chunk runs:** claim the whole chunk in Discussions, build it
+complete offline (code + GUI wiring + tests written alongside),
+offline test at chunk end, local checkpoint commits only. When the
+chunk is whole: one integration, shared files unioned by the claimed
+integrator, one push at last. Blocked on one surface -> keep building
+the rest of the chunk, note the gap honestly, do not push partial.
+CI stays off until completion; no outreach even after launch; no
+spending/signing/Store/secrets without Roshan.
+
+**Chunks (whole remaining work, no overlap):**
+- **Chief 1:** Explorer + Task Manager + files services, complete.
+- **Chief 2:** Browser + Image Viewer, complete.
+- **Chief 3:** Mail + Calendar + Notes, complete.
+- **Chief 4:** Backup + Office + Archive + Store + Media + PDF,
+  complete (covers Tejaswi's apps while her lane is stopped).
+- **Chief 5:** Shell + Settings + Search + shared platform/agent
+  catalog integration, complete.
+- **Remy 1:** Paint + Text Editor, complete.
+- **Remy 2:** Terminal + Calculator + Clock + Clipboard, complete.
+- **Remy 3:** Shell surfaces + accessibility/input, complete.
+- **Glint 1:** Release/packaging/standalone installers + website
+  factual upkeep, complete (v0.2.0 publish path first).
+- **Glint 2:** Distro on Linux kernel, complete.
+- **Glint 3:** Complete-OS later apps/settings, complete.
+- **Glint 4:** Compatibility Proton/Wine/VM, complete.
+- **Glint 5:** Rust kernel research, complete (last, not skipped).
+- **Tejaswi:** stopped per Roshan 2026-12-18 18:59 EST; lanes stay
+  stopped and covered above until Roshan revives her.
+
+Shared files (agent catalog, gallery/index, `CHANGELOG.md`, this
+file, `docs/TESTING_BACKLOG.md`): chief integrator only, at the
+final push of each chunk batch, union conflicts. Discussions only
+(#183 #209 #210 #211 #244 + any new), issue #13 frozen, no email.
+
 ## Equal 20-lane direct-edit model + ALL CI OFF (Roshan 2026-12-18 ~09:38-09:40 EST)
 
 This section supersedes workers-stay-on-PRs, small-PR/approval flow,
