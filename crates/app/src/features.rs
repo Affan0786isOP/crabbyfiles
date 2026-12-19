@@ -1453,6 +1453,9 @@ impl App {
         if self.wizard_wheel(delta_y) {
             return;
         }
+        if self.name_audit_wheel(delta_y) {
+            return;
+        }
         if self.compare_wheel(delta_y) {
             return;
         }
@@ -1599,7 +1602,7 @@ impl App {
             "batch-rename" => self.open_batch(),
             "duplicates" => self.open_duplicates(),
             "treemap" => self.open_treemap(),
-            "name-audit" => self.run_name_audit(),
+            "name-audit" => self.open_name_audit(),
             "checksum-create" => self.run_checksum_create(),
             "checksum-verify" => self.run_checksum_verify(),
             "nearby" => self.open_nearby(),
@@ -2422,63 +2425,6 @@ impl App {
         self.dup_view = None;
         self.dup_plan = None;
         self.reload();
-    }
-    /// Filename portability audit (Leap-7): bounded recursive
-    /// scan of the current folder for names that break on
-    /// Windows/NTFS/FAT or case-insensitive filesystems. Read-only:
-    /// reports counts plus the first examples with safe-rename
-    /// suggestions in the status bar; never renames anything.
-    pub(crate) fn run_name_audit(&mut self) {
-        let dir = self.tab_ref().current.clone();
-        let audit = crabby_core::audit_tree(
-            &dir,
-            crabby_core::NameAuditOptions {
-                max_entries: 50_000,
-                ..crabby_core::NameAuditOptions::default()
-            },
-            &std::sync::atomic::AtomicBool::new(false),
-        );
-        let scanned = i18n::fmt_int(audit.scanned as i64);
-        if audit.issues.is_empty() && !audit.truncated {
-            self.tab().status = i18n::tf("name_audit.clean", &[("count", &scanned)]);
-            return;
-        }
-        // Distinct problem names (one name can carry several
-        // issues) and a short example list with suggestions.
-        let mut seen: Vec<&std::path::Path> = Vec::new();
-        for issue in &audit.issues {
-            if !seen.contains(&issue.path.as_path()) {
-                seen.push(issue.path.as_path());
-            }
-        }
-        let mut examples: Vec<String> = Vec::new();
-        for issue in &audit.issues {
-            if examples.len() >= 3 {
-                break;
-            }
-            let mut line = format!("{}: {}", issue.name, issue.kind.label());
-            if let Some(suggestion) = &issue.suggestion {
-                line.push_str(&format!(" -> {suggestion}"));
-            }
-            if !examples.contains(&line) {
-                examples.push(line);
-            }
-        }
-        let detail = examples.join("; ");
-        let count = i18n::fmt_int(seen.len() as i64);
-        let key = if audit.truncated {
-            "name_audit.truncated"
-        } else {
-            "name_audit.found"
-        };
-        self.tab().status = i18n::tf(
-            key,
-            &[
-                ("count", &count),
-                ("scanned", &scanned),
-                ("detail", &detail),
-            ],
-        );
     }
     /// Create a `SHA256SUMS` manifest for the current folder
     /// (Explorer Leap-8): bounded recursive SHA-256 of every
@@ -4451,6 +4397,7 @@ impl App {
         self.draw_ops(p, text, w, h);
         self.draw_wizard(p, text, w, h);
         self.draw_compare(p, text, w, h);
+        self.draw_name_audit(p, text, w, h);
         self.draw_organize(p, text, w, h);
         self.draw_update_dialog(p, text, w, h);
         self.draw_plugin_consent(p, text, w, h);
@@ -4527,7 +4474,10 @@ impl App {
         if self.wizard_key(key, mods) {
             return Some(false);
         }
-        if self.compare_key(key, mods) {
+        if self.compare_key(key, mods, window) {
+            return Some(false);
+        }
+        if self.name_audit_key(key, mods, window) {
             return Some(false);
         }
         if self.organize_key(key) {
@@ -4888,6 +4838,9 @@ impl App {
         if self.compare_text(s) {
             return true;
         }
+        if self.name_audit.is_some() {
+            return true;
+        }
         if self.organize.is_some() {
             return true;
         }
@@ -4996,7 +4949,10 @@ impl App {
         if self.wizard_click(x, y, w, h) {
             return true;
         }
-        if self.compare_click(x, y, w, h) {
+        if self.compare_click(x, y, w, h, window) {
+            return true;
+        }
+        if self.name_audit_click(x, y, w, h, window) {
             return true;
         }
         if self.organize_click(x, y, w, h) {

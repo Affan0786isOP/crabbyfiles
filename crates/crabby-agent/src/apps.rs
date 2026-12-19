@@ -68,6 +68,17 @@ fn desc_sensitive(
 
 // ---------------------------------------------------------------- files
 
+fn parse_hash_mode(args: &Json) -> Result<crabby_core::folder_compare::FolderHashMode, BusError> {
+    match opt_str(args, "hash").unwrap_or("when_size_matches") {
+        "never" => Ok(crabby_core::folder_compare::FolderHashMode::Never),
+        "when_size_matches" => Ok(crabby_core::folder_compare::FolderHashMode::WhenSizeMatches),
+        "always" => Ok(crabby_core::folder_compare::FolderHashMode::Always),
+        other => Err(BusError::InvalidInput {
+            reason: format!("unknown hash mode {other:?} (never|when_size_matches|always)"),
+        }),
+    }
+}
+
 /// CrabbyFiles file actions over `crabby_core::agent`. The
 /// core policy (granted roots, trash/content grants, caps) is
 /// enforced inside the core agent on every call; bus grants
@@ -167,6 +178,45 @@ impl FilesApp {
                         })
                     }
                 },
+            },
+
+            "compare_folders" => AgentRequest::CompareFolders {
+                left: path("left")?,
+                right: path("right")?,
+                hash: parse_hash_mode(args)?,
+                include_hidden: opt_bool(args, "include_hidden", true),
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
+            "sync_plan" => AgentRequest::SyncPlan {
+                left: path("left")?,
+                right: path("right")?,
+                mode: match opt_str(args, "mode").unwrap_or("update_left_to_right") {
+                    "mirror_left_to_right" => {
+                        crabby_core::folder_compare::FolderSyncMode::MirrorLeftToRight
+                    }
+                    "mirror_right_to_left" => {
+                        crabby_core::folder_compare::FolderSyncMode::MirrorRightToLeft
+                    }
+                    "update_left_to_right" => {
+                        crabby_core::folder_compare::FolderSyncMode::UpdateLeftToRight
+                    }
+                    "update_right_to_left" => {
+                        crabby_core::folder_compare::FolderSyncMode::UpdateRightToLeft
+                    }
+                    "two_way_newest" => crabby_core::folder_compare::FolderSyncMode::TwoWayNewest,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown sync mode {other:?}"),
+                        })
+                    }
+                },
+                hash: parse_hash_mode(args)?,
+                include_hidden: opt_bool(args, "include_hidden", true),
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
+            "name_audit" => AgentRequest::NameAudit {
+                path: path("path")?,
+                limit: opt_u64(args, "limit").map(|n| n as usize),
             },
             "copy" => AgentRequest::Copy {
                 src: path("src")?,
@@ -1659,6 +1709,158 @@ fn response_json(r: &AgentResponse) -> Json {
                 Json::s("read-only drop validation; nothing copied, moved, or linked"),
             ),
         ]),
+
+        AgentResponse::CompareFolders {
+            left,
+            right,
+            summary,
+            entries,
+            total_differences,
+            excluded_entries,
+            failures,
+            truncated,
+            case_collisions,
+        } => Json::obj(vec![
+            ("left", Json::s(left.to_string_lossy())),
+            ("right", Json::s(right.to_string_lossy())),
+            ("only_left", Json::Num(summary.only_left as f64)),
+            ("only_right", Json::Num(summary.only_right as f64)),
+            ("identical", Json::Num(summary.identical as f64)),
+            ("different", Json::Num(summary.different as f64)),
+            ("type_conflicts", Json::Num(summary.type_conflicts as f64)),
+            ("left_bytes", Json::Num(summary.left_bytes as f64)),
+            ("right_bytes", Json::Num(summary.right_bytes as f64)),
+            ("differing_bytes", Json::Num(summary.differing_bytes as f64)),
+            ("total_differences", Json::Num(*total_differences as f64)),
+            ("excluded_entries", Json::Num(*excluded_entries as f64)),
+            ("failures", Json::Num(*failures as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            ("case_collisions", Json::Num(*case_collisions as f64)),
+            (
+                "entries",
+                Json::Arr(
+                    entries
+                        .iter()
+                        .map(|e| {
+                            Json::obj(vec![
+                                ("rel", Json::s(&e.rel)),
+                                ("status", Json::s(e.status.label())),
+                                (
+                                    "left_size",
+                                    e.left.as_ref().map(|i| Json::Num(i.size as f64)).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "right_size",
+                                    e.right.as_ref().map(|i| Json::Num(i.size as f64)).unwrap_or(Json::Null),
+                                ),
+                                ("reason", Json::s(&e.reason)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Json::s("read-only comparison; credential-named entries excluded and counted, never named"),
+            ),
+        ]),
+        AgentResponse::SyncPlan {
+            left,
+            right,
+            mode,
+            summary,
+            actions,
+            total_actions,
+            excluded_entries,
+            from_partial_scan,
+        } => Json::obj(vec![
+            ("left", Json::s(left.to_string_lossy())),
+            ("right", Json::s(right.to_string_lossy())),
+            ("mode", Json::s(mode.label())),
+            ("copies", Json::Num(summary.copies as f64)),
+            ("deletes", Json::Num(summary.deletes as f64)),
+            ("conflicts", Json::Num(summary.conflicts as f64)),
+            ("skips", Json::Num(summary.skips as f64)),
+            ("copy_bytes", Json::Num(summary.copy_bytes as f64)),
+            ("delete_bytes", Json::Num(summary.delete_bytes as f64)),
+            ("total_actions", Json::Num(*total_actions as f64)),
+            ("excluded_entries", Json::Num(*excluded_entries as f64)),
+            ("from_partial_scan", Json::Bool(*from_partial_scan)),
+            (
+                "actions",
+                Json::Arr(
+                    actions
+                        .iter()
+                        .map(|a| {
+                            Json::obj(vec![
+                                ("rel", Json::s(&a.rel)),
+                                ("kind", Json::s(a.kind.label())),
+                                ("entry_kind", Json::s(a.entry_kind.label())),
+                                ("bytes", Json::Num(a.bytes as f64)),
+                                ("reason", Json::s(&a.reason)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Json::s("read-only dry run; nothing copied or deleted, execution needs host/GUI confirmation"),
+            ),
+        ]),
+        AgentResponse::NameAudit {
+            path,
+            scanned,
+            truncated,
+            issues,
+            total_issues,
+            excluded_entries,
+            counts_by_tag,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("scanned", Json::Num(*scanned as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            ("total_issues", Json::Num(*total_issues as f64)),
+            ("excluded_entries", Json::Num(*excluded_entries as f64)),
+            (
+                "counts_by_tag",
+                Json::Arr(
+                    counts_by_tag
+                        .iter()
+                        .map(|(tag, count)| {
+                            Json::obj(vec![
+                                ("tag", Json::s(*tag)),
+                                ("count", Json::Num(*count as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "issues",
+                Json::Arr(
+                    issues
+                        .iter()
+                        .map(|i| {
+                            Json::obj(vec![
+                                ("path", Json::s(i.path.to_string_lossy())),
+                                ("name", Json::s(&i.name)),
+                                ("tag", Json::s(i.kind.tag())),
+                                ("label", Json::s(i.kind.label())),
+                                (
+                                    "suggestion",
+                                    i.suggestion.as_ref().map(|s| Json::s(s)).unwrap_or(Json::Null),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Json::s("read-only audit; nothing renamed, credential-named entries excluded and counted"),
+            ),
+        ]),
         AgentResponse::Trashed { original, trashed } => Json::obj(vec![
             ("original", Json::s(original.to_string_lossy())),
             ("trashed", Json::s(trashed.to_string_lossy())),
@@ -1897,6 +2099,43 @@ impl SemanticApp for FilesApp {
                     ("dest", "string", true),
                     ("effect", "string", false),
                 ]),
+            ),
+            desc(
+                "files",
+                "compare_folders",
+                "Compare two folders inside a granted root (only-left/only-right/different/type-conflict/identical, hash never|when_size_matches|always); read-only, credential-named entries excluded and counted, never named",
+                false,
+                false,
+                p(&[
+                    ("left", "string", true),
+                    ("right", "string", true),
+                    ("hash", "string", false),
+                    ("include_hidden", "boolean", false),
+                    ("limit", "integer", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "sync_plan",
+                "Dry-run sync plan between two folders (mode mirror_left_to_right|mirror_right_to_left|update_left_to_right|update_right_to_left|two_way_newest): copy/delete/conflict/skip actions with bytes; read-only, nothing copied or deleted",
+                false,
+                false,
+                p(&[
+                    ("left", "string", true),
+                    ("right", "string", true),
+                    ("mode", "string", false),
+                    ("hash", "string", false),
+                    ("include_hidden", "boolean", false),
+                    ("limit", "integer", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "name_audit",
+                "Audit filename portability under a folder (Windows reserved/invalid/trailing/collision issues with safe-rename suggestions); read-only, nothing renamed, credential-named entries excluded and counted",
+                false,
+                false,
+                p(&[("path", "string", true), ("limit", "integer", false)]),
             ),
             desc(
                 "files",
@@ -5699,5 +5938,5 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 724; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union + 2 Explorer index/saved-search reads = 693 + 4 Explorer properties/preview/trash-status/drop-plan reads = 697 expected, but measured 724: the 693 pin was already stale by 27 verbs landed in the base tree, pin corrected to the measured count)
+    const CATALOG_PIN: usize = 727; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union + 2 Explorer index/saved-search reads = 693 + 4 Explorer properties/preview/trash-status/drop-plan reads = 697 expected, but measured 724: the 693 pin was already stale by 27 verbs landed in the base tree, pin corrected to the measured count) + 3 Explorer compare/sync-plan/name-audit reads = 727
 }

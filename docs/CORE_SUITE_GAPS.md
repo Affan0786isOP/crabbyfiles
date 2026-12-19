@@ -1912,3 +1912,22 @@ trash/queue/clipboard/keyboard-drag/properties/preview. Agent
 `files.drop_plan` landed read-only (catalog measured 724; 693 pin stale by 27 pre-existing, +4 new).
 Remaining Explorer debt is real-hardware / real-OS proof only
 (TESTING_BACKLOG).
+
+## Closed 2026-12-19 (Explorer compare/sync + name audit, chief lane next10)
+
+Compare/Sync rewired from the synchronous library diff onto the
+core `folder_compare` model: worker compare/apply with cancel
+and progress, five sync modes, hash modes, hidden/identical/
+verify toggles, type conflicts, case collisions, failure and
+truncation honesty, plan bytes, dry-run, copyable report, apply
+report; mirror deletes two-step confirmed and refused from a
+partial scan. Filename portability became a dialog (worker
+scan, localized issue rows, suggestions, fixable filter,
+rename selected / fix-all with live re-validation, one
+`RenameBatch` undo step, rescan, copyable report).
+`.iso`/`.cpio`/`.deb`/`.a` now open through the Explorer
+archive gate. Agent `files.compare_folders` / `files.sync_plan`
+/ `files.name_audit` landed read-only (catalog measured 727;
+credential-named entries excluded and counted, never named).
+Remaining Explorer debt is real-hardware / real-OS proof only
+(TESTING_BACKLOG).

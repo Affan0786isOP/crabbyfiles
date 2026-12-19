@@ -662,6 +662,7 @@ impl App {
                     self.navigate(path);
                 }
             }
+
             _ => return false,
         }
         true
@@ -3744,6 +3745,73 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 ),
             ];
             app.open_saved_search_manager();
+        }
+        "compare-sync" => {
+            // Compare/sync dialog over two seeded trees with a
+            // real worker comparison + mirror plan (delete badge,
+            // type conflict, case collision).
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-compare-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let left = dir.join("Left");
+            let right = dir.join("Right");
+            let _ = std::fs::create_dir_all(left.join("Photos"));
+            let _ = std::fs::create_dir_all(&right);
+            let _ = std::fs::write(left.join("report.pdf"), vec![7u8; 4096]);
+            let _ = std::fs::write(right.join("report.pdf"), vec![7u8; 4096]);
+            let _ = std::fs::write(left.join("budget.xlsx"), vec![3u8; 2048]);
+            let _ = std::fs::write(right.join("budget.xlsx"), vec![9u8; 1024]);
+            let _ = std::fs::write(left.join("Photos/harbour.jpg"), vec![5u8; 8192]);
+            let _ = std::fs::write(right.join("old-notes.txt"), b"extra on right");
+            let _ = std::fs::write(left.join("Readme.md"), b"left readme");
+            let _ = std::fs::write(left.join("README.md"), b"colliding readme");
+            let _ = std::fs::create_dir_all(right.join("conflict"));
+            let _ = std::fs::write(left.join("conflict"), b"file on left");
+            app.navigate(left.clone());
+            app.wait_for_load(Duration::from_secs(5));
+            std::env::set_var(
+                "CRABBY_COMPARE",
+                format!("{}|{}", left.display(), right.display()),
+            );
+            app.open_compare();
+            std::env::remove_var("CRABBY_COMPARE");
+            if let Some(dlg) = &mut app.compare {
+                dlg.mode = crabby_core::folder_compare::FolderSyncMode::MirrorLeftToRight;
+            }
+            app.compare_run();
+            for _ in 0..500 {
+                app.poll_compare();
+                if app.compare.as_ref().is_some_and(|d| d.job.is_none()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
+        }
+        "name-audit" => {
+            // Filename portability dialog over seeded problem
+            // names (reserved, invalid char, trailing, collision).
+            let dir = std::env::temp_dir()
+                .join(format!("crabby-render-nameaudit-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join("Exports"));
+            let _ = std::fs::write(dir.join("CON.txt"), b"x");
+            let _ = std::fs::write(dir.join("Exports/invoice:2026.pdf"), b"x");
+            let _ = std::fs::write(dir.join("notes. "), b"x");
+            let _ = std::fs::write(dir.join("Readme.md"), b"x");
+            let _ = std::fs::write(dir.join("README.md"), b"x");
+            let _ = std::fs::write(dir.join("fine.txt"), b"x");
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_name_audit();
+            for _ in 0..500 {
+                app.poll_compare();
+                if app.name_audit.as_ref().is_some_and(|d| d.job.is_none()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
         }
         _ => return false,
     }

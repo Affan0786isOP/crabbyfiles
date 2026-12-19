@@ -463,6 +463,37 @@ pub enum AgentRequest {
         dest: PathBuf,
         effect: crate::drag_drop::DropEffect,
     },
+    /// Read-only folder comparison (Explorer Compare/Sync dialog
+    /// model, `crate::folder_compare`): both roots inside the
+    /// grant, neither containing the other. Entries whose
+    /// relative path touches a credential-named component are
+    /// excluded and counted, never named; `limit` caps listed
+    /// difference entries (summary counts stay exact).
+    CompareFolders {
+        left: PathBuf,
+        right: PathBuf,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+        limit: Option<usize>,
+    },
+    /// Read-only sync plan over a fresh comparison: the exact
+    /// copy/delete/conflict/skip actions a mode would take.
+    /// Nothing is copied or deleted; execution stays with the
+    /// host/GUI after confirmation. Same exclusion rules as
+    /// `CompareFolders`.
+    SyncPlan {
+        left: PathBuf,
+        right: PathBuf,
+        mode: crate::folder_compare::FolderSyncMode,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+        limit: Option<usize>,
+    },
+    /// Read-only filename-portability audit of one folder tree
+    /// (`crate::namecheck`): issue tags, names, and safe-rename
+    /// suggestions. Credential-named entries are excluded and
+    /// counted, never named; nothing is renamed.
+    NameAudit { path: PathBuf, limit: Option<usize> },
     /// Move to the agent trash. Needs the trash grant. Undoable.
     Trash { path: PathBuf },
     /// Undo the most recent mutation by this agent.
@@ -499,6 +530,9 @@ impl AgentRequest {
             AgentRequest::Preview { .. } => "preview",
             AgentRequest::TrashStatus { .. } => "trash_status",
             AgentRequest::DropPlan { .. } => "drop_plan",
+            AgentRequest::CompareFolders { .. } => "compare_folders",
+            AgentRequest::SyncPlan { .. } => "sync_plan",
+            AgentRequest::NameAudit { .. } => "name_audit",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
             AgentRequest::Redo => "redo",
@@ -527,6 +561,9 @@ impl AgentRequest {
                 | AgentRequest::Preview { .. }
                 | AgentRequest::TrashStatus { .. }
                 | AgentRequest::DropPlan { .. }
+                | AgentRequest::CompareFolders { .. }
+                | AgentRequest::SyncPlan { .. }
+                | AgentRequest::NameAudit { .. }
                 | AgentRequest::BatchRenamePlan { .. }
         )
     }
@@ -550,7 +587,12 @@ impl AgentRequest {
             | AgentRequest::Properties { path }
             | AgentRequest::Preview { path, .. }
             | AgentRequest::TrashStatus { path, .. }
+            | AgentRequest::NameAudit { path, .. }
             | AgentRequest::Trash { path } => vec![path.clone()],
+            AgentRequest::CompareFolders { left, right, .. }
+            | AgentRequest::SyncPlan { left, right, .. } => {
+                vec![left.clone(), right.clone()]
+            }
             AgentRequest::DropPlan { sources, dest, .. } => {
                 let mut paths = sources.clone();
                 paths.push(dest.clone());
@@ -880,6 +922,40 @@ pub enum AgentResponse {
         legal: bool,
         description: String,
     },
+    /// Outcome of `CompareFolders` (read-only; difference
+    /// entries capped, summary exact, sensitive excluded).
+    CompareFolders {
+        left: PathBuf,
+        right: PathBuf,
+        summary: crate::folder_compare::FolderCompareSummary,
+        entries: Vec<crate::folder_compare::FolderCompareEntry>,
+        total_differences: usize,
+        excluded_entries: usize,
+        failures: usize,
+        truncated: bool,
+        case_collisions: usize,
+    },
+    /// Outcome of `SyncPlan` (read-only dry run).
+    SyncPlan {
+        left: PathBuf,
+        right: PathBuf,
+        mode: crate::folder_compare::FolderSyncMode,
+        summary: crate::folder_compare::FolderSyncSummary,
+        actions: Vec<crate::folder_compare::FolderSyncAction>,
+        total_actions: usize,
+        excluded_entries: usize,
+        from_partial_scan: bool,
+    },
+    /// Outcome of `NameAudit` (read-only).
+    NameAudit {
+        path: PathBuf,
+        scanned: usize,
+        truncated: bool,
+        issues: Vec<crate::namecheck::NameIssue>,
+        total_issues: usize,
+        excluded_entries: usize,
+        counts_by_tag: Vec<(&'static str, usize)>,
+    },
     Trashed {
         original: PathBuf,
         trashed: PathBuf,
@@ -1068,6 +1144,25 @@ enum Validated {
         dest: PathBuf,
         effect: crate::drag_drop::DropEffect,
     },
+    CompareFolders {
+        left: PathBuf,
+        right: PathBuf,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+        limit: usize,
+    },
+    SyncPlan {
+        left: PathBuf,
+        right: PathBuf,
+        mode: crate::folder_compare::FolderSyncMode,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+        limit: usize,
+    },
+    NameAudit {
+        path: PathBuf,
+        limit: usize,
+    },
     Trash {
         path: PathBuf,
     },
@@ -1235,6 +1330,32 @@ impl Validated {
                     paths.push(dest.clone());
                     paths
                 },
+            ),
+            Validated::CompareFolders { left, right, .. } => (
+                format!(
+                    "Compare {} with {} (read-only)",
+                    left.display(),
+                    right.display()
+                ),
+                vec![left.clone(), right.clone()],
+            ),
+            Validated::SyncPlan {
+                left, right, mode, ..
+            } => (
+                format!(
+                    "Plan {} sync {} / {} (read-only dry run, nothing copied or deleted)",
+                    mode.label(),
+                    left.display(),
+                    right.display()
+                ),
+                vec![left.clone(), right.clone()],
+            ),
+            Validated::NameAudit { path, .. } => (
+                format!(
+                    "Audit filename portability under {} (read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
             ),
             Validated::Trash { path } => (
                 format!("Move {} to trash", path.display()),
@@ -2700,6 +2821,69 @@ impl Agent {
                     effect: *effect,
                 })
             }
+
+            AgentRequest::CompareFolders {
+                left,
+                right,
+                hash,
+                include_hidden,
+                limit,
+            } => {
+                let (left, right) = self.resolve_compare_roots(left, right)?;
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::CompareFolders {
+                    left,
+                    right,
+                    hash: *hash,
+                    include_hidden: *include_hidden,
+                    limit: self.cap(*limit),
+                })
+            }
+            AgentRequest::SyncPlan {
+                left,
+                right,
+                mode,
+                hash,
+                include_hidden,
+                limit,
+            } => {
+                let (left, right) = self.resolve_compare_roots(left, right)?;
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::SyncPlan {
+                    left,
+                    right,
+                    mode: *mode,
+                    hash: *hash,
+                    include_hidden: *include_hidden,
+                    limit: self.cap(*limit),
+                })
+            }
+            AgentRequest::NameAudit { path, limit } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("name audit root is not a directory: {}", path.display()),
+                    });
+                }
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::NameAudit {
+                    path,
+                    limit: self.cap(*limit),
+                })
+            }
             AgentRequest::Trash { path } => {
                 if !self.policy.allow_trash {
                     return Err(AgentError::PermissionDenied {
@@ -2726,6 +2910,200 @@ impl Agent {
                     Ok(Validated::Redo)
                 }
             }
+        }
+    }
+
+    /// Resolve both compare roots: existing folders inside the
+    /// grant, not credential-named, neither containing the other
+    /// (a sync plan over nested roots could delete its own source).
+    fn resolve_compare_roots(&self, left: &Path, right: &Path) -> AgentResult<(PathBuf, PathBuf)> {
+        let left = self.resolve_existing(left, Access::ReadOnly)?;
+        self.check_not_sensitive(&left)?;
+        let right = self.resolve_existing(right, Access::ReadOnly)?;
+        self.check_not_sensitive(&right)?;
+        if !left.is_dir() || !right.is_dir() {
+            return Err(AgentError::InvalidInput {
+                reason: "compare roots must both be directories".to_string(),
+            });
+        }
+        if left == right || left.starts_with(&right) || right.starts_with(&left) {
+            return Err(AgentError::InvalidInput {
+                reason: "compare roots must not be the same folder or contain each other"
+                    .to_string(),
+            });
+        }
+        Ok((left, right))
+    }
+
+    /// True when any component of a relative compare path is
+    /// credential-named: such entries are excluded from agent
+    /// compare/sync/name-audit results and only counted.
+    fn rel_is_sensitive(rel: &str) -> bool {
+        rel.split('/')
+            .any(|part| crabby_agent_types::is_sensitive_file_name(part))
+    }
+
+    fn compare_report(
+        &self,
+        left: &Path,
+        right: &Path,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+    ) -> AgentResult<crate::folder_compare::FolderCompareReport> {
+        let opts = crate::folder_compare::FolderCompareOptions {
+            hash,
+            include_hidden,
+            max_entries: self.policy.max_entries.saturating_mul(20).max(1_000),
+            ..Default::default()
+        };
+        crate::folder_compare::compare_folders(
+            left,
+            right,
+            &opts,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .map_err(|e| AgentError::Io {
+            reason: e.to_string(),
+        })
+    }
+
+    fn run_compare_folders(
+        &self,
+        left: PathBuf,
+        right: PathBuf,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+        limit: usize,
+    ) -> AgentResult<AgentResponse> {
+        let report = self.compare_report(&left, &right, hash, include_hidden)?;
+        let mut excluded = 0usize;
+        let mut entries = Vec::new();
+        let mut total_differences = 0usize;
+        for entry in report.differences() {
+            if Self::rel_is_sensitive(&entry.rel) {
+                excluded += 1;
+                continue;
+            }
+            total_differences += 1;
+            if entries.len() < limit {
+                let mut entry = entry.clone();
+                // Digests stay host-side; identity is in the status.
+                if let Some(side) = &mut entry.left {
+                    side.sha256_hex = None;
+                }
+                if let Some(side) = &mut entry.right {
+                    side.sha256_hex = None;
+                }
+                entries.push(entry);
+            }
+        }
+        Ok(AgentResponse::CompareFolders {
+            left,
+            right,
+            summary: report.summary,
+            entries,
+            total_differences,
+            excluded_entries: excluded,
+            failures: report.total_failures as usize,
+            truncated: report.truncated || report.cancelled,
+            case_collisions: report.case_collisions.len(),
+        })
+    }
+
+    fn run_sync_plan(
+        &self,
+        left: PathBuf,
+        right: PathBuf,
+        mode: crate::folder_compare::FolderSyncMode,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+        limit: usize,
+    ) -> AgentResult<AgentResponse> {
+        let report = self.compare_report(&left, &right, hash, include_hidden)?;
+        let plan = crate::folder_compare::plan_folder_sync(&report, mode);
+        let mut excluded = 0usize;
+        let mut actions = Vec::new();
+        let mut total_actions = 0usize;
+        // Summary is recomputed over the disclosed actions only,
+        // so excluded sensitive entries cannot be probed through
+        // copy/delete counts either.
+        let mut summary = crate::folder_compare::FolderSyncSummary::default();
+        for action in &plan.actions {
+            if Self::rel_is_sensitive(&action.rel) {
+                excluded += 1;
+                continue;
+            }
+            total_actions += 1;
+            match action.kind {
+                crate::folder_compare::FolderSyncActionKind::CopyLeftToRight
+                | crate::folder_compare::FolderSyncActionKind::CopyRightToLeft => {
+                    summary.copies += 1;
+                    summary.copy_bytes = summary.copy_bytes.saturating_add(action.bytes);
+                }
+                crate::folder_compare::FolderSyncActionKind::DeleteLeft
+                | crate::folder_compare::FolderSyncActionKind::DeleteRight => {
+                    summary.deletes += 1;
+                    summary.delete_bytes = summary.delete_bytes.saturating_add(action.bytes);
+                }
+                crate::folder_compare::FolderSyncActionKind::Conflict => summary.conflicts += 1,
+                crate::folder_compare::FolderSyncActionKind::Skip => summary.skips += 1,
+            }
+            if actions.len() < limit {
+                actions.push(action.clone());
+            }
+        }
+        Ok(AgentResponse::SyncPlan {
+            left,
+            right,
+            mode,
+            summary,
+            actions,
+            total_actions,
+            excluded_entries: excluded,
+            from_partial_scan: plan.from_partial_scan,
+        })
+    }
+
+    fn run_name_audit(&self, path: PathBuf, limit: usize) -> AgentResponse {
+        let audit = crate::namecheck::audit_tree(
+            &path,
+            crate::namecheck::NameAuditOptions {
+                max_entries: self.policy.max_entries.saturating_mul(20).max(1_000),
+                ..Default::default()
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        let mut excluded = 0usize;
+        let mut issues = Vec::new();
+        let mut total_issues = 0usize;
+        let mut counts: std::collections::HashMap<&'static str, usize> =
+            std::collections::HashMap::new();
+        for issue in audit.issues {
+            let rel = issue
+                .path
+                .strip_prefix(&path)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| issue.name.clone());
+            if Self::rel_is_sensitive(&rel) {
+                excluded += 1;
+                continue;
+            }
+            total_issues += 1;
+            *counts.entry(issue.kind.tag()).or_default() += 1;
+            if issues.len() < limit {
+                issues.push(issue);
+            }
+        }
+        let mut counts_by_tag: Vec<(&'static str, usize)> = counts.into_iter().collect();
+        counts_by_tag.sort_unstable();
+        AgentResponse::NameAudit {
+            path,
+            scanned: audit.scanned,
+            truncated: audit.truncated,
+            issues,
+            total_issues,
+            excluded_entries: excluded,
+            counts_by_tag,
         }
     }
 
@@ -3095,6 +3473,23 @@ impl Agent {
                 bandwidth_bps,
                 limit,
             )),
+
+            Validated::CompareFolders {
+                left,
+                right,
+                hash,
+                include_hidden,
+                limit,
+            } => Ok(self.run_compare_folders(left, right, hash, include_hidden, limit)?),
+            Validated::SyncPlan {
+                left,
+                right,
+                mode,
+                hash,
+                include_hidden,
+                limit,
+            } => Ok(self.run_sync_plan(left, right, mode, hash, include_hidden, limit)?),
+            Validated::NameAudit { path, limit } => Ok(self.run_name_audit(path, limit)),
             Validated::Trash { path } => {
                 let trashed = self.move_into_trash(&path)?;
                 self.push_record(Record::Trash {
@@ -6504,6 +6899,128 @@ mod tests {
             path: PathBuf::from("x"),
         }
         .is_mutation());
+    }
+
+    #[test]
+    fn compare_sync_plan_name_audit_are_read_only_and_exclude_sensitive() {
+        let f = fixture("agent-compare");
+        let left = f.root.join("left");
+        let right = f.root.join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(left.join("same.txt"), b"same").unwrap();
+        fs::write(right.join("same.txt"), b"same").unwrap();
+        fs::write(left.join("new.txt"), b"new").unwrap();
+        fs::write(right.join("extra.txt"), b"extra").unwrap();
+        fs::write(left.join(".env"), b"SECRET=<redacted>").unwrap();
+        fs::write(left.join("CON.txt"), b"x").unwrap();
+        let mut agent = Agent::new("a", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        for request in [
+            AgentRequest::CompareFolders {
+                left: left.clone(),
+                right: right.clone(),
+                hash: crate::folder_compare::FolderHashMode::WhenSizeMatches,
+                include_hidden: true,
+                limit: None,
+            },
+            AgentRequest::SyncPlan {
+                left: left.clone(),
+                right: right.clone(),
+                mode: crate::folder_compare::FolderSyncMode::MirrorLeftToRight,
+                hash: crate::folder_compare::FolderHashMode::Never,
+                include_hidden: true,
+                limit: None,
+            },
+            AgentRequest::NameAudit {
+                path: left.clone(),
+                limit: None,
+            },
+        ] {
+            assert!(!request.is_mutation(), "{}", request.kind());
+            let plan = agent.plan(&request).unwrap();
+            assert!(!plan.mutates && !plan.requires_confirmation);
+        }
+        match agent
+            .execute(AgentRequest::CompareFolders {
+                left: left.clone(),
+                right: right.clone(),
+                hash: crate::folder_compare::FolderHashMode::WhenSizeMatches,
+                include_hidden: true,
+                limit: None,
+            })
+            .unwrap()
+        {
+            AgentResponse::CompareFolders {
+                entries,
+                excluded_entries,
+                ..
+            } => {
+                assert_eq!(excluded_entries, 1, ".env counted, never named");
+                assert!(entries.iter().all(|e| !e.rel.contains(".env")));
+                assert!(entries.iter().any(|e| e.rel == "new.txt"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match agent
+            .execute(AgentRequest::SyncPlan {
+                left: left.clone(),
+                right: right.clone(),
+                mode: crate::folder_compare::FolderSyncMode::MirrorLeftToRight,
+                hash: crate::folder_compare::FolderHashMode::Never,
+                include_hidden: true,
+                limit: None,
+            })
+            .unwrap()
+        {
+            AgentResponse::SyncPlan {
+                summary,
+                actions,
+                excluded_entries,
+                ..
+            } => {
+                assert_eq!(excluded_entries, 1);
+                assert_eq!(summary.deletes, 1, "extra.txt only; .env not probed");
+                assert!(actions.iter().all(|a| !a.rel.contains(".env")));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Dry plan changed nothing.
+        assert!(right.join("extra.txt").exists());
+        assert!(!right.join("new.txt").exists());
+        match agent
+            .execute(AgentRequest::NameAudit {
+                path: left.clone(),
+                limit: None,
+            })
+            .unwrap()
+        {
+            AgentResponse::NameAudit {
+                issues,
+                excluded_entries,
+                counts_by_tag,
+                ..
+            } => {
+                assert_eq!(excluded_entries, 1, ".env issue excluded, never named");
+                assert!(issues.iter().all(|i| i.name != ".env"));
+                assert!(issues.iter().any(|i| i.name == "CON.txt"
+                    && i.kind.tag() == "reserved-device"
+                    && i.suggestion.is_some()));
+                assert!(counts_by_tag
+                    .iter()
+                    .any(|(tag, count)| *tag == "reserved-device" && *count == 1));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Nested roots refuse.
+        assert!(agent
+            .execute(AgentRequest::CompareFolders {
+                left: f.root.clone(),
+                right: left.clone(),
+                hash: crate::folder_compare::FolderHashMode::Never,
+                include_hidden: true,
+                limit: None,
+            })
+            .is_err());
     }
 
     #[test]

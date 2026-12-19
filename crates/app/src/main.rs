@@ -125,6 +125,7 @@ use ui::{
 
 mod a11y;
 mod archive_ui;
+mod compare_depth;
 mod crash;
 mod depth_ui;
 mod explorer_depth;
@@ -156,10 +157,11 @@ mod volumes_ui;
 mod watch_ui;
 use a11y::FocusTarget;
 use archive_ui::ArchiveState;
+use compare_depth::{CompareDlg, NameAuditDlg};
 use depth_ui::{ClipDlg, KbDragDlg};
 use explorer_depth::CrumbOverflow;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
-use folder_tools::{CompareDlg, OrganizeDlg};
+use folder_tools::OrganizeDlg;
 use index_ui::IndexDlg;
 use migration::WizardDlg;
 use nearby_net::NearbyNet;
@@ -926,6 +928,7 @@ struct App {
     crash_prompt: Option<crash::CrashPrompt>,
     wizard: Option<WizardDlg>,
     compare: Option<CompareDlg>,
+    name_audit: Option<NameAuditDlg>,
     organize: Option<OrganizeDlg>,
     /// Last known window width (for RTL sidebar geometry in
     /// helpers that don't receive `w`).
@@ -1136,6 +1139,7 @@ impl App {
             crash_prompt: None,
             wizard: None,
             compare: None,
+            name_audit: None,
             organize: None,
             win_w: 1180.0,
             composition: None,
@@ -5202,6 +5206,10 @@ fn describe_undo(action: &ops::UndoAction) -> String {
             "ops.undo_chmod_batch",
             &[("count", &i18n::fmt_int(changes.len() as i64))],
         ),
+        ops::UndoAction::RenameBatch { renames } => i18n::tf(
+            "ops.undo_rename_batch",
+            &[("count", &i18n::fmt_int(renames.len() as i64))],
+        ),
     }
 }
 
@@ -5863,6 +5871,9 @@ fn main() {
             dirty = true;
         }
         if app.poll_ops() {
+            dirty = true;
+        }
+        if app.poll_compare() {
             dirty = true;
         }
         if app.poll_properties() {

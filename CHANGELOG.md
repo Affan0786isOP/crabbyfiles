@@ -7,6 +7,36 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Explorer depth: compare/sync + name audit dialogs (2026-12-19)
+- **Compare/Sync on the core model**: the dialog no longer runs
+  the older library diff synchronously on the UI thread. Compare
+  and apply run on worker threads with cooperative cancel and
+  progress; all five core sync modes (mirror/update both ways,
+  two-way newest), hash modes (size+date / SHA-256 if same size /
+  always), include-hidden, show-identical, verify-copies,
+  type conflicts, case-collision groups, unreadable-item and
+  truncated/cancelled-scan honesty, per-row planned-action
+  badges, plan bytes, dry-run report, copyable report, and a
+  full apply report with diff refresh. Mirror deletes keep the
+  two-step red confirmation and are refused from a partial scan.
+- **Filename portability dialog**: the status-line name audit is
+  now a full dialog (worker scan, per-path rows with localized
+  issue kinds and safe-rename suggestions, fixable/unfixable
+  filter, rename selected, fix-all behind two-step confirmation,
+  rescan, copyable report). Fixes re-validate against the live
+  folder and never overwrite; a fix-all is one `RenameBatch`
+  undo step (new core undo action, partial failures keep the
+  record).
+- **Container archives open in Explorer**: `.iso`, `.cpio`,
+  `.deb`, and `.a` names now pass the archive gate (core already
+  listed/extracted ar/cpio/ISO 9660; magic bytes still verify).
+- **Agent**: read-only `files.compare_folders`,
+  `files.sync_plan`, and `files.name_audit` (catalog 724 -> 727,
+  measured pin); credential-named entries are excluded and
+  counted, never named, and sync-plan summaries are recomputed
+  over disclosed actions only. 62 new i18n keys x 7 languages;
+  a11y rows/buttons/actions for both dialogs.
+
 ### Explorer depth: properties/preview/queue/trash/drag-clipboard/a11y (2026-12-19)
 - **Properties Metadata tab** (fifth tab): embedded-tag editing
   (Title/Artist/Album/Year/Track/Genre/Composer/Comment) over

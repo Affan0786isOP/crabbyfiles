@@ -103,6 +103,15 @@ app, the testing still owed before the app can be called done.
 
 ### Explorer (chief)
 
+- [ ] Explorer compare/name-audit (next10): real-volume sync
+      (FAT/exFAT mtime granularity, network share), mirror
+      delete + verify-copies on a real failing volume,
+      screen-reader pass (NVDA/VoiceOver/Orca) over both
+      dialogs, name-audit fix-all opened in real Windows
+      Explorer/Finder, ISO/cpio/deb extraction against
+      third-party-produced images (VM/headless + unit evidence
+      only so far)
+
 - [ ] Standard end gate for the completed app
 - [ ] Explorer depth (next9): real Windows/macOS clipboard and
       drag interop with Explorer/Finder (inspector formats,

@@ -826,6 +826,7 @@ impl App {
             || self.archive.prompt.is_some()
             || self.wizard.is_some()
             || self.compare.is_some()
+            || self.name_audit.is_some()
             || self.organize.is_some()
             || self.global.is_some()
             || self.tag_dlg.is_some()
@@ -1129,6 +1130,44 @@ impl App {
                 return true;
             }
             self.kb_drag_action(id);
+            return true;
+        }
+        if let Some(id) = action_id.strip_prefix("cmp:") {
+            if self.compare.is_none() {
+                return false;
+            }
+            if let Some(index) = id
+                .strip_prefix("row:")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                if let Some(dlg) = &mut self.compare {
+                    if index < dlg.visible().len() {
+                        dlg.selected = index;
+                        dlg.clamp();
+                    }
+                }
+                return true;
+            }
+            self.compare_action(id, window);
+            return true;
+        }
+        if let Some(id) = action_id.strip_prefix("na:") {
+            if self.name_audit.is_none() {
+                return false;
+            }
+            if let Some(index) = id
+                .strip_prefix("row:")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                if let Some(dlg) = &mut self.name_audit {
+                    if index < dlg.rows().len() {
+                        dlg.selected = index;
+                        dlg.clamp();
+                    }
+                }
+                return true;
+            }
+            self.name_audit_action(id, window);
             return true;
         }
         if let Some(id) = action_id.strip_prefix("trash:") {
@@ -1770,17 +1809,98 @@ impl App {
                 }),
             );
         }
-        if self.compare.is_some() {
+        if let Some(dlg) = &self.compare {
+            let r = Self::cmp_modal_rect(w, h);
+            let mut cmp_children: Vec<A11yNode> = Vec::new();
+            let visible = dlg.visible();
+            for vis in 0..8 {
+                let row = dlg.scroll + vis;
+                let Some(entry) = visible.get(row) else { break };
+                cmp_children.push(
+                    b.node(
+                        Role::ListItem,
+                        format!("{} {}", entry.status.label(), entry.rel),
+                        Self::cmp_row_rect(w, h, vis),
+                    )
+                    .action_id(format!("cmp:row:{row}"))
+                    .state(A11yState {
+                        selected: row == dlg.selected,
+                        focused: row == dlg.selected,
+                        ..Default::default()
+                    }),
+                );
+            }
+            for id in crate::compare_depth::CMP_BUTTONS
+                .iter()
+                .chain(["mode", "hash"].iter())
+            {
+                let label = match *id {
+                    "mode" => self.cmp_mode_label(),
+                    "hash" => self.cmp_hash_label(),
+                    other => self.compare_button_label(other),
+                };
+                cmp_children.push(
+                    b.node(Role::Button, label, self.cmp_button_rect(w, h, id))
+                        .action_id(format!("cmp:{id}")),
+                );
+            }
             children.push(
-                b.node(
-                    Role::Dialog,
-                    i18n::t("a11y.compare"),
-                    crate::migration::modal_rect(w, h),
-                )
-                .state(A11yState {
-                    focused: true,
-                    ..Default::default()
-                }),
+                b.node(Role::Dialog, i18n::t("a11y.compare"), r)
+                    .value(dlg.status.clone())
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(cmp_children),
+            );
+        }
+        if let Some(dlg) = &self.name_audit {
+            let r = Self::cmp_modal_rect(w, h);
+            let mut na_children: Vec<A11yNode> = Vec::new();
+            let rows = dlg.rows();
+            for vis in 0..10 {
+                let row = dlg.scroll + vis;
+                let Some(entry) = rows.get(row) else { break };
+                na_children.push(
+                    b.node(
+                        Role::ListItem,
+                        format!(
+                            "{} {} {}",
+                            entry.name,
+                            entry.tags.join(", "),
+                            entry.suggestion.as_deref().unwrap_or("")
+                        ),
+                        Self::na_row_rect(w, h, vis),
+                    )
+                    .action_id(format!("na:row:{row}"))
+                    .state(A11yState {
+                        selected: row == dlg.selected,
+                        focused: row == dlg.selected,
+                        ..Default::default()
+                    }),
+                );
+            }
+            for id in crate::compare_depth::NA_BUTTONS
+                .iter()
+                .chain(["filter"].iter())
+            {
+                na_children.push(
+                    b.node(
+                        Role::Button,
+                        self.name_audit_button_label(id),
+                        self.na_button_rect(w, h, id),
+                    )
+                    .action_id(format!("na:{id}")),
+                );
+            }
+            children.push(
+                b.node(Role::Dialog, i18n::t("a11y.name_audit"), r)
+                    .value(dlg.status.clone())
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(na_children),
             );
         }
         if self.organize.is_some() {
