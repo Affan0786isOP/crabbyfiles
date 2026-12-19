@@ -128,9 +128,72 @@ impl Default for SuiteData {
     }
 }
 
+/// Card titles/labels from sibling files are display text:
+/// strip control + bidi-override characters, collapse
+/// whitespace, and cap length so a hostile title cannot
+/// spoof or blow up the card.
+pub const MAX_CARD_TITLE_CHARS: usize = 120;
+
+pub fn sanitize_card_title(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = true; // also trims leading space
+    for c in raw.chars() {
+        if (c.is_control() && !c.is_whitespace())
+            || matches!(
+                c,
+                '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{feff}'
+                    | '\u{2060}'
+            )
+        {
+            continue;
+        }
+        if c.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        if out.chars().count() >= MAX_CARD_TITLE_CHARS {
+            break;
+        }
+        out.push(c);
+        last_space = false;
+    }
+    let out = out.trim_end().to_string();
+    if out.is_empty() {
+        fallback.to_string()
+    } else {
+        out
+    }
+}
+
 fn read_capped(path: &Path) -> Result<String, String> {
-    let meta =
-        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    use std::io::Read;
+    // Open first (no-follow, non-blocking), then check the
+    // opened file: no metadata-then-read race where a symlink
+    // or a growing file slips past the cap.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        options.custom_flags(flags);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
@@ -141,7 +204,17 @@ fn read_capped(path: &Path) -> Result<String, String> {
             meta.len()
         ));
     }
-    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_SUITE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_SUITE_BYTES {
+        return Err(format!(
+            "{} is over the {MAX_SUITE_BYTES}-byte read cap",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| format!("{} is not valid UTF-8", path.display()))
 }
 
 fn load<T>(path: &Option<PathBuf>, parse: impl Fn(&str) -> Result<T, String>) -> Source<T> {
@@ -231,11 +304,7 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                     continue;
                 }
                 let title = unescape_notes_field(f[8])?;
-                let title = if title.trim().is_empty() {
-                    "Untitled note".to_string()
-                } else {
-                    title.trim().to_string()
-                };
+                let title = sanitize_card_title(&title, "Untitled note");
                 rows.push(Row {
                     pinned,
                     updated_at,
@@ -329,13 +398,9 @@ pub fn parse_clock_alarms(
             Some("0") => false,
             _ => return Err(bad("enabled flag")),
         };
-        let label = parts.next().unwrap_or("Alarm").trim().to_string();
+        let label = parts.next().unwrap_or("Alarm");
         alarms.push(Alarm {
-            label: if label.is_empty() {
-                "Alarm".into()
-            } else {
-                label
-            },
+            label: sanitize_card_title(label, "Alarm"),
             hour,
             minute,
             days,
@@ -351,7 +416,8 @@ pub fn parse_clock_alarms(
             if repeats && !alarm.days[weekday as usize] {
                 continue;
             }
-            let date_days = days_from_civil(today.year, today.month, today.day) + days_until;
+            let date_days =
+                days_from_civil(today.year, today.month, today.day).saturating_add(days_until);
             let (y, m, d) = crate::time::civil_from_days(date_days);
             let at = unix_from_civil(
                 &Civil {
@@ -545,7 +611,7 @@ pub fn parse_calendar_ics(
                 if recurring {
                     recurring_series += 1;
                 } else if let Some((start_unix, all_day)) = start {
-                    if start_unix >= now_unix - 3600 {
+                    if start_unix >= now_unix.saturating_sub(3600) {
                         upcoming.push(UpcomingEvent {
                             title: if title.is_empty() {
                                 "Untitled event".into()
@@ -574,7 +640,7 @@ pub fn parse_calendar_ics(
             None => (name_params, ""),
         };
         match name.to_ascii_uppercase().as_str() {
-            "SUMMARY" => title = unescape_ics_text(value),
+            "SUMMARY" => title = sanitize_card_title(&unescape_ics_text(value), ""),
             "DTSTART" => {
                 start_seen = true;
                 start = parse_dtstart(params, value, offset_min);
@@ -719,6 +785,58 @@ mod tests {
         assert!(matches!(data.notes, Source::Unavailable(_)));
         assert!(matches!(data.clock, Source::Unavailable(_)));
         assert!(matches!(data.calendar, Source::NotConfigured));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn card_titles_sanitized_and_capped() {
+        let long = "x".repeat(500);
+        let notes = format!(
+            "crabby-notes-store\tv1\nnote\t1\t-\t0\t0\t0\t0\t100\t\tEvil\u{202e}title\u{1b}[31m {long}\n"
+        );
+        let s = parse_notes_store(&notes).unwrap();
+        assert!(!s.recent_titles[0].contains('\u{202e}'));
+        assert!(!s.recent_titles[0].contains('\u{1b}'));
+        assert!(s.recent_titles[0].chars().count() <= MAX_CARD_TITLE_CHARS);
+        let ics = format!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Hi\u{2066} there {long}\nDTSTART:20261216T140000Z\nEND:VEVENT\nEND:VCALENDAR\n"
+        );
+        let s = parse_calendar_ics(&ics, NOW, OFFSET).unwrap();
+        assert!(!s.upcoming[0].title.contains('\u{2066}'));
+        assert!(s.upcoming[0].title.chars().count() <= MAX_CARD_TITLE_CHARS);
+        assert_eq!(sanitize_card_title("  \u{202e}  ", "Fallback"), "Fallback");
+        assert_eq!(sanitize_card_title("a\n\tb", "x"), "a b");
+        // Extreme now does not overflow the upcoming window.
+        assert!(parse_calendar_ics(&ics, i64::MIN, OFFSET).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_capped_refuses_symlink_fifo_oversize() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-widgets-suite-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("notes.txt");
+        std::fs::write(&real, "crabby-notes-store\tv1\n").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_capped(&link).is_err());
+        assert!(read_capped(&real).is_ok());
+        let fifo = dir.join("fifo.txt");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            assert!(read_capped(&fifo).is_err());
+        }
+        let big = dir.join("big.txt");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_SUITE_BYTES + 1).unwrap();
+        drop(f);
+        assert!(read_capped(&big).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
