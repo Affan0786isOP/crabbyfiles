@@ -1998,3 +1998,35 @@ real compositor/EWMH window effects, real-session lock
 enforcement (compositor grab/PAM/logind), real
 login-restore/host launch-wave execution, live Quick radio/
 volume backend proof, real-host proof in TESTING_BACKLOG.
+
+## Closed 2026-12-19 (Shell family/policy/search/plans, chief lane 5)
+
+Fresh model-only audit of whole shell/settings/search
+surfaces: `settings_family` was readable only via the
+family-gate seam, `settings_policy` was consumed by
+`policy_gate` but editable through no shared entry point,
+`settings_search` prefs had registry rows but no shared
+surface (overlay read private mode ad hoc), and
+`settings_applet_plans`/`settings_applet_probes` (pure
+planners) had no consumer at all.
+`FamilySurface`/`PolicySurface`/`SearchSurface`/
+`PlansSurface` in shell_surfaces are the single shared entry
+points for the Settings "family"/"policy"/"search-privacy"/
+"plans" cards, CLI `surfaces family|policy|search-privacy|
+plans ...`, and seven agent verbs (catalog 736 to 743;
+family/search state sensitive, family/policy apply
+host-confirmation-only, all agent writes tighten-only, no
+credential/unlock verb). Family/policy persist through the
+applet backend state files (canonicalized, atomic 0600,
+corrupt state refuses); search prefs persist as `ext.search.*`
+overrides (atomic merge-save, bounds refuse); plans are
+preview-only over caller-supplied facts (system/boot pool
+members refuse, unknown media skips, remote key-only
+assumption stated, dial/speech refuse without backend
+inventory; nothing spawns). Search corpus + Personalization
+rows deep-link to the cards; chrome i18n en/fr/es/de/ar.
+Remaining shell debt: real compositor/EWMH window effects,
+real-session lock/family enforcement (compositor grab/PAM/
+logind), real login-restore/host launch-wave execution, live
+Quick radio/volume and applet backend (colord/modem/speech/
+remote host) proof, real-host proof in TESTING_BACKLOG.

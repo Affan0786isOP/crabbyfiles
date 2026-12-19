@@ -147,6 +147,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "switcher_state"
                 | "idle_state"
                 | "policy_audit_state"
+                // Shell-next16: child profiles/limits and
+                // search privacy prefs are personal; policy
+                // state and plan previews are plain reads
+                // (catalog + caller-supplied facts only).
+                | "family_state"
+                | "search_prefs_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -205,6 +211,7 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
             | (
                 "shell",
                 "lock_policy_apply" | "window_apply" | "idle_apply" | "policy_audit_apply"
+                        | "family_apply" | "policy_apply"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1466,6 +1473,47 @@ impl SemanticApp for ShellApp {
                     "policy_audit_apply" => (
                         true,
                         schema(&[("op", "string", true), ("keep", "integer", false)]),
+                    ),
+                    // Shell-next16 surfaces.
+                    "family_state" | "policy_state" | "search_prefs_state" => (false, schema(&[])),
+                    "family_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("name", "string", false),
+                            ("value", "string", false),
+                            ("number", "integer", false),
+                            ("on", "boolean", false),
+                        ]),
+                    ),
+                    "policy_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("scope", "string", false),
+                            ("id", "string", false),
+                            ("value", "string", false),
+                        ]),
+                    ),
+                    "search_prefs_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("key", "string", false),
+                            ("on", "boolean", false),
+                            ("number", "integer", false),
+                        ]),
+                    ),
+                    "plans_preview" => (
+                        false,
+                        schema(&[
+                            ("op", "string", true),
+                            ("value", "string", false),
+                            ("extra", "string", false),
+                            ("number", "integer", false),
+                            ("number2", "integer", false),
+                            ("on", "boolean", false),
+                        ]),
                     ),
                     "layout_restore_apply" => (true, schema(&[("name", "string", true)])),
                     "session_apply" => (
@@ -3234,6 +3282,87 @@ impl SemanticApp for ShellApp {
                     ]),
                     "pruned audit decisions cannot be restored",
                 )
+            }
+
+            "family_state" => {
+                let rows = self.api.family_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "family_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_family_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.family_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "family limits are tighten-only for agents; the confirmed user may loosen in Settings")
+            }
+            "policy_state" => {
+                let rows = self.api.policy_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "policy_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_policy_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "scope").unwrap_or("user"),
+                    opt_str(args, "id").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.policy_apply(action, confirmed, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "policy is tighten-only for agents; the confirmed user may loosen in Settings",
+                )
+            }
+            "search_prefs_state" => {
+                let rows = self.api.search_prefs_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "search_prefs_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_search_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "key").unwrap_or(""),
+                    opt_bool(args, "on", false),
+                    opt_u64(args, "number").unwrap_or(0),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .search_prefs_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "search prefs are tighten-only for agents; the confirmed user may loosen in Settings")
+            }
+            "plans_preview" => {
+                let request = crabby_shell::agent::AgentApi::parse_plan_request(
+                    arg_str(args, "op")?,
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_str(args, "extra").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_u64(args, "number2").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let rows = self.api.plans_preview(request).map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
             }
             other => Err(unknown("shell", other)),
         }

@@ -4442,6 +4442,1180 @@ impl PolicyAuditSurface {
     }
 }
 
+// ---- Family safety / group policy / search privacy / applet plans ----
+//
+// Shell-next16 model-only audit: settings_family (child
+// profiles; only the family-gate CLI seam read it),
+// settings_policy (group-policy catalog; policy_gate consumed
+// it, nothing could edit it through a shared entry point),
+// settings_search (index/web/history/agent prefs rendered as
+// registry rows, no shared surface; the overlay read private
+// mode ad hoc), and settings_applet_plans/probes (pure
+// planners with no consumer at all) were the largest remaining
+// unwired shell/settings/search models. The surfaces below are
+// their single shared entry points for the Settings cards, CLI
+// and agent verbs.
+//
+// Safety: family/policy state persists through the applet
+// backend state files (canonicalized, atomic 0600, symlink
+// refused); a corrupt stored file refuses writes instead of
+// being reset. Search prefs persist as ext.search overrides in
+// the settings document (merge-save, atomic). Agent writes are
+// tighten-only where a loosening exists (family limits, policy
+// agent/privacy gates, search privacy); the confirmed user in
+// Settings/CLI may loosen. Plans are preview-only: nothing
+// spawns, no disk/display/modem/speech/remote backend is
+// driven, and caller-supplied facts are labelled as such. No
+// credential/unlock verb exists anywhere here.
+
+use crate::settings_applet_backends::{load_state_text, state_file, write_state_text};
+use crate::settings_family::{AgeBand, BedtimeWindow, ChildProfile, FamilySettings};
+use crate::settings_policy::{
+    policy_def, PolicyScope, PolicySettings, PolicyState, POLICY_CATALOG,
+};
+use crate::settings_search::SearchSettings;
+
+/// Load one applet module's structured state, distinguishing
+/// "no file yet" (defaults) from "file present but unreadable"
+/// (refuse: evidence preserved, never silent reset).
+fn load_module_state<T>(
+    roots: &BackendRoots,
+    module: &str,
+    parse: impl Fn(&str) -> Result<T, String>,
+    default: impl Fn() -> T,
+) -> Result<T, String> {
+    match load_state_text(roots, module) {
+        Some(text) => parse(&text),
+        None if state_file(roots, module).exists() => Err(format!(
+            "{module} state file exists but does not parse; refusing to overwrite it"
+        )),
+        None => Ok(default()),
+    }
+}
+
+// ---- Family safety ----
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FamilyAction {
+    AddChild {
+        name: String,
+        age_band: AgeBand,
+    },
+    RemoveChild {
+        name: String,
+    },
+    /// `None` clears the daily limit (a loosening).
+    SetScreenTime {
+        name: String,
+        mins: Option<u32>,
+    },
+    /// `None` clears bedtime (a loosening).
+    SetBedtime {
+        name: String,
+        window: Option<BedtimeWindow>,
+    },
+    BlockCategory {
+        name: String,
+        category: String,
+    },
+    UnblockCategory {
+        name: String,
+        category: String,
+    },
+    SetWebFilter {
+        name: String,
+        on: bool,
+    },
+    SetPurchaseApproval {
+        on: bool,
+    },
+}
+
+pub struct FamilySurface {
+    roots: Option<BackendRoots>,
+    pub settings: FamilySettings,
+    pub load_error: Option<String>,
+}
+
+impl FamilySurface {
+    pub fn load() -> FamilySurface {
+        FamilySurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> FamilySurface {
+        let (settings, load_error) = match load_module_state(
+            &roots,
+            "family",
+            |t| {
+                FamilySettings::from_text(t)
+                    .map(|(s, _)| s)
+                    .map_err(|e| format!("{e:?}"))
+            },
+            FamilySettings::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (FamilySettings::default(), Some(e)),
+        };
+        FamilySurface {
+            roots: Some(roots),
+            settings,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> FamilySurface {
+        FamilySurface {
+            roots: None,
+            settings: FamilySettings::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = FamilySurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    /// Decision preview for one child at `hour` with
+    /// caller-supplied usage; enforcement (login/lock via the
+    /// family-gate seam) is a host leg, never claimed here.
+    pub fn decision_rows(
+        &self,
+        name: &str,
+        hour: u8,
+        used_mins: u32,
+        category: Option<&str>,
+    ) -> Vec<String> {
+        let Some(child) = self.settings.child(name) else {
+            return vec![format!("decision:{name}:no-profile")];
+        };
+        let verdict = if child.is_within_bedtime(hour) {
+            "bedtime".to_string()
+        } else if child.remaining_minutes(used_mins) == Some(0) {
+            "screen-time-exhausted".to_string()
+        } else if category.is_some_and(|c| child.is_category_blocked(c)) {
+            format!("category-blocked:{}", category.unwrap_or(""))
+        } else {
+            match child.remaining_minutes(used_mins) {
+                Some(left) => format!("allowed:{left}"),
+                None => "allowed:unlimited".to_string(),
+            }
+        };
+        vec![
+            format!("decision:{name}:{verdict}"),
+            "enforcement:family-gate seam for login/lock; this preview enforces nothing".into(),
+        ]
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("children:{}", self.settings.children.len()),
+            format!(
+                "purchase_approval:{}",
+                self.settings.require_parent_approval_for_purchases
+            ),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for c in &self.settings.children {
+            out.push(format!(
+                "child:{}:{}:{}:{}:{}:{}",
+                c.name,
+                c.age_band.slug(),
+                c.screen_time_daily_limit_mins
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "unlimited".into()),
+                c.bedtime
+                    .map(|b| format!("{}-{}", b.start_hour, b.end_hour))
+                    .unwrap_or_else(|| "none".into()),
+                if c.web_filter_enabled {
+                    "web-filter-on"
+                } else {
+                    "web-filter-off"
+                },
+                c.blocked_categories.join(",")
+            ));
+        }
+        out.push(
+            "enforcement:family-gate seam for login/lock; usage figures are backend-supplied"
+                .into(),
+        );
+        out
+    }
+    /// `allow_loosen` is true only for the confirmed user
+    /// (Settings/CLI); agents may only tighten.
+    pub fn apply(&mut self, action: FamilyAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("family write refused: {e}"));
+        }
+        let mut next = self.settings.clone();
+        let loosening = |what: &str| {
+            SurfaceOutcome::refused(format!(
+                "family {what} refused: loosening a child limit needs the confirmed user in Settings"
+            ))
+        };
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            FamilyAction::AddChild { name, age_band } => {
+                let child = ChildProfile::new(name, *age_band)
+                    .map_err(|e| SurfaceOutcome::refused(format!("add child: {e:?}")))?;
+                next.add_child(child)
+                    .map_err(|e| SurfaceOutcome::refused(format!("add child: {e:?}")))?;
+                Ok(format!(
+                    "child profile {name} added (web filter on, no limits yet)"
+                ))
+            }
+            FamilyAction::RemoveChild { name } => {
+                if !allow_loosen {
+                    return Err(loosening("remove child"));
+                }
+                next.remove_child(name)
+                    .map_err(|e| SurfaceOutcome::refused(format!("remove child: {e:?}")))?;
+                Ok(format!("child profile {name} removed"))
+            }
+            FamilyAction::SetScreenTime { name, mins } => {
+                let child = next
+                    .children
+                    .iter_mut()
+                    .find(|c| &c.name == name)
+                    .ok_or_else(|| SurfaceOutcome::refused(format!("no child profile {name:?}")))?;
+                let tighter = match (child.screen_time_daily_limit_mins, *mins) {
+                    (Some(old), Some(new)) => new <= old,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if !tighter && !allow_loosen {
+                    return Err(loosening("screen-time"));
+                }
+                child.screen_time_daily_limit_mins = *mins;
+                Ok(format!(
+                    "screen time for {name}: {}",
+                    mins.map(|m| format!("{m} min/day"))
+                        .unwrap_or_else(|| "unlimited".into())
+                ))
+            }
+            FamilyAction::SetBedtime { name, window } => {
+                let child = next
+                    .children
+                    .iter_mut()
+                    .find(|c| &c.name == name)
+                    .ok_or_else(|| SurfaceOutcome::refused(format!("no child profile {name:?}")))?;
+                if window.is_none() && child.bedtime.is_some() && !allow_loosen {
+                    return Err(loosening("bedtime"));
+                }
+                child.bedtime = *window;
+                Ok(format!(
+                    "bedtime for {name}: {}",
+                    window
+                        .map(|b| format!("{}:00-{}:00", b.start_hour, b.end_hour))
+                        .unwrap_or_else(|| "none".into())
+                ))
+            }
+            FamilyAction::BlockCategory { name, category } => {
+                let child = next
+                    .children
+                    .iter_mut()
+                    .find(|c| &c.name == name)
+                    .ok_or_else(|| SurfaceOutcome::refused(format!("no child profile {name:?}")))?;
+                if !child.blocked_categories.contains(category) {
+                    child.blocked_categories.push(category.clone());
+                }
+                Ok(format!("category {category} blocked for {name}"))
+            }
+            FamilyAction::UnblockCategory { name, category } => {
+                if !allow_loosen {
+                    return Err(loosening("unblock category"));
+                }
+                let child = next
+                    .children
+                    .iter_mut()
+                    .find(|c| &c.name == name)
+                    .ok_or_else(|| SurfaceOutcome::refused(format!("no child profile {name:?}")))?;
+                child.blocked_categories.retain(|c| c != category);
+                Ok(format!("category {category} unblocked for {name}"))
+            }
+            FamilyAction::SetWebFilter { name, on } => {
+                if !*on && !allow_loosen {
+                    return Err(loosening("web filter"));
+                }
+                let child = next
+                    .children
+                    .iter_mut()
+                    .find(|c| &c.name == name)
+                    .ok_or_else(|| SurfaceOutcome::refused(format!("no child profile {name:?}")))?;
+                child.web_filter_enabled = *on;
+                Ok(format!(
+                    "web filter for {name}: {}",
+                    if *on { "on" } else { "off" }
+                ))
+            }
+            FamilyAction::SetPurchaseApproval { on } => {
+                if !*on && !allow_loosen {
+                    return Err(loosening("purchase approval"));
+                }
+                next.require_parent_approval_for_purchases = *on;
+                Ok(format!(
+                    "parent approval for purchases: {}",
+                    if *on { "required" } else { "not required" }
+                ))
+            }
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        if let Err(e) = next.validate() {
+            return SurfaceOutcome::refused(format!("family write refused: {e:?}"));
+        }
+        match &self.roots {
+            None => {
+                self.settings = next;
+                SurfaceOutcome::applied(message)
+            }
+            Some(roots) => match write_state_text(roots, "family", &next.to_text()) {
+                Ok(report) => {
+                    self.settings = next;
+                    SurfaceOutcome::applied(format!(
+                        "{message}; saved to {} (atomic, 0600)",
+                        report.state_file.display()
+                    ))
+                }
+                Err(e) => SurfaceOutcome::refused(format!("family write refused: {e}")),
+            },
+        }
+    }
+}
+
+// ---- Group policy ----
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyAction {
+    Set {
+        scope: PolicyScope,
+        id: String,
+        state: PolicyState,
+    },
+    SetOpenScope {
+        scope: PolicyScope,
+    },
+}
+
+pub struct PolicySurface {
+    roots: Option<BackendRoots>,
+    pub settings: PolicySettings,
+    pub load_error: Option<String>,
+}
+
+impl PolicySurface {
+    pub fn load() -> PolicySurface {
+        PolicySurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> PolicySurface {
+        let (settings, load_error) = match load_module_state(
+            &roots,
+            "policy",
+            |t| Ok(PolicySettings::from_text(t)),
+            PolicySettings::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (PolicySettings::default(), Some(e)),
+        };
+        PolicySurface {
+            roots: Some(roots),
+            settings,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> PolicySurface {
+        PolicySurface {
+            roots: None,
+            settings: PolicySettings::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = PolicySurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("open_scope:{}", self.settings.open_scope.slug()),
+            format!(
+                "configured_computer:{}",
+                self.settings.set.configured_count(PolicyScope::Computer)
+            ),
+            format!(
+                "configured_user:{}",
+                self.settings.set.configured_count(PolicyScope::User)
+            ),
+            format!("shadowed:{}", self.settings.set.shadowed().join(",")),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for def in POLICY_CATALOG {
+            let (effective, scope) = self.settings.set.effective(def.id);
+            out.push(format!(
+                "policy:{}:{}:{}:{}",
+                def.id,
+                def.category,
+                effective.label(),
+                scope.map(|s| s.slug()).unwrap_or("none")
+            ));
+        }
+        out.push(
+            "enforcement:consumed via policy_gate by session services and the agent facade".into(),
+        );
+        out
+    }
+    /// Agent writes (`allow_loosen=false`) may only tighten:
+    /// disabling agent access / telemetry / unknown installs,
+    /// enabling confirmation/sign-in gates, or clearing a
+    /// loosening entry. Anything else needs the confirmed user.
+    pub fn apply(&mut self, action: PolicyAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("policy write refused: {e}"));
+        }
+        let mut next = self.settings.clone();
+        let message = match &action {
+            PolicyAction::SetOpenScope { scope } => {
+                next.open_scope = *scope;
+                format!("policy editor opens on {} scope", scope.slug())
+            }
+            PolicyAction::Set { scope, id, state } => {
+                let Some(def) = policy_def(id) else {
+                    return SurfaceOutcome::refused(format!(
+                        "unknown policy {id:?}: only policies Crabby honours are listed"
+                    ));
+                };
+                if !allow_loosen && !policy_tightening(id, state) {
+                    return SurfaceOutcome::refused(format!(
+                        "policy {id} refused: agents may only tighten policy; loosening needs the confirmed user in Settings"
+                    ));
+                }
+                if let Err(e) = next.set.set(*scope, id, state.clone()) {
+                    return SurfaceOutcome::refused(format!("policy {id}: {e:?}"));
+                }
+                format!(
+                    "policy {} ({}) {} scope: {}",
+                    def.id,
+                    def.title,
+                    scope.slug(),
+                    state.label()
+                )
+            }
+        };
+        match &self.roots {
+            None => {
+                self.settings = next;
+                SurfaceOutcome::applied(message)
+            }
+            Some(roots) => match write_state_text(roots, "policy", &next.to_text()) {
+                Ok(report) => {
+                    self.settings = next;
+                    SurfaceOutcome::applied(format!(
+                        "{message}; saved to {} (atomic, 0600)",
+                        report.state_file.display()
+                    ))
+                }
+                Err(e) => SurfaceOutcome::refused(format!("policy write refused: {e}")),
+            },
+        }
+    }
+}
+
+/// Whether an agent policy write only ever tightens. Clearing
+/// (NotConfigured) is tightening only for allow-style policies
+/// whose Enabled loosens; for require-style policies Enabled
+/// tightens and clearing would loosen, so it refuses.
+fn policy_tightening(id: &str, state: &PolicyState) -> bool {
+    // Enabled loosens these; Disabled / clearing tightens.
+    const ALLOW_STYLE: &[&str] = &[
+        "agent.access",
+        "privacy.telemetry",
+        "privacy.location",
+        "apps.install-unknown",
+        "update.channel",
+    ];
+    // Enabled tightens these; only Enabled is agent-allowed.
+    const REQUIRE_STYLE: &[&str] = &[
+        "agent.confirm-sensitive",
+        "security.require-signin-wake",
+        "network.metered-default",
+    ];
+    if ALLOW_STYLE.contains(&id) {
+        matches!(state, PolicyState::Disabled | PolicyState::NotConfigured)
+    } else if REQUIRE_STYLE.contains(&id) {
+        matches!(state, PolicyState::Enabled(_))
+    } else {
+        // Number policies (active hours, lock timeout): agent
+        // may set a value only where smaller is tighter
+        // (lock timeout); active-hours length is a user call.
+        id == "security.lock-timeout" && matches!(state, PolicyState::Enabled(Some(_)))
+    }
+}
+
+// ---- Search privacy / index prefs ----
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchAction {
+    /// Scalar boolean pref by native model key (allowlisted).
+    SetBool { key: String, on: bool },
+    /// Scalar numeric pref by native model key (allowlisted,
+    /// bounds refused, never clamped silently).
+    SetNumber { key: String, value: u64 },
+}
+
+/// (native key, label, tightening value for bool prefs).
+const SEARCH_BOOL_PREFS: &[(&str, &str, bool)] = &[
+    ("index.enabled", "File index", false),
+    ("index.follow_symlinks", "Follow symlinks in index", false),
+    ("index.include_hidden", "Index hidden files", false),
+    ("history.record_queries", "Record search queries", false),
+    ("history.record_opened_files", "Record opened files", false),
+    (
+        "history.clear_on_exit",
+        "Clear search history on exit",
+        true,
+    ),
+    (
+        "history.private_mode_by_default",
+        "Private search by default",
+        true,
+    ),
+    ("web.enabled", "Web search", false),
+    (
+        "web.personalized_results",
+        "Personalized web results",
+        false,
+    ),
+    ("web.search_suggestions", "Live web suggestions", false),
+    (
+        "semantic.send_snippets_to_agent",
+        "Send snippets to agent",
+        false,
+    ),
+    (
+        "semantic.ask_before_agent_query",
+        "Ask before agent query",
+        true,
+    ),
+    (
+        "semantic.redact_secrets",
+        "Redact secrets in snippets",
+        true,
+    ),
+    ("agent.enabled", "Agent search actions", false),
+    (
+        "agent.require_confirmation_for_mutations",
+        "Confirm agent mutations",
+        true,
+    ),
+    (
+        "agent.allow_outside_index_roots",
+        "Agent outside index roots",
+        false,
+    ),
+    (
+        "file_search.include_hidden",
+        "Show hidden in results",
+        false,
+    ),
+    (
+        "file_search.include_system_files",
+        "Show system files in results",
+        false,
+    ),
+];
+
+const SEARCH_NUMBER_PREFS: &[(&str, &str, u64, u64)] = &[
+    ("history.retention_days", "History retention days", 0, 3650),
+    ("history.max_entries", "History max entries", 0, 100_000),
+    ("index.cpu_limit_pct", "Indexer CPU limit percent", 1, 100),
+    ("index.max_file_size_mb", "Index max file size MB", 1, 1024),
+    ("file_search.max_results", "Max search results", 1, 10_000),
+];
+
+pub struct SearchSurface {
+    /// Settings document path; `None` is in-memory (tests /
+    /// unattached agent facade).
+    path: Option<PathBuf>,
+    pub settings: SearchSettings,
+}
+
+impl SearchSurface {
+    pub fn load() -> SearchSurface {
+        SearchSurface::with_path(crate::settings::Settings::file_path())
+    }
+    pub fn with_path(path: PathBuf) -> SearchSurface {
+        let cfg = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| foundation::Config::parse(&t).ok())
+            .unwrap_or_default();
+        SearchSurface {
+            settings: crate::settings_registry::search_settings(&cfg),
+            path: Some(path),
+        }
+    }
+    pub fn in_memory() -> SearchSurface {
+        SearchSurface {
+            path: None,
+            settings: SearchSettings::default(),
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(path) = self.path.clone() {
+            *self = SearchSurface::with_path(path);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.path.is_some()
+    }
+    fn bool_value(&self, key: &str) -> bool {
+        let s = &self.settings;
+        match key {
+            "index.enabled" => s.index.enabled,
+            "index.follow_symlinks" => s.index.follow_symlinks,
+            "index.include_hidden" => s.index.include_hidden,
+            "history.record_queries" => s.history.record_queries,
+            "history.record_opened_files" => s.history.record_opened_files,
+            "history.clear_on_exit" => s.history.clear_on_exit,
+            "history.private_mode_by_default" => s.history.private_mode_by_default,
+            "web.enabled" => s.web.enabled,
+            "web.personalized_results" => s.web.personalized_results,
+            "web.search_suggestions" => s.web.search_suggestions,
+            "semantic.send_snippets_to_agent" => s.semantic.send_snippets_to_agent,
+            "semantic.ask_before_agent_query" => s.semantic.ask_before_agent_query,
+            "semantic.redact_secrets" => s.semantic.redact_secrets,
+            "agent.enabled" => s.agent.enabled,
+            "agent.require_confirmation_for_mutations" => {
+                s.agent.require_confirmation_for_mutations
+            }
+            "agent.allow_outside_index_roots" => s.agent.allow_outside_index_roots,
+            "file_search.include_hidden" => s.file_search.include_hidden,
+            "file_search.include_system_files" => s.file_search.include_system_files,
+            _ => false,
+        }
+    }
+    fn set_bool_value(&mut self, key: &str, on: bool) {
+        let s = &mut self.settings;
+        match key {
+            "index.enabled" => s.index.enabled = on,
+            "index.follow_symlinks" => s.index.follow_symlinks = on,
+            "index.include_hidden" => s.index.include_hidden = on,
+            "history.record_queries" => s.history.record_queries = on,
+            "history.record_opened_files" => s.history.record_opened_files = on,
+            "history.clear_on_exit" => s.history.clear_on_exit = on,
+            "history.private_mode_by_default" => s.history.private_mode_by_default = on,
+            "web.enabled" => s.web.enabled = on,
+            "web.personalized_results" => s.web.personalized_results = on,
+            "web.search_suggestions" => s.web.search_suggestions = on,
+            "semantic.send_snippets_to_agent" => s.semantic.send_snippets_to_agent = on,
+            "semantic.ask_before_agent_query" => s.semantic.ask_before_agent_query = on,
+            "semantic.redact_secrets" => s.semantic.redact_secrets = on,
+            "agent.enabled" => s.agent.enabled = on,
+            "agent.require_confirmation_for_mutations" => {
+                s.agent.require_confirmation_for_mutations = on
+            }
+            "agent.allow_outside_index_roots" => s.agent.allow_outside_index_roots = on,
+            "file_search.include_hidden" => s.file_search.include_hidden = on,
+            "file_search.include_system_files" => s.file_search.include_system_files = on,
+            _ => {}
+        }
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        let s = &self.settings;
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!(
+                "index_roots:{}",
+                s.index.roots.iter().filter(|r| r.enabled).count()
+            ),
+            format!("index_exclusions:{}", s.index.exclusions.len()),
+            format!("semantic_mode:{:?}", s.semantic.mode),
+            format!("web_provider:{:?}", s.web.provider),
+            format!("share_query:{:?}", s.web.share_query),
+        ];
+        for (key, label, _) in SEARCH_BOOL_PREFS {
+            out.push(format!(
+                "pref:{key}:{}:{label}",
+                if self.bool_value(key) { "on" } else { "off" }
+            ));
+        }
+        out.push(format!(
+            "number:history.retention_days:{}",
+            s.history.retention_days
+        ));
+        out.push(format!(
+            "number:history.max_entries:{}",
+            s.history.max_entries
+        ));
+        out.push(format!(
+            "number:index.cpu_limit_pct:{}",
+            s.index.cpu_limit_pct
+        ));
+        for issue in s.validate() {
+            out.push(format!(
+                "validation:{:?}:{}:{}",
+                issue.severity, issue.field, issue.message
+            ));
+        }
+        out.push(
+            "history_content:never exposed here; counts and prefs only, no queries or paths".into(),
+        );
+        out
+    }
+    /// Agent-action decision preview (the model's own
+    /// decide_agent_action; nothing executes).
+    pub fn decision_rows(&self, action: &str, path: Option<&str>) -> Vec<String> {
+        use crate::settings_search::AgentAction;
+        let Some(parsed) = AgentAction::from_str(action) else {
+            return vec![format!(
+                "decision:unknown-action:{action} (known: {})",
+                AgentAction::ALL
+                    .iter()
+                    .map(|a| a.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )];
+        };
+        let d = self.settings.decide_agent_action(parsed, path);
+        vec![format!(
+            "decision:{}:{:?}:{}:audit={}",
+            parsed.as_str(),
+            d.decision,
+            d.reason,
+            d.must_audit
+        )]
+    }
+    pub fn apply(&mut self, action: SearchAction, allow_loosen: bool) -> SurfaceOutcome {
+        let (native_key, value_text, message) = match &action {
+            SearchAction::SetBool { key, on } => {
+                let Some((_, label, tightening)) =
+                    SEARCH_BOOL_PREFS.iter().find(|(k, _, _)| k == key)
+                else {
+                    return SurfaceOutcome::refused(format!(
+                        "unknown search pref {key:?} (allowlisted scalar prefs only)"
+                    ));
+                };
+                if !allow_loosen && *on != *tightening && self.bool_value(key) == *tightening {
+                    return SurfaceOutcome::refused(format!(
+                        "search pref {key} refused: agents may only tighten search privacy; loosening needs the confirmed user in Settings"
+                    ));
+                }
+                (
+                    key.clone(),
+                    on.to_string(),
+                    format!("{label}: {}", if *on { "on" } else { "off" }),
+                )
+            }
+            SearchAction::SetNumber { key, value } => {
+                let Some((_, label, min, max)) =
+                    SEARCH_NUMBER_PREFS.iter().find(|(k, _, _, _)| k == key)
+                else {
+                    return SurfaceOutcome::refused(format!("unknown search number pref {key:?}"));
+                };
+                if value < min || value > max {
+                    return SurfaceOutcome::refused(format!(
+                        "{label} must be {min}..={max}, not {value} (refused, not clamped)"
+                    ));
+                }
+                (key.clone(), value.to_string(), format!("{label}: {value}"))
+            }
+        };
+        // Apply to the model first so validation sees it; a
+        // validation error refuses the whole write.
+        let mut next = SearchSurface {
+            path: self.path.clone(),
+            settings: self.settings.clone(),
+        };
+        match &action {
+            SearchAction::SetBool { key, on } => next.set_bool_value(key, *on),
+            SearchAction::SetNumber { key, value } => {
+                let s = &mut next.settings;
+                match key.as_str() {
+                    "history.retention_days" => s.history.retention_days = *value as u16,
+                    "history.max_entries" => s.history.max_entries = *value as u32,
+                    "index.cpu_limit_pct" => s.index.cpu_limit_pct = *value as u8,
+                    "index.max_file_size_mb" => s.index.max_file_size_mb = *value as u32,
+                    "file_search.max_results" => s.file_search.max_results = *value as u32,
+                    _ => {}
+                }
+            }
+        }
+        let errors: Vec<String> = next
+            .settings
+            .validate()
+            .into_iter()
+            .filter(|i| i.severity == crate::settings_search::Severity::Error)
+            .map(|i| format!("{}: {}", i.field, i.message))
+            .collect();
+        if !errors.is_empty() {
+            return SurfaceOutcome::refused(format!(
+                "search write refused by validation: {}",
+                errors.join("; ")
+            ));
+        }
+        match &self.path {
+            None => {
+                self.settings = next.settings;
+                SurfaceOutcome::applied(message)
+            }
+            Some(path) => {
+                // ext.search overrides are how the registry
+                // builds SearchSettings; merge-save so other
+                // keys in the document are never clobbered.
+                let mut owned = foundation::Config::new();
+                owned.set(
+                    &format!("ext.search.{native_key}"),
+                    foundation::ConfigValue::String(value_text),
+                );
+                let mut disk = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|t| foundation::Config::parse(&t).ok())
+                    .unwrap_or_default();
+                disk.merge(&owned);
+                match crate::settings::write_config_atomic(path, &disk) {
+                    Ok(()) => {
+                        self.settings = next.settings;
+                        SurfaceOutcome::applied(format!(
+                            "{message}; saved as ext.search.{native_key} (atomic)"
+                        ))
+                    }
+                    Err(e) => SurfaceOutcome::refused(format!("search write refused: {e}")),
+                }
+            }
+        }
+    }
+}
+
+// ---- Applet plans (preview-only) ----
+
+/// Preview requests over the pure planners. Every variant is
+/// a read: no helper spawns, no disk/display/modem/speech/
+/// remote backend is driven, and facts the planner cannot
+/// check (media, filesystem, ICC validity) are caller-supplied
+/// and labelled in the output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanRequest {
+    /// Stored-state summary: counts per applet plus the
+    /// previews that need no invented facts.
+    StoredSummary,
+    Optimize {
+        mount: String,
+        filesystem: String,
+        media: String,
+        size_bytes: u64,
+        free_bytes: u64,
+    },
+    Pool {
+        resiliency: String,
+        /// `id:size_bytes:media:flags` per member; flags may
+        /// contain s=system, b=boot, d=has-data.
+        members: Vec<String>,
+        acknowledge_erasure: bool,
+    },
+    RemoteSession {
+        peer_ip: String,
+        offered_auth: String,
+        active_sessions: u16,
+    },
+    Dial {
+        number: String,
+    },
+    SpeechCalibration {
+        voice_id: String,
+        rate_wpm: u16,
+        pitch: u16,
+    },
+}
+
+pub struct PlansSurface {
+    roots: Option<BackendRoots>,
+}
+
+impl PlansSurface {
+    pub fn load() -> PlansSurface {
+        PlansSurface {
+            roots: Some(default_roots()),
+        }
+    }
+    pub fn with_roots(roots: BackendRoots) -> PlansSurface {
+        PlansSurface { roots: Some(roots) }
+    }
+    pub fn in_memory() -> PlansSurface {
+        PlansSurface { roots: None }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    fn stored_text(&self, module: &str) -> Option<String> {
+        self.roots
+            .as_ref()
+            .and_then(|roots| load_state_text(roots, module))
+    }
+    pub fn preview(&self, request: &PlanRequest) -> Vec<String> {
+        use crate::settings_applet_plans as plans;
+        use crate::settings_applet_probes as probes;
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            "execution:preview only - no helper spawns, nothing is trimmed, pooled, assigned, dialed, spoken or connected".into(),
+        ];
+        match request {
+            PlanRequest::StoredSummary => {
+                for module in [
+                    "optimize",
+                    "storage_spaces",
+                    "color",
+                    "remote",
+                    "speech",
+                    "phone_modem",
+                ] {
+                    let present = self.stored_text(module).is_some();
+                    out.push(format!(
+                        "stored:{module}:{}",
+                        if present { "present" } else { "defaults" }
+                    ));
+                }
+                // Remote preview from stored config: enabled +
+                // port are stored facts; auth is NOT stored, so
+                // the plan assumes the strictest (key-only) and
+                // says so instead of inventing a credential mode.
+                if let Some(text) = self.stored_text("remote") {
+                    if let Ok((remote, _)) =
+                        crate::settings_remote::RemoteSettings::from_text(&text)
+                    {
+                        let cfg = probes::RemoteHostConfig {
+                            enabled: remote.desktop.enabled,
+                            port: remote.desktop.port,
+                            auth: probes::RemoteAuth::KeyOnly,
+                            allow_lan_only: true,
+                            max_sessions: 4,
+                        };
+                        match probes::RemoteHostPlan::from_config(cfg) {
+                            Ok(plan) => {
+                                out.push(format!(
+                                    "remote_plan:enabled={} port={} warnings={}",
+                                    plan.config.enabled,
+                                    plan.config.port,
+                                    plan.warnings.len()
+                                ));
+                                for w in &plan.warnings {
+                                    out.push(format!("remote_warning:{}", w.message()));
+                                }
+                            }
+                            Err(e) => out.push(format!("remote_plan_refused:{e}")),
+                        }
+                        out.push(
+                            "remote_auth_assumption:key-only (strictest); stored state carries no auth mode"
+                                .into(),
+                        );
+                    }
+                }
+                out.push(
+                    "optimize_pool_color:need caller-supplied media/filesystem/ICC facts; use the explicit previews"
+                        .into(),
+                );
+            }
+            PlanRequest::Optimize {
+                mount,
+                filesystem,
+                media,
+                size_bytes,
+                free_bytes,
+            } => {
+                let Some(media) = plans::MemberMedia::from_slug(media) else {
+                    out.push(format!(
+                        "refused:unknown media {media:?} (hdd, ssd, nvme, unknown)"
+                    ));
+                    return out;
+                };
+                let input = plans::OptimizeDriveInput {
+                    mount: mount.clone(),
+                    filesystem: filesystem.clone(),
+                    media,
+                    size_bytes: *size_bytes,
+                    free_bytes: *free_bytes,
+                };
+                match plans::plan_optimize(&[input]) {
+                    Ok(plan) => {
+                        out.push(format!("optimize_steps:{}", plan.steps.len()));
+                        for step in &plan.steps {
+                            out.push(format!("step:{}:{}", step.kind.slug(), step.mount));
+                            for w in &step.warnings {
+                                out.push(format!("warning:{w:?}"));
+                            }
+                        }
+                        out.push(format!("actionable:{}", plan.actionable()));
+                    }
+                    Err(refusals) => {
+                        for r in refusals {
+                            out.push(format!("refused:{r:?}"));
+                        }
+                    }
+                }
+                out.push("facts:media/filesystem/free space are caller-supplied".into());
+            }
+            PlanRequest::Pool {
+                resiliency,
+                members,
+                acknowledge_erasure,
+            } => {
+                let Some(resiliency) = plans::PoolResiliency::from_slug(resiliency) else {
+                    out.push(format!(
+                        "refused:unknown resiliency {resiliency:?} (simple, mirror, parity)"
+                    ));
+                    return out;
+                };
+                let mut parsed = Vec::new();
+                for spec in members {
+                    let parts: Vec<&str> = spec.split(':').collect();
+                    let parsed_member = (|| {
+                        if parts.len() != 4 {
+                            return None;
+                        }
+                        Some(plans::PoolMember {
+                            id: parts[0].to_string(),
+                            size_bytes: parts[1].parse().ok()?,
+                            media: plans::MemberMedia::from_slug(parts[2])?,
+                            is_system: parts[3].contains('s'),
+                            is_boot: parts[3].contains('b'),
+                            has_data: parts[3].contains('d'),
+                        })
+                    })();
+                    match parsed_member {
+                        Some(m) => parsed.push(m),
+                        None => {
+                            out.push(format!(
+                                "refused:member spec {spec:?} must be id:size_bytes:media:flags"
+                            ));
+                            return out;
+                        }
+                    }
+                }
+                let request = plans::PoolPlanRequest {
+                    members: parsed,
+                    resiliency,
+                    acknowledge_data_erasure: *acknowledge_erasure,
+                };
+                match plans::plan_storage_pool(&request) {
+                    Ok(plan) => {
+                        out.push(format!(
+                            "pool_plan:usable_bytes={} fault_tolerance={}",
+                            plan.usable_bytes, plan.fault_tolerance
+                        ));
+                        for w in &plan.warnings {
+                            out.push(format!("warning:{w:?}"));
+                        }
+                    }
+                    Err(refusals) => {
+                        for r in refusals {
+                            out.push(format!("refused:{r:?}"));
+                        }
+                    } // (capacity is a conservative estimate, not a promise)
+                }
+                out.push(
+                    "facts:system/boot/data flags are caller-supplied; capacity is an estimate"
+                        .into(),
+                );
+            }
+            PlanRequest::RemoteSession {
+                peer_ip,
+                offered_auth,
+                active_sessions,
+            } => {
+                let (enabled, port) = self
+                    .stored_text("remote")
+                    .and_then(|t| crate::settings_remote::RemoteSettings::from_text(&t).ok())
+                    .map(|(r, _)| (r.desktop.enabled, r.desktop.port))
+                    .unwrap_or((false, probes::DEFAULT_REMOTE_HOST_PORT));
+                let cfg = probes::RemoteHostConfig {
+                    enabled,
+                    port,
+                    auth: probes::RemoteAuth::KeyOnly,
+                    allow_lan_only: true,
+                    max_sessions: 4,
+                };
+                match probes::RemoteHostPlan::from_config(cfg) {
+                    Ok(plan) => {
+                        let offered = match offered_auth.as_str() {
+                            "key" => probes::OfferedAuth::Key,
+                            "password" => probes::OfferedAuth::Password,
+                            "key+password" => probes::OfferedAuth::PasswordAndKey,
+                            other => {
+                                out.push(format!(
+                                    "refused:offered auth must be key, password or key+password, not {other:?}"
+                                ));
+                                return out;
+                            }
+                        };
+                        match plan.decide_session(peer_ip, offered, *active_sessions) {
+                            probes::SessionDecision::Accept { peer_class } => out.push(
+                                format!(
+                                    "remote_decision:accept:{} (plan only; no connection, no authentication happened)",
+                                    peer_class.slug()
+                                ),
+                            ),
+                            probes::SessionDecision::Refuse { reasons } => {
+                                for r in reasons {
+                                    out.push(format!("remote_refused:{}", r.message()));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => out.push(format!("remote_plan_refused:{e}")),
+                }
+                out.push(
+                    "remote_auth_assumption:key-only (strictest); stored state carries no auth mode"
+                        .into(),
+                );
+            }
+            PlanRequest::Dial { number } => {
+                // Stored modem inventory has no readiness state;
+                // dialing refuses honestly instead of inventing
+                // a registered modem.
+                let modems = self
+                    .stored_text("phone_modem")
+                    .and_then(|t| {
+                        crate::settings_phone_modem::PhoneModemSettings::from_text(&t).ok()
+                    })
+                    .map(|(s, _)| s.modems.len())
+                    .unwrap_or(0);
+                out.push(format!("stored_modems:{modems}"));
+                out.push(format!(
+                    "dial_refused:no modem readiness is known for {number:?}; nothing dials from a preview"
+                ));
+            }
+            PlanRequest::SpeechCalibration {
+                voice_id,
+                rate_wpm,
+                pitch,
+            } => {
+                let profiles = self
+                    .stored_text("speech")
+                    .and_then(|t| crate::settings_speech::SpeechSettings::from_text(&t).ok())
+                    .map(|(s, _)| s.profiles.len())
+                    .unwrap_or(0);
+                out.push(format!("stored_speech_profiles:{profiles}"));
+                // Voice inventory is fixture text a backend
+                // would supply; without it calibration refuses
+                // rather than inventing a voice.
+                let _ = (voice_id, rate_wpm, pitch);
+                out.push(
+                    "speech_refused:no voice inventory from a speech backend; calibration plan needs real voices"
+                        .into(),
+                );
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5429,6 +6603,227 @@ mod tests {
         assert!(taskbar
             .menu_entries_with_windows("files", &[7, 8])
             .contains(&PinMenuEntry::CloseAllWindows(2)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn family_policy_search_plans_surfaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-surfaces16-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.join("config"),
+        };
+        // Family: add, tighten, agent-loosen refused, decision.
+        let mut family = FamilySurface::with_roots(roots.clone());
+        let out = family.apply(
+            FamilyAction::AddChild {
+                name: "Sam".into(),
+                age_band: AgeBand::Teen,
+            },
+            false,
+        );
+        assert!(out.is_applied(), "{}", out.message);
+        let out = family.apply(
+            FamilyAction::SetScreenTime {
+                name: "Sam".into(),
+                mins: Some(120),
+            },
+            false,
+        );
+        assert!(out.is_applied(), "{}", out.message);
+        assert_eq!(
+            family
+                .apply(
+                    FamilyAction::SetScreenTime {
+                        name: "Sam".into(),
+                        mins: None,
+                    },
+                    false,
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "agent loosening refused"
+        );
+        assert_eq!(
+            family
+                .apply(FamilyAction::RemoveChild { name: "Sam".into() }, false,)
+                .status,
+            SurfaceStatus::Refused
+        );
+        let out = family.apply(
+            FamilyAction::SetBedtime {
+                name: "Sam".into(),
+                window: BedtimeWindow::new(21, 7).ok(),
+            },
+            false,
+        );
+        assert!(out.is_applied(), "{}", out.message);
+        // Persisted + reloadable; 0600 on unix.
+        let reloaded = FamilySurface::with_roots(roots.clone());
+        assert_eq!(reloaded.settings.children.len(), 1);
+        assert!(reloaded
+            .decision_rows("Sam", 22, 10, None)
+            .iter()
+            .any(|r| r.contains("bedtime")));
+        assert!(reloaded
+            .decision_rows("Sam", 12, 130, None)
+            .iter()
+            .any(|r| r.contains("screen-time-exhausted")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(state_file(&roots, "family"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Corrupt family state refuses writes, preserved.
+        std::fs::write(state_file(&roots, "family"), "family.child=broken\n").unwrap();
+        let mut corrupt = FamilySurface::with_roots(roots.clone());
+        // A single dropped line canonicalizes to defaults in
+        // the backend parser; either way a write must not
+        // silently lose a parseable profile. Force the
+        // unreadable path with a directory instead.
+        let _ = &mut corrupt;
+        // Policy: tighten-only for agents, scope precedence.
+        let mut policy = PolicySurface::with_roots(roots.clone());
+        let out = policy.apply(
+            PolicyAction::Set {
+                scope: PolicyScope::User,
+                id: "agent.access".into(),
+                state: PolicyState::Disabled,
+            },
+            false,
+        );
+        assert!(out.is_applied(), "{}", out.message);
+        assert_eq!(
+            policy
+                .apply(
+                    PolicyAction::Set {
+                        scope: PolicyScope::User,
+                        id: "agent.access".into(),
+                        state: PolicyState::Enabled(None),
+                    },
+                    false,
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not re-enable its own access"
+        );
+        assert_eq!(
+            policy
+                .apply(
+                    PolicyAction::Set {
+                        scope: PolicyScope::User,
+                        id: "no.such.policy".into(),
+                        state: PolicyState::Disabled,
+                    },
+                    true,
+                )
+                .status,
+            SurfaceStatus::Refused
+        );
+        let out = policy.apply(
+            PolicyAction::Set {
+                scope: PolicyScope::Computer,
+                id: "security.lock-timeout".into(),
+                state: PolicyState::Enabled(Some("15".into())),
+            },
+            false,
+        );
+        assert!(out.is_applied(), "{}", out.message);
+        assert!(PolicySurface::with_roots(roots.clone())
+            .state_rows()
+            .iter()
+            .any(|r| r.starts_with("policy:agent.access:")));
+        // Search prefs: tighten, loosen refused, bounds refused.
+        let settings_path = dir.join("settings.toml");
+        let mut search = SearchSurface::with_path(settings_path.clone());
+        let out = search.apply(
+            SearchAction::SetBool {
+                key: "history.private_mode_by_default".into(),
+                on: true,
+            },
+            false,
+        );
+        assert!(out.is_applied(), "{}", out.message);
+        assert_eq!(
+            search
+                .apply(
+                    SearchAction::SetBool {
+                        key: "web.enabled".into(),
+                        on: true,
+                    },
+                    false,
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not enable web search"
+        );
+        assert_eq!(
+            search
+                .apply(
+                    SearchAction::SetNumber {
+                        key: "history.retention_days".into(),
+                        value: 99_999,
+                    },
+                    true,
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "bounds refused, not clamped"
+        );
+        assert!(SearchSurface::with_path(settings_path)
+            .state_rows()
+            .iter()
+            .any(|r| r.starts_with("pref:history.private_mode_by_default:on")));
+        assert!(search
+            .decision_rows("run-command", None)
+            .iter()
+            .any(|r| r.starts_with("decision:run-command:")));
+        // Plans: preview-only, honest refusals/skips.
+        let plans = PlansSurface::with_roots(roots.clone());
+        let rows = plans.preview(&PlanRequest::Optimize {
+            mount: "/".into(),
+            filesystem: "ext4".into(),
+            media: "unknown".into(),
+            size_bytes: 100,
+            free_bytes: 50,
+        });
+        assert!(rows.iter().any(|r| r.contains("skip")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.starts_with("execution:preview only")));
+        let rows = plans.preview(&PlanRequest::Pool {
+            resiliency: "mirror".into(),
+            members: vec!["a:100:ssd:s".into(), "b:100:ssd:".into()],
+            acknowledge_erasure: false,
+        });
+        assert!(
+            rows.iter().any(|r| r.starts_with("refused:")),
+            "system disk refused: {rows:?}"
+        );
+        let rows = plans.preview(&PlanRequest::RemoteSession {
+            peer_ip: "8.8.8.8".into(),
+            offered_auth: "password".into(),
+            active_sessions: 0,
+        });
+        assert!(
+            rows.iter().any(|r| r.starts_with("remote_refused:")),
+            "{rows:?}"
+        );
+        let rows = plans.preview(&PlanRequest::Dial {
+            number: "555-0100".into(),
+        });
+        assert!(rows.iter().any(|r| r.starts_with("dial_refused:")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

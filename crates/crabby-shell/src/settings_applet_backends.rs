@@ -351,6 +351,46 @@ pub fn load_state_text(roots: &BackendRoots, module: &str) -> Option<String> {
     canonical_text(module, &text).ok().map(|(c, _)| c)
 }
 
+/// Persist a whole module state text through the same guarded
+/// path as `sync_module`: canonicalize through the module
+/// parser (corrupt input refuses, never overwrites), atomic
+/// 0600 write, then external-consumer sync. Shared surfaces
+/// (family/policy) that edit structured state use this instead
+/// of key-merge overrides, which cannot remove entries.
+pub fn write_state_text(
+    roots: &BackendRoots,
+    module: &str,
+    text: &str,
+) -> Result<SyncReport, String> {
+    if !has_backend(module) {
+        return Err(format!("{module} has no applet backend"));
+    }
+    let (canonical, skipped) = canonical_text(module, text)?;
+    let mut report = SyncReport {
+        state_file: state_file(roots, module),
+        merged: 1,
+        unmerged: 0,
+        skipped_lines: skipped,
+        ..Default::default()
+    };
+    write_atomic_0600(&report.state_file, &format!("{canonical}\n"))?;
+    match module {
+        "advanced" => sync_env(roots, &canonical, &mut report)?,
+        "fonts" => sync_fonts(roots, &canonical, &mut report)?,
+        "scheduler" => sync_scheduler(roots, &canonical, &mut report)?,
+        "color" => report
+            .notes
+            .push("color assignments persist in backend state; colord is not driven".into()),
+        _ => crate::settings_applet_consumers::sync_consumers(
+            roots,
+            module,
+            &canonical,
+            &mut report,
+        )?,
+    }
+    Ok(report)
+}
+
 /// Scalar `key=value` pairs from the canonical backend state,
 /// for the registry row overlay.
 pub fn state_scalars(roots: &BackendRoots, module: &str) -> Vec<(String, String)> {

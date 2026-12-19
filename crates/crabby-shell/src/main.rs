@@ -85,7 +85,10 @@
 //!       switch|move ... |
 //!     quick state|show|hide|move|reset|toggle|slider ... |
 //!     switcher state|grouping|scope|order|... |
-//!     idle state|lock <secs> | audit state|prune <keep>
+//!     idle state|lock <secs> | audit state|prune <keep> |
+//!     family state|decision|add-child|screen-time|bedtime|... |
+//!     policy state|set|open-scope | search-privacy state|decide|set-bool|set-number |
+//!     plans stored|optimize|pool|remote|dial|speech (preview only)
 //!
 //! Semantic agent CLI (same row ids as the UI; writes need
 //! Privacy > Agent access, consequential ones need --confirm):
@@ -200,12 +203,13 @@ use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
 use crabby_shell::shell_surfaces::{
     desktop_grid, desktop_metas as shared_desktop_metas, DesktopAction, DesktopSurface,
-    DigestAction, IdleAction2, IdleSurface, LayoutAction, LayoutSurface, LockSurface,
-    NotificationAction2, NotificationSurface, PolicyAuditAction, PolicyAuditSurface,
-    ProgressAction, ProgressSurface, QuickAction, QuickSurface, SessionAction, SessionSurface,
-    StartAction, StartSurface, StatusInputs, SwitcherAction, SwitcherSurface, TaskbarPinAction,
-    TaskbarSurface, ToastVerdict, TraySurface, TraySurfaceAction, WindowAction, WindowSurface,
-    DESKTOP_SUITE_ICONS,
+    DigestAction, FamilyAction, FamilySurface, IdleAction2, IdleSurface, LayoutAction,
+    LayoutSurface, LockSurface, NotificationAction2, NotificationSurface, PlanRequest,
+    PlansSurface, PolicyAction, PolicyAuditAction, PolicyAuditSurface, PolicySurface,
+    ProgressAction, ProgressSurface, QuickAction, QuickSurface, SearchAction, SearchSurface,
+    SessionAction, SessionSurface, StartAction, StartSurface, StatusInputs, SwitcherAction,
+    SwitcherSurface, TaskbarPinAction, TaskbarSurface, ToastVerdict, TraySurface,
+    TraySurfaceAction, WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
 };
 use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
@@ -551,6 +555,17 @@ struct Shell {
     audit_denied_only: bool,
     audit_lines: Vec<String>,
     idle_lines: Vec<String>,
+    /// Family/policy/search/plans shared surfaces
+    /// (shell-next16; Settings search "family" / "policy" /
+    /// "search-privacy" / "plans").
+    family: FamilySurface,
+    policy: PolicySurface,
+    search_prefs: SearchSurface,
+    plans: PlansSurface,
+    family_lines: Vec<String>,
+    policy_lines: Vec<String>,
+    search_lines: Vec<String>,
+    plans_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -786,6 +801,14 @@ impl Shell {
             audit_denied_only: false,
             audit_lines: Vec::new(),
             idle_lines: Vec::new(),
+            family: FamilySurface::load(),
+            policy: PolicySurface::load(),
+            search_prefs: SearchSurface::load(),
+            plans: PlansSurface::load(),
+            family_lines: Vec::new(),
+            policy_lines: Vec::new(),
+            search_lines: Vec::new(),
+            plans_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -905,6 +928,9 @@ impl Shell {
                 }
             }
         }
+        // Surface cards (idle/audit/family/policy/search/plans)
+        // show real state on first paint, not after first poll.
+        s.refresh_surface_caches();
         s
     }
     fn refresh_procs(&mut self) {
@@ -1586,9 +1612,18 @@ impl Shell {
                     self.category = Category::Personalization;
                     self.settings_query = "session".into();
                     self.settings_scroll = 0;
-                } else if let Some(term) = ["quick", "switcher", "idle", "audit"]
-                    .iter()
-                    .find(|term| link.contains(&format!("shell.{term}.open")))
+                } else if let Some(term) = [
+                    "quick",
+                    "switcher",
+                    "idle",
+                    "audit",
+                    "family",
+                    "policy",
+                    "search-privacy",
+                    "plans",
+                ]
+                .iter()
+                .find(|term| link.contains(&format!("shell.{term}.open")))
                 {
                     self.view = View::Control;
                     self.category = Category::Personalization;
@@ -2450,6 +2485,13 @@ impl Shell {
                 12,
             )
             .unwrap_or_else(|e| vec![format!("audit log unreadable: {e}")]);
+        self.family.reload();
+        self.family_lines = self.family.state_rows();
+        self.policy.reload();
+        self.policy_lines = self.policy.state_rows();
+        self.search_prefs.reload();
+        self.search_lines = self.search_prefs.state_rows();
+        self.plans_lines = self.plans.preview(&PlanRequest::StoredSummary);
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -10008,6 +10050,29 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             shell.locale.t("policy_audit").to_string(),
             "Policy decisions recorded by session services; search audit to review or prune".into(),
         ),
+        (
+            "shell.family.open",
+            shell.locale.t("family_safety").to_string(),
+            format!(
+                "Family safety: {} child profile(s); search family for limits and bedtime",
+                shell.family.settings.children.len()
+            ),
+        ),
+        (
+            "shell.policy.open",
+            shell.locale.t("group_policy").to_string(),
+            "Group policy catalog with effective scope; search policy to review or set".into(),
+        ),
+        (
+            "shell.search-privacy.open",
+            shell.locale.t("search_privacy").to_string(),
+            "Search index, web and history privacy prefs; search search-privacy to review".into(),
+        ),
+        (
+            "shell.plans.open",
+            shell.locale.t("applet_plans").to_string(),
+            "Applet plan previews (optimize, pool, remote); search plans - preview only".into(),
+        ),
     ] {
         rows.push(settings::Row {
             id: id.into(),
@@ -10658,6 +10723,10 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
         "switcher" | "alt-tab" | "window switcher" => Some("switcher"),
         "idle" | "idle timeouts" => Some("idle"),
         "audit" | "policy audit" => Some("audit"),
+        "family" | "family safety" => Some("family"),
+        "policy" | "group policy" => Some("policy"),
+        "search-privacy" | "search privacy" => Some("search-privacy"),
+        "plans" | "applet plans" => Some("plans"),
         _ => None,
     }
 }
@@ -10777,13 +10846,80 @@ fn humanize_surface_row(row: &str) -> String {
         }
         "plan_preview" => format!("Would run: {rest}"),
         "plan_refused" => format!("Not planned: {}", rest.split(':').nth(1).unwrap_or(rest)),
-        "execution" => "Preview only - the session services loop executes".into(),
+        "execution" => rest.to_string(),
         "loop_state" => format!("Session services loop: {}", rest.replace('-', " ")),
         "total" => format!("Decisions recorded: {rest}"),
         "allowed" | "denied" | "unconfigured" => format!("{}: {rest}", key),
         "policy" => format!("Policy {}", rest.replace(':', " - ")),
         "entry" => rest.replace(':', " - "),
         "shown" => format!("Showing newest {rest}"),
+        "children" => format!("Child profiles: {rest}"),
+        "purchase_approval" => format!(
+            "Parent approval for purchases: {}",
+            if rest == "true" {
+                "required"
+            } else {
+                "not required"
+            }
+        ),
+        "child" => {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() >= 5 {
+                format!(
+                    "{} ({}) - screen time {}, bedtime {}, {}",
+                    parts[0],
+                    parts[1].replace('-', " "),
+                    if parts[2] == "unlimited" {
+                        "unlimited".to_string()
+                    } else {
+                        format!("{} min/day", parts[2])
+                    },
+                    if parts[3] == "none" {
+                        "none".to_string()
+                    } else {
+                        parts[3].replace('-', ":00-") + ":00"
+                    },
+                    parts[4].replace('-', " ")
+                )
+            } else {
+                rest.to_string()
+            }
+        }
+        "open_scope" => format!("Editor scope: {rest}"),
+        "configured_computer" => format!("Configured (computer): {rest}"),
+        "configured_user" => format!("Configured (user): {rest}"),
+        "shadowed" => {
+            if rest.is_empty() {
+                "Shadowed user entries: none".into()
+            } else {
+                format!("Shadowed by computer scope: {rest}")
+            }
+        }
+        "index_roots" => format!("Indexed folders enabled: {rest}"),
+        "index_exclusions" => format!("Index exclusions: {rest}"),
+        "semantic_mode" => format!("Semantic search: {rest}"),
+        "web_provider" => format!("Web provider: {rest}"),
+        "share_query" => format!("Query sharing: {rest}"),
+        "pref" => {
+            let mut it = rest.splitn(3, ':');
+            let (_key, state, label) = (
+                it.next().unwrap_or(""),
+                it.next().unwrap_or(""),
+                it.next().unwrap_or(""),
+            );
+            format!("{label}: {state}")
+        }
+        "number" => rest.replace(':', ": ").replace('_', " "),
+        "stored" => {
+            let (module, state) = rest.rsplit_once(':').unwrap_or((rest, ""));
+            format!("Stored {} state: {state}", module.replace('_', " "))
+        }
+        "enforcement"
+        | "history_content"
+        | "remote_auth_assumption"
+        | "optimize_pool_color"
+        | "facts" => rest.to_string(),
+        "load_error" => format!("State file problem: {rest}"),
         _ => row.replace('_', " "),
     }
 }
@@ -10867,6 +11003,112 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                     "Lock 5 min".into(),
                     "Lock 15 min".into(),
                     "Lock never".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+
+        "family" => {
+            let lines: Vec<String> = if shell.family_lines.is_empty() {
+                vec!["Family state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .family_lines
+                    .iter()
+                    .filter(|r| !r.starts_with("attached:"))
+                    .take(10)
+                    .map(|r| humanize_surface_row(r))
+                    .collect()
+            };
+            (
+                shell.locale.t("family_safety").into(),
+                lines,
+                vec![
+                    "Purchase approval".into(),
+                    "Limit first child 2h".into(),
+                    "Bedtime 21-7".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "policy" => {
+            let lines: Vec<String> = if shell.policy_lines.is_empty() {
+                vec!["Policy state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .policy_lines
+                    .iter()
+                    .filter(|r| !r.starts_with("attached:"))
+                    .take(10)
+                    .map(|r| humanize_surface_row(r))
+                    .collect()
+            };
+            (
+                shell.locale.t("group_policy").into(),
+                lines,
+                vec![
+                    "Scope: computer".into(),
+                    "Scope: user".into(),
+                    "Agent access off".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "search-privacy" => {
+            let lines: Vec<String> = if shell.search_lines.is_empty() {
+                vec!["Search prefs load on the next surface poll.".into()]
+            } else {
+                shell
+                    .search_lines
+                    .iter()
+                    .filter(|r| {
+                        !r.starts_with("attached:")
+                            && !r.starts_with("pref:file_search")
+                            && !r.starts_with("pref:index.follow")
+                            && !r.starts_with("pref:index.include")
+                            && !r.starts_with("pref:semantic.ask")
+                            && !r.starts_with("pref:semantic.redact")
+                            && !r.starts_with("pref:agent.require")
+                            && !r.starts_with("pref:agent.allow")
+                            && !r.starts_with("pref:history.record_opened")
+                            && !r.starts_with("pref:history.clear")
+                            && !r.starts_with("pref:web.personalized")
+                            && !r.starts_with("pref:web.search")
+                    })
+                    .take(10)
+                    .map(|r| humanize_surface_row(r))
+                    .collect()
+            };
+            (
+                shell.locale.t("search_privacy").into(),
+                lines,
+                vec![
+                    "Private by default".into(),
+                    "Record queries".into(),
+                    "Web search".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "plans" => {
+            let lines: Vec<String> = if shell.plans_lines.is_empty() {
+                vec!["Applet plans load on the next surface poll.".into()]
+            } else {
+                shell
+                    .plans_lines
+                    .iter()
+                    .filter(|r| !r.starts_with("attached:"))
+                    .take(10)
+                    .map(|r| humanize_surface_row(r))
+                    .collect()
+            };
+            (
+                shell.locale.t("applet_plans").into(),
+                lines,
+                vec![
+                    "Stored summary".into(),
+                    "Optimize preview".into(),
+                    "Remote preview".into(),
                     shell.locale.t("refresh").into(),
                 ],
             )
@@ -13130,6 +13372,152 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = out.message;
                                     shell.refresh_surface_caches();
                                 }
+                                ("family", 0) => {
+                                    let on = !shell
+                                        .family
+                                        .settings
+                                        .require_parent_approval_for_purchases;
+                                    let out = shell
+                                        .family
+                                        .apply(FamilyAction::SetPurchaseApproval { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("family", 1) => {
+                                    match shell
+                                        .family
+                                        .settings
+                                        .children
+                                        .first()
+                                        .map(|c| c.name.clone())
+                                    {
+                                        Some(name) => {
+                                            let out = shell.family.apply(
+                                                FamilyAction::SetScreenTime {
+                                                    name,
+                                                    mins: Some(120),
+                                                },
+                                                true,
+                                            );
+                                            shell.status = out.message;
+                                        }
+                                        None => {
+                                            shell.status =
+                                                "No child profile yet; add one with: crabby-shell surfaces family add-child <name> teen --confirm"
+                                                    .into()
+                                        }
+                                    }
+                                    shell.refresh_surface_caches();
+                                }
+                                ("family", 2) => {
+                                    match shell
+                                        .family
+                                        .settings
+                                        .children
+                                        .first()
+                                        .map(|c| c.name.clone())
+                                    {
+                                        Some(name) => {
+                                            let out = shell.family.apply(
+                                                FamilyAction::SetBedtime {
+                                                    name,
+                                                    window: crabby_shell::settings_family::BedtimeWindow::new(21, 7).ok(),
+                                                },
+                                                true,
+                                            );
+                                            shell.status = out.message;
+                                        }
+                                        None => {
+                                            shell.status =
+                                                "No child profile yet; add one with the family CLI"
+                                                    .into()
+                                        }
+                                    }
+                                    shell.refresh_surface_caches();
+                                }
+                                ("family", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Family safety refreshed".into();
+                                }
+                                ("policy", 0..=1) => {
+                                    let scope = if i == 0 {
+                                        crabby_shell::settings_policy::PolicyScope::Computer
+                                    } else {
+                                        crabby_shell::settings_policy::PolicyScope::User
+                                    };
+                                    let out = shell
+                                        .policy
+                                        .apply(PolicyAction::SetOpenScope { scope }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("policy", 2) => {
+                                    let out = shell.policy.apply(
+                                        PolicyAction::Set {
+                                            scope: shell.policy.settings.open_scope,
+                                            id: "agent.access".into(),
+                                            state: crabby_shell::settings_policy::PolicyState::Disabled,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("policy", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Group policy refreshed".into();
+                                }
+                                ("search-privacy", 0..=2) => {
+                                    let key = [
+                                        "history.private_mode_by_default",
+                                        "history.record_queries",
+                                        "web.enabled",
+                                    ][i];
+                                    let current = shell.search_lines.iter().any(|r| {
+                                        r == &format!("pref:{key}:on")
+                                            || r.starts_with(&format!("pref:{key}:on:"))
+                                    });
+                                    let out = shell.search_prefs.apply(
+                                        SearchAction::SetBool {
+                                            key: key.into(),
+                                            on: !current,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("search-privacy", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Search privacy refreshed".into();
+                                }
+                                ("plans", 1) => {
+                                    shell.plans_lines =
+                                        shell.plans.preview(&PlanRequest::Optimize {
+                                            mount: "/".into(),
+                                            filesystem: "ext4".into(),
+                                            media: "unknown".into(),
+                                            size_bytes: 0,
+                                            free_bytes: 0,
+                                        });
+                                    shell.status =
+                                        "Optimize preview: unknown media is skipped, never guessed"
+                                            .into();
+                                }
+                                ("plans", 2) => {
+                                    shell.plans_lines =
+                                        shell.plans.preview(&PlanRequest::RemoteSession {
+                                            peer_ip: "192.168.1.10".into(),
+                                            offered_auth: "password".into(),
+                                            active_sessions: 0,
+                                        });
+                                    shell.status =
+                                        "Remote preview only; no connection was made".into();
+                                }
+                                ("plans", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Applet plans refreshed".into();
+                                }
                                 _ => {
                                     shell.refresh_surface_caches();
                                     shell.status = "Policy audit refreshed".into();
@@ -13173,9 +13561,18 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                         } else if row.id == "shell.session.open" {
                             shell.settings_query = "session".into();
                             shell.settings_scroll = 0;
-                        } else if let Some(term) = ["quick", "switcher", "idle", "audit"]
-                            .iter()
-                            .find(|term| row.id == format!("shell.{term}.open"))
+                        } else if let Some(term) = [
+                            "quick",
+                            "switcher",
+                            "idle",
+                            "audit",
+                            "family",
+                            "policy",
+                            "search-privacy",
+                            "plans",
+                        ]
+                        .iter()
+                        .find(|term| row.id == format!("shell.{term}.open"))
                         {
                             shell.settings_query = (*term).into();
                             shell.settings_scroll = 0;
@@ -15788,7 +16185,19 @@ fn surfaces_cli(args: &[String]) -> i32 {
         switcher order <mru|alphabetical|creation> --confirm | switcher minimized|wrap|thumbnails <on|off> --confirm | \
         switcher quick-ms <ms> --confirm | switcher width <px> --confirm | switcher reset --confirm | \
         idle state | idle lock <secs> --confirm | audit state [allowed|denied|unconfigured] | \
-        audit prune <keep> --confirm";
+        audit prune <keep> --confirm | family state | family decision <name> <hour> [used-mins] [category] | \
+        family add-child <name> <under-13|teen> --confirm | family remove-child <name> --confirm | \
+        family screen-time <name> <mins|unlimited> --confirm | family bedtime <name> <START-END|none> --confirm | \
+        family block|unblock <name> <category> --confirm | family web-filter <name> <on|off> --confirm | \
+        family purchase-approval <on|off> --confirm | policy state | \
+        policy set <computer|user> <id> <disabled|not-configured|enabled|value> --confirm | \
+        policy open-scope <computer|user> --confirm | search-privacy state | \
+        search-privacy decide <action> [path] | search-privacy set-bool <key> <on|off> --confirm | \
+        search-privacy set-number <key> <value> --confirm | plans stored | \
+        plans optimize <mount> <filesystem:media> <size> <free> | \
+        plans pool <simple|mirror|parity> <id:size:media:flags,...> [ack] | \
+        plans remote <peer-ip> <key|password|key+password> [active] | \
+        plans dial <number> | plans speech <voice> <rate> <pitch>";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -16788,6 +17197,192 @@ fn surfaces_cli(args: &[String]) -> i32 {
             };
             let audit = PolicyAuditSurface::load();
             outcome_code(&audit.apply(PolicyAuditAction::Prune { keep }))
+        }
+
+        ["family", "state"] => {
+            for row in FamilySurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["family", "decision", name, hour, rest @ ..] => {
+            let Ok(hour) = hour.parse::<u8>() else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let used = rest
+                .first()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            for row in FamilySurface::load().decision_rows(name, hour, used, rest.get(1).copied()) {
+                println!("{row}");
+            }
+            0
+        }
+        ["family", op, rest @ ..] => {
+            if let Some(code) = need_confirm("family") {
+                return code;
+            }
+            let (op2, name, value, number, on) = match (*op, rest) {
+                ("add-child", [name, band]) => ("add_child", *name, *band, 0u64, false),
+                ("remove-child", [name]) => ("remove_child", *name, "", 0, false),
+                ("screen-time", [name, mins]) => {
+                    if *mins == "unlimited" {
+                        ("screen_time", *name, "unlimited", 0, false)
+                    } else {
+                        match mins.parse::<u64>() {
+                            Ok(n) => ("screen_time", *name, "", n, false),
+                            Err(_) => {
+                                eprintln!("{USAGE}");
+                                return 2;
+                            }
+                        }
+                    }
+                }
+                ("bedtime", [name, window]) => ("bedtime", *name, *window, 0, false),
+                ("block", [name, category]) => ("block", *name, *category, 0, false),
+                ("unblock", [name, category]) => ("unblock", *name, *category, 0, false),
+                ("web-filter", [name, v]) => ("web_filter", *name, "", 0, *v == "on"),
+                ("purchase-approval", [v]) => ("purchase_approval", "", "", 0, *v == "on"),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_family_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces family: {e}");
+                    return 2;
+                }
+            };
+            // Confirmed user CLI may loosen, like Settings;
+            // the agent verb is tighten-only.
+            outcome_code(&FamilySurface::load().apply(action, true))
+        }
+        ["policy", "state"] => {
+            for row in PolicySurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["policy", op, rest @ ..] => {
+            if let Some(code) = need_confirm("policy") {
+                return code;
+            }
+            let (op2, scope, id, value) = match (*op, rest) {
+                ("set", [scope, id, value]) => ("set", *scope, *id, *value),
+                ("open-scope", [scope]) => ("open_scope", *scope, "", ""),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action =
+                match crabby_shell::agent::AgentApi::parse_policy_action(op2, scope, id, value) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("surfaces policy: {e}");
+                        return 2;
+                    }
+                };
+            outcome_code(&PolicySurface::load().apply(action, true))
+        }
+        ["search-privacy", "state"] => {
+            for row in SearchSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["search-privacy", "decide", action, rest @ ..] => {
+            for row in SearchSurface::load().decision_rows(action, rest.first().copied()) {
+                println!("{row}");
+            }
+            0
+        }
+        ["search-privacy", op, rest @ ..] => {
+            if let Some(code) = need_confirm("search-privacy") {
+                return code;
+            }
+            let (op2, key, on, number) = match (*op, rest) {
+                ("set-bool", [key, v]) => ("set_bool", *key, *v == "on", 0u64),
+                ("set-number", [key, v]) => match v.parse::<u64>() {
+                    Ok(n) => ("set_number", *key, false, n),
+                    Err(_) => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                },
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action =
+                match crabby_shell::agent::AgentApi::parse_search_action(op2, key, on, number) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("surfaces search-privacy: {e}");
+                        return 2;
+                    }
+                };
+            outcome_code(&SearchSurface::load().apply(action, true))
+        }
+        ["plans", op, rest @ ..] => {
+            // Preview only: no --confirm, nothing executes.
+            let (value, extra, number, number2, on) = match (*op, rest) {
+                ("stored", []) => ("", "", 0u64, 0u64, false),
+                ("optimize", [mount, fs_media, size, free]) => {
+                    match (size.parse::<u64>(), free.parse::<u64>()) {
+                        (Ok(a), Ok(b)) => (*mount, *fs_media, a, b, false),
+                        _ => {
+                            eprintln!("{USAGE}");
+                            return 2;
+                        }
+                    }
+                }
+                ("pool", [resiliency, members]) => (*resiliency, *members, 0, 0, false),
+                ("pool", [resiliency, members, ack]) => {
+                    (*resiliency, *members, 0, 0, *ack == "ack")
+                }
+                ("remote", [peer, auth]) => (*peer, *auth, 0, 0, false),
+                ("remote", [peer, auth, active]) => match active.parse::<u64>() {
+                    Ok(n) => (*peer, *auth, n, 0, false),
+                    Err(_) => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                },
+                ("dial", [number]) => (*number, "", 0, 0, false),
+                ("speech", [voice, rate, pitch]) => {
+                    match (rate.parse::<u64>(), pitch.parse::<u64>()) {
+                        (Ok(a), Ok(b)) => (*voice, "", a, b, false),
+                        _ => {
+                            eprintln!("{USAGE}");
+                            return 2;
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let request = match crabby_shell::agent::AgentApi::parse_plan_request(
+                op, value, extra, number, number2, on,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("surfaces plans: {e}");
+                    return 2;
+                }
+            };
+            for row in PlansSurface::load().preview(&request) {
+                println!("{row}");
+            }
+            0
         }
         _ => {
             eprintln!("{USAGE}");
@@ -18280,11 +18875,13 @@ mod layout_tests {
         let mut shell = Shell::new(View::Control);
         shell.category = Category::Personalization;
         let rows = shell_settings_rows(&shell);
-        // Shortcut rows + reset/clear + profiles header (+ one
-        // apply row per saved profile on this machine).
+        // Shortcut header/rows + reset + profiles header (+ one
+        // apply row per saved profile) + layouts header/open +
+        // session + quick/switcher/idle/audit + family/policy/
+        // search-privacy/plans + clear launch history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 4 + shell.profiles.len()
+            ShellAction::all().len() + 15 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));

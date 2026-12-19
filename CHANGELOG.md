@@ -7,6 +7,50 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell family/policy/search/plans surfaces (2026-12-19)
+- **Family safety is a shared surface**: child profiles were
+  readable only through the family-gate seam. `FamilySurface`
+  drives add/remove child, screen-time/bedtime limits, blocked
+  categories, web filter and purchase approval over the applet
+  backend state file (canonicalized, atomic 0600, corrupt state
+  refuses writes), with a decision preview (enforcement stays
+  the family-gate login/lock seam), the Settings "family"
+  card, CLI `surfaces family ...`, and agent
+  `shell.family_state` (sensitive) / `family_apply`
+  (tighten-only, host-confirmation-only at the bus).
+- **Group policy is editable through one entry point**: the
+  policy catalog was consumed by `policy_gate` but editable
+  nowhere shared. `PolicySurface` shows effective state +
+  winning scope + shadowed entries and sets catalog policies
+  in computer/user scope behind the Settings "policy" card,
+  CLI `surfaces policy ...`, and agent `shell.policy_state` /
+  `policy_apply` (tighten-only: an agent cannot re-enable its
+  own access; host-confirmation-only).
+- **Search privacy prefs are a shared surface**:
+  `SearchSurface` exposes allowlisted index/web/history/agent
+  toggles and bounded numbers (bounds refuse, never clamp),
+  index root/exclusion counts and validation, and an
+  agent-action decision preview - never queries, paths or
+  history content - behind the Settings "search-privacy"
+  card, CLI `surfaces search-privacy ...`, and agent
+  `shell.search_prefs_state` (sensitive) / `search_prefs_apply`
+  (tighten-only). Writes persist as `ext.search.*` overrides
+  via atomic merge-save.
+- **Applet plans have a preview consumer**: the pure
+  optimize/pool/color/remote/modem/speech planners had no
+  consumer at all. `PlansSurface` previews stored-state
+  summary, optimize and pool plans over caller-supplied facts
+  (labelled as such; system/boot pool members and unknown
+  media refuse/skip honestly), remote session decisions
+  (key-only assumption stated; no connection), and dial/speech
+  refusals where no backend inventory exists. Preview only:
+  nothing spawns, trims, pools, assigns, dials, speaks or
+  connects. Settings "plans" card, CLI `surfaces plans ...`,
+  agent `shell.plans_preview`.
+- Search/Personalization rows deep-link to the four cards;
+  chrome strings localized en/fr/es/de/ar. Catalog pin
+  736 to 743.
+
 ### Shell quick/switcher/idle/audit surfaces + taskbar close (2026-12-19)
 - **Quick Settings is a shared surface**: the panel was
   GUI-only and layout edits bypassed any shared entry point.

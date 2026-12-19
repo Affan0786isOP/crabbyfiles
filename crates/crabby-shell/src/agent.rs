@@ -43,12 +43,13 @@ use crate::session_restore::{
     SessionRestorePlan, SessionRestorePolicy,
 };
 use crate::shell_surfaces::{
-    DesktopAction, DesktopSurface, DigestAction, IdleAction2, IdleSurface, LayoutAction,
-    LayoutSurface, LockAction, LockSurface, NotificationAction2, NotificationSurface,
-    PolicyAuditAction, PolicyAuditSurface, ProgressAction, ProgressSurface, QuickAction,
-    QuickSurface, SessionAction, SessionSurface, StartAction, StartSurface, StatusInputs,
-    SurfaceOutcome, SwitcherAction, SwitcherSurface, TaskbarPinAction, TaskbarSurface, TraySurface,
-    TraySurfaceAction, WindowAction, WindowSurface,
+    DesktopAction, DesktopSurface, DigestAction, FamilyAction, FamilySurface, IdleAction2,
+    IdleSurface, LayoutAction, LayoutSurface, LockAction, LockSurface, NotificationAction2,
+    NotificationSurface, PlanRequest, PlansSurface, PolicyAction, PolicyAuditAction,
+    PolicyAuditSurface, PolicySurface, ProgressAction, ProgressSurface, QuickAction, QuickSurface,
+    SearchAction, SearchSurface, SessionAction, SessionSurface, StartAction, StartSurface,
+    StatusInputs, SurfaceOutcome, SwitcherAction, SwitcherSurface, TaskbarPinAction,
+    TaskbarSurface, TraySurface, TraySurfaceAction, WindowAction, WindowSurface,
 };
 use crate::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crate::switcher::{SwitcherGrouping, SwitcherOrder, SwitcherScope};
@@ -293,6 +294,14 @@ pub struct AgentApi {
     pub switcher: SwitcherSurface,
     pub idle: IdleSurface,
     pub policy_audit: PolicyAuditSurface,
+    /// Family safety / group policy / search privacy / applet
+    /// plans (shell-next16 shared surfaces). Agent writes are
+    /// tighten-only; plans are preview-only reads; family and
+    /// search state are sensitive at the bus.
+    pub family: FamilySurface,
+    pub policy: PolicySurface,
+    pub search_prefs: SearchSurface,
+    pub plans: PlansSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -328,6 +337,10 @@ impl AgentApi {
             switcher: SwitcherSurface::in_memory(),
             idle: IdleSurface::in_memory(),
             policy_audit: PolicyAuditSurface::in_memory(),
+            family: FamilySurface::in_memory(),
+            policy: PolicySurface::in_memory(),
+            search_prefs: SearchSurface::in_memory(),
+            plans: PlansSurface::in_memory(),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -353,6 +366,10 @@ impl AgentApi {
         self.switcher = SwitcherSurface::load(data_dir);
         self.idle = IdleSurface::load(data_dir);
         self.policy_audit = PolicyAuditSurface::load();
+        self.family = FamilySurface::load();
+        self.policy = PolicySurface::load();
+        self.search_prefs = SearchSurface::load();
+        self.plans = PlansSurface::load();
     }
 
     /// True when surfaces are attached to persisted stores
@@ -712,6 +729,36 @@ impl AgentApi {
             "Prune the policy audit log to the newest N decisions (corrupt log refused, evidence preserved; confirmation-gated)",
         ));
         v.last_mut().unwrap().name = "policy_audit_apply";
+        // Shell-next16 surfaces: family safety, group policy,
+        // search privacy, applet plans (preview-only).
+        v.push(read(
+            "Family safety state: child profiles, limits, bedtime, blocked categories (sensitive read; enforcement is the family-gate seam)",
+        ));
+        v.last_mut().unwrap().name = "family_state";
+        v.push(control(
+            "Apply a family action: add child, screen-time/bedtime limits, block category, web filter, purchase approval (tighten-only for agents; confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "family_apply";
+        v.push(read(
+            "Group policy state: catalog policies with effective state and winning scope, shadowed entries",
+        ));
+        v.last_mut().unwrap().name = "policy_state";
+        v.push(control(
+            "Apply a group policy action: set a catalog policy in computer/user scope (tighten-only for agents; confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "policy_apply";
+        v.push(read(
+            "Search privacy/index prefs: allowlisted toggles, index root/exclusion counts, validation (no queries, paths or history content)",
+        ));
+        v.last_mut().unwrap().name = "search_prefs_state";
+        v.push(control(
+            "Apply a search pref: allowlisted boolean/number prefs (tighten-only for agents; confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "search_prefs_apply";
+        v.push(read(
+            "Applet plan preview: optimize/pool/remote/dial/speech planning over caller-supplied facts (preview only; nothing spawns or connects)",
+        ));
+        v.last_mut().unwrap().name = "plans_preview";
         v
     }
 
@@ -2660,7 +2707,250 @@ impl AgentApi {
         Ok(out)
     }
 
+    // ----- shell-next16 surfaces -----
+
+    pub fn family_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("family state")?;
+        self.family.reload();
+        Ok(self.family.state_rows())
+    }
+
+    pub fn family_apply(
+        &mut self,
+        action: FamilyAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("family_apply", confirmed, now)?;
+        self.family.reload();
+        // Agent path is tighten-only; loosening a child limit
+        // needs the confirmed user in Settings.
+        let out = self.family.apply(action, false);
+        self.log(
+            now,
+            "family_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "family limits can be changed again from Settings or this verb (tighten-only)",
+        );
+        Ok(out)
+    }
+
+    pub fn policy_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("policy state")?;
+        self.policy.reload();
+        Ok(self.policy.state_rows())
+    }
+
+    pub fn policy_apply(
+        &mut self,
+        action: PolicyAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("policy_apply", confirmed, now)?;
+        self.policy.reload();
+        let out = self.policy.apply(action, false);
+        self.log(
+            now,
+            "policy_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "policy can be changed again from Settings or this verb (tighten-only)",
+        );
+        Ok(out)
+    }
+
+    pub fn search_prefs_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("search prefs state")?;
+        self.search_prefs.reload();
+        Ok(self.search_prefs.state_rows())
+    }
+
+    pub fn search_prefs_apply(
+        &mut self,
+        action: SearchAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("search_prefs_apply", confirmed, now)?;
+        self.search_prefs.reload();
+        let out = self.search_prefs.apply(action, false);
+        self.log(
+            now,
+            "search_prefs_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "search prefs can be changed again from Settings or this verb (tighten-only)",
+        );
+        Ok(out)
+    }
+
+    pub fn plans_preview(&mut self, request: PlanRequest) -> Result<Vec<String>, String> {
+        self.read_gate("applet plans preview")?;
+        Ok(self.plans.preview(&request))
+    }
+
     /// Shared op parsing for GUI/CLI/agent (one grammar).
+    pub fn parse_family_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+    ) -> Result<FamilyAction, String> {
+        use crate::settings_family::{AgeBand, BedtimeWindow};
+        Ok(match op {
+            "add_child" => FamilyAction::AddChild {
+                name: name.to_string(),
+                age_band: AgeBand::from_slug(value)
+                    .ok_or_else(|| format!("age band must be under-13 or teen, not {value:?}"))?,
+            },
+            "remove_child" => FamilyAction::RemoveChild {
+                name: name.to_string(),
+            },
+            "screen_time" => FamilyAction::SetScreenTime {
+                name: name.to_string(),
+                mins: if value == "unlimited" {
+                    None
+                } else {
+                    Some(
+                        u32::try_from(number)
+                            .map_err(|_| "screen-time minutes too large".to_string())?,
+                    )
+                },
+            },
+            "bedtime" => FamilyAction::SetBedtime {
+                name: name.to_string(),
+                window: if value == "none" {
+                    None
+                } else {
+                    let (start, end) = value.split_once('-').ok_or_else(|| {
+                        format!("bedtime must be START-END hours or none, not {value:?}")
+                    })?;
+                    Some(
+                        BedtimeWindow::new(
+                            start
+                                .parse()
+                                .map_err(|_| "bedtime start hour".to_string())?,
+                            end.parse().map_err(|_| "bedtime end hour".to_string())?,
+                        )
+                        .map_err(|e| format!("{e:?}"))?,
+                    )
+                },
+            },
+            "block" => FamilyAction::BlockCategory {
+                name: name.to_string(),
+                category: value.to_string(),
+            },
+            "unblock" => FamilyAction::UnblockCategory {
+                name: name.to_string(),
+                category: value.to_string(),
+            },
+            "web_filter" => FamilyAction::SetWebFilter {
+                name: name.to_string(),
+                on,
+            },
+            "purchase_approval" => FamilyAction::SetPurchaseApproval { on },
+            other => return Err(format!("unknown family action {other:?}")),
+        })
+    }
+
+    pub fn parse_policy_action(
+        op: &str,
+        scope: &str,
+        id: &str,
+        value: &str,
+    ) -> Result<PolicyAction, String> {
+        use crate::settings_policy::{PolicyScope, PolicyState};
+        let scope = PolicyScope::from_slug(scope)
+            .ok_or_else(|| format!("scope must be computer or user, not {scope:?}"))?;
+        Ok(match op {
+            "set" => PolicyAction::Set {
+                scope,
+                id: id.to_string(),
+                state: match value {
+                    "disabled" => PolicyState::Disabled,
+                    "not-configured" => PolicyState::NotConfigured,
+                    "enabled" => PolicyState::Enabled(None),
+                    other => PolicyState::Enabled(Some(other.to_string())),
+                },
+            },
+            "open_scope" => PolicyAction::SetOpenScope { scope },
+            other => return Err(format!("unknown policy action {other:?}")),
+        })
+    }
+
+    pub fn parse_search_action(
+        op: &str,
+        key: &str,
+        on: bool,
+        number: u64,
+    ) -> Result<SearchAction, String> {
+        Ok(match op {
+            "set_bool" => SearchAction::SetBool {
+                key: key.to_string(),
+                on,
+            },
+            "set_number" => SearchAction::SetNumber {
+                key: key.to_string(),
+                value: number,
+            },
+            other => return Err(format!("unknown search prefs action {other:?}")),
+        })
+    }
+
+    pub fn parse_plan_request(
+        op: &str,
+        value: &str,
+        extra: &str,
+        number: u64,
+        number2: u64,
+        on: bool,
+    ) -> Result<PlanRequest, String> {
+        Ok(match op {
+            "stored" => PlanRequest::StoredSummary,
+            // extra is "filesystem:media" (caller-supplied facts).
+            "optimize" => PlanRequest::Optimize {
+                mount: value.to_string(),
+                filesystem: extra
+                    .split_once(':')
+                    .map(|(fs, _)| fs.to_string())
+                    .unwrap_or_else(|| extra.to_string()),
+                media: extra
+                    .split_once(':')
+                    .map(|(_, m)| m.to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                size_bytes: number,
+                free_bytes: number2,
+            },
+            "pool" => PlanRequest::Pool {
+                resiliency: value.to_string(),
+                members: extra
+                    .split(',')
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                acknowledge_erasure: on,
+            },
+            "remote" => PlanRequest::RemoteSession {
+                peer_ip: value.to_string(),
+                offered_auth: extra.to_string(),
+                active_sessions: u16::try_from(number)
+                    .map_err(|_| "active sessions too large".to_string())?,
+            },
+            "dial" => PlanRequest::Dial {
+                number: value.to_string(),
+            },
+            "speech" => PlanRequest::SpeechCalibration {
+                voice_id: value.to_string(),
+                rate_wpm: u16::try_from(number).map_err(|_| "rate too large".to_string())?,
+                pitch: u16::try_from(number2).map_err(|_| "pitch too large".to_string())?,
+            },
+            other => return Err(format!("unknown plan preview {other:?}")),
+        })
+    }
+
     pub fn parse_quick_action(
         op: &str,
         value: &str,
@@ -3581,6 +3871,106 @@ mod tests {
             "idle_apply",
             "policy_audit_state",
             "policy_audit_apply",
+        ] {
+            assert!(names.contains(&verb), "missing action {verb}");
+        }
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.contains("unlock") || n.contains("credential")),
+            "no credential/unlock verb may exist"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn family_policy_search_plans_verbs_gate_and_tighten() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-agent16-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo(perms);
+        // Isolate from the real settings/applet stores.
+        let roots = crate::settings_applet_backends::BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.join("config"),
+        };
+        api.family = FamilySurface::with_roots(roots.clone());
+        api.policy = PolicySurface::with_roots(roots.clone());
+        api.search_prefs = SearchSurface::with_path(dir.join("settings.toml"));
+        api.plans = PlansSurface::with_roots(roots);
+        assert!(api
+            .family_state()
+            .unwrap()
+            .iter()
+            .any(|r| r == "children:0"));
+        assert!(api
+            .policy_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("policy:agent.access:")));
+        assert!(api
+            .search_prefs_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("pref:web.enabled:")));
+        assert!(api
+            .plans_preview(AgentApi::parse_plan_request("stored", "", "", 0, 0, false).unwrap())
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("execution:preview only")));
+        // Unconfirmed write refuses.
+        assert!(api
+            .family_apply(
+                AgentApi::parse_family_action("add_child", "Sam", "teen", 0, false).unwrap(),
+                false,
+                1000,
+            )
+            .is_err());
+        let out = api
+            .family_apply(
+                AgentApi::parse_family_action("add_child", "Sam", "teen", 0, false).unwrap(),
+                true,
+                1001,
+            )
+            .unwrap();
+        assert!(out.is_applied(), "{}", out.message);
+        // Agent loosening refuses through every surface.
+        let out = api
+            .policy_apply(
+                AgentApi::parse_policy_action("set", "user", "agent.access", "enabled").unwrap(),
+                true,
+                1002,
+            )
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+        let out = api
+            .search_prefs_apply(
+                AgentApi::parse_search_action("set_bool", "web.enabled", true, 0).unwrap(),
+                true,
+                1003,
+            )
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "family_state",
+            "family_apply",
+            "policy_state",
+            "policy_apply",
+            "search_prefs_state",
+            "search_prefs_apply",
+            "plans_preview",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }

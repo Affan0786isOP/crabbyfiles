@@ -2425,3 +2425,36 @@ app, the testing still owed before the app can be called done.
       taskbar close against real compositor windows; GUI
       pointer/keyboard, screen reader, native-speaker i18n,
       high-DPI; Windows/macOS/Linux
+
+## Shell family/policy/search/plans (2026-12-19, chief/shell-next16)
+- [x] Offline scoped tests: crabby-shell lib filtered
+      shell_surfaces/agent/core/settings_applet_backends/
+      consumers 86 passed; crabby-shell bin layout 18 passed
+      (shortcut-row count formula updated for the surface
+      rows added since shell-next14); crabby-agent lib
+      filtered shell 11 passed + catalog pin measured 743.
+      Full crabby-agent lib: 59 passed, 2 failed pre-existing/
+      unrelated (calculator programmer decimal, live undo
+      Wi-Fi backend nmcli/rfkill absent on VM)
+- [x] CLI smoke isolated data/settings dirs: family
+      state/add-child (unconfirmed refused)/screen-time/
+      bedtime/block/decision, policy set/state, search-privacy
+      set-bool/set-number bounds refused/decide, plans
+      stored/optimize/pool system-member refused/remote
+      refused/dial refused; family/policy/settings stores 0600
+- [x] Headless Light/Dark/Glass renders visually verified
+      (all 12 read; Glass cards opaque, no overlap, real
+      seeded state on first paint): Settings family/policy/
+      search-privacy/plans cards. Gallery 2214 to 2226 exact
+      (header == refs == disk == TOC == 2226; no new exact
+      duplicates among the 12)
+- [ ] Real-host proof: family enforcement in live
+      login/lock sessions (usage tracking, category/app
+      blocking, web filter backend); policy consumption by
+      every honoured backend on real sessions; search index/
+      web/semantic backends honouring prefs live; applet plan
+      execution backends (TRIM/defrag helper, pool creation,
+      colord assignment, remote host listener, modem dial,
+      speech synthesizer) - previews only here; GUI
+      pointer/keyboard, screen reader, native-speaker i18n,
+      high-DPI; Windows/macOS/Linux

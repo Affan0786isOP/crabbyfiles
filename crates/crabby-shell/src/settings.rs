@@ -856,7 +856,7 @@ pub fn write_config_document(cfg: &Config) -> std::io::Result<()> {
     write_config_atomic(&Settings::file_path(), cfg)
 }
 
-fn write_config_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
+pub(crate) fn write_config_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
