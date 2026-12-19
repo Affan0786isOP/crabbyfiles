@@ -24,7 +24,16 @@ Type=simple
 # append --family-child NAME and/or --tz-offset-secs N (fixed
 # offset) or --tz-file PATH (TZif database, DST-aware; the
 # two timezone options conflict). A family block is surfaced
-# and audited, not enforced.
+# and audited; with --family-child the loop also publishes
+# the family-gate seam (applets/family-gate.txt under the
+# settings tree, already in ReadWritePaths below) whenever
+# the verdict changes -- even with the packaged --dry-run,
+# which only stops the idle actuators -- so crabby-login/
+# crabby-lock can enforce it. Point their
+# CRABBY_FAMILY_GATE_FILE at that seam file, or append
+# --no-family-gate-publish to keep the block surface/audit
+# only. The packaged unit has no family child, so nothing
+# is published by default.
 RuntimeDirectory=crabby-session
 RuntimeDirectoryMode=0700
 ExecStart=/usr/local/bin/crabby-shell session-services --dry-run --activity-file %t/crabby-session/activity.seam

@@ -114,6 +114,8 @@ pub mod agent;
 pub mod analysis;
 #[cfg(test)]
 mod hostile;
+#[cfg(test)]
+mod password_sweep;
 pub use crabby_core::password_prompt;
 pub mod probe;
 pub use analysis::{

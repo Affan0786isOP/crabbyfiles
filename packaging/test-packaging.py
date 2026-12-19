@@ -6,6 +6,9 @@ scripts only copy files; compiling 38 release binaries to test
 copying would prove nothing extra) and asserts what lands
 where:
 
+- check-release-facts.py secondary counts (ARCHITECTURE +
+  draft-notes re-measure + every stacked gallery header) pass
+  on a matching fixture and fail on mutated counts;
 - check-suite-catalog.py passes, and fails on a mutated fixture
   (catalog row removed, stale exe added to the .iss) so the
   drift guard itself is tested, not just trusted;
@@ -2873,6 +2876,47 @@ def test_render_tools_strict(tmp):
         check(r.returncode == 2 and intact,
               f"{script} refuses symlinked output rc2, victim "
               f"intact (got rc={r.returncode})")
+def test_release_facts_secondary_counts(tmp):
+    # Mutation fixture: ARCHITECTURE/draft re-measure counts and
+    # the second stacked gallery header were unpinned, so a
+    # catalog/gallery landing could stale them silently.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "check_release_facts",
+        ROOT / "packaging/check-release-facts.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    root = tmp / "release-facts-secondary"
+    (root / "docs/releases").mkdir(parents=True)
+    (root / "docs/ARCHITECTURE.md").write_text(
+        "**51 crates**, **2,127 screenshots**,"
+        " **691 typed actions**\n")
+    (root / "docs/releases/v0.2.0-draft-notes.md").write_text(
+        "(2,127 PNGs on `main` at re-measure; catalog 691"
+        " typed actions, suite 40 rows, 51 crates)\n")
+    check(mod.secondary_count_problems(root, 691, 2127, 51, 40) == [],
+          "release-facts secondary counts pass on matching fixture")
+    check(mod.gallery_header_problems(
+        "**2127 screenshots.** a\n**2127 screenshots.** b\n"
+        "history **949 screenshots.** inline\n", 2127) == [],
+        "release-facts stacked gallery headers pass, inline "
+        "historical count exempt")
+    (root / "docs/ARCHITECTURE.md").write_text(
+        "**50 crates**, **2,120 screenshots**,"
+        " **690 typed actions**\n")
+    (root / "docs/releases/v0.2.0-draft-notes.md").write_text(
+        "(2,120 PNGs on `main`; catalog 690 typed actions,"
+        " suite 39 rows, 50 crates)\n")
+    problems = mod.secondary_count_problems(root, 691, 2127, 51, 40)
+    check(len(problems) == 7,
+          f"release-facts secondary count mutations caught "
+          f"(got {problems})")
+    check(len(mod.gallery_header_problems(
+        "**2127 screenshots.** a\n**2120 screenshots.** b\n",
+        2127)) == 1,
+        "release-facts stale second gallery header caught")
+
+
 def test_checker_strict_args(tmp):
     # Bogus/repeated flags are usage errors (rc2), never silently
     # ignored -- a typoed flag must not run the default check,
@@ -3032,6 +3076,25 @@ def _session_services_unit_problems(text):
                    "WantedBy=graphical-session.target"):
         if needle not in text:
             problems.append(f"unit missing {needle}")
+    # The family-gate auto-publish behavior must stay
+    # documented in the unit: adding --family-child via
+    # drop-in publishes the seam even under --dry-run unless
+    # opted out, and login/lock need the env pointer. Pin
+    # the comment tokens so the note cannot silently rot.
+    for needle in ("--no-family-gate-publish",
+                   "CRABBY_FAMILY_GATE_FILE",
+                   "applets/family-gate.txt"):
+        if needle not in text:
+            problems.append(f"unit missing family-gate note {needle}")
+    # ...but the packaged default itself must not opt out or
+    # configure a child: publishing stays a drop-in choice.
+    if exec_lines:
+        argv = exec_lines[0].removeprefix("ExecStart=").split()
+        if "--family-child" in argv:
+            problems.append("packaged unit must not set --family-child")
+        if "--no-family-gate-publish" in argv:
+            problems.append(
+                "packaged unit must not set --no-family-gate-publish")
     return problems
 
 
@@ -3054,6 +3117,9 @@ def test_session_services_unit(tmp):
     mutated = text.replace("activity.seam", "other.seam")
     check(_session_services_unit_problems(mutated),
           "desyncing the activity seam path is caught")
+    mutated = text.replace("--no-family-gate-publish", "--bogus")
+    check(_session_services_unit_problems(mutated),
+          "dropping the family-gate opt-out note is caught")
 
 
 def main():
@@ -3076,6 +3142,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="crabby-packaging-") as td:
         tmp = pathlib.Path(td)
         test_checker(rows, tmp)
+        test_release_facts_secondary_counts(tmp)
         test_checker_strict_args(tmp)
         test_workflow_wiring()
         test_workflow_paths()

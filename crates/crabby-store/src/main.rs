@@ -4527,6 +4527,22 @@ Usage:
   crabby-store --recover-uninstalls [--home <dir>]
                (roll a pending uninstall journal forward;
                refuses, journal kept, on version drift)
+  crabby-store --install-batch-execute --request <app-id> ...
+               --manifest-file <signed manifest> --pubkey <64 hex>
+               --artifact <app-id>=<local-file> ...
+               [--depends ...] [--range-depends ...]
+               [--opt-in <app-id> ...] [--no-recommended]
+               [--budget-bytes <n>] [--home <dir>]
+               (Leap-24: execute the unified resolution batch
+               on disk from local artifact files — whole batch
+               preflighted against the signed entries, journaled,
+               dependencies first, state saved once; a bad or
+               missing artifact refuses everything)
+  crabby-store --recover-install-batch [--home <dir>]
+               (roll a pending install batch journal forward
+               when every artifact landed verified, otherwise
+               roll the unrecorded items back; refuses, journal
+               kept, on version drift)
   crabby-store --offline-bundle --request <app-id> ...
                --manifest-file <signed manifest> --pubkey <64 hex>
                [--depends <app>:<dependency>[@<min-version>] ...]
@@ -5409,6 +5425,89 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--install-batch-execute") {
+            // Leap-24 on-disk batch install: signed manifest
+            // required (artifacts pinned from it), local
+            // artifact files only, persisted state is the
+            // installed set. Caller --installed refused.
+            if has("--installed") {
+                return Err(
+                    "--install-batch-execute acts on persisted state; --installed overrides are plan-only"
+                        .into(),
+                );
+            }
+            let mut requested: Vec<String> = Vec::new();
+            let mut artifacts: Vec<(String, std::path::PathBuf)> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--request" => {
+                        let id = args.get(i + 1).ok_or("--request needs an app id")?;
+                        if id.is_empty() || id.chars().count() > 128 {
+                            return Err(format!("bad --request app id {id:?}"));
+                        }
+                        requested.push(id.clone());
+                        i += 1;
+                    }
+                    "--artifact" => {
+                        let spec = args.get(i + 1).ok_or("--artifact needs <app-id>=<path>")?;
+                        let (app, path) = spec
+                            .split_once('=')
+                            .ok_or_else(|| format!("bad --artifact {spec:?} (want app-id=path)"))?;
+                        if app.is_empty() || path.is_empty() {
+                            return Err(format!("bad --artifact {spec:?} (want app-id=path)"));
+                        }
+                        artifacts.push((app.to_string(), std::path::PathBuf::from(path)));
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if requested.is_empty() {
+                return Err("--install-batch-execute needs at least one --request <app-id>".into());
+            }
+            let manifest_path = arg_value(args, "--manifest-file").ok_or(
+                "--install-batch-execute needs --manifest-file <signed manifest> --pubkey <64 hex>",
+            )?;
+            let manifest =
+                load_signed_manifest_file(std::path::Path::new(manifest_path), &cli_pubkey(args)?)
+                    .map_err(|e| e.to_string())?;
+            cli_manifest_freshness(&manifest)?;
+            cli_channel_gate(args, &manifest)?;
+            let caller_relations = parse_relation_specs(args)?;
+            let relations = merge_relations(&relations_from_manifest(&manifest), &caller_relations);
+            let (caller_ranged, optional_policy) = parse_ranged_specs(args)?;
+            let ranged =
+                merge_ranged_relations(&ranged_relations_from_manifest(&manifest), &caller_ranged);
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let report = execute_install_batch(
+                &home,
+                &requested,
+                &manifest,
+                &relations,
+                &ranged,
+                &optional_policy,
+                &artifacts,
+                now_unix(),
+            )?;
+            print!("{}", report.report_text());
+            return Ok(());
+        }
+        if has("--recover-install-batch") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let report = recover_install_batch(&home, now_unix())?;
+            if !report.recovered {
+                println!("install batch recovery: no pending journal");
+            } else {
+                print!("{}", report.report_text());
+            }
+            return Ok(());
+        }
         if has("--resolve-install") {
             // Leap-6 wiring of the Leap-2 deps planner, Leap-8
             // signed lines: relations signed in the verified
@@ -6143,6 +6242,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--uninstall-plan",
         "--uninstall-execute",
         "--recover-uninstalls",
+        "--install-batch-execute",
+        "--recover-install-batch",
         "--history",
         "--plan-updates",
         "--resolve-install",

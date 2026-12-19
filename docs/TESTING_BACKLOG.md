@@ -452,7 +452,19 @@ app, the testing still owed before the app can be called done.
       7-Zip binary not yet)
 - [ ] Crabby-written ZIP/TAR/7z extracted by third-party tools
       (7-Zip, WinRAR, libarchive, py7zr) with exact contents
-- [ ] Password-path mutation/truncation sweeps (KDF cost noted)
+- [x] Password-path mutation/truncation sweeps (KDF cost noted)
+      (2026-12-18: `password_sweep` tests sweep ZipCrypto,
+      WinZip AES AE-1/AE-2, 7z AES folder/header, RAR5
+      entry/headers and RAR4 entry/headers through the app
+      model — every truncation/offset for the cheap-KDF
+      formats, strided for RAR (fixed 262144-round RAR4 KDF,
+      RAR5 kdf_count-12 fixture), cycles=19 7z fixtures
+      excluded for KDF cost; structural salt/IV/check-value/
+      KDF-parameter mutations pin wrong-password vs corrupt
+      and the NumCyclesPower/kdf_count <= 24 caps refuse
+      before hashing. Still owed above: real WinRAR/7-Zip
+      binary interop; a hostile header can still force one
+      bounded 2^24 derivation at the cap)
 - [x] ZIP64 read/write: python zipfile + Info-ZIP unzip interop,
       saturated-field and extra-field edge cases (2026-12-17:
       python force_zip64 archive opens/tests clean; Crabby
@@ -1664,6 +1676,19 @@ app, the testing still owed before the app can be called done.
       attempt with the family reason before lockout/
       authenticator (no lockout penalty, preview honesty
       kept). Fixture/model evidence only
+- [x] Family-gate auto-publish wiring (2026-12-18, glint):
+      `session_services` tick publishes `applets/family-gate.txt`
+      on verdict change when a family child is configured
+      (`publish_family_gate` config, default on; CLI
+      `--no-family-gate-publish` strict rc2 opt-out, conflicts
+      with `--touch-activity`; publishing happens even under
+      `--dry-run`, which only stops idle actuators; summary
+      line gains `family_gate_publishes`/`family_gate_errors`);
+      packaged unit comment + test-packaging pins document the
+      drop-in behavior and the `CRABBY_FAMILY_GATE_FILE`
+      pointer login/lock need. Fixture/model evidence only —
+      live greeter/session enforcement stays owed in the
+      live-session item below
 - [x] Session-services DST timezone database (2026-12-18,
       glint): `LoopOptions.tz_database` resolves the family
       date/hour offset per tick via `TzDatabase::offset_at`
@@ -2034,3 +2059,21 @@ app, the testing still owed before the app can be called done.
       double `note_file_complete_sent` refused; compat 281
       lib + 12 + 12 audit tests. Fixture evidence only; live
       guest proof stays owed above
+
+## Explorer Trash service + browser (2026-12-18, chief lane 1)
+- [x] Core trash_service unit tests (offline): deletion-date
+      parsing (offsets/fraction/leap/invalid), enriched
+      entries/stats/sort/search, restore policies
+      (fail/unique/replace-file-only) + restore-to + batch
+      reports, retention prune plans (age/count/size) with
+      fingerprint-bound execution, orphan health/purge,
+      directorysizes round-trip + refresh, per-volume trash
+      choice, Windows $I v1/v2 parse + $Recycle.Bin scan,
+      macOS .Trash scan, symlink-safe bounded sizing
+- [ ] Trash browser Light/Dark/Glass screenshots (headless
+      `trash` scene seeded; not yet captured) and real-input
+      restore/delete/empty confirmation pass
+- [ ] Real GNOME/KDE trash interop (items trashed by each
+      appearing in the other), per-volume .Trash-<uid> on a
+      real removable mount, Windows/macOS bin listing proof
+      on real hardware (parsers are fixture-proven only)

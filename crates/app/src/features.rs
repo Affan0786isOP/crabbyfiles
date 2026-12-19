@@ -136,6 +136,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("network-disconnect", "cmd.network_disconnect", "Esc"),
     ("tags", "cmd.tags", ""),
     ("open-with", "menu.open_with", ""),
+    ("trash-browser", "cmd.trash_browser", ""),
     ("toggle-shelf", "cmd.toggle_shelf", "Ctrl+Shift+D"),
     ("add-shelf", "cmd.add_shelf", ""),
     ("paste-file", "cmd.paste_file", "Ctrl+Alt+V"),
@@ -1525,6 +1526,7 @@ impl App {
             }
             "tags" => self.open_tag_dialog(),
             "open-with" => self.open_with_selected(),
+            "trash-browser" => self.open_trash_browser(),
             "toggle-shelf" => self.toggle_shelf(),
             "add-shelf" => self.add_selected_to_shelf(),
             "paste-file" => self.paste_as_file(window),
@@ -4233,6 +4235,7 @@ impl App {
         self.draw_hostkey_prompt(p, text, w, h);
         self.draw_tag_dialog(p, text, w, h);
         self.draw_open_with(p, text, w, h);
+        self.draw_trash_browser(p, text, w, h);
         self.draw_properties(p, text, w, h);
         self.draw_ops(p, text, w, h);
         self.draw_wizard(p, text, w, h);
@@ -4317,6 +4320,10 @@ impl App {
         }
         if self.open_with_dlg.is_some() {
             self.open_with_key(key, mods);
+            return Some(false);
+        }
+        if self.trash_dlg.is_some() {
+            self.trash_key(key, mods);
             return Some(false);
         }
         if self.tag_dlg.is_some() {
@@ -4697,6 +4704,9 @@ impl App {
         }
         if self.open_with_dlg.is_some() {
             return self.open_with_click(x, y, w, h);
+        }
+        if self.trash_dlg.is_some() {
+            return self.trash_click(x, y, w, h);
         }
         if self.tag_dlg.is_some() {
             return self.tag_dialog_click(x, y, w, h);

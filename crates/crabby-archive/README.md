@@ -94,7 +94,11 @@ new dependencies). Container/codec work is reused read-only from
   compressed, split volumes included) and encrypted headers
   decrypt through the `*_with_password` APIs, and the GUI
   prompts (masked, retry/cancel, never persisted) when an
-  operation needs one. No encrypted-archive writer is offered
+  operation needs one. Password paths are mutation/truncation
+  swept in tests (`password_sweep`: every offset for the
+  cheap-KDF formats, KDF-cost-strided for RAR; hostile KDF
+  counts above the 7z/RAR5 caps refuse before hashing).
+  No encrypted-archive writer is offered
   by policy: the legacy password schemes are
   decrypt-for-compatibility only.
 - Convert / repack (Leap 3): the Convert button (key `C`,
