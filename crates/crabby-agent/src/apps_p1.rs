@@ -364,6 +364,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "delivery_reports"
                 | "arc_assessment"
                 | "arc_verify"
+                // Leap-28: DKIM signers, TNEF sender/attachment
+                // names and S/MIME certificate subjects are
+                // personal metadata.
+                | "dkim_verify"
+                | "tnef_inspect"
+                | "smime_assess"
                 | "carddav_status"
         ) | (
             "calendar",
@@ -427,6 +433,14 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // location/OOO/free-busy to a named audience.
                 | "presence_publish_preview"
                 | "presence_publish_export"
+                // Leap-28: scheduling addresses/free-busy and
+                // feed URLs (tokenised) are personal metadata.
+                | "schedule_discovery_parse"
+                | "schedule_response_parse"
+                | "freebusy_query_plan"
+                | "webcal_subscriptions"
+                | "add_webcal_subscription"
+                | "remove_webcal_subscription"
         ) | (
             "notes",
             "read_note"
@@ -3525,6 +3539,27 @@ impl SemanticApp for MailApp {
                         ("fetch_dns", "boolean", false),
                     ],
                 ),
+                // Leap-28 DKIM crypto verification, TNEF
+                // decode and S/MIME assessment over
+                // caller-supplied bytes (base64 for binary).
+                verb(
+                    "dkim_verify",
+                    false,
+                    &[
+                        ("raw_message", "string", true),
+                        ("txt_records", "array", false),
+                        ("fetch_dns", "boolean", false),
+                    ],
+                ),
+                verb("tnef_inspect", false, &[("data_base64", "string", true)]),
+                verb(
+                    "smime_assess",
+                    false,
+                    &[
+                        ("der_base64", "string", true),
+                        ("detached_content", "string", false),
+                    ],
+                ),
                 verb("carddav_status", false, &[]),
                 verb(
                     "create_rsvp_draft",
@@ -5921,6 +5956,203 @@ impl SemanticApp for MailApp {
                     ),
                 ]))
             }
+            "dkim_verify" => {
+                let raw = arg_str(args, "raw_message")?.as_bytes().to_vec();
+                let mut records = std::collections::BTreeMap::new();
+                if args.get("txt_records").is_some() {
+                    for entry in str_arr(args, "txt_records")? {
+                        let Some((name, record)) = entry.split_once('=') else {
+                            return Err(BusError::InvalidInput {
+                                reason: "txt_records entries must be \"name=record\"".into(),
+                            });
+                        };
+                        records.insert(name.trim().to_ascii_lowercase(), record.trim().to_string());
+                    }
+                }
+                let report = self
+                    .api
+                    .dkim_verify(&raw, &records, opt_bool(args, "fetch_dns", false), now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("verdict", Json::s(report.verdict.as_str())),
+                    ("summary", Json::s(&report.summary)),
+                    ("from_domain", Json::s(&report.from_domain)),
+                    (
+                        "signatures",
+                        Json::Arr(
+                            report
+                                .signatures
+                                .iter()
+                                .map(|sig| {
+                                    Json::obj(vec![
+                                        ("domain", Json::s(&sig.domain)),
+                                        ("selector", Json::s(&sig.selector)),
+                                        ("algorithm", Json::s(&sig.algorithm)),
+                                        ("identity", Json::s(&sig.identity)),
+                                        ("aligned_with_from", Json::Bool(sig.aligned_with_from)),
+                                        ("ok", Json::Bool(sig.ok)),
+                                        ("unverifiable", Json::Bool(sig.unverifiable)),
+                                        ("detail", Json::s(&sig.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("warnings", strs_json(&report.warnings)),
+                    (
+                        "note",
+                        Json::s(
+                            "cryptographic check over caller-supplied raw bytes; DNS is unauthenticated (no DNSSEC) and a pass does not make the sender trustworthy",
+                        ),
+                    ),
+                ]))
+            }
+            "tnef_inspect" => {
+                let data =
+                    crabby_mail::base64_decode(arg_str(args, "data_base64")?).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: "data_base64 is not valid base64".into(),
+                        }
+                    })?;
+                let decoded = self.api.tnef_inspect(&data, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&decoded.summary())),
+                    (
+                        "subject",
+                        decoded
+                            .subject
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "sender_name",
+                        decoded
+                            .sender_name
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "sender_email",
+                        decoded
+                            .sender_email
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("has_body_text", Json::Bool(decoded.body_text.is_some())),
+                    ("has_rtf_body", Json::Bool(decoded.body_rtf.is_some())),
+                    (
+                        "attachments",
+                        Json::Arr(
+                            decoded
+                                .attachments
+                                .iter()
+                                .map(|att| {
+                                    Json::obj(vec![
+                                        ("filename", Json::s(&att.filename)),
+                                        ("content_type", Json::s(&att.content_type)),
+                                        ("size_bytes", Json::Num(att.declared_size as f64)),
+                                        ("embedded", Json::Bool(att.embedded)),
+                                        ("hidden", Json::Bool(att.hidden)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("warnings", strs_json(&decoded.warnings)),
+                    (
+                        "note",
+                        Json::s("decoded in memory only; nothing imported, written, or executed"),
+                    ),
+                ]))
+            }
+            "smime_assess" => {
+                let der =
+                    crabby_mail::base64_decode(arg_str(args, "der_base64")?).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: "der_base64 is not valid base64".into(),
+                        }
+                    })?;
+                let detached = opt_str(args, "detached_content").map(|s| s.as_bytes());
+                let report = self
+                    .api
+                    .smime_assess(&der, detached, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("kind", Json::s(report.kind.as_str())),
+                    ("summary", Json::s(&report.summary)),
+                    ("signatures_verify", Json::Bool(report.signatures_verify())),
+                    (
+                        "encapsulated_content_type",
+                        Json::s(&report.encapsulated_content_type),
+                    ),
+                    (
+                        "certificates",
+                        Json::Arr(
+                            report
+                                .certificates
+                                .iter()
+                                .map(|cert| {
+                                    Json::obj(vec![
+                                        ("subject", Json::s(&cert.subject)),
+                                        ("issuer", Json::s(&cert.issuer)),
+                                        ("serial_hex", Json::s(&cert.serial_hex)),
+                                        ("key_algorithm", Json::s(&cert.key_algorithm)),
+                                        ("self_signed_name", Json::Bool(cert.self_signed_name)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "signers",
+                        Json::Arr(
+                            report
+                                .signers
+                                .iter()
+                                .map(|signer| {
+                                    Json::obj(vec![
+                                        ("subject", Json::s(&signer.subject)),
+                                        ("digest_algorithm", Json::s(&signer.digest_algorithm)),
+                                        (
+                                            "signature_algorithm",
+                                            Json::s(&signer.signature_algorithm),
+                                        ),
+                                        ("ok", Json::Bool(signer.ok)),
+                                        ("unverifiable", Json::Bool(signer.unverifiable)),
+                                        ("detail", Json::s(&signer.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "recipients",
+                        Json::Arr(
+                            report
+                                .recipients
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(&r.kind)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("encryption_algorithm", Json::s(&report.encryption_algorithm)),
+                    ("warnings", strs_json(&report.warnings)),
+                    (
+                        "note",
+                        Json::s(
+                            "signature verification against embedded certificates only; chain not validated and a pass is not trust; encrypted data is never decrypted",
+                        ),
+                    ),
+                ]))
+            }
             "schedule_deferral" => {
                 let (kind, preset, clock, policy) = deferral_args(args)?;
                 let target_id = arg_str(args, "target_id")?.to_string();
@@ -6816,6 +7048,39 @@ impl SemanticApp for CalendarApp {
                         ("horizon_days", "integer", false),
                         ("date_unix", "integer", false),
                     ],
+                ),
+                // Leap-28 CalDAV scheduling parses/plans and
+                // WebCal subscriptions. Add/remove confirm
+                // (destructive class); nothing is fetched or
+                // sent by these verbs.
+                verb(
+                    "schedule_discovery_parse",
+                    false,
+                    &[
+                        ("xml", "string", true),
+                        ("base_url", "string", true),
+                        ("dav_options", "string", false),
+                    ],
+                ),
+                verb("schedule_response_parse", false, &[("xml", "string", true)]),
+                verb(
+                    "freebusy_query_plan",
+                    false,
+                    &[
+                        ("organizer", "string", true),
+                        ("attendees", "array", true),
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                    ],
+                ),
+                verb("webcal_subscriptions", false, &[]),
+                destructive(
+                    "add_webcal_subscription",
+                    &[("name", "string", false), ("url", "string", true)],
+                ),
+                destructive(
+                    "remove_webcal_subscription",
+                    &[("calendar_id", "string", true)],
                 ),
                 // Leap-26 tasks / journal / presence mutations.
                 verb("list_tasks", false, &[("at_unix", "integer", false)]),
@@ -8401,6 +8666,168 @@ impl SemanticApp for CalendarApp {
                         ),
                     ]),
                     "presence payload exported (nothing sent)",
+                )
+            }
+            "schedule_discovery_parse" => {
+                let discovery = self
+                    .api
+                    .schedule_discovery_parse(
+                        arg_str(args, "xml")?,
+                        arg_str(args, "base_url")?,
+                        opt_str(args, "dav_options"),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&discovery.summary())),
+                    (
+                        "supports_scheduling",
+                        Json::Bool(discovery.supports_scheduling()),
+                    ),
+                    (
+                        "inbox_url",
+                        discovery
+                            .inbox_url
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "outbox_url",
+                        discovery
+                            .outbox_url
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "default_calendar_url",
+                        discovery
+                            .default_calendar_url
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("user_addresses", strs_json(&discovery.user_addresses)),
+                    ("auto_schedule", Json::Bool(discovery.auto_schedule)),
+                    ("warnings", strs_json(&discovery.warnings)),
+                ]))
+            }
+            "schedule_response_parse" => {
+                let response = self
+                    .api
+                    .schedule_response_parse(arg_str(args, "xml")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&response.summary())),
+                    ("all_succeeded", Json::Bool(response.all_succeeded())),
+                    (
+                        "recipients",
+                        Json::Arr(
+                            response
+                                .recipients
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("recipient", Json::s(&r.recipient)),
+                                        ("request_status", Json::s(&r.request_status)),
+                                        ("success", Json::Bool(r.success)),
+                                        ("busy_periods", Json::Num(r.busy_periods.len() as f64)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("warnings", strs_json(&response.warnings)),
+                ]))
+            }
+            "freebusy_query_plan" => {
+                let attendees = str_arr(args, "attendees")?;
+                let ics = self
+                    .api
+                    .freebusy_query_plan(
+                        arg_str(args, "organizer")?,
+                        &attendees,
+                        crabby_calendar::DateTime::from_epoch_seconds_utc(arg_i64(
+                            args,
+                            "start_unix",
+                        )?),
+                        crabby_calendar::DateTime::from_epoch_seconds_utc(arg_i64(
+                            args, "end_unix",
+                        )?),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("ics", Json::s(&ics)),
+                    (
+                        "note",
+                        Json::s("plan only; nothing sent and no server contacted"),
+                    ),
+                ]))
+            }
+            "webcal_subscriptions" => {
+                let subs = self.api.webcal_subscriptions(now).map_err(classify)?;
+                ok_read(Json::obj(vec![(
+                    "subscriptions",
+                    Json::Arr(
+                        subs.iter()
+                            .map(|sub| {
+                                Json::obj(vec![
+                                    ("calendar_id", Json::s(&sub.calendar_id)),
+                                    ("name", Json::s(&sub.name)),
+                                    ("url", Json::s(&sub.url)),
+                                    ("refresh_secs", Json::Num(sub.refresh_secs as f64)),
+                                    (
+                                        "last_sync_unix",
+                                        sub.last_sync_unix
+                                            .map(|v| Json::Num(v as f64))
+                                            .unwrap_or(Json::Null),
+                                    ),
+                                    ("due", Json::Bool(sub.due(now))),
+                                    ("event_count", Json::Num(sub.event_count as f64)),
+                                    ("last_error", Json::s(&sub.last_error)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "add_webcal_subscription" => {
+                let sub = self
+                    .api
+                    .add_webcal_subscription(
+                        opt_str(args, "name").unwrap_or_default(),
+                        arg_str(args, "url")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("calendar_id", Json::s(&sub.calendar_id)),
+                        ("url", Json::s(&sub.url)),
+                        (
+                            "note",
+                            Json::s(
+                                "subscription recorded; feed fetch runs in the GUI refresh path",
+                            ),
+                        ),
+                    ]),
+                    "webcal subscription added (fetch pending)",
+                )
+            }
+            "remove_webcal_subscription" => {
+                self.api
+                    .remove_webcal_subscription(arg_str(args, "calendar_id")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![(
+                        "note",
+                        Json::s("subscription, its calendar and events removed"),
+                    )]),
+                    "webcal subscription removed",
                 )
             }
             "presence_focus_audit" => {

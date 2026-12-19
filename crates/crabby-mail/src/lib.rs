@@ -153,9 +153,23 @@ pub use trust_reporting::{
 };
 pub mod arc;
 pub mod arc_verify;
+pub mod dkim_verify;
+pub use dkim_verify::{
+    dkim_key_names, verify_dkim, DkimReport, DkimSignatureResult, DkimVerdict,
+    MAX_DKIM_SIGNATURES_CHECKED,
+};
+pub mod smime;
+pub use smime::{
+    assess_smime, is_smime_content_type, CertSummary, RecipientSummary, SignerResult, SmimeKind,
+    SmimeReport, MAX_SMIME_BYTES,
+};
+pub mod tnef;
 pub use arc_verify::{
     arc_key_names, verify_arc_chain, verify_dkim_signature, ArcCryptoReport, ArcCryptoVerdict,
     ArcInstanceResult, MAX_ARC_TXT_RECORDS, MAX_ARC_VERIFY_MESSAGE_BYTES,
+};
+pub use tnef::{
+    decode_tnef, decompress_rtf, is_tnef, rtf_to_text, TnefAttachment, TnefMessage, MAX_TNEF_BYTES,
 };
 pub mod jmap;
 pub mod jmap_sync;
@@ -1590,6 +1604,14 @@ pub struct Message {
     /// `message/disposition-notification`), bounded, when
     /// the message carried one.
     pub report_body: Option<String>,
+    /// Leap-28: one-line TNEF (winmail.dat) decode summary
+    /// when the message carried an `application/ms-tnef`
+    /// part that was expanded into real attachments/body.
+    pub tnef_summary: Option<String>,
+    /// Leap-28: one-line S/MIME assessment summary when the
+    /// message carried a CMS part. Signature verification
+    /// only; chain trust is never claimed.
+    pub smime_summary: Option<String>,
 }
 
 impl Message {
@@ -3632,6 +3654,14 @@ pub struct ParsedMessage {
     /// `message/disposition-notification`), bounded, when
     /// the message carried one.
     pub report_body: Option<String>,
+    /// Leap-28: one-line TNEF (winmail.dat) decode summary
+    /// when the message carried an `application/ms-tnef`
+    /// part that was expanded into real attachments/body.
+    pub tnef_summary: Option<String>,
+    /// Leap-28: one-line S/MIME assessment summary when the
+    /// message carried a CMS part. Signature verification
+    /// only; chain trust is never claimed.
+    pub smime_summary: Option<String>,
 }
 
 fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
@@ -3700,6 +3730,13 @@ pub fn decode_transfer_bytes(body: &[u8], encoding: Option<&str>) -> Result<Vec<
 struct MimeBudget {
     parts: usize,
     stored_attachment_bytes: usize,
+    /// Leap-28 summaries collected during the walk (TNEF
+    /// expansion / S/MIME assessment), surfaced on
+    /// `ParsedMessage`.
+    tnef_summary: Option<String>,
+    tnef_body_text: Option<String>,
+    smime_summary: Option<String>,
+    smime_body_text: Option<String>,
 }
 
 /// `section` is this part's IMAP section (`""` for a multipart
@@ -3810,6 +3847,87 @@ fn collect_parts(
         let (bytes, _) = decode_transfer_capped(body, encoding, crate::dsn::MAX_DSN_BYTES);
         *report = Some(String::from_utf8_lossy(&bytes).trim().to_string());
         return;
+    }
+    // Leap-28: TNEF (winmail.dat) expands into the real
+    // attachments and body Outlook hid inside it. On decode
+    // failure the part falls through as a plain attachment
+    // with the failure named in the summary, never silently.
+    let is_tnef_part = ctype == "application/ms-tnef"
+        || filename
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case("winmail.dat"));
+    if is_tnef_part {
+        let (bytes, total) = decode_transfer_capped(body, encoding, crate::tnef::MAX_TNEF_BYTES);
+        if total <= crate::tnef::MAX_TNEF_BYTES as u64 {
+            match crate::tnef::decode_tnef(&bytes) {
+                Ok(decoded) => {
+                    if budget.tnef_body_text.is_none() {
+                        budget.tnef_body_text = decoded.body_text.clone();
+                    }
+                    if html.is_none() {
+                        *html = decoded.body_html.clone();
+                    }
+                    let tnef_summary = decoded.summary();
+                    for att in decoded.attachments {
+                        if attachments.len() >= MAX_MIME_ATTACHMENTS {
+                            break;
+                        }
+                        let name = sanitize_attachment_filename(&att.filename);
+                        let remaining = MAX_TOTAL_STORED_ATTACHMENT_BYTES
+                            .saturating_sub(budget.stored_attachment_bytes);
+                        let stored = if att.data.len() <= remaining
+                            && att.data.len() <= MAX_STORED_ATTACHMENT_BYTES
+                        {
+                            budget.stored_attachment_bytes += att.data.len();
+                            Attachment::with_data(&name, &att.content_type, att.data)
+                        } else {
+                            Attachment::metadata(
+                                &name,
+                                &att.content_type,
+                                att.declared_size.max(att.data.len() as u64),
+                            )
+                        };
+                        attachments.push(stored);
+                    }
+                    budget.tnef_summary = Some(tnef_summary);
+                    return;
+                }
+                Err(e) => {
+                    budget.tnef_summary = Some(format!("Outlook TNEF part not decoded: {e}"));
+                }
+            }
+        } else {
+            budget.tnef_summary = Some("Outlook TNEF part exceeds the decode size cap".into());
+        }
+    }
+    // Leap-28: S/MIME CMS parts are assessed (and opaque
+    // signed content recovered as the body when no text part
+    // exists); the part itself stays as an attachment so the
+    // original bytes are never lost. Chain trust is never
+    // claimed in the summary.
+    if crate::smime::is_smime_content_type(&ctype) {
+        let (bytes, total) = decode_transfer_capped(body, encoding, crate::smime::MAX_SMIME_BYTES);
+        if total <= crate::smime::MAX_SMIME_BYTES as u64 {
+            match crate::smime::assess_smime(&bytes, None, 0) {
+                Ok(report) => {
+                    if budget.smime_body_text.is_none() {
+                        if let Some(content) = &report.encapsulated_content {
+                            let text = String::from_utf8_lossy(content)
+                                .replace("\r\n", "\n")
+                                .trim()
+                                .to_string();
+                            if !text.is_empty() {
+                                budget.smime_body_text = Some(text);
+                            }
+                        }
+                    }
+                    budget.smime_summary = Some(report.summary.clone());
+                }
+                Err(e) => {
+                    budget.smime_summary = Some(format!("S/MIME part not assessed: {e}"));
+                }
+            }
+        }
     }
     // Calendar invites keep their bytes as an attachment so
     // the reading pane can parse the VEVENT and build an RSVP
@@ -3948,7 +4066,10 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
             .map(parse_id_list)
             .unwrap_or_default(),
         content_type,
-        body_text: text.unwrap_or_default(),
+        body_text: text
+            .or_else(|| budget.tnef_body_text.clone())
+            .or_else(|| budget.smime_body_text.clone())
+            .unwrap_or_default(),
         body_html: html,
         attachments,
         list_unsubscribe: get_header(&headers, "list-unsubscribe")
@@ -3990,6 +4111,8 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
             .filter(|line| line.len() <= crate::arc::MAX_ARC_HEADER_BYTES)
             .collect(),
         report_body: report,
+        tnef_summary: budget.tnef_summary.clone(),
+        smime_summary: budget.smime_summary.clone(),
         headers,
     }
 }
@@ -4032,6 +4155,8 @@ impl ParsedMessage {
             autocrypt_gossip: self.autocrypt_gossip,
             arc_headers: self.arc_headers,
             report_body: self.report_body,
+            tnef_summary: self.tnef_summary,
+            smime_summary: self.smime_summary,
         }
     }
 }
@@ -4302,6 +4427,8 @@ impl ComposeDraft {
             autocrypt_gossip: Vec::new(),
             arc_headers: Vec::new(),
             report_body: None,
+            tnef_summary: None,
+            smime_summary: None,
         }
     }
 
@@ -4684,6 +4811,8 @@ fn demo_msg(
         autocrypt_gossip: Vec::new(),
         arc_headers: Vec::new(),
         report_body: None,
+        tnef_summary: None,
+        smime_summary: None,
     }
 }
 
@@ -5809,6 +5938,14 @@ impl MailStore {
                                     "report_body".into(),
                                     m.report_body.clone().map(Json::Str).unwrap_or(Json::Null),
                                 ),
+                                (
+                                    "tnef_summary".into(),
+                                    m.tnef_summary.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "smime_summary".into(),
+                                    m.smime_summary.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
                             ])
                         })
                         .collect(),
@@ -6319,6 +6456,16 @@ impl MailStore {
                     .and_then(Json::as_str)
                     .map(str::to_string)
                     .filter(|v| v.len() <= crate::dsn::MAX_DSN_BYTES),
+                tnef_summary: m
+                    .get("tnef_summary")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .filter(|v| v.len() <= 1024),
+                smime_summary: m
+                    .get("smime_summary")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .filter(|v| v.len() <= 1024),
             });
         }
         for d in j.get("drafts").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -6953,6 +7100,10 @@ pub enum ViewChoice {
     /// Delivery center dialog (Leap-26; render/demo seeds
     /// a DSN/MDN, nothing contacted).
     Delivery,
+    /// Reading pane on a message with TNEF + S/MIME banners
+    /// (Leap-28; render/demo seeds summaries, nothing
+    /// contacted).
+    Trust,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7035,9 +7186,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "rules" => ViewChoice::Rules,
                     "contacts" => ViewChoice::Contacts,
                     "delivery" => ViewChoice::Delivery,
+                    "trust" => ViewChoice::Trust,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust)"
                     ))
                     }
                 };

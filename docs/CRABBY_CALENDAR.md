@@ -229,3 +229,48 @@ owed (TESTING_BACKLOG Calendar section).
   read, caller-supplied policy) and
   `presence_publish_export` (sensitive, always confirms,
   returns the gated ICS; nothing sent).
+
+## Leap-28: CalDAV scheduling + WebCal subscriptions (2026-12-19)
+
+- **CalDAV scheduling** (`src/caldav_schedule.rs`, RFC
+  6638): principal PROPFIND discovery of
+  `schedule-inbox-URL` / `schedule-outbox-URL` /
+  `schedule-default-calendar-URL` / `calendar-user-
+  address-set` / `calendar-user-type`, plus the
+  `calendar-auto-schedule` DAV capability; freebusy-query
+  as a VFREEBUSY `METHOD:REQUEST` POST to the outbox with
+  Originator/Recipient headers and `schedule-response`
+  parsing (per-recipient request-status, VFREEBUSY busy
+  periods; "no busy periods" is never proof of
+  availability); iTIP delivery POST to the outbox behind
+  an explicit confirmation gate (it sends invitations to
+  real people); schedule-inbox calendar-query listing
+  (method/UID/summary/organizer per item). Every
+  server-returned href is resolved against the configured
+  origin and refused when it points elsewhere; the
+  Authorization value is supplied per call by the GUI
+  session and never stored or logged. Live scheduling
+  runs through the GUI session; the agent facade exposes
+  the parsers and the free/busy plan only.
+- **WebCal subscriptions** (`src/webcal.rs` +
+  Subscriptions dialog, sidebar Feeds): subscribe to a
+  `webcal://`/`https://` feed as a read-only calendar.
+  Credential-bearing and plain-HTTP (non-loopback) URLs
+  are refused; no credential is stored. Refresh is a
+  conditional GET (ETag/Last-Modified, 304 keeps events),
+  redirects are followed only within the same origin
+  (max 3), the response is size-capped, and the feed's
+  `REFRESH-INTERVAL`/`X-PUBLISHED-TTL` hint is honoured
+  inside a [5 minutes, 7 days] clamp. A successful fetch
+  replaces the subscription calendar's events wholesale;
+  a failed or unparseable fetch keeps the previous events
+  and records the error. Subscriptions persist in store
+  meta (`meta-webcal`, URLs re-validated on load); remove
+  needs a confirming second click and deletes the
+  calendar + events. Refresh runs on a worker thread.
+- **Agent facade**: `schedule_discovery_parse`,
+  `schedule_response_parse`, `freebusy_query_plan`
+  (sensitive reads; nothing contacted or sent),
+  `webcal_subscriptions` (sensitive read),
+  `add_webcal_subscription` / `remove_webcal_subscription`
+  (sensitive, always confirm; fetching stays in the GUI).

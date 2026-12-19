@@ -315,7 +315,14 @@ fn every_facade_action_registered_exactly_once() {
     // +3 Leap-27 facade verbs (mail arc_verify, calendar
     // presence publish preview/export; Mail/Calendar chief
     // lane): measured 325.
-    assert_eq!(actual.len(), 325);
+    // +9 Leap-28 facade verbs (mail dkim_verify/tnef_inspect/
+    // smime_assess, calendar schedule discovery/response
+    // parse, freebusy_query_plan, webcal list/add/remove;
+    // Mail/Calendar chief lane): measured 334. Set equality
+    // above still fails only on other lanes' unwired
+    // backup x9 / store x8 verbs; mail and calendar
+    // catalogs are fully registered.
+    assert_eq!(actual.len(), 334);
 }
 
 #[test]

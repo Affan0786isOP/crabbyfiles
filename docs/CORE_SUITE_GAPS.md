@@ -8,6 +8,44 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Mail/Calendar Leap-28, chief)
+
+- Mail: TNEF (`winmail.dat`, MS-OXTNEF) decoding
+  (`src/tnef.rs`: message/attachment attributes with
+  checksum verification, MAPI property blocks incl. named
+  props, LZFu RTF decompression + RTF-to-text, OLE named
+  never executed, bounded/no-panic swept) expanded at MIME
+  import into real attachments/body with a persisted
+  summary + reading-pane banner; DKIM cryptographic
+  verification (`src/dkim_verify.rs`, RFC 6376/8463: every
+  signature, body hash, bottom-up `h=` selection, `i=`
+  identity domain, `t=`/`x=`, `q=dns/txt` only, `l=`
+  flagged, From alignment separate from validity, keys
+  caller-supplied or DNS on request, no DNSSEC); S/MIME
+  CMS assessment (`src/smime.rs`, RFC 5652: SignedData
+  certificate summaries + SignerInfo verification RSA/
+  ECDSA P-256/Ed25519 incl. messageDigest, SHA-1/MD5
+  refused, EnvelopedData recipient/algorithm summary,
+  never decrypts, chain never claimed) with import
+  summary/banner and opaque-content body recovery.
+  Calendar: CalDAV scheduling RFC 6638
+  (`src/caldav_schedule.rs`: principal discovery of
+  schedule inbox/outbox/default calendar/user addresses/
+  auto-schedule, freebusy-query POST + schedule-response
+  parsing into busy periods, confirm-gated iTIP outbox
+  delivery, schedule-inbox listing; origin-pinned hrefs,
+  session-only auth); WebCal subscriptions
+  (`src/webcal.rs` + Subscriptions dialog: webcal/https
+  only, credential URLs refused, conditional ETag/
+  Last-Modified refresh, same-origin redirects only,
+  refresh interval clamped with feed hint honoured,
+  failure keeps previous events, persisted in store meta,
+  confirm-remove). Nine agent verbs (Mail 3, Calendar 6;
+  sensitive; P1 pin 325 -> 334). Still open: live
+  Outlook/TNEF, DKIM provider, S/MIME chain/revocation,
+  CalDAV scheduling server, and WebCal feed proof, plus
+  real-desktop proof (TESTING_BACKLOG).
+
 ## Closed 2026-12-19 (Mail/Calendar Leap-27, chief)
 
 - Mail: CardDAV RFC 6578 sync-token incremental rounds

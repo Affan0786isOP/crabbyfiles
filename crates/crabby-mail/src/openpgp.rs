@@ -5525,6 +5525,8 @@ BMGQkZWWmmvWzyCOP9HFUVCq1ok+rLJHpz/XcsDm+V+5F3k4rAYt4ph2irbtEtXO
             autocrypt_gossip: Vec::new(),
             arc_headers: Vec::new(),
             report_body: None,
+            tnef_summary: None,
+            smime_summary: None,
         };
         let assessed = assess_message(&msg, &ring, None, NOW);
         assert_eq!(assessed.kind, MessageSecurityKind::Encrypted);

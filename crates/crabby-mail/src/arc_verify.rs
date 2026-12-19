@@ -79,12 +79,12 @@ pub struct ArcCryptoReport {
 /// One raw header field: name as written, value with folding
 /// preserved (without the name/colon), and the full raw line.
 #[derive(Clone, Debug)]
-struct RawHeader {
-    name: String,
-    value: String,
+pub(crate) struct RawHeader {
+    pub(crate) name: String,
+    pub(crate) value: String,
 }
 
-fn split_message(raw: &[u8]) -> Result<(Vec<RawHeader>, Vec<u8>), String> {
+pub(crate) fn split_message(raw: &[u8]) -> Result<(Vec<RawHeader>, Vec<u8>), String> {
     if raw.len() > MAX_ARC_VERIFY_MESSAGE_BYTES {
         return Err("message exceeds the ARC verification size cap".into());
     }
@@ -126,12 +126,12 @@ fn split_message(raw: &[u8]) -> Result<(Vec<RawHeader>, Vec<u8>), String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Canon {
+pub(crate) enum Canon {
     Simple,
     Relaxed,
 }
 
-fn parse_canon(tag: Option<&str>) -> Result<(Canon, Canon), String> {
+pub(crate) fn parse_canon(tag: Option<&str>) -> Result<(Canon, Canon), String> {
     let raw = tag.unwrap_or("simple/simple").to_ascii_lowercase();
     let (h, b) = match raw.split_once('/') {
         Some((h, b)) => (h, b),
@@ -148,7 +148,7 @@ fn parse_canon(tag: Option<&str>) -> Result<(Canon, Canon), String> {
 /// Canonicalize one header field (RFC 6376 section 3.4.1/3.4.2).
 /// `trailing_crlf` is false only for the signature header
 /// itself, which is hashed without a final CRLF.
-fn canon_header(name: &str, value: &str, canon: Canon, trailing_crlf: bool) -> Vec<u8> {
+pub(crate) fn canon_header(name: &str, value: &str, canon: Canon, trailing_crlf: bool) -> Vec<u8> {
     let mut out = Vec::new();
     match canon {
         Canon::Simple => {
@@ -186,7 +186,7 @@ fn canon_header(name: &str, value: &str, canon: Canon, trailing_crlf: bool) -> V
 }
 
 /// Canonicalize the body (RFC 6376 section 3.4.3/3.4.4).
-fn canon_body(body: &[u8], canon: Canon) -> Vec<u8> {
+pub(crate) fn canon_body(body: &[u8], canon: Canon) -> Vec<u8> {
     let text = String::from_utf8_lossy(body);
     let mut lines: Vec<String> = text
         .split('\n')
@@ -237,7 +237,7 @@ fn canon_body(body: &[u8], canon: Canon) -> Vec<u8> {
 
 /// Split a DKIM-style tag list, preserving values verbatim
 /// (whitespace removed, as base64/tag values allow folding).
-fn parse_tags(value: &str) -> BTreeMap<String, String> {
+pub(crate) fn parse_tags(value: &str) -> BTreeMap<String, String> {
     let mut tags = BTreeMap::new();
     for part in value.split(';') {
         let part = part.trim();
@@ -258,7 +258,7 @@ fn parse_tags(value: &str) -> BTreeMap<String, String> {
 /// The signature header value with its `b=` tag emptied, as
 /// hashed (RFC 6376 section 3.7). Textual, so every other
 /// byte (folding included) is preserved.
-fn empty_b_value(value: &str) -> String {
+pub(crate) fn empty_b_value(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -435,7 +435,7 @@ fn find_header<'a>(headers: &'a [RawHeader], name: &str, instance: u32) -> Optio
     })
 }
 
-fn key_name(selector: &str, domain: &str) -> String {
+pub(crate) fn key_name(selector: &str, domain: &str) -> String {
     format!(
         "{selector}._domainkey.{}",
         domain.trim_end_matches('.').to_ascii_lowercase()

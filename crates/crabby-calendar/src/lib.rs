@@ -60,6 +60,14 @@ pub use participant::{
     ParticipantError, ParticipantResult, ParticipantType, RosterEntry, RosterEntryKind, RosterPlan,
     MAX_PARTICIPANTS_PER_EVENT, MAX_PARTICIPANT_BYTES, MAX_PARTICIPANT_FIELD_BYTES,
 };
+pub mod caldav_schedule;
+pub use caldav_schedule::{
+    freebusy_post_request, freebusy_query_ics, itip_post_request, parse_schedule_discovery,
+    parse_schedule_inbox, parse_schedule_response, run_freebusy_query, run_itip_delivery,
+    run_schedule_discovery, run_schedule_inbox, schedule_discovery_request,
+    schedule_inbox_query_request, ScheduleDiscovery, ScheduleInboxItem, ScheduleRecipientResult,
+    ScheduleResponse, MAX_SCHEDULE_INBOX_ITEMS, MAX_SCHEDULE_RECIPIENTS,
+};
 pub mod caldav_sync;
 pub mod conflict_planner;
 pub use conflict_planner::{
@@ -161,7 +169,13 @@ pub use vavailability::{
     AvailablePeriod, BusyType, MAX_AVAILABILITY_DOCS, MAX_AVAILABLE_PERIODS,
 };
 pub mod vtimezone;
+pub mod webcal;
 pub use crabby_suite_ui::png;
+pub use webcal::{
+    feed_refresh_hint, normalize_feed_url, parse_feed_url, refresh_subscription,
+    remove_subscription, FeedOutcome, FeedUrl, HttpsFeedTransport, WebCalSubscription,
+    MAX_WEBCAL_BYTES, MAX_WEBCAL_SUBSCRIPTIONS,
+};
 pub mod views;
 
 pub use agent::{

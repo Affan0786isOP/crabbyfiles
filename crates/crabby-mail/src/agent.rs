@@ -2063,6 +2063,168 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Cryptographic DKIM verification (Leap-28, RFC 6376)
+    /// over caller-supplied raw bytes, mirroring `arc_verify`:
+    /// keys caller-supplied or DNS only on explicit request
+    /// (unauthenticated DNS, no DNSSEC), alignment with From
+    /// reported separately from signature validity, audit
+    /// records verdict + counts only.
+    pub fn dkim_verify(
+        &mut self,
+        raw_message: &[u8],
+        txt_records: &std::collections::BTreeMap<String, String>,
+        fetch_dns: bool,
+        now: i64,
+    ) -> Result<crate::dkim_verify::DkimReport, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "dkim_verify",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if raw_message.len() > crate::arc_verify::MAX_ARC_VERIFY_MESSAGE_BYTES {
+            let msg = "raw message exceeds the DKIM verification size cap".to_string();
+            self.log(
+                now,
+                "dkim_verify",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let mut records = txt_records.clone();
+        let mut dns_note = String::new();
+        if fetch_dns {
+            use crate::srv::TxtResolver;
+            let resolver = crate::srv::SystemSrvResolver::default();
+            for name in crate::dkim_verify::dkim_key_names(raw_message) {
+                if records.contains_key(&name) {
+                    continue;
+                }
+                match resolver.lookup_txt(&name) {
+                    Ok(found) => {
+                        if let Some(record) = found.into_iter().next() {
+                            records.insert(name, record);
+                        }
+                    }
+                    Err(e) => dns_note = format!("DNS lookup failed: {e}"),
+                }
+            }
+        }
+        let mut report = crate::dkim_verify::verify_dkim(raw_message, &records, now);
+        if !dns_note.is_empty() {
+            report.warnings.push(dns_note);
+        }
+        self.log(
+            now,
+            "dkim_verify",
+            format!(
+                "DKIM verdict {} ({} signature(s), {} key record(s){})",
+                report.verdict.as_str(),
+                report.signatures.len(),
+                records.len(),
+                if fetch_dns { ", DNS fetched" } else { "" }
+            ),
+            true,
+            "read-only",
+        );
+        Ok(report)
+    }
+
+    /// Decode a TNEF (winmail.dat) part supplied by the
+    /// caller (Leap-28). Read-only: extracted attachments are
+    /// summarised, never written to disk or imported here.
+    pub fn tnef_inspect(
+        &mut self,
+        data: &[u8],
+        now: i64,
+    ) -> Result<crate::tnef::TnefMessage, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "tnef_inspect",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let decoded = crate::tnef::decode_tnef(data).map_err(|e| {
+            self.log(
+                now,
+                "tnef_inspect",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        self.log(
+            now,
+            "tnef_inspect",
+            format!(
+                "TNEF decoded ({} attachment(s), {} warning(s))",
+                decoded.attachments.len(),
+                decoded.warnings.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(decoded)
+    }
+
+    /// Assess S/MIME CMS bytes supplied by the caller
+    /// (Leap-28): structure, certificate summaries, and
+    /// signature verification against embedded certificates.
+    /// Chain trust is never claimed; encrypted data is
+    /// summarised, never decrypted (no private key held).
+    pub fn smime_assess(
+        &mut self,
+        der: &[u8],
+        detached_content: Option<&[u8]>,
+        now: i64,
+    ) -> Result<crate::smime::SmimeReport, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "smime_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let report = crate::smime::assess_smime(der, detached_content, now).map_err(|e| {
+            self.log(
+                now,
+                "smime_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        self.log(
+            now,
+            "smime_assess",
+            format!(
+                "S/MIME {} assessed ({} signer(s), {} certificate(s), {} recipient(s))",
+                report.kind.as_str(),
+                report.signers.len(),
+                report.certificates.len(),
+                report.recipients.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(report)
+    }
+
     /// CardDAV configuration status (Leap-26). Status only:
     /// this facade holds no password and no transport, so
     /// live sync stays in the GUI Contacts dialog. The
@@ -2507,6 +2669,27 @@ impl AgentApi {
             info(
                 "arc_verify",
                 "Verify an ARC chain cryptographically over caller-supplied raw bytes (keys caller-supplied or DNS on request; no DNSSEC; pass is not trust)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "dkim_verify",
+                "Verify DKIM signatures cryptographically over caller-supplied raw bytes, with From alignment (keys caller-supplied or DNS on request; no DNSSEC; pass is not trust)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "tnef_inspect",
+                "Decode a caller-supplied TNEF winmail.dat part (attachments/body summarised; nothing imported or written)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "smime_assess",
+                "Assess caller-supplied S/MIME CMS bytes (signature verification vs embedded certificates; chain not validated; encrypted data never decrypted)",
                 p.can_read,
                 false,
                 read_reason.clone(),

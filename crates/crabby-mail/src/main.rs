@@ -6421,6 +6421,37 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         body_top = note.bottom() + 14.0;
     }
 
+    // Leap-28 TNEF + S/MIME banners: summaries recorded at
+    // import. TNEF was expanded into real attachments/body;
+    // S/MIME signature verification never claims chain trust.
+    for (banner_key, summary) in [
+        ("tnef_banner", &msg.tnef_summary),
+        ("smime_banner", &msg.smime_summary),
+    ] {
+        if let Some(summary) = summary {
+            let note = Rect::new(x, body_top - 4.0, content_w, 50.0);
+            p.rounded_rect(note, 8.0, t.control);
+            p.border(note, 8.0, 1.0, t.border);
+            text.draw_bold(
+                p,
+                &text.fit(app.t(banner_key), 12.5, content_w - 24.0),
+                note.x() + 12.0,
+                note.y() + 20.0,
+                12.5,
+                t.text,
+            );
+            text.draw(
+                p,
+                &text.fit(summary, 11.5, content_w - 24.0),
+                note.x() + 12.0,
+                note.y() + 38.0,
+                11.5,
+                t.text_muted,
+            );
+            body_top = note.bottom() + 14.0;
+        }
+    }
+
     // HTML-only mail: safe extracted text, never rendered HTML.
     if msg.is_html_only() {
         let note = Rect::new(x, body_top - 4.0, content_w, 30.0);
@@ -9041,6 +9072,42 @@ impl App {
         self.open_delivery();
         self.status = "Delivery reports (screenshot demo, nothing is contacted)".into();
     }
+
+    /// Screenshot-only trust seed (Leap-28): a message whose
+    /// winmail.dat was expanded and whose S/MIME part was
+    /// assessed, so both banners render. Demo data only.
+    fn seed_demo_trust(&mut self) {
+        let account_id = self.account_id.clone();
+        let inbox = self
+            .store
+            .system_folder(&account_id, FolderKind::Inbox)
+            .map(|f| f.id.clone())
+            .unwrap_or_default();
+        let mut msg = demo_seed_message(
+            &account_id,
+            &inbox,
+            "ada@example.com",
+            "demo@crabby.local",
+            "Quarterly plan (Outlook + S/MIME)",
+            now_unix() - 900,
+        );
+        msg.id = "demo-trust".into();
+        msg.body_text = "Hello team,\nsee the attached quarterly plan.\n\nAda".into();
+        msg.attachments = vec![
+            Attachment::with_data("Quarterly plan.txt", "text/plain", b"plan bytes".to_vec()),
+            Attachment::metadata("smime.p7m", "application/pkcs7-mime", 4096),
+        ];
+        msg.tnef_summary =
+            Some("Outlook TNEF (winmail.dat) decoded: 1 attachment(s), RTF body recovered".into());
+        msg.smime_summary = Some(
+            "S/MIME signed data: 1/1 signature(s) verify against embedded certificates (chain not validated, not trust)"
+                .into(),
+        );
+        self.store.add_message(msg);
+        self.selected = Some("demo-trust".into());
+        self.status =
+            "TNEF decoded + S/MIME assessed (screenshot demo, nothing is contacted)".into();
+    }
 }
 
 fn demo_seed_message(
@@ -9079,6 +9146,8 @@ fn demo_seed_message(
         autocrypt_gossip: Vec::new(),
         arc_headers: Vec::new(),
         report_body: None,
+        tnef_summary: None,
+        smime_summary: None,
     }
 }
 
@@ -12873,6 +12942,9 @@ fn main() {
         }
         if args.view == ViewChoice::Delivery {
             app.seed_demo_delivery();
+        }
+        if args.view == ViewChoice::Trust {
+            app.seed_demo_trust();
         }
         if args.view == ViewChoice::Invite {
             // Select the demo calendar invite so the RSVP card

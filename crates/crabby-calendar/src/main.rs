@@ -822,8 +822,21 @@ struct SharingForm {
     notice: String,
 }
 
+/// Leap-28 WebCal subscriptions dialog state. Subscriptions
+/// persist in store meta; refresh runs on a worker thread
+/// (HTTPS, host-pinned) and swaps store+subs on completion.
+struct SubscriptionsForm {
+    name: String,
+    url: String,
+    field: usize,
+    selected: usize,
+    confirm_remove: bool,
+    notice: String,
+}
+
 enum Dialog {
     New(Box<NewEventForm>),
+    Subscriptions(Box<SubscriptionsForm>),
     Calendar(Box<CalendarForm>),
     Sharing(Box<SharingForm>),
     Presence(Box<PresenceForm>),
@@ -988,6 +1001,16 @@ struct App {
     journal: Vec<JournalEntry>,
     /// Leap-27 presence publishing policy (off by default).
     presence_publish: PresencePublishPolicy,
+    /// Leap-28 WebCal subscriptions (persisted via meta).
+    webcal_subscriptions: Vec<WebCalSubscription>,
+    /// Background feed refresh result: updated subs + store.
+    webcal_rx: Option<
+        std::sync::mpsc::Receiver<(
+            Vec<WebCalSubscription>,
+            CalendarStore,
+            Result<String, String>,
+        )>,
+    >,
 }
 
 impl App {
@@ -1236,6 +1259,229 @@ impl App {
             confirm_revoke: false,
             notice: String::new(),
         })));
+    }
+
+    fn open_subscriptions(&mut self) {
+        self.dialog = Some(Dialog::Subscriptions(Box::new(SubscriptionsForm {
+            name: String::new(),
+            url: String::new(),
+            field: 1,
+            selected: 0,
+            confirm_remove: false,
+            notice: String::new(),
+        })));
+    }
+
+    fn subscriptions_notice(&mut self, notice: String) {
+        self.status = notice.clone();
+        if let Some(Dialog::Subscriptions(form)) = &mut self.dialog {
+            form.notice = notice;
+        }
+    }
+
+    /// Subscribe (Leap-28): validate the feed URL, create
+    /// the read-only calendar, persist, then refresh on the
+    /// worker. Credential-bearing/plain-HTTP URLs refused.
+    fn subscriptions_add(&mut self) {
+        let Some(Dialog::Subscriptions(form)) = &self.dialog else {
+            return;
+        };
+        let (name, url) = (form.name.trim().to_string(), form.url.trim().to_string());
+        if self.webcal_subscriptions.len() >= MAX_WEBCAL_SUBSCRIPTIONS {
+            self.subscriptions_notice("Subscription limit reached.".into());
+            return;
+        }
+        let normalized = match normalize_feed_url(&url) {
+            Ok(u) => u,
+            Err(e) => {
+                self.subscriptions_notice(format!("Feed refused: {e}"));
+                return;
+            }
+        };
+        if self
+            .webcal_subscriptions
+            .iter()
+            .any(|s| s.url == normalized)
+        {
+            self.subscriptions_notice("Already subscribed to that feed.".into());
+            return;
+        }
+        self.next_id += 1;
+        let calendar_id = format!("webcal-{}", self.next_id);
+        let sub = match WebCalSubscription::new(&calendar_id, &name, &normalized) {
+            Ok(s) => s,
+            Err(e) => {
+                self.subscriptions_notice(format!("Feed refused: {e}"));
+                return;
+            }
+        };
+        self.store.calendars.push(Calendar::new(
+            calendar_id,
+            if name.is_empty() {
+                "Subscribed calendar".to_string()
+            } else {
+                name
+            },
+            "#3366cc",
+        ));
+        self.webcal_subscriptions.push(sub);
+        if let Some(Dialog::Subscriptions(form)) = &mut self.dialog {
+            form.selected = self.webcal_subscriptions.len() - 1;
+            form.name.clear();
+            form.url.clear();
+            form.confirm_remove = false;
+        }
+        self.persist();
+        self.subscriptions_refresh_selected();
+    }
+
+    /// Refresh the selected feed on a worker thread (HTTPS,
+    /// host-pinned, conditional). The dialog stays usable;
+    /// completion swaps store+subs and persists.
+    fn subscriptions_refresh_selected(&mut self) {
+        if self.webcal_rx.is_some() {
+            self.subscriptions_notice("A feed refresh is already running.".into());
+            return;
+        }
+        let selected = match &self.dialog {
+            Some(Dialog::Subscriptions(form)) => form.selected,
+            _ => 0,
+        };
+        let Some(sub) = self.webcal_subscriptions.get(selected).cloned() else {
+            self.subscriptions_notice("No subscription selected to refresh.".into());
+            return;
+        };
+        let mut subs = self.webcal_subscriptions.clone();
+        let mut store = self.store.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.webcal_rx = Some(rx);
+        self.subscriptions_notice(format!("Refreshing {} ...", sub.url));
+        std::thread::spawn(move || {
+            let now = now_utc().epoch_seconds_as_utc();
+            let result = subs
+                .iter_mut()
+                .find(|s| s.calendar_id == sub.calendar_id)
+                .ok_or_else(|| "subscription vanished".to_string())
+                .and_then(|target| {
+                    refresh_subscription(&HttpsFeedTransport, target, &mut store, "#3366cc", now)
+                        .map(|outcome| match outcome {
+                            FeedOutcome::NotModified => {
+                                format!("{} unchanged (304).", target.url)
+                            }
+                            FeedOutcome::Updated { event_count, .. } => format!(
+                                "Feed refreshed: {event_count} event(s) from {}.",
+                                target.url
+                            ),
+                        })
+                });
+            let _ = tx.send((subs, store, result));
+        });
+    }
+
+    fn poll_webcal(&mut self) -> bool {
+        let Some(rx) = &self.webcal_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((subs, store, result)) => {
+                self.webcal_rx = None;
+                self.webcal_subscriptions = subs;
+                self.store = store;
+                let notice = match result {
+                    Ok(summary) => summary,
+                    Err(e) => format!("Feed refresh failed: {e} (previous events kept)"),
+                };
+                self.subscriptions_notice(notice);
+                self.persist();
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.webcal_rx = None;
+                self.subscriptions_notice("Feed refresh worker stopped.".into());
+                true
+            }
+        }
+    }
+
+    /// Remove the selected subscription with its calendar
+    /// and events; first click arms, second confirms.
+    fn subscriptions_remove(&mut self) {
+        let Some(Dialog::Subscriptions(form)) = &self.dialog else {
+            return;
+        };
+        let (selected, armed) = (form.selected, form.confirm_remove);
+        let Some(sub) = self.webcal_subscriptions.get(selected).cloned() else {
+            self.subscriptions_notice("No subscription selected to remove.".into());
+            return;
+        };
+        if !armed {
+            if let Some(Dialog::Subscriptions(form)) = &mut self.dialog {
+                form.confirm_remove = true;
+            }
+            self.subscriptions_notice(format!(
+                "Remove subscription {} and its {} event(s)? Click Remove again to confirm.",
+                sub.url, sub.event_count
+            ));
+            return;
+        }
+        remove_subscription(
+            &mut self.webcal_subscriptions,
+            &mut self.store,
+            &sub.calendar_id,
+        );
+        if let Some(Dialog::Subscriptions(form)) = &mut self.dialog {
+            form.confirm_remove = false;
+            form.selected = 0;
+        }
+        self.persist();
+        self.subscriptions_notice(format!("Subscription {} removed.", sub.url));
+    }
+
+    /// Screenshot-only subscriptions seed (Leap-28): two
+    /// demo feeds with sync state; nothing is contacted.
+    fn seed_demo_subscriptions(&mut self) {
+        let now = now_utc().epoch_seconds_as_utc();
+        for (id, name, url, count, ago) in [
+            (
+                "webcal-demo-holidays",
+                "Holidays",
+                "https://example.com/holidays.ics",
+                12usize,
+                3600i64,
+            ),
+            (
+                "webcal-demo-team",
+                "Team calendar",
+                "https://example.com/team.ics",
+                48usize,
+                7200i64,
+            ),
+        ] {
+            if self.store.calendars.iter().all(|c| c.id != id) {
+                self.store
+                    .calendars
+                    .push(Calendar::new(id, name, "#3366cc"));
+            }
+            if self
+                .webcal_subscriptions
+                .iter()
+                .all(|s| s.calendar_id != id)
+            {
+                let mut sub = WebCalSubscription::new(id, name, url).unwrap();
+                sub.event_count = count;
+                sub.last_sync_unix = Some(now - ago);
+                sub.etag = Some("\"demo\"".into());
+                self.webcal_subscriptions.push(sub);
+            }
+        }
+        self.open_subscriptions();
+        if let Some(Dialog::Subscriptions(form)) = &mut self.dialog {
+            form.notice =
+                "Feeds are read-only; refresh replaces their events (screenshot demo, nothing is contacted)."
+                    .into();
+        }
+        self.status = "Calendar subscriptions (screenshot demo)".into();
     }
 
     fn sharing_grant(&mut self) {
@@ -2126,6 +2372,8 @@ impl App {
         self.meta.reminder_state = self.reminder_engine.serialize();
         self.meta.presence = serialize_presence(&self.presence);
         self.meta.presence_publish = self.presence_publish.serialize();
+        self.meta.webcal_subscriptions =
+            WebCalSubscription::serialize_all(&self.webcal_subscriptions);
         self.meta.tasks_ics = if self.tasks.is_empty() {
             String::new()
         } else {
@@ -2480,6 +2728,14 @@ impl App {
                 true
             }
             "calform:name" => matches!(self.dialog, Some(Dialog::Calendar(_))),
+            "subscriptions:name" | "subscriptions:url" => {
+                if let Some(Dialog::Subscriptions(form)) = &mut self.dialog {
+                    form.field = if id == "subscriptions:name" { 0 } else { 1 };
+                    true
+                } else {
+                    false
+                }
+            }
             "sharing:grantee" => matches!(self.dialog, Some(Dialog::Sharing(_))),
             "presence:ooo-start"
             | "presence:ooo-end"
@@ -2859,6 +3115,23 @@ impl App {
                     self.editing = true;
                 }
             }
+            "subscriptions:name" | "subscriptions:url" => {
+                if let Some(Dialog::Subscriptions(form)) = &mut self.dialog {
+                    let clean: String = text
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(2048)
+                        .collect();
+                    if action_id == "subscriptions:name" {
+                        form.name = clean;
+                        form.field = 0;
+                    } else {
+                        form.url = clean;
+                        form.field = 1;
+                    }
+                    self.editing = true;
+                }
+            }
             "presence:ooo-start"
             | "presence:ooo-end"
             | "presence:ooo-message"
@@ -3169,6 +3442,16 @@ impl App {
                 if let Some(Dialog::Journal(form)) = &mut self.dialog {
                     form.selected = index;
                     form.confirm_delete = false;
+                }
+            }
+            self.editing = false;
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("subscriptions:row:") {
+            if let Ok(index) = rest.parse::<usize>() {
+                if let Some(Dialog::Subscriptions(form)) = &mut self.dialog {
+                    form.selected = index;
+                    form.confirm_remove = false;
                 }
             }
             self.editing = false;
@@ -3766,6 +4049,20 @@ impl App {
                 self.editing = true;
                 self.pending_focus = Some("journal:search".into());
             }
+            "subscriptions-open" if self.dialog.is_none() => {
+                self.open_subscriptions();
+                self.editing = true;
+                self.pending_focus = Some("subscriptions:url".into());
+            }
+            "subscriptions:name" | "subscriptions:url" => self.sync_edit_focus(id),
+            "subscriptions:add" => self.subscriptions_add(),
+            "subscriptions:refresh" => self.subscriptions_refresh_selected(),
+            "subscriptions:remove" => self.subscriptions_remove(),
+            "subscriptions:close" => {
+                if matches!(self.dialog, Some(Dialog::Subscriptions(_))) {
+                    self.close_dialog();
+                }
+            }
             "presence:today" => {
                 self.presence_cycle_today();
                 self.editing = false;
@@ -4090,6 +4387,7 @@ fn dialog_rect(w: f32, h: f32, app: &App) -> Rect {
         Some(Dialog::Sharing(_)) => (640.0, 680.0),
         Some(Dialog::Presence(_)) => (700.0, 720.0),
         Some(Dialog::Tasks(_)) | Some(Dialog::Journal(_)) => (680.0, 680.0),
+        Some(Dialog::Subscriptions(_)) => (680.0, 680.0),
         _ => (520.0, 500.0),
     };
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
@@ -5222,7 +5520,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     // Leap-26 entry points above the sync card.
     {
         let row = Rect::new(sb.x() + 12.0, sb.bottom() - 220.0, sb.width() - 24.0, 36.0);
-        let bw = (row.width() - 16.0) / 3.0;
+        let bw = (row.width() - 24.0) / 4.0;
         for (i, (id, label, count)) in [
             (
                 "presence-open",
@@ -5231,6 +5529,11 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             ),
             ("tasks-open", app.locale.tasks_btn, app.tasks.len()),
             ("journal-open", app.locale.journal_title, app.journal.len()),
+            (
+                "subscriptions-open",
+                app.locale.subscriptions_btn,
+                app.webcal_subscriptions.len(),
+            ),
         ]
         .iter()
         .enumerate()
@@ -7096,6 +7399,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             Some(Dialog::Presence(_)) => app.locale.presence_title,
             Some(Dialog::Tasks(_)) => app.locale.tasks_title,
             Some(Dialog::Journal(_)) => app.locale.journal_title,
+            Some(Dialog::Subscriptions(_)) => app.locale.subscriptions_title,
             None => app.locale.dialog_word,
         })
         .role(ui::Role::Dialog)
@@ -8559,6 +8863,219 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 "sharing:close",
                 HitMeta::button(app.locale.close)
                     .group(app.locale.sharing_title)
+                    .access_key('c')
+                    .disabled(blocked),
+            );
+            button(app, text, p, primary, app.locale.close, true);
+            let _ = cancel;
+        }
+        Some(Dialog::Subscriptions(form)) => {
+            text.draw(
+                p,
+                app.locale.subscriptions_title,
+                r.x() + 28.0,
+                r.y() + 44.0,
+                20.0,
+                t.text,
+            );
+            let mut hy = r.y() + 66.0;
+            for line in text
+                .wrap(app.locale.subscriptions_hint, 12.5, r.width() - 56.0)
+                .iter()
+                .take(2)
+            {
+                text.draw(p, line, r.x() + 28.0, hy, 12.5, t.text_muted);
+                hy += 18.0;
+            }
+            let x = r.x() + 28.0;
+            let width = r.width() - 56.0;
+            // Name + URL fields + Subscribe.
+            let name_r = Rect::new(x, r.y() + 112.0, width, 38.0);
+            let url_r = Rect::new(x, r.y() + 168.0, width, 38.0);
+            for (rect, id, label, value, placeholder) in [
+                (
+                    name_r,
+                    "subscriptions:name",
+                    app.locale.feed_name_label,
+                    form.name.clone(),
+                    "Holidays",
+                ),
+                (
+                    url_r,
+                    "subscriptions:url",
+                    app.locale.feed_url_label,
+                    form.url.clone(),
+                    "webcal://example.com/calendar.ics",
+                ),
+            ] {
+                text.draw(p, label, rect.x() + 2.0, rect.y() - 6.0, 11.5, t.text_muted);
+                p.rounded_rect(rect, 9.0, t.dialog_card());
+                p.border(rect, 9.0, 1.0, t.border);
+                let shown = if value.is_empty() {
+                    placeholder
+                } else {
+                    &value
+                };
+                text.draw(
+                    p,
+                    &text.fit(shown, 13.5, rect.width() - 28.0),
+                    rect.x() + 14.0,
+                    rect.center().y + 5.0,
+                    13.5,
+                    if value.is_empty() {
+                        t.text_faint
+                    } else {
+                        t.text
+                    },
+                );
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(format!("{label}: {shown}"))
+                        .role(ui::Role::TextField)
+                        .group(app.locale.subscriptions_title)
+                        .disabled(blocked),
+                );
+            }
+            let add_r = Rect::new(x, r.y() + 218.0, 180.0, 36.0);
+            app.hits.push_semantic(
+                add_r,
+                "subscriptions:add",
+                HitMeta::button(app.locale.subscribe_btn)
+                    .group(app.locale.subscriptions_title)
+                    .disabled(blocked),
+            );
+            button(app, text, p, add_r, app.locale.subscribe_btn, true);
+            text.draw(
+                p,
+                &text.fit(
+                    "HTTPS only; redirects stay on the same host. No password is stored.",
+                    12.0,
+                    width - 196.0,
+                ),
+                add_r.right() + 16.0,
+                add_r.center().y + 4.5,
+                12.0,
+                t.text_muted,
+            );
+            // Existing subscriptions.
+            let now = now_utc().epoch_seconds_as_utc();
+            let mut gy = r.y() + 282.0;
+            text.draw(
+                p,
+                &format!("SUBSCRIPTIONS ({})", app.webcal_subscriptions.len()),
+                x,
+                gy,
+                11.0,
+                BRAND,
+            );
+            gy += 12.0;
+            if app.webcal_subscriptions.is_empty() {
+                text.draw(
+                    p,
+                    "No subscribed calendars yet.",
+                    x,
+                    gy + 16.0,
+                    12.5,
+                    t.text_muted,
+                );
+                gy += 36.0;
+            }
+            for (i, sub) in app.webcal_subscriptions.iter().take(4).enumerate() {
+                let row = Rect::new(x, gy, width, 52.0);
+                let selected = i == form.selected;
+                p.rounded_rect(row, 9.0, if selected { t.control } else { t.dialog_card() });
+                p.border(
+                    row,
+                    9.0,
+                    if selected { 1.6 } else { 1.0 },
+                    if selected { BRAND } else { t.border },
+                );
+                let title = if sub.name.is_empty() {
+                    sub.url.clone()
+                } else {
+                    sub.name.clone()
+                };
+                text.draw(
+                    p,
+                    &text.fit(&title, 13.5, width - 28.0),
+                    row.x() + 14.0,
+                    row.y() + 20.0,
+                    13.5,
+                    t.text,
+                );
+                let state = if !sub.last_error.is_empty() {
+                    format!("last refresh failed: {}", sub.last_error)
+                } else if sub.due(now) {
+                    format!("{} event(s) - refresh due", sub.event_count)
+                } else {
+                    format!(
+                        "{} event(s) - refreshes every {} min",
+                        sub.event_count,
+                        sub.refresh_secs / 60
+                    )
+                };
+                text.draw(
+                    p,
+                    &text.fit(&format!("{} - {state}", sub.url), 11.5, width - 28.0),
+                    row.x() + 14.0,
+                    row.y() + 40.0,
+                    11.5,
+                    t.text_muted,
+                );
+                app.hits.push_semantic(
+                    row,
+                    format!("subscriptions:row:{i}"),
+                    HitMeta::button(format!("{title}: {state}"))
+                        .role(ui::Role::ListItem)
+                        .group(app.locale.subscriptions_title)
+                        .selected(selected)
+                        .disabled(blocked),
+                );
+                gy += 60.0;
+            }
+            // Refresh / Remove for the selection.
+            let refresh_r = Rect::new(x, gy + 8.0, 180.0, 36.0);
+            let remove_r = Rect::new(x + 192.0, gy + 8.0, 180.0, 36.0);
+            app.hits.push_semantic(
+                refresh_r,
+                "subscriptions:refresh",
+                HitMeta::button(app.locale.refresh_btn)
+                    .group(app.locale.subscriptions_title)
+                    .disabled(blocked),
+            );
+            button(app, text, p, refresh_r, app.locale.refresh_btn, false);
+            app.hits.push_semantic(
+                remove_r,
+                "subscriptions:remove",
+                HitMeta::button(app.locale.remove_btn)
+                    .group(app.locale.subscriptions_title)
+                    .disabled(blocked),
+            );
+            button(
+                app,
+                text,
+                p,
+                remove_r,
+                if form.confirm_remove {
+                    app.locale.confirm_revoke
+                } else {
+                    app.locale.remove_btn
+                },
+                false,
+            );
+            if !form.notice.is_empty() {
+                let mut ny = refresh_r.bottom() + 22.0;
+                for line in text.wrap(&form.notice, 12.5, width).iter().take(2) {
+                    text.draw(p, line, x, ny, 12.5, t.text_muted);
+                    ny += 18.0;
+                }
+            }
+            app.hits.push_semantic(
+                primary,
+                "subscriptions:close",
+                HitMeta::button(app.locale.close)
+                    .group(app.locale.subscriptions_title)
                     .access_key('c')
                     .disabled(blocked),
             );
@@ -10315,6 +10832,7 @@ fn build_app(args: &Args) -> Result<App, String> {
     } else {
         PresencePublishPolicy::parse(&meta.presence_publish).unwrap_or_default()
     };
+    let initial_webcal = WebCalSubscription::parse_all(&meta.webcal_subscriptions);
     let initial_shares = if meta.shares.is_empty() {
         ShareList::new()
     } else {
@@ -10395,6 +10913,8 @@ fn build_app(args: &Args) -> Result<App, String> {
         tasks: initial_tasks,
         journal: initial_journal,
         presence_publish: initial_presence_publish,
+        webcal_subscriptions: initial_webcal,
+        webcal_rx: None,
     };
     if let Some(q) = &args.search {
         app.query = q.clone();
@@ -10430,6 +10950,7 @@ fn build_app(args: &Args) -> Result<App, String> {
             app.open_journal();
         }
         Some("caldav") => app.open_caldav(),
+        Some("subscriptions") => app.seed_demo_subscriptions(),
         Some("reminder") => {
             // Screenshot QA: surface the next upcoming reminder.
             let from = DateTime::midnight(app.focus);
@@ -10777,6 +11298,9 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
         }
         app.status = "Presence publish gates (screenshot demo)".into();
     }
+    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("subscriptions") {
+        app.seed_demo_subscriptions();
+    }
     if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("caldav-components") {
         // CalDAV dialog with tasks/journal component sync
         // note (Leap-27). Demo values only.
@@ -10961,6 +11485,7 @@ fn main() {
         let mut dirty = first_frame
             || app.poll_a11y_commands()
             || app.poll_caldav_sync()
+            || app.poll_webcal()
             || app.poll_reminders()
             || app.is_syncing();
         first_frame = false;
@@ -11057,6 +11582,14 @@ fn main() {
                 Some(Dialog::Sharing(form)) => {
                     form.grantee
                         .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
+                }
+                Some(Dialog::Subscriptions(form)) => {
+                    let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
+                    if form.field == 0 {
+                        form.name.push_str(&filtered);
+                    } else {
+                        form.url.push_str(&filtered);
+                    }
                 }
                 Some(Dialog::Presence(form)) => {
                     let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
@@ -11163,6 +11696,13 @@ fn main() {
                     Some(Dialog::Sharing(form)) => {
                         form.grantee.pop();
                     }
+                    Some(Dialog::Subscriptions(form)) => {
+                        if form.field == 0 {
+                            form.name.pop();
+                        } else {
+                            form.url.pop();
+                        }
+                    }
                     Some(Dialog::Presence(form)) => match form.field {
                         0 => {
                             form.ooo_start.pop();
@@ -11240,6 +11780,9 @@ fn main() {
                     Some(Dialog::Journal(form)) => {
                         form.field = (form.field + 1) % 3;
                     }
+                    Some(Dialog::Subscriptions(form)) => {
+                        form.field = (form.field + 1) % 2;
+                    }
                     Some(Dialog::CalDav(form)) => {
                         // Text fields only: server -> username
                         // -> password/token (auth mode and
@@ -11278,6 +11821,8 @@ fn main() {
                         app.journal_add();
                     } else if matches!(app.dialog, Some(Dialog::Presence(_))) {
                         app.presence_add_ooo();
+                    } else if matches!(app.dialog, Some(Dialog::Subscriptions(_))) {
+                        app.subscriptions_add();
                     } else if app.dialog.is_some() {
                         app.close_dialog();
                     } else if let Some((_, _, Some(start))) = app.search_hits().into_iter().next() {

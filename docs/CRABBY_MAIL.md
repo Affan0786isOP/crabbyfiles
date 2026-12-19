@@ -370,3 +370,60 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
 - **Agent facade**: `arc_verify` (sensitive, audited with
   verdict/counts only; raw message + optional
   `name=record` TXT records, `fetch_dns` opt-in).
+
+## Leap-28: TNEF, DKIM verification, S/MIME (2026-12-19)
+
+- **TNEF (winmail.dat)** (`src/tnef.rs`): Outlook's
+  `application/ms-tnef` part is decoded at MIME import and
+  expanded into the real attachments and body instead of
+  an opaque `winmail.dat`. Message attributes (subject,
+  body, dates, sender TRP), the MAPI property block
+  (subject, plain/HTML body, `PR_RTF_COMPRESSED` via LZFu
+  decompression + RTF-to-text, sender, display To/Cc), and
+  attachment attributes + per-attachment MAPI props (long
+  filename, MIME tag, content-id, hidden/embedded flags)
+  are modelled. Attribute checksums are verified (a
+  mismatch skips that attribute with a named warning);
+  OLE/embedded-message attachments are named, never
+  decoded or executed. Everything is bounded (input,
+  attributes, attachments, RTF output) and truncation/
+  mutation swept. The decode summary persists on the
+  message and banners in the reading pane (en/es/fr/de
+  chrome); a failed decode keeps the part as a plain
+  attachment with the failure named.
+- **DKIM verification** (`src/dkim_verify.rs`): every
+  `DKIM-Signature` on caller-supplied raw bytes is checked
+  cryptographically (RFC 6376 canonicalization shared with
+  ARC, rsa-sha256/ed25519-sha256; rsa-sha1 refused,
+  revoked/testing keys never pass, missing key =
+  Unverifiable). Identity (`i=`) must sit in the signing
+  domain, `t=`/`x=` are judged against the supplied clock,
+  only `q=dns/txt` is supported, `l=` unsigned trailing
+  body is flagged, and relaxed alignment with the From
+  domain is reported separately (`pass-aligned` vs
+  `pass-unaligned`) so a third-party signature is never
+  read as a DMARC pass. Keys are caller-supplied or, only
+  on explicit request, fetched over system DNS TXT
+  (unauthenticated, no DNSSEC). Stored mail has no raw
+  bytes, so the reading-pane banner stays the receiving
+  server's verdict; a pass is not trust.
+- **S/MIME** (`src/smime.rs`): CMS `ContentInfo` parsing
+  for SignedData (certificate summaries: subject, issuer,
+  serial, validity, key algorithm, self-signed fact;
+  SignerInfo verification: `messageDigest` against the
+  encapsulated or detached content, then RSA PKCS#1 v1.5 /
+  ECDSA P-256 / Ed25519 over the signed-attributes SET OF;
+  SHA-1/MD5 digests refused by name) and EnvelopedData /
+  AuthenticatedData (recipient kinds and content
+  encryption algorithm summarised). There is no trust
+  anchor store, revocation check, or private-key handling:
+  a verifying signature is reported as verifying against
+  the embedded certificate with the chain not validated,
+  and encrypted mail is never decrypted. At import an
+  S/MIME part records a persisted summary + banner, stays
+  as an attachment, and opaque signed content becomes the
+  body when no text part exists.
+- **Agent facade**: `dkim_verify`, `tnef_inspect`
+  (base64 part, summarised only), `smime_assess` (base64
+  DER, optional detached content). All sensitive reads,
+  audited with verdict/counts only.

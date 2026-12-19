@@ -317,6 +317,11 @@ pub struct AgentApi {
     /// owns the list explicitly, like `holds`). Local
     /// grants only - no server ACL is claimed or changed.
     pub shares: ShareList,
+    /// Leap-28 WebCal feed subscriptions held by the host
+    /// (the GUI persists them in store meta; this facade owns
+    /// the list explicitly, like `shares`). Fetching stays in
+    /// the GUI/transport layer; the facade manages records.
+    pub webcal_subscriptions: Vec<crate::webcal::WebCalSubscription>,
     pub permissions: AgentPermissions,
     next_id: u64,
     audit: Vec<AuditEntry>,
@@ -331,6 +336,7 @@ impl AgentApi {
             tasks: Vec::new(),
             presence: PresenceProfile::default(),
             shares: ShareList::new(),
+            webcal_subscriptions: Vec::new(),
             permissions,
             next_id: 1,
             audit: Vec::new(),
@@ -1981,6 +1987,211 @@ impl AgentApi {
         Ok(payload)
     }
 
+    /// Parse a CalDAV scheduling discovery reply (Leap-28,
+    /// RFC 6638) supplied by the caller: schedule inbox /
+    /// outbox / default calendar, user addresses, auto-
+    /// schedule capability. Cross-origin hrefs are refused.
+    /// Stateless; no server is contacted and no credential
+    /// is involved.
+    pub fn schedule_discovery_parse(
+        &mut self,
+        xml: &str,
+        base_url: &str,
+        dav_options: Option<&str>,
+        now: i64,
+    ) -> Result<crate::caldav_schedule::ScheduleDiscovery, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "schedule_discovery_parse",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let base = crate::caldav::ServerUrl::parse(base_url).map_err(|e| e.to_string())?;
+        let discovery = crate::caldav_schedule::parse_schedule_discovery(xml, &base, dav_options);
+        self.log(
+            now,
+            "schedule_discovery_parse",
+            discovery.summary(),
+            true,
+            "read-only; nothing contacted",
+        );
+        Ok(discovery)
+    }
+
+    /// Parse a schedule-response document (Leap-28) supplied
+    /// by the caller: per-recipient request-status and any
+    /// VFREEBUSY busy periods. Stateless.
+    pub fn schedule_response_parse(
+        &mut self,
+        xml: &str,
+        now: i64,
+    ) -> Result<crate::caldav_schedule::ScheduleResponse, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "schedule_response_parse",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let response = crate::caldav_schedule::parse_schedule_response(xml);
+        self.log(
+            now,
+            "schedule_response_parse",
+            response.summary(),
+            true,
+            "read-only; nothing contacted",
+        );
+        Ok(response)
+    }
+
+    /// Plan a free/busy query (Leap-28): build the VFREEBUSY
+    /// REQUEST object and name the outbox POST it would use.
+    /// Nothing is sent; live queries run in the GUI with the
+    /// session credential, which this facade never holds.
+    pub fn freebusy_query_plan(
+        &mut self,
+        organizer: &str,
+        attendees: &[String],
+        start_utc: DateTime,
+        end_utc: DateTime,
+        now: i64,
+    ) -> Result<String, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "freebusy_query_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let dtstamp = DateTime::from_epoch_seconds_utc(now);
+        let ics = crate::caldav_schedule::freebusy_query_ics(
+            organizer,
+            attendees,
+            start_utc,
+            end_utc,
+            dtstamp,
+            &format!("freebusy-{now}@crabby"),
+        )?;
+        self.log(
+            now,
+            "freebusy_query_plan",
+            format!(
+                "free/busy query planned for {} attendee(s); nothing sent",
+                attendees.len()
+            ),
+            true,
+            "read-only; nothing sent",
+        );
+        Ok(ics)
+    }
+
+    /// List WebCal subscriptions (Leap-28) with due state.
+    pub fn webcal_subscriptions(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<crate::webcal::WebCalSubscription>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "webcal_subscriptions",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        self.log(
+            now,
+            "webcal_subscriptions",
+            format!("{} subscription(s) listed", self.webcal_subscriptions.len()),
+            true,
+            "read-only",
+        );
+        Ok(self.webcal_subscriptions.clone())
+    }
+
+    /// Add a WebCal subscription record (Leap-28). The URL
+    /// is validated (https/webcal, no credentials) and a
+    /// placeholder read-only calendar is created; fetching
+    /// happens in the GUI refresh path, not here.
+    pub fn add_webcal_subscription(
+        &mut self,
+        name: &str,
+        url: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::webcal::WebCalSubscription, String> {
+        self.gate_inner("add_webcal_subscription", confirmed, now, true)?;
+        if self.webcal_subscriptions.len() >= crate::webcal::MAX_WEBCAL_SUBSCRIPTIONS {
+            return Err("subscription count cap reached".into());
+        }
+        let normalized = crate::webcal::normalize_feed_url(url)?;
+        if self
+            .webcal_subscriptions
+            .iter()
+            .any(|s| s.url == normalized)
+        {
+            return Err("already subscribed to that feed URL".into());
+        }
+        let calendar_id = format!("webcal-{}", self.next_id);
+        self.next_id += 1;
+        let sub = crate::webcal::WebCalSubscription::new(&calendar_id, name, &normalized)?;
+        self.store.calendars.push(crate::model::Calendar::new(
+            calendar_id.clone(),
+            if name.trim().is_empty() {
+                "Subscribed calendar"
+            } else {
+                name.trim()
+            },
+            "#3366cc",
+        ));
+        self.webcal_subscriptions.push(sub.clone());
+        self.log(
+            now,
+            "add_webcal_subscription",
+            format!("subscribed to {} (fetch pending)", sub.url),
+            true,
+            "remove_webcal_subscription undoes",
+        );
+        Ok(sub)
+    }
+
+    /// Remove a WebCal subscription plus its calendar and
+    /// events (Leap-28). Always confirms (destructive).
+    pub fn remove_webcal_subscription(
+        &mut self,
+        calendar_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate_inner("remove_webcal_subscription", confirmed, now, true)?;
+        if !crate::webcal::remove_subscription(
+            &mut self.webcal_subscriptions,
+            &mut self.store,
+            calendar_id,
+        ) {
+            return Err(format!("no subscription for calendar {calendar_id:?}"));
+        }
+        self.log(
+            now,
+            "remove_webcal_subscription",
+            format!("subscription {calendar_id} and its events removed"),
+            true,
+            "re-subscribe to restore (events refetch from the feed)",
+        );
+        Ok(())
+    }
+
     /// Preview VAVAILABILITY documents from ICS text
     /// (Leap-15, RFC 7953): parse bounded, expand AVAILABLE
     /// periods (RRULE/EXDATE/RDATE) to merged free spans in
@@ -2848,6 +3059,48 @@ impl AgentApi {
             info(
                 "presence_publish_export",
                 "Export the gated presence ICS payload for a named audience (always confirms; nothing sent)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "schedule_discovery_parse",
+                "Parse a caller-supplied CalDAV scheduling discovery reply (inbox/outbox/addresses; cross-origin hrefs refused; nothing contacted)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "schedule_response_parse",
+                "Parse a caller-supplied schedule-response document (per-recipient status and VFREEBUSY periods; nothing contacted)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "freebusy_query_plan",
+                "Plan a CalDAV free/busy query VFREEBUSY object (nothing sent; live query needs the GUI session)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "webcal_subscriptions",
+                "List WebCal feed subscriptions with refresh due state (credential-free URLs only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "add_webcal_subscription",
+                "Subscribe to a webcal/https calendar feed (always confirms; creates a read-only calendar, fetch runs in the GUI)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "remove_webcal_subscription",
+                "Remove a WebCal subscription with its calendar and events (always confirms)",
                 p.can_control,
                 true,
                 control_reason.clone(),
@@ -4038,7 +4291,7 @@ mod tests {
         assert!(
             !find("build_itip_message").allowed && find("build_itip_message").requires_confirmation
         );
-        assert_eq!(actions.len(), 56); // +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
+        assert_eq!(actions.len(), 62); // +Leap-28 scheduling parse/freebusy plan/webcal (6); +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
     }
 
     #[test]

@@ -7,6 +7,35 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail TNEF/DKIM/S-MIME; Calendar CalDAV scheduling/WebCal (2026-12-19)
+- **TNEF (winmail.dat) decoding**: `application/ms-tnef`
+  parts expand at import into the real attachments and
+  body Outlook hid inside them (MAPI properties, LZFu
+  RTF decompression to text, checksum-verified
+  attributes, OLE named never executed), with a
+  reading-pane banner.
+- **DKIM cryptographic verification**: every
+  `DKIM-Signature` checked over raw bytes (body hash,
+  header signature, identity/expiry/query rules, From
+  alignment reported separately); keys caller-supplied or
+  DNS on explicit request, no DNSSEC, pass is not trust.
+- **S/MIME assessment**: CMS SignedData/EnvelopedData
+  parsing, certificate summaries, and signature
+  verification against embedded certificates (chain not
+  validated); encrypted mail is summarised, never
+  decrypted. Import records a banner summary and recovers
+  opaque signed content as the body.
+- **CalDAV scheduling (RFC 6638)**: schedule inbox/outbox
+  discovery, freebusy-query, confirm-gated iTIP outbox
+  delivery with per-recipient schedule-response parsing,
+  and schedule-inbox listing; hrefs origin-pinned,
+  credentials session-only.
+- **WebCal subscriptions**: webcal/https feeds as
+  read-only calendars with conditional refresh
+  (ETag/Last-Modified), same-origin redirect pinning,
+  clamped refresh intervals, and failure keeping the
+  previous events; Subscriptions dialog in the sidebar.
+
 ### Mail CardDAV incremental/ARC verify; Calendar CalDAV components/presence publishing (2026-12-19)
 - **CardDAV incremental sync**: stored sync tokens drive
   RFC 6578 sync-collection rounds (multiget for changed

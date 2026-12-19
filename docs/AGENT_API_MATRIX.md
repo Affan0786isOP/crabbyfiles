@@ -330,3 +330,22 @@ audience) and `calendar.presence_publish_export`
 (control, always confirms, sensitive; returns the gated
 ICS payload, nothing sent). P1 registry catalog pin
 322 -> 325 (measured: +1 Mail, +2 Calendar).
+
+## Update: TNEF/DKIM/S-MIME + CalDAV scheduling/WebCal (2026-12-19)
+
+Nine facade verbs joined the bus (Mail/Calendar
+Leap-28): `mail.dkim_verify`, `mail.tnef_inspect`,
+`mail.smime_assess` (reads, audited, sensitive; caller-
+supplied bytes, DNS only on explicit `fetch_dns`, audit
+carries verdict/counts only, pass is not trust, S/MIME
+chain not validated and encrypted data never decrypted),
+`calendar.schedule_discovery_parse`,
+`calendar.schedule_response_parse`,
+`calendar.freebusy_query_plan`,
+`calendar.webcal_subscriptions` (reads, audited,
+sensitive; nothing contacted or sent), and
+`calendar.add_webcal_subscription`,
+`calendar.remove_webcal_subscription` (control, always
+confirm, sensitive; feed fetching stays in the GUI).
+P1 registry catalog pin 325 -> 334 (measured: +3 Mail,
++6 Calendar).

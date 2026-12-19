@@ -272,6 +272,8 @@ mod tests {
             autocrypt_gossip: Vec::new(),
             arc_headers: arc,
             report_body: report.map(|s| s.to_string()),
+            tnef_summary: None,
+            smime_summary: None,
         }
     }
 

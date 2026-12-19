@@ -2796,6 +2796,8 @@ mod tests {
             autocrypt_gossip: gossip,
             arc_headers: Vec::new(),
             report_body: None,
+            tnef_summary: None,
+            smime_summary: None,
         }
     }
 

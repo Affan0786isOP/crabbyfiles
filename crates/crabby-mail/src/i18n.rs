@@ -1122,6 +1122,20 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "Weiterleitungskette (ARC) vorhanden - Struktur geprüft, Signaturen nicht verifiziert.",
     ),
     (
+        "tnef_banner",
+        "Outlook attachment package (winmail.dat) decoded into the files below.",
+        "Paquete de adjuntos de Outlook (winmail.dat) decodificado en los archivos siguientes.",
+        "Paquet de pièces jointes Outlook (winmail.dat) décodé dans les fichiers ci-dessous.",
+        "Outlook-Anhangspaket (winmail.dat) in die unten stehenden Dateien dekodiert.",
+    ),
+    (
+        "smime_banner",
+        "S/MIME part assessed - signature checked, certificate chain not validated.",
+        "Parte S/MIME evaluada: firma comprobada, cadena de certificados no validada.",
+        "Partie S/MIME évaluée : signature vérifiée, chaîne de certificats non validée.",
+        "S/MIME-Teil geprüft - Signatur geprüft, Zertifikatskette nicht validiert.",
+    ),
+    (
         "report_banner",
         "Delivery report - open Delivery for the follow-up plan.",
         "Informe de entrega: abre Entregas para ver el plan.",

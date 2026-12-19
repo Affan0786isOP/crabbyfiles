@@ -202,6 +202,10 @@ pub struct StoreMeta {
     /// Leap-27 serialized `PresencePublishPolicy`; empty =
     /// publishing off (the default).
     pub presence_publish: String,
+    /// Leap-28: serialized WebCal subscriptions
+    /// (`WebCalSubscription::serialize_all`); empty = none.
+    /// URLs are credential-free by construction.
+    pub webcal_subscriptions: String,
 }
 
 impl Default for StoreMeta {
@@ -216,6 +220,7 @@ impl Default for StoreMeta {
             tasks_ics: String::new(),
             journal_ics: String::new(),
             presence_publish: String::new(),
+            webcal_subscriptions: String::new(),
         }
     }
 }
@@ -298,6 +303,12 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
         out.push_str(&format!(
             "meta-presence-publish\t{}\n",
             escape(&meta.presence_publish)
+        ));
+    }
+    if !meta.webcal_subscriptions.is_empty() {
+        out.push_str(&format!(
+            "meta-webcal\t{}\n",
+            escape(&meta.webcal_subscriptions)
         ));
     }
     if !meta.reminder_state.is_empty() {
@@ -661,6 +672,15 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 crate::presence_publish::PresencePublishPolicy::parse(&text)
                     .map_err(|e| at(fmt_err(format!("bad presence publish record: {e}"))))?;
                 meta.presence_publish = text;
+            }
+            "meta-webcal" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                // Strict-ish: subscriptions whose URLs fail
+                // the feed rules are dropped by parse_all, so
+                // a hand-edited store cannot smuggle a
+                // credential-bearing or plain-HTTP feed in.
+                let subs = crate::webcal::WebCalSubscription::parse_all(&text);
+                meta.webcal_subscriptions = crate::webcal::WebCalSubscription::serialize_all(&subs);
             }
             "meta-reminders" if fields.len() == 2 => {
                 meta.reminder_state = unescape(fields[1]).map_err(&at)?;
@@ -1705,6 +1725,8 @@ mod tests {
             journal_ics: "BEGIN:VCALENDAR\r\nBEGIN:VJOURNAL\r\nUID:j1\r\nSUMMARY:Note\r\nEND:VJOURNAL\r\nEND:VCALENDAR\r\n".into(),
             presence_publish:
                 "crabby-presence-publish 1\nenabled|1\naudience|team\nlocation|1\nfocus|0\nfocus-labels|0\nooo|0\nooo-message|0\ndelegate|0\nfreebusy|0\nhorizon|14\nexpires|\n".into(),
+            webcal_subscriptions:
+                "webcal-1\tHolidays\thttps://example.com/h.ics\t\t\t3600\t\t\t0".into(),
         };
         let (back, back_meta) =
             deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();

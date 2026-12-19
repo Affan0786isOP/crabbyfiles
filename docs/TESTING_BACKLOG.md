@@ -326,6 +326,22 @@ app, the testing still owed before the app can be called done.
       review. VM proof: scripted-transport/unit tests and
       Light/Dark/Glass screenshots only.
 
+- [ ] Mail/Calendar Leap-28 live proof: TNEF parts from
+      real Outlook/Exchange (RTF bodies, OLE attachments,
+      codepages, MAPI fixed-value padding variants), DKIM
+      verification against real provider mail with live DNS
+      (RSA + Ed25519, alignment vs DMARC), S/MIME against
+      real signed/encrypted mail (chain/revocation still
+      unimplemented by design), CalDAV scheduling against
+      real servers (discovery variants, freebusy-query,
+      iTIP outbox delivery, inbox listing), WebCal feeds
+      from Google/Apple/Outlook (conditional refresh,
+      redirects, TTL hints), Subscriptions dialog and
+      TNEF/S-MIME banners on real Windows/macOS incl.
+      high-DPI, screen reader, es/fr/de native review. VM
+      proof: scripted-transport/unit tests and
+      Light/Dark/Glass screenshots only.
+
 ### Calendar (chief)
 
 - [ ] Mail/Calendar Leap-22 live proof: real Microsoft
