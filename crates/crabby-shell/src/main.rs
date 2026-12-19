@@ -197,9 +197,10 @@ use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
 use crabby_shell::shell_surfaces::{
     desktop_grid, desktop_metas as shared_desktop_metas, DesktopAction, DesktopSurface,
-    DigestAction, LockSurface, NotificationAction2, NotificationSurface, ProgressAction,
-    ProgressSurface, StartAction, StartSurface, StatusInputs, TaskbarPinAction, TaskbarSurface,
-    ToastVerdict, TraySurface, TraySurfaceAction, WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
+    DigestAction, LayoutAction, LayoutSurface, LockSurface, NotificationAction2,
+    NotificationSurface, ProgressAction, ProgressSurface, SessionAction, SessionSurface,
+    StartAction, StartSurface, StatusInputs, TaskbarPinAction, TaskbarSurface, ToastVerdict,
+    TraySurface, TraySurfaceAction, WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
 };
 use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
@@ -530,6 +531,14 @@ struct Shell {
     /// Taskbar pins/jump lists/badges (shared surface;
     /// config.pinned is its draw mirror).
     taskbar: TaskbarSurface,
+    /// Workspace layouts + saved-session restore (shell-next14
+    /// shared surfaces; Settings search "layouts" / "session").
+    layouts: LayoutSurface,
+    session: SessionSurface,
+    /// Selected layout row in the Settings layouts card.
+    layout_sel: usize,
+    /// Layout rename text entry: (old name, draft).
+    layout_rename: Option<(String, String)>,
     last_surface_poll: Instant,
     cal_year: i64,
     cal_month: u32,
@@ -752,6 +761,10 @@ impl Shell {
             notif_surface: NotificationSurface::load(&data_dir()),
             progress: ProgressSurface::load(&data_dir(), unix_now()),
             taskbar,
+            layouts: LayoutSurface::load(&data_dir()),
+            session: SessionSurface::load(&data_dir()),
+            layout_sel: 0,
+            layout_rename: None,
             last_surface_poll: Instant::now(),
             cal_year: 2026,
             cal_month: 1,
@@ -1126,6 +1139,14 @@ impl Shell {
                     opens: 1,
                     last_opened_unix: e.modified,
                 }),
+        );
+        // Shell-owned rows (shortcuts/layouts/session) are
+        // searchable too; activation deep-links to Settings.
+        settings_rows.extend(
+            shell_settings_rows(self)
+                .into_iter()
+                .filter(|r| !r.id.ends_with(".__header"))
+                .map(|r| (Category::Personalization, r)),
         );
         let search_cfg = settings::load_config_file();
         let search_settings = settings_registry::search_settings(&search_cfg);
@@ -1519,7 +1540,17 @@ impl Shell {
                 }
             }
             SearchIntent::OpenSetting { link } => {
-                if self.open_settings_link(&link) {
+                if link.contains("shell.layouts.open") {
+                    self.view = View::Control;
+                    self.category = Category::Personalization;
+                    self.settings_query = "layouts".into();
+                    self.settings_scroll = 0;
+                } else if link.contains("shell.session.open") {
+                    self.view = View::Control;
+                    self.category = Category::Personalization;
+                    self.settings_query = "session".into();
+                    self.settings_scroll = 0;
+                } else if self.open_settings_link(&link) {
                     self.view = View::Control;
                 } else {
                     self.view = View::Control;
@@ -2007,6 +2038,63 @@ impl Shell {
         let out = self.start.apply(action, &known);
         self.status = out.message;
     }
+
+    fn selected_layout_name(&self) -> Option<String> {
+        self.layouts
+            .list()
+            .get(self.layout_sel)
+            .map(|l| l.name.clone())
+    }
+    /// Layout write through the shared surface; restore/capture
+    /// act on a clone of the WM model committed back through
+    /// WindowSurface so the shared window session persists.
+    fn layout_apply(&mut self, action: LayoutAction) {
+        let known = self.known_app_ids();
+        let needs_wm = matches!(
+            action,
+            LayoutAction::CaptureCurrent { .. } | LayoutAction::Restore { .. }
+        );
+        let out = if needs_wm {
+            let mut wm = self.workspaces.manager().wm().clone();
+            let out = self.layouts.apply(action, Some(&mut wm), &known);
+            if out.status != crabby_shell::shell_surfaces::SurfaceStatus::Refused {
+                let commit = self.workspaces.commit_wm(wm);
+                if !commit.is_applied() {
+                    self.status = format!("{}; window session: {}", out.message, commit.message);
+                    return;
+                }
+            }
+            out
+        } else {
+            self.layouts.apply(action, None, &known)
+        };
+        self.layout_sel = self
+            .layout_sel
+            .min(self.layouts.list().len().saturating_sub(1));
+        self.status = out.message;
+    }
+    fn session_apply_gui(&mut self, action: SessionAction) {
+        let known = self.known_app_ids();
+        let needs_wm = matches!(
+            action,
+            SessionAction::CaptureNow { .. } | SessionAction::RestorePlacements { .. }
+        );
+        let out = if needs_wm {
+            let mut wm = self.workspaces.manager().wm().clone();
+            let out = self.session.apply(action, Some(&mut wm), &known);
+            if out.status != crabby_shell::shell_surfaces::SurfaceStatus::Refused {
+                let commit = self.workspaces.commit_wm(wm);
+                if !commit.is_applied() {
+                    self.status = format!("{}; window session: {}", out.message, commit.message);
+                    return;
+                }
+            }
+            out
+        } else {
+            self.session.apply(action, None, &known)
+        };
+        self.status = out.message;
+    }
     fn seed_surfaces_demo(&mut self) {
         let known = self.known_app_ids();
         let pinned: Vec<String> = self
@@ -2120,6 +2208,92 @@ impl Shell {
                 &known,
             );
         }
+        // Shell-next14 QA seed: two layouts + a session
+        // snapshot through the shared surfaces (isolated data
+        // dirs only, like the rest of the demo seed).
+        if self.layouts.list().is_empty() {
+            use crabby_shell::workspace_layouts::{Placement, PlacementGeometry, RelativeGeo};
+            let known = self.known_app_ids();
+            let mk = |app: &str, x: u32, w: u32, ws: usize| {
+                Placement::new(
+                    app,
+                    ws,
+                    PlacementGeometry::Relative(RelativeGeo::new(x, 0, w, 1000)),
+                )
+            };
+            let _ = self.layouts.apply(
+                LayoutAction::Save {
+                    name: "Work".into(),
+                    description: "Editor and browser side by side".into(),
+                    placements: vec![
+                        mk("crabby-editor", 0, 500, 0),
+                        mk("crabby-browser", 500, 500, 0),
+                    ],
+                    now: unix_now(),
+                },
+                None,
+                &known,
+            );
+            let _ = self.layouts.apply(
+                LayoutAction::Save {
+                    name: "Focus".into(),
+                    description: "Single window, workspace 2".into(),
+                    placements: vec![mk("crabby-editor", 100, 800, 1)],
+                    now: unix_now(),
+                },
+                None,
+                &known,
+            );
+            let _ = self.layouts.apply(
+                LayoutAction::SetHotkey {
+                    name: "Work".into(),
+                    hotkey: Some("Ctrl+Alt+1".into()),
+                    now: unix_now(),
+                },
+                None,
+                &known,
+            );
+        }
+        if self.session.snapshot.is_none() {
+            let known = self.known_app_ids();
+            let mut wm = self.workspaces.manager().wm().clone();
+            if wm.windows.is_empty() {
+                // Demo windows so the snapshot/health/plan rows
+                // show real counts in screenshots.
+                let ws = wm.workspaces[0].id;
+                let mon = wm.monitors[0].id;
+                for (id, app, title) in [
+                    (9001u64, "crabby-editor", "Release notes"),
+                    (9002, "crabby-browser", "CrabbyFiles"),
+                    (9003, "crabby-terminal", "Terminal"),
+                ] {
+                    wm.upsert_external_window(crabby_wm::ExternalWindow {
+                        id,
+                        title: title.into(),
+                        app: app.into(),
+                        workspace: ws,
+                        monitor: mon,
+                        rect: Some(crabby_wm::model::Geo::new(40, 40, 900, 640)),
+                        sticky: false,
+                        urgent: false,
+                        minimized: false,
+                        maximized: false,
+                        fullscreen: false,
+                        always_on_top: false,
+                    });
+                }
+                wm.focus(9001);
+                let _ = self.workspaces.commit_wm(wm.clone());
+            }
+            let _ = self.session.apply(
+                SessionAction::CaptureNow {
+                    now: unix_now() - 600,
+                    clean_shutdown: true,
+                },
+                Some(&mut wm),
+                &known,
+            );
+        }
         self.status = "Shell surfaces demo seeded".into();
     }
     /// Poll the cross-process seams on the existing tick:
@@ -2133,6 +2307,9 @@ impl Shell {
         let before = self.progress.all_apps();
         self.progress.reload(now);
         let mut dirty = before != self.progress.all_apps();
+        // Layouts/session may have been written by agent/CLI.
+        self.layouts.reload();
+        self.session.reload();
         // Journal may have been written by agent/CLI.
         self.settings_journal = crabby_shell::settings_change_history::SettingsJournal::load_from(
             &crabby_shell::settings_change_history::journal_path(&data_dir()),
@@ -9601,6 +9778,43 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             });
         }
     }
+
+    // Workspace layouts + session restore (shell-next14):
+    // searchable rows opening the shared-surface cards
+    // (Settings search "layouts" / "session").
+    rows.push(settings::Row {
+        id: "shell.layouts.__header".into(),
+        label: shell.locale.t("workspace_layouts").into(),
+        desc: "Named window arrangements: capture, restore, duplicate, rename, hotkeys".into(),
+        kind: RowKind::Info(format!("{} layout(s)", shell.layouts.list().len())),
+    });
+    rows.push(settings::Row {
+        id: "shell.layouts.open".into(),
+        label: shell.locale.t("workspace_layouts").into(),
+        desc: match shell.layouts.active_name() {
+            Some(active) => format!("Workspace layouts: active {active}; search layouts to manage"),
+            None => "Workspace layouts: search layouts to capture or restore".into(),
+        },
+        kind: RowKind::Button {
+            label: "Open".into(),
+            danger: false,
+        },
+    });
+    rows.push(settings::Row {
+        id: "shell.session.open".into(),
+        label: shell.locale.t("session_restore").into(),
+        desc: match &shell.session.snapshot {
+            Some(snap) => format!(
+                "Session restore: {} saved window(s); search session to restore or clear",
+                snap.windows.len()
+            ),
+            None => "Session restore: no saved snapshot; search session to save one".into(),
+        },
+        kind: RowKind::Button {
+            label: "Open".into(),
+            danger: false,
+        },
+    });
     rows.push(settings::Row {
         id: "shell.clear_launch_history".into(),
         label: "Clear Recommended history".into(),
@@ -9853,6 +10067,382 @@ fn history_button_rects(card: Rect) -> (Rect, Rect) {
 }
 fn history_open(shell: &Shell) -> bool {
     shell.settings_query.trim().eq_ignore_ascii_case("history")
+}
+
+/// Workspace-layouts / session-restore cards (shell-next14),
+/// opened by Settings search "layouts" / "session" like the
+/// history card. Opaque in every theme (Glass included);
+/// rects shared by draw and click so they cannot drift.
+fn layouts_open(shell: &Shell) -> bool {
+    matches!(
+        shell.settings_query.trim().to_ascii_lowercase().as_str(),
+        "layouts" | "layout" | "workspace layouts"
+    )
+}
+fn session_open(shell: &Shell) -> bool {
+    matches!(
+        shell.settings_query.trim().to_ascii_lowercase().as_str(),
+        "session" | "session restore"
+    )
+}
+fn layouts_card_rect(lay: &SettingsLayout, panel: Rect, entries: usize) -> Rect {
+    Rect::new(
+        lay.detail_x,
+        lay.search.bottom() + 16.0,
+        (panel.right() - lay.detail_x - 24.0).max(320.0),
+        196.0 + entries.min(6) as f32 * 36.0,
+    )
+}
+fn layouts_button_rects(card: Rect) -> [Rect; 5] {
+    let w = (card.width() - 40.0 - 4.0 * 10.0) / 5.0;
+    std::array::from_fn(|i| {
+        Rect::new(
+            card.x() + 20.0 + i as f32 * (w + 10.0),
+            card.y() + 62.0,
+            w,
+            38.0,
+        )
+    })
+}
+fn layouts_row_rect(card: Rect, i: usize) -> Rect {
+    Rect::new(
+        card.x() + 20.0,
+        card.y() + 112.0 + i as f32 * 36.0,
+        card.width() - 40.0,
+        32.0,
+    )
+}
+fn session_card_rect(lay: &SettingsLayout, panel: Rect) -> Rect {
+    Rect::new(
+        lay.detail_x,
+        lay.search.bottom() + 16.0,
+        (panel.right() - lay.detail_x - 24.0).max(320.0),
+        356.0,
+    )
+}
+fn session_button_rects(card: Rect) -> [Rect; 5] {
+    let w3 = (card.width() - 40.0 - 2.0 * 10.0) / 3.0;
+    let w2 = (card.width() - 40.0 - 10.0) / 2.0;
+    [
+        Rect::new(card.x() + 20.0, card.y() + 196.0, w3, 38.0),
+        Rect::new(card.x() + 20.0 + w3 + 10.0, card.y() + 196.0, w3, 38.0),
+        Rect::new(
+            card.x() + 20.0 + 2.0 * (w3 + 10.0),
+            card.y() + 196.0,
+            w3,
+            38.0,
+        ),
+        Rect::new(card.x() + 20.0, card.y() + 246.0, w2, 38.0),
+        Rect::new(card.x() + 20.0 + w2 + 10.0, card.y() + 246.0, w2, 38.0),
+    ]
+}
+fn card_button(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    btn: Rect,
+    label: &str,
+    enabled: bool,
+    accent: Color,
+) {
+    let pal = palette(&shell.theme);
+    let hover = enabled && btn.contains(shell.hover);
+    p.rounded_rect(
+        btn,
+        10.0,
+        if enabled {
+            accent.with_alpha(if hover { 255 } else { 225 })
+        } else {
+            pal.card_hover
+        },
+    );
+    p.border(btn, 10.0, 1.0, pal.border);
+    let fg_btn = if enabled { Color::WHITE } else { pal.faint };
+    let mut font = 13.5f32;
+    while font > 9.0 && text.width(label, font) > btn.width() - 16.0 {
+        font -= 0.5;
+    }
+    let label = text.fit(label, font, btn.width() - 16.0);
+    text.draw(
+        p,
+        &label,
+        btn.center().x - text.width(&label, font) / 2.0,
+        btn.y() + 24.0,
+        font,
+        fg_btn,
+    );
+}
+fn draw_layouts_card(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    lay: &SettingsLayout,
+    panel: Rect,
+) {
+    let pal = palette(&shell.theme);
+    let accent = accent_color(&shell.settings);
+    let layouts = shell.layouts.list();
+    let card = layouts_card_rect(lay, panel, layouts.len());
+    p.shadow(
+        card,
+        14.0,
+        Point::new(0.0, 6.0),
+        16.0,
+        Color::BLACK.with_alpha(80),
+    );
+    p.rounded_rect(card, 14.0, pal.card);
+    p.border(card, 14.0, 1.0, pal.border);
+    text.draw(
+        p,
+        shell.locale.t("workspace_layouts"),
+        card.x() + 20.0,
+        card.y() + 34.0,
+        17.0,
+        pal.text,
+    );
+    let sub = match &shell.layouts.load_error {
+        Some(e) => format!("Store unreadable: {e}"),
+        None => format!(
+            "{} layout(s){} - restore moves open windows; missing apps are reported, never spawned here",
+            layouts.len(),
+            shell
+                .layouts
+                .active_name()
+                .map(|a| format!(", active {a}"))
+                .unwrap_or_default()
+        ),
+    };
+    text.draw(
+        p,
+        &text.fit(&sub, 12.0, card.width() - 40.0),
+        card.x() + 20.0,
+        card.y() + 54.0,
+        12.0,
+        pal.muted,
+    );
+    let has_sel = !layouts.is_empty();
+    let labels = [
+        shell.locale.t("capture_layout"),
+        shell.locale.t("restore"),
+        shell.locale.t("duplicate"),
+        shell.locale.t("rename"),
+        shell.locale.t("delete"),
+    ];
+    for (i, btn) in layouts_button_rects(card).iter().enumerate() {
+        card_button(shell, text, p, *btn, labels[i], i == 0 || has_sel, accent);
+    }
+    if layouts.is_empty() {
+        text.draw(
+            p,
+            shell.locale.t("no_layouts"),
+            card.x() + 20.0,
+            card.y() + 140.0,
+            14.0,
+            pal.muted,
+        );
+    }
+    for (i, layout) in layouts.iter().take(6).enumerate() {
+        let row = layouts_row_rect(card, i);
+        let sel = i == shell.layout_sel.min(layouts.len().saturating_sub(1));
+        p.rounded_rect(row, 9.0, if sel { pal.selected } else { pal.card_hover });
+        if sel {
+            p.border(row, 9.0, 1.5, accent);
+        }
+        let name = match &shell.layout_rename {
+            Some((old, draft)) if sel && *old == layout.name => format!("{draft}|"),
+            _ => layout.name.clone(),
+        };
+        text.draw(
+            p,
+            &text.fit(&name, 14.5, 220.0),
+            row.x() + 14.0,
+            row.y() + 21.0,
+            14.5,
+            pal.text,
+        );
+        let detail = format!(
+            "{} window(s){}{} - restored {}x",
+            layout.placements.len(),
+            layout
+                .hotkey
+                .as_ref()
+                .map(|h| format!(", {}", h.canonical()))
+                .unwrap_or_default(),
+            if shell.layouts.active_name().as_deref() == Some(layout.name.as_str()) {
+                ", active"
+            } else {
+                ""
+            },
+            layout.restore_count
+        );
+        text.draw(
+            p,
+            &text.fit(&detail, 12.5, row.width() - 260.0),
+            row.x() + 240.0,
+            row.y() + 21.0,
+            12.5,
+            pal.muted,
+        );
+    }
+    if let Some(name) = shell.selected_layout_name() {
+        let known = shell.known_app_ids();
+        let preview = shell
+            .layouts
+            .preview_restore(&name, shell.workspaces.manager().wm(), &known)
+            .map(|plan| plan.summary())
+            .unwrap_or_else(|e| e);
+        let diff = shell
+            .layouts
+            .diff_against_wm(&name, shell.workspaces.manager().wm())
+            .map(|d| format!("vs current {}", d.summary()))
+            .unwrap_or_default();
+        let line = format!("Preview: {preview} ({diff})");
+        text.draw(
+            p,
+            &text.fit(&line, 12.5, card.width() - 40.0),
+            card.x() + 20.0,
+            card.bottom() - 18.0,
+            12.5,
+            pal.muted,
+        );
+    }
+}
+fn draw_session_card(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    lay: &SettingsLayout,
+    panel: Rect,
+) {
+    let pal = palette(&shell.theme);
+    let accent = accent_color(&shell.settings);
+    let card = session_card_rect(lay, panel);
+    p.shadow(
+        card,
+        14.0,
+        Point::new(0.0, 6.0),
+        16.0,
+        Color::BLACK.with_alpha(80),
+    );
+    p.rounded_rect(card, 14.0, pal.card);
+    p.border(card, 14.0, 1.0, pal.border);
+    text.draw(
+        p,
+        shell.locale.t("session_restore"),
+        card.x() + 20.0,
+        card.y() + 34.0,
+        17.0,
+        pal.text,
+    );
+    let now = unix_now();
+    let mut lines: Vec<String> = Vec::new();
+    match (&shell.session.snapshot, shell.session.health(now)) {
+        (Some(snap), Some(health)) => {
+            lines.push(format!(
+                "Saved snapshot: {} window(s), {} shutdown, age {}s",
+                snap.windows.len(),
+                if snap.clean_shutdown {
+                    "clean"
+                } else {
+                    "unclean"
+                },
+                health.age_secs.max(0)
+            ));
+            lines.push(format!(
+                "Health {} / 100{}",
+                health.score,
+                if health.notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" - {}", health.notes.join("; "))
+                }
+            ));
+            let known = shell.known_app_ids();
+            match shell
+                .session
+                .preview_plan(shell.workspaces.manager().wm(), &known, now)
+            {
+                Ok(plan) => {
+                    lines.push(format!("Preview: {}", plan.summary()));
+                    for skip in plan.skips.iter().take(2) {
+                        lines.push(skip.label());
+                    }
+                    for warning in plan.warnings.iter().take(2) {
+                        lines.push(warning.clone());
+                    }
+                }
+                Err(e) => lines.push(e),
+            }
+        }
+        _ => {
+            lines.push("No saved session snapshot yet.".into());
+            lines.push("Save one now, or it is captured at clean shutdown.".into());
+        }
+    }
+    if let Some(e) = &shell.session.load_error {
+        lines.push(format!("Store unreadable: {e}"));
+    }
+    lines.push(
+        "Restore places running windows; missing apps are a host launch leg, never spawned here."
+            .into(),
+    );
+    for (i, line) in lines.iter().take(6).enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, card.width() - 40.0),
+            card.x() + 20.0,
+            card.y() + 66.0 + i as f32 * 22.0,
+            13.0,
+            if i == 0 { pal.text } else { pal.muted },
+        );
+    }
+    let has = shell.session.snapshot.is_some();
+    let labels = [
+        shell.locale.t("save_snapshot").to_string(),
+        shell.locale.t("restore").to_string(),
+        shell.locale.t("clear_snapshot").to_string(),
+        format!(
+            "Minimized: {}",
+            if shell.session.policy.restore_minimized {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+        format!(
+            "Focus: {}",
+            if shell.session.policy.restore_focus {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+    ];
+    for (i, btn) in session_button_rects(card).iter().enumerate() {
+        card_button(
+            shell,
+            text,
+            p,
+            *btn,
+            &labels[i],
+            i == 0 || i >= 3 || has,
+            accent,
+        );
+    }
+    let policy = format!(
+        "Policy: max age {}d, {} parallel launch(es), crash-loop quarantine at {}",
+        shell.session.policy.max_age_secs / 86_400,
+        shell.session.policy.max_parallel_launches,
+        shell.session.policy.crash_loop_threshold
+    );
+    text.draw(
+        p,
+        &text.fit(&policy, 12.5, card.width() - 40.0),
+        card.x() + 20.0,
+        card.bottom() - 22.0,
+        12.5,
+        pal.muted,
+    );
 }
 
 fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel: Rect) {
@@ -10390,6 +10980,12 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 pal.text,
             );
         }
+    }
+    if layouts_open(shell) {
+        draw_layouts_card(shell, text, p, &lay, panel);
+    }
+    if session_open(shell) {
+        draw_session_card(shell, text, p, &lay, panel);
     }
     let hint = if shell.status.is_empty() {
         "Type to search - scroll or PgUp/PgDn - Up/Down category - R resets - saved locally"
@@ -11786,6 +12382,93 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     return;
                 }
             }
+
+            if layouts_open(shell) {
+                let card = layouts_card_rect(&lay, r, shell.layouts.list().len());
+                if card.contains(pt) {
+                    for (i, btn) in layouts_button_rects(card).iter().enumerate() {
+                        if btn.contains(pt) {
+                            let now = unix_now();
+                            match i {
+                                0 => {
+                                    let name = format!("Layout {}", shell.layouts.list().len() + 1);
+                                    shell.layout_apply(LayoutAction::CaptureCurrent {
+                                        name,
+                                        description: String::new(),
+                                        now,
+                                    });
+                                }
+                                1 => {
+                                    if let Some(name) = shell.selected_layout_name() {
+                                        shell.layout_apply(LayoutAction::Restore { name, now });
+                                    }
+                                }
+                                2 => {
+                                    if let Some(name) = shell.selected_layout_name() {
+                                        shell.layout_apply(LayoutAction::Duplicate {
+                                            name,
+                                            new_name: None,
+                                            now,
+                                        });
+                                    }
+                                }
+                                3 => {
+                                    if let Some(name) = shell.selected_layout_name() {
+                                        shell.layout_rename = Some((name.clone(), name));
+                                        shell.status =
+                                            "Type the new layout name - Enter confirms, Esc cancels"
+                                                .into();
+                                    }
+                                }
+                                _ => {
+                                    if let Some(name) = shell.selected_layout_name() {
+                                        shell.layout_apply(LayoutAction::Delete { name });
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    for i in 0..shell.layouts.list().len().min(6) {
+                        if layouts_row_rect(card, i).contains(pt) {
+                            shell.layout_sel = i;
+                            return;
+                        }
+                    }
+                    return;
+                }
+            }
+            if session_open(shell) {
+                let card = session_card_rect(&lay, r);
+                if card.contains(pt) {
+                    for (i, btn) in session_button_rects(card).iter().enumerate() {
+                        if btn.contains(pt) {
+                            let now = unix_now();
+                            match i {
+                                0 => shell.session_apply_gui(SessionAction::CaptureNow {
+                                    now,
+                                    clean_shutdown: true,
+                                }),
+                                1 => shell
+                                    .session_apply_gui(SessionAction::RestorePlacements { now }),
+                                2 => shell.session_apply_gui(SessionAction::Clear),
+                                3 => {
+                                    let on = !shell.session.policy.restore_minimized;
+                                    shell.session_apply_gui(SessionAction::SetRestoreMinimized {
+                                        on,
+                                    });
+                                }
+                                _ => {
+                                    let on = !shell.session.policy.restore_focus;
+                                    shell.session_apply_gui(SessionAction::SetRestoreFocus { on });
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    return;
+                }
+            }
             let searching = !shell.settings_query.trim().is_empty();
             for (i, row) in rows.iter().skip(lay.first).take(lay.visible).enumerate() {
                 let rr = lay.rows[i];
@@ -11812,7 +12495,13 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                         return;
                     }
                     if lay.button_rect(rr).contains(pt) {
-                        if let Some(action) = row
+                        if row.id == "shell.layouts.open" {
+                            shell.settings_query = "layouts".into();
+                            shell.settings_scroll = 0;
+                        } else if row.id == "shell.session.open" {
+                            shell.settings_query = "session".into();
+                            shell.settings_scroll = 0;
+                        } else if let Some(action) = row
                             .id
                             .strip_prefix("shell.shortcut.")
                             .and_then(ShellAction::from_id)
@@ -14408,7 +15097,12 @@ fn surfaces_cli(args: &[String]) -> i32 {
         taskbar list | taskbar pin <exec> <label> --confirm | taskbar unpin <exec> --confirm | \
         taskbar move-left|move-right <exec> --confirm | taskbar clear-recent <exec> --confirm | \
         notifications digest | notifications digest on|off|release --confirm | \
-        notifications digest schedule <id> <HH:MM> <days-mask> --confirm";
+        notifications digest schedule <id> <HH:MM> <days-mask> --confirm | \
+        layouts list|export|diff <name>|preview <name> | \
+        layouts capture|restore|duplicate|delete <name> --confirm | \
+        layouts rename <name> <new-name> --confirm | layouts hotkey <name> <chord|none> --confirm | \
+        layouts clear-active --confirm | session state|preview | \
+        session capture|clear|restore --confirm | session minimized|focus <on|off> --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -14997,6 +15691,254 @@ fn surfaces_cli(args: &[String]) -> i32 {
             let mut surface = NotificationSurface::load(&dir);
             outcome_code(&surface.apply_digest(action, now, tz_offset()))
         }
+        ["layouts", "list"] => {
+            let surface = LayoutSurface::load(&dir);
+            if let Some(e) = &surface.load_error {
+                eprintln!("layouts store unreadable: {e}");
+                return 1;
+            }
+            for layout in surface.list() {
+                println!(
+                    "layout {} {} window(s) hotkey={} restores={}{}",
+                    layout.name,
+                    layout.placements.len(),
+                    layout
+                        .hotkey
+                        .as_ref()
+                        .map(|h| h.canonical())
+                        .unwrap_or_else(|| "-".into()),
+                    layout.restore_count,
+                    if surface.active_name().as_deref() == Some(layout.name.as_str()) {
+                        " active"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            0
+        }
+        ["layouts", "export"] => {
+            let surface = LayoutSurface::load(&dir);
+            print!("{}", surface.store.export_text());
+            0
+        }
+        ["layouts", "diff", name] => {
+            let surface = LayoutSurface::load(&dir);
+            let windows = WindowSurface::load(&dir);
+            match surface.diff_against_wm(name, windows.manager().wm()) {
+                Ok(diff) => {
+                    println!("diff {name} vs current {}", diff.summary());
+                    for p in &diff.added {
+                        println!("added {}", p.app_id);
+                    }
+                    for p in &diff.removed {
+                        println!("removed {}", p.app_id);
+                    }
+                    for c in &diff.changed {
+                        println!("changed {} {}", c.app_id, c.changes.join("; "));
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("surfaces layouts: {e}");
+                    1
+                }
+            }
+        }
+        ["layouts", "preview", name] => {
+            let surface = LayoutSurface::load(&dir);
+            let windows = WindowSurface::load(&dir);
+            let known: std::collections::BTreeSet<String> = merge_launcher_apps(&discover_apps())
+                .iter()
+                .map(|a| a.exec.clone())
+                .collect();
+            match surface.preview_restore(name, windows.manager().wm(), &known) {
+                Ok(plan) => {
+                    println!("{}", plan.summary());
+                    for step in &plan.steps {
+                        println!("step {}", step.label());
+                    }
+                    for warning in &plan.warnings {
+                        println!("warning {warning}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("surfaces layouts: {e}");
+                    1
+                }
+            }
+        }
+        ["layouts", op, rest @ ..] => {
+            if let Some(code) = need_confirm("layouts") {
+                return code;
+            }
+            let action = match (*op, rest) {
+                ("capture", [name]) => LayoutAction::CaptureCurrent {
+                    name: (*name).into(),
+                    description: String::new(),
+                    now,
+                },
+                ("restore", [name]) => LayoutAction::Restore {
+                    name: (*name).into(),
+                    now,
+                },
+                ("duplicate", [name]) => LayoutAction::Duplicate {
+                    name: (*name).into(),
+                    new_name: None,
+                    now,
+                },
+                ("rename", [name, new_name]) => LayoutAction::Rename {
+                    name: (*name).into(),
+                    new_name: (*new_name).into(),
+                    now,
+                },
+                ("delete", [name]) => LayoutAction::Delete {
+                    name: (*name).into(),
+                },
+                ("hotkey", [name, hotkey]) => LayoutAction::SetHotkey {
+                    name: (*name).into(),
+                    hotkey: (*hotkey != "none").then(|| (*hotkey).to_string()),
+                    now,
+                },
+                ("clear-active", []) => LayoutAction::ClearActive,
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let mut surface = LayoutSurface::load(&dir);
+            let mut windows = WindowSurface::load(&dir);
+            let mut wm = windows.manager().wm().clone();
+            let known: std::collections::BTreeSet<String> = merge_launcher_apps(&discover_apps())
+                .iter()
+                .map(|a| a.exec.clone())
+                .collect();
+            let needs_wm = matches!(
+                action,
+                LayoutAction::CaptureCurrent { .. } | LayoutAction::Restore { .. }
+            );
+            let out = surface.apply(action, if needs_wm { Some(&mut wm) } else { None }, &known);
+            if needs_wm && out.status != crabby_shell::shell_surfaces::SurfaceStatus::Refused {
+                let commit = windows.commit_wm(wm);
+                if !commit.is_applied() {
+                    println!(
+                        "partial: {}; window session: {}",
+                        out.message, commit.message
+                    );
+                    return 1;
+                }
+            }
+            outcome_code(&out)
+        }
+        ["session", "state"] => {
+            let surface = SessionSurface::load(&dir);
+            if let Some(e) = &surface.load_error {
+                println!("load-error {e}");
+            }
+            match (&surface.snapshot, surface.health(now)) {
+                (Some(snap), Some(health)) => {
+                    println!(
+                        "snapshot windows={} saved_at={} clean={} age_secs={} health={} stale={}",
+                        snap.windows.len(),
+                        snap.saved_at,
+                        snap.clean_shutdown,
+                        health.age_secs,
+                        health.score,
+                        health.stale
+                    );
+                    for note in &health.notes {
+                        println!("note {note}");
+                    }
+                }
+                _ => println!("snapshot none"),
+            }
+            println!(
+                "policy restore_minimized={} restore_focus={} max_age_secs={} max_parallel={} crash_threshold={}",
+                surface.policy.restore_minimized,
+                surface.policy.restore_focus,
+                surface.policy.max_age_secs,
+                surface.policy.max_parallel_launches,
+                surface.policy.crash_loop_threshold
+            );
+            0
+        }
+        ["session", "preview"] => {
+            let surface = SessionSurface::load(&dir);
+            let windows = WindowSurface::load(&dir);
+            let known: std::collections::BTreeSet<String> = merge_launcher_apps(&discover_apps())
+                .iter()
+                .map(|a| a.exec.clone())
+                .collect();
+            match surface.preview_plan(windows.manager().wm(), &known, now) {
+                Ok(plan) => {
+                    println!("{}", plan.summary());
+                    for (i, wave) in plan.waves.iter().enumerate() {
+                        println!("wave {} delay_ms={}", i + 1, wave.delay_ms);
+                        for step in &wave.steps {
+                            println!("step {}", step.label());
+                        }
+                    }
+                    for skip in &plan.skips {
+                        println!("step {}", skip.label());
+                    }
+                    for warning in &plan.warnings {
+                        println!("warning {warning}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("surfaces session: {e}");
+                    1
+                }
+            }
+        }
+        ["session", op, rest @ ..] => {
+            if let Some(code) = need_confirm("session") {
+                return code;
+            }
+            let action = match (*op, rest) {
+                ("capture", []) => SessionAction::CaptureNow {
+                    now,
+                    clean_shutdown: true,
+                },
+                ("clear", []) => SessionAction::Clear,
+                ("restore", []) => SessionAction::RestorePlacements { now },
+                ("minimized", [on_off]) => SessionAction::SetRestoreMinimized {
+                    on: *on_off == "on",
+                },
+                ("focus", [on_off]) => SessionAction::SetRestoreFocus {
+                    on: *on_off == "on",
+                },
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let mut surface = SessionSurface::load(&dir);
+            let mut windows = WindowSurface::load(&dir);
+            let mut wm = windows.manager().wm().clone();
+            let known: std::collections::BTreeSet<String> = merge_launcher_apps(&discover_apps())
+                .iter()
+                .map(|a| a.exec.clone())
+                .collect();
+            let needs_wm = matches!(
+                action,
+                SessionAction::CaptureNow { .. } | SessionAction::RestorePlacements { .. }
+            );
+            let out = surface.apply(action, if needs_wm { Some(&mut wm) } else { None }, &known);
+            if needs_wm && out.status != crabby_shell::shell_surfaces::SurfaceStatus::Refused {
+                let commit = windows.commit_wm(wm);
+                if !commit.is_applied() {
+                    println!(
+                        "partial: {}; window session: {}",
+                        out.message, commit.message
+                    );
+                    return 1;
+                }
+            }
+            outcome_code(&out)
+        }
         _ => {
             eprintln!("{USAGE}");
             2
@@ -15555,6 +16497,14 @@ fn main() {
                     shell.start_all_sorted = false;
                     shell.selected = 0;
                     shell.page = 0;
+                } else if shell.view == View::Control && shell.layout_rename.is_some() {
+                    if let Some((_, draft)) = &mut shell.layout_rename {
+                        for ch in s.chars().filter(|c| !c.is_control()) {
+                            if draft.chars().count() < 64 {
+                                draft.push(ch);
+                            }
+                        }
+                    }
                 } else if shell.view == View::Control && shell.shortcut_edit.is_none() {
                     shell.settings_query.push_str(&s);
                     shell.settings_scroll = 0;
@@ -15784,6 +16734,25 @@ fn main() {
                 }
                 Key::Backspace if shell.start_rename.is_some() => {
                     if let Some((_, draft)) = &mut shell.start_rename {
+                        draft.pop();
+                    }
+                }
+                // Layout rename text entry is modal in Settings.
+                Key::Enter if shell.layout_rename.is_some() => {
+                    if let Some((old, draft)) = shell.layout_rename.take() {
+                        shell.layout_apply(LayoutAction::Rename {
+                            name: old,
+                            new_name: draft,
+                            now: unix_now(),
+                        });
+                    }
+                }
+                Key::Escape if shell.layout_rename.is_some() => {
+                    shell.layout_rename = None;
+                    shell.status = "Rename cancelled".into();
+                }
+                Key::Backspace if shell.layout_rename.is_some() => {
+                    if let Some((_, draft)) = &mut shell.layout_rename {
                         draft.pop();
                     }
                 }

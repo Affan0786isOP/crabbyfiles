@@ -1393,6 +1393,16 @@ pub const CHROME_KEYS: &[&str] = &[
     "undo",
     "redo",
     "no_changes",
+    "workspace_layouts",
+    "session_restore",
+    "capture_layout",
+    "restore",
+    "duplicate",
+    "delete",
+    "rename",
+    "no_layouts",
+    "save_snapshot",
+    "clear_snapshot",
 ];
 
 const EN: &[(&str, &str)] = &[
@@ -1437,6 +1447,16 @@ const EN: &[(&str, &str)] = &[
     ("undo", "Undo"),
     ("redo", "Redo"),
     ("no_changes", "No settings changes recorded yet"),
+    ("workspace_layouts", "Workspace layouts"),
+    ("session_restore", "Session restore"),
+    ("capture_layout", "Capture current"),
+    ("restore", "Restore"),
+    ("duplicate", "Duplicate"),
+    ("delete", "Delete"),
+    ("rename", "Rename"),
+    ("no_layouts", "No workspace layouts yet"),
+    ("save_snapshot", "Save snapshot now"),
+    ("clear_snapshot", "Clear snapshot"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1490,6 +1510,16 @@ const FR: &[(&str, &str)] = &[
     ("undo", "Annuler"),
     ("redo", "Rétablir"),
     ("no_changes", "Aucun changement de paramètres enregistré"),
+    ("workspace_layouts", "Dispositions d'espace de travail"),
+    ("session_restore", "Restauration de session"),
+    ("capture_layout", "Capturer l'actuelle"),
+    ("restore", "Restaurer"),
+    ("duplicate", "Dupliquer"),
+    ("delete", "Supprimer"),
+    ("rename", "Renommer"),
+    ("no_layouts", "Aucune disposition pour le moment"),
+    ("save_snapshot", "Enregistrer un instantané"),
+    ("clear_snapshot", "Effacer l'instantané"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -1543,6 +1573,16 @@ const ES: &[(&str, &str)] = &[
     ("undo", "Deshacer"),
     ("redo", "Rehacer"),
     ("no_changes", "Aún no hay cambios de configuración"),
+    ("workspace_layouts", "Diseños de espacio de trabajo"),
+    ("session_restore", "Restauración de sesión"),
+    ("capture_layout", "Capturar actual"),
+    ("restore", "Restaurar"),
+    ("duplicate", "Duplicar"),
+    ("delete", "Eliminar"),
+    ("rename", "Renombrar"),
+    ("no_layouts", "Aún no hay diseños"),
+    ("save_snapshot", "Guardar instantánea"),
+    ("clear_snapshot", "Borrar instantánea"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -1593,6 +1633,16 @@ const DE: &[(&str, &str)] = &[
     ("undo", "Rückgängig"),
     ("redo", "Wiederholen"),
     ("no_changes", "Noch keine Einstellungsänderungen"),
+    ("workspace_layouts", "Arbeitsbereich-Layouts"),
+    ("session_restore", "Sitzungswiederherstellung"),
+    ("capture_layout", "Aktuelles erfassen"),
+    ("restore", "Wiederherstellen"),
+    ("duplicate", "Duplizieren"),
+    ("delete", "Löschen"),
+    ("rename", "Umbenennen"),
+    ("no_layouts", "Noch keine Layouts"),
+    ("save_snapshot", "Momentaufnahme speichern"),
+    ("clear_snapshot", "Momentaufnahme löschen"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -1637,6 +1687,16 @@ const AR: &[(&str, &str)] = &[
     ("undo", "تراجع"),
     ("redo", "إعادة"),
     ("no_changes", "لا تغييرات إعدادات مسجلة بعد"),
+    ("workspace_layouts", "تخطيطات مساحة العمل"),
+    ("session_restore", "استعادة الجلسة"),
+    ("capture_layout", "التقاط الحالي"),
+    ("restore", "استعادة"),
+    ("duplicate", "تكرار"),
+    ("delete", "حذف"),
+    ("rename", "إعادة تسمية"),
+    ("no_layouts", "لا تخطيطات بعد"),
+    ("save_snapshot", "حفظ لقطة الآن"),
+    ("clear_snapshot", "مسح اللقطة"),
 ];
 
 // ---------- shell accessibility tree ----------

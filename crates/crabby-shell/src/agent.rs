@@ -41,18 +41,17 @@ use crate::session_restore::{
     SessionRestorePlan, SessionRestorePolicy,
 };
 use crate::shell_surfaces::{
-    DesktopAction, DesktopSurface, DigestAction, LockAction, LockSurface, NotificationAction2,
-    NotificationSurface, ProgressAction, ProgressSurface, StartAction, StartSurface, StatusInputs,
-    SurfaceOutcome, TaskbarPinAction, TaskbarSurface, TraySurface, TraySurfaceAction, WindowAction,
-    WindowSurface,
+    DesktopAction, DesktopSurface, DigestAction, LayoutAction, LayoutSurface, LockAction,
+    LockSurface, NotificationAction2, NotificationSurface, ProgressAction, ProgressSurface,
+    SessionAction, SessionSurface, StartAction, StartSurface, StatusInputs, SurfaceOutcome,
+    TaskbarPinAction, TaskbarSurface, TraySurface, TraySurfaceAction, WindowAction, WindowSurface,
 };
 use crate::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crate::system_tray_model::AgendaEvent;
 use crate::system_tray_model::TrayVisibility;
 use crate::taskbar_progress_model::ProgressState;
 use crate::workspace_layouts::{
-    plan_restore, CurrentWindow, Hotkey, ImportOptions, LayoutStore, MonitorProfile, Placement,
-    RestoreOptions, RestorePlan,
+    plan_restore, CurrentWindow, MonitorProfile, Placement, RestoreOptions, RestorePlan,
 };
 use crate::{
     clipboard_preview, eval_expr, exec_argv, looks_sensitive_clipboard, screenshot_dir, Calculator,
@@ -248,10 +247,15 @@ pub struct AgentApi {
     /// replaces it with the loaded settings. Agent verbs over
     /// it can only read or tighten, never grant.
     pub privacy: crate::settings_privacy_security::PrivacySecuritySettings,
-    /// Named workspace layouts (Leap-10). Host owns
-    /// persistence (save/load via `LayoutStore`); the facade
-    /// only gates + audits agent access to it.
-    pub layouts: LayoutStore,
+    /// Named workspace layouts (shell-next14 shared surface):
+    /// persisted atomic 0600 store shared with the GUI
+    /// Settings card and CLI, attached with the other
+    /// surfaces. Agent saves no longer vanish with the adapter.
+    pub layouts: LayoutSurface,
+    /// Saved-session snapshot + restore policy (shell-next14
+    /// shared surface). State reads are counts/health only;
+    /// window titles never reach the agent.
+    pub session: SessionSurface,
     /// Settings document + named profiles the host shares with
     /// Settings (Leap-11). Bundle export/plan are reads; import
     /// and rollback are confirmed control actions and keep a
@@ -292,7 +296,8 @@ impl AgentApi {
             clipboard,
             calc: Calculator::default(),
             apps,
-            layouts: LayoutStore::new(),
+            layouts: LayoutSurface::in_memory(),
+            session: SessionSurface::in_memory(),
             settings_config: foundation::Config::new(),
             settings_profiles: crate::settings_profiles::ProfileStore::new(),
             settings_rollback: None,
@@ -324,6 +329,8 @@ impl AgentApi {
         self.lock = LockSurface::load(data_dir);
         self.windows = WindowSurface::load(data_dir);
         self.taskbar = TaskbarSurface::load(data_dir, &[]);
+        self.layouts = LayoutSurface::load(data_dir);
+        self.session = SessionSurface::load(data_dir);
     }
 
     /// True when surfaces are attached to persisted stores
@@ -634,6 +641,21 @@ impl AgentApi {
             "Apply a digest policy action: enable/disable, schedule, per-app rule, critical bypass, release now (confirmation-gated)",
         ));
         v.last_mut().unwrap().name = "digest_apply";
+        // Shell-next14: workspace-layout restore apply +
+        // saved-session state/apply over the persisted shared
+        // surfaces (layouts/session were model-only / in-memory).
+        v.push(control(
+            "Restore a named workspace layout onto the window model: moves land, missing-app launches are a Partial host leg, never spawned here (confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "layout_restore_apply";
+        v.push(read(
+            "Saved-session state: snapshot age, window count, health score, restore policy (counts only, no titles)",
+        ));
+        v.last_mut().unwrap().name = "session_state";
+        v.push(control(
+            "Apply a session action: capture snapshot, clear snapshot, restore-minimized/focus toggles, restore placements (launches Partial host leg; confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "session_apply";
         v
     }
 
@@ -1108,40 +1130,70 @@ impl AgentApi {
             placements: layout.placements.len(),
             hotkey: layout.hotkey.as_ref().map(|h| h.canonical()),
             restore_count: layout.restore_count,
-            active: self.layouts.active().map(|l| l.id) == Some(layout.id),
+            active: self.layouts.store.active().map(|l| l.id) == Some(layout.id),
         }
     }
 
-    pub fn list_workspace_layouts(&self) -> Result<Vec<LayoutView>, String> {
+    pub fn list_workspace_layouts(&mut self) -> Result<Vec<LayoutView>, String> {
         self.read_gate("workspace layouts")?;
+        self.layouts.reload();
         Ok(self
             .layouts
+            .store
             .list()
             .into_iter()
             .map(|l| self.layout_view(l))
             .collect())
     }
 
-    pub fn export_workspace_layouts(&self) -> Result<String, String> {
+    pub fn export_workspace_layouts(&mut self) -> Result<String, String> {
         self.read_gate("workspace layouts")?;
-        Ok(self.layouts.export_text())
+        self.layouts.reload();
+        Ok(self.layouts.store.export_text())
     }
 
     pub fn diff_workspace_layouts(
-        &self,
+        &mut self,
         a_name: &str,
         b_name: &str,
     ) -> Result<crate::workspace_layouts::LayoutDiff, String> {
         self.read_gate("workspace layouts")?;
+        self.layouts.reload();
         let a = self
             .layouts
+            .store
             .get_by_name(a_name)
             .ok_or_else(|| format!("no layout named {a_name:?}"))?;
         let b = self
             .layouts
+            .store
             .get_by_name(b_name)
             .ok_or_else(|| format!("no layout named {b_name:?}"))?;
         Ok(crate::workspace_layouts::diff_layouts(a, b))
+    }
+
+    /// One gated layout write through the shared surface
+    /// (persisted; GUI/CLI see the same store). Audit detail
+    /// is the outcome message; Partial (persist leg failed)
+    /// is reported as not-ok, never as success.
+    fn layout_write(
+        &mut self,
+        verb: &str,
+        action: LayoutAction,
+        confirmed: bool,
+        now: i64,
+        undo: &str,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate(verb, confirmed, now)?;
+        self.layouts.reload();
+        let known = self.known_app_ids();
+        let out = self.layouts.apply(action, None, &known);
+        self.log(now, verb, out.message.clone(), out.is_applied(), undo);
+        if out.is_applied() {
+            Ok(out)
+        } else {
+            Err(out.message)
+        }
     }
 
     pub fn save_workspace_layout(
@@ -1152,29 +1204,23 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<u64, String> {
-        self.gate("save_workspace_layout", confirmed, now)?;
-        match self.layouts.create(name, description, placements, now) {
-            Ok(id) => {
-                self.log(
-                    now,
-                    "save_workspace_layout",
-                    format!("saved layout {name:?} as {id}"),
-                    true,
-                    "delete the layout to undo",
-                );
-                Ok(id)
-            }
-            Err(e) => {
-                self.log(
-                    now,
-                    "save_workspace_layout",
-                    e.clone(),
-                    false,
-                    "no state changed",
-                );
-                Err(e)
-            }
-        }
+        self.layout_write(
+            "save_workspace_layout",
+            LayoutAction::Save {
+                name: name.into(),
+                description: description.into(),
+                placements,
+                now,
+            },
+            confirmed,
+            now,
+            "delete the layout to undo",
+        )?;
+        self.layouts
+            .store
+            .get_by_name(name)
+            .map(|l| l.id)
+            .ok_or_else(|| format!("layout {name:?} missing after save"))
     }
 
     pub fn rename_workspace_layout(
@@ -1184,17 +1230,18 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<(), String> {
-        self.gate("rename_workspace_layout", confirmed, now)?;
-        let id = self.layout_id(name, "rename_workspace_layout", now)?;
-        self.layouts.rename(id, new_name, now).inspect(|_| {
-            self.log(
+        self.layout_write(
+            "rename_workspace_layout",
+            LayoutAction::Rename {
+                name: name.into(),
+                new_name: new_name.into(),
                 now,
-                "rename_workspace_layout",
-                format!("renamed {name:?} to {new_name:?}"),
-                true,
-                "rename it back to undo",
-            );
-        })
+            },
+            confirmed,
+            now,
+            "rename it back to undo",
+        )
+        .map(|_| ())
     }
 
     pub fn duplicate_workspace_layout(
@@ -1204,30 +1251,25 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<u64, String> {
-        self.gate("duplicate_workspace_layout", confirmed, now)?;
-        let id = self.layout_id(name, "duplicate_workspace_layout", now)?;
-        match self.layouts.duplicate(id, new_name, now) {
-            Ok(new_id) => {
-                self.log(
-                    now,
-                    "duplicate_workspace_layout",
-                    format!("duplicated {name:?} as {new_id}"),
-                    true,
-                    "delete the copy to undo",
-                );
-                Ok(new_id)
-            }
-            Err(e) => {
-                self.log(
-                    now,
-                    "duplicate_workspace_layout",
-                    e.clone(),
-                    false,
-                    "no state changed",
-                );
-                Err(e)
-            }
-        }
+        self.layout_write(
+            "duplicate_workspace_layout",
+            LayoutAction::Duplicate {
+                name: name.into(),
+                new_name: new_name.map(String::from),
+                now,
+            },
+            confirmed,
+            now,
+            "delete the copy to undo",
+        )?;
+        // The copy is the newest layout (highest id).
+        self.layouts
+            .store
+            .list()
+            .iter()
+            .map(|l| l.id)
+            .max()
+            .ok_or_else(|| "no layout after duplicate".to_string())
     }
 
     pub fn delete_workspace_layout(
@@ -1236,30 +1278,14 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<(), String> {
-        self.gate("delete_workspace_layout", confirmed, now)?;
-        let id = self.layout_id(name, "delete_workspace_layout", now)?;
-        match self.layouts.delete(id) {
-            Ok(_) => {
-                self.log(
-                    now,
-                    "delete_workspace_layout",
-                    format!("deleted layout {name:?}"),
-                    true,
-                    "layout cannot be restored unless exported earlier",
-                );
-                Ok(())
-            }
-            Err(e) => {
-                self.log(
-                    now,
-                    "delete_workspace_layout",
-                    e.clone(),
-                    false,
-                    "no state changed",
-                );
-                Err(e)
-            }
-        }
+        self.layout_write(
+            "delete_workspace_layout",
+            LayoutAction::Delete { name: name.into() },
+            confirmed,
+            now,
+            "layout cannot be restored unless exported earlier",
+        )
+        .map(|_| ())
     }
 
     /// Bind (`Some("Ctrl+Alt+1")`) or clear (`None`) a hotkey.
@@ -1270,46 +1296,18 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<(), String> {
-        self.gate("set_workspace_layout_hotkey", confirmed, now)?;
-        let id = self.layout_id(name, "set_workspace_layout_hotkey", now)?;
-        let parsed = match hotkey {
-            Some(h) => match Hotkey::parse(h) {
-                Ok(h) => Some(h),
-                Err(e) => {
-                    self.log(
-                        now,
-                        "set_workspace_layout_hotkey",
-                        e.clone(),
-                        false,
-                        "no state changed",
-                    );
-                    return Err(e);
-                }
+        self.layout_write(
+            "set_workspace_layout_hotkey",
+            LayoutAction::SetHotkey {
+                name: name.into(),
+                hotkey: hotkey.map(String::from),
+                now,
             },
-            None => None,
-        };
-        match self.layouts.set_hotkey(id, parsed, now) {
-            Ok(()) => {
-                self.log(
-                    now,
-                    "set_workspace_layout_hotkey",
-                    format!("layout {name:?} hotkey set to {hotkey:?}"),
-                    true,
-                    "clear or rebind the hotkey to undo",
-                );
-                Ok(())
-            }
-            Err(e) => {
-                self.log(
-                    now,
-                    "set_workspace_layout_hotkey",
-                    e.clone(),
-                    false,
-                    "no state changed",
-                );
-                Err(e)
-            }
-        }
+            confirmed,
+            now,
+            "clear or rebind the hotkey to undo",
+        )
+        .map(|_| ())
     }
 
     pub fn import_workspace_layouts(
@@ -1318,37 +1316,19 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("import_workspace_layouts", confirmed, now)?;
-        match self.layouts.import_text(text, ImportOptions::default()) {
-            Ok(report) => {
-                let summary = report.summary();
-                self.log(
-                    now,
-                    "import_workspace_layouts",
-                    summary.clone(),
-                    true,
-                    "delete the imported layouts to undo",
-                );
-                Ok(summary)
-            }
-            Err(e) => {
-                self.log(
-                    now,
-                    "import_workspace_layouts",
-                    e.clone(),
-                    false,
-                    "no state changed",
-                );
-                Err(e)
-            }
-        }
+        let out = self.layout_write(
+            "import_workspace_layouts",
+            LayoutAction::Import { text: text.into() },
+            confirmed,
+            now,
+            "delete the imported layouts to undo",
+        )?;
+        Ok(out.message)
     }
 
     /// Plan a restore; the HOST executes the steps (moves,
-    /// launches) and calls `mark_restored` on success. The
-    /// facade itself moves/launches nothing. Control +
-    /// confirmation because the plan is one step from
-    /// rearranging the user's desktop.
+    /// launches). Control + confirmation because the plan is
+    /// one step from rearranging the user's desktop.
     pub fn plan_workspace_layout_restore(
         &mut self,
         name: &str,
@@ -1360,7 +1340,8 @@ impl AgentApi {
         now: i64,
     ) -> Result<RestorePlan, String> {
         self.gate("plan_workspace_layout_restore", confirmed, now)?;
-        let layout = match self.layouts.get_by_name(name) {
+        self.layouts.reload();
+        let layout = match self.layouts.store.get_by_name(name) {
             Some(l) => l.clone(),
             None => {
                 let e = format!("no layout named {name:?}");
@@ -1383,6 +1364,131 @@ impl AgentApi {
             "host has not executed the plan yet",
         );
         Ok(plan)
+    }
+
+    /// Restore a layout onto the shared window model
+    /// (shell-next14): moves land and persist through
+    /// WindowSurface::commit_wm; missing-app launches are a
+    /// Partial leg — the surface/agent never spawns, the host
+    /// launches through its known-app allowlist.
+    pub fn layout_restore_apply(
+        &mut self,
+        name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("layout_restore_apply", confirmed, now)?;
+        self.layouts.reload();
+        self.windows.reload();
+        let mut wm = self.windows.manager().wm().clone();
+        let known = self.known_app_ids();
+        let out = self.layouts.apply(
+            LayoutAction::Restore {
+                name: name.into(),
+                now,
+            },
+            Some(&mut wm),
+            &known,
+        );
+        let commit = if out.status != crate::shell_surfaces::SurfaceStatus::Refused {
+            self.windows.commit_wm(wm)
+        } else {
+            out.clone()
+        };
+        let message = if commit.is_applied() {
+            out.message.clone()
+        } else {
+            format!("{}; window session: {}", out.message, commit.message)
+        };
+        self.log(
+            now,
+            "layout_restore_apply",
+            message.clone(),
+            out.is_applied() && commit.is_applied(),
+            "restore another layout or move windows back to undo",
+        );
+        Ok(SurfaceOutcome {
+            status: out.status,
+            message,
+            legs: out.legs,
+        })
+    }
+
+    /// Saved-session state for agents: counts/health/policy
+    /// only, never window titles or app lists.
+    pub fn session_state(&mut self, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("session state")?;
+        self.session.reload();
+        let mut out = vec![
+            format!("attached:{}", self.session.data_dir_attached()),
+            format!(
+                "restore_minimized:{}",
+                self.session.policy.restore_minimized
+            ),
+            format!("restore_focus:{}", self.session.policy.restore_focus),
+            format!("max_age_secs:{}", self.session.policy.max_age_secs),
+        ];
+        match (&self.session.snapshot, self.session.health(now)) {
+            (Some(s), Some(h)) => {
+                out.push("snapshot:present".into());
+                out.push(format!("windows:{}", s.windows.len()));
+                out.push(format!("saved_at:{}", s.saved_at));
+                out.push(format!("clean_shutdown:{}", s.clean_shutdown));
+                out.push(format!("health_score:{}", h.score));
+                out.push(format!("age_secs:{}", h.age_secs));
+                out.push(format!("stale:{}", h.stale));
+                out.push(format!("crash_loop_apps:{}", h.crash_loop_apps.len()));
+            }
+            _ => out.push("snapshot:none".into()),
+        }
+        if let Some(e) = &self.session.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        Ok(out)
+    }
+
+    /// Session write through the shared surface. Capture and
+    /// restore-placements act on the shared window model;
+    /// launches stay a Partial host leg.
+    pub fn session_apply(
+        &mut self,
+        action: SessionAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("session_apply", confirmed, now)?;
+        self.session.reload();
+        self.windows.reload();
+        let mut wm = self.windows.manager().wm().clone();
+        let known = self.known_app_ids();
+        let needs_wm = matches!(
+            action,
+            SessionAction::CaptureNow { .. } | SessionAction::RestorePlacements { .. }
+        );
+        let out = self
+            .session
+            .apply(action, if needs_wm { Some(&mut wm) } else { None }, &known);
+        if needs_wm && out.status != crate::shell_surfaces::SurfaceStatus::Refused {
+            let commit = self.windows.commit_wm(wm);
+            if !commit.is_applied() {
+                self.log(
+                    now,
+                    "session_apply",
+                    format!("{}; window session: {}", out.message, commit.message),
+                    false,
+                    "session snapshot can be cleared to undo",
+                );
+                return Ok(out);
+            }
+        }
+        self.log(
+            now,
+            "session_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "session snapshot can be cleared or recaptured to undo",
+        );
+        Ok(out)
     }
 
     // ----- session restore (Leap-13) -----
@@ -1692,17 +1798,6 @@ impl AgentApi {
                     false,
                     "no state changed",
                 );
-                Err(e)
-            }
-        }
-    }
-
-    fn layout_id(&mut self, name: &str, action: &str, now: i64) -> Result<u64, String> {
-        match self.layouts.get_by_name(name) {
-            Some(l) => Ok(l.id),
-            None => {
-                let e = format!("no layout named {name:?}");
-                self.log(now, action, e.clone(), false, "no state changed");
                 Err(e)
             }
         }
@@ -2899,6 +2994,75 @@ mod tests {
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }
+    }
+
+    #[test]
+    fn layout_and_session_surfaces_persist_when_attached() {
+        use crate::workspace_layouts::{Placement, PlacementGeometry, RelativeGeo};
+        let dir = std::env::temp_dir().join(format!("crabby-agent-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo(perms);
+        api.attach_surfaces(&dir, 1000);
+        api.save_workspace_layout(
+            "Work",
+            "",
+            vec![Placement::new(
+                "code",
+                0,
+                PlacementGeometry::Relative(RelativeGeo::new(0, 0, 500, 1000)),
+            )],
+            true,
+            1000,
+        )
+        .unwrap();
+        // Session capture over the (empty) shared window model.
+        let out = api
+            .session_apply(
+                SessionAction::CaptureNow {
+                    now: 1000,
+                    clean_shutdown: true,
+                },
+                true,
+                1000,
+            )
+            .unwrap();
+        assert!(out.is_applied(), "{}", out.message);
+        let state = api.session_state(1060).unwrap();
+        assert!(state.iter().any(|r| r == "snapshot:present"), "{state:?}");
+        assert!(
+            !state.iter().any(|r| r.contains("title")),
+            "no titles to agent"
+        );
+        // Fresh adapter over same dir sees both stores.
+        let mut api2 = demo(perms);
+        api2.attach_surfaces(&dir, 1100);
+        assert_eq!(api2.list_workspace_layouts().unwrap().len(), 1);
+        assert!(api2
+            .session_state(1100)
+            .unwrap()
+            .iter()
+            .any(|r| r == "snapshot:present"));
+        // Restore apply: missing app is Partial, never spawned.
+        let out = api2.layout_restore_apply("Work", true, 1100).unwrap();
+        assert_eq!(
+            out.status,
+            crate::shell_surfaces::SurfaceStatus::Partial,
+            "{}",
+            out.message
+        );
+        // Unconfirmed session clear refused + audited.
+        assert!(api2
+            .session_apply(SessionAction::Clear, false, 1101)
+            .is_err());
+        let names: Vec<&str> = api2.actions().iter().map(|a| a.name).collect();
+        for verb in ["layout_restore_apply", "session_state", "session_apply"] {
+            assert!(names.contains(&verb), "missing {verb}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

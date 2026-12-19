@@ -7,6 +7,40 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell workspace layouts + session restore GUI (2026-12-19)
+- **Workspace layouts are a shared surface**: the Leap-10
+  layout model was agent-only over an in-memory store (saves
+  vanished with the adapter; no GUI/CLI path). `LayoutSurface`
+  persists it atomic 0600, refuses writes over a corrupt
+  store instead of resetting it, and drives the Settings
+  "layouts" card (capture current windows, restore preview
+  with diff vs current, duplicate, rename text entry,
+  delete), CLI `surfaces layouts list|export|diff|preview|
+  capture|restore|duplicate|rename|delete|hotkey`, and the
+  existing agent layout verbs (now reload/persist the same
+  store) plus `shell.layout_restore_apply`. Restore moves
+  open windows in the shared WM model; missing-app launches
+  are an honest Partial host leg, never spawned here.
+- **Session restore is live**: the Leap-13 planner had no
+  snapshot persistence. Saved sessions + restore policy now
+  serialize bounded/escaped (corruption refuses whole with
+  line numbers, control characters stripped on capture) in
+  atomic 0600 stores behind `SessionSurface`: Settings
+  "session" card (health score/notes, restore preview with
+  skips, save/clear snapshot, minimized/focus toggles), CLI
+  `surfaces session state|preview|capture|clear|restore|
+  minimized|focus`, agent `shell.session_state` (counts/
+  health only, no titles) and `shell.session_apply`.
+  Capture reads the live WM model (focus rank from MRU, no
+  invented crash history); restore places running windows,
+  launches stay a Partial paced-wave host leg.
+- **Search/Settings find them**: Personalization rows for
+  layouts/session open the cards and are in the search
+  overlay corpus (deep-link lands on the card); chrome
+  strings localized en/fr/es/de/ar.
+- Catalog pin 725 to 728 (layout restore apply, session
+  state/apply; session state is a sensitive routine read).
+
 ### Shell journal buttons, taskbar pins, digest, search federation (2026-12-19)
 - **Settings journal GUI closed**: the Settings "history"
   panel gains real Undo/Redo buttons (plus Ctrl+Z /

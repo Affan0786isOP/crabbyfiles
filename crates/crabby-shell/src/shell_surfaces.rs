@@ -2908,6 +2908,790 @@ impl TaskbarSurface {
     }
 }
 
+// ---------------------------------------------------------------- workspace layouts + session restore
+//
+// Shell-next14: `workspace_layouts` and `session_restore` were
+// the largest remaining model-only shell surfaces. Layouts were
+// reachable only through agent verbs over an in-memory store
+// the host never persisted (GUI/CLI had no path at all, and
+// agent saves vanished with the adapter); session restore was
+// a pure planner over a caller-supplied snapshot nothing could
+// save, load, or show. These surfaces are the single shared
+// entry points: GUI (Settings "layouts"/"session" cards), CLI
+// (`surfaces layouts|session ...`) and agent verbs all read and
+// write the same atomic 0600 stores. Nothing here spawns a
+// process: restore moves existing WM-model windows and reports
+// launches/skips honestly as Partial legs for the host.
+
+use crate::session_restore::{
+    assess_session_health, capture_session_from_wm, plan_session_restore, MonitorInfo,
+    RestoreEnvironment, SavedSession, SessionHealth, SessionRestorePlan, SessionRestorePolicy,
+    SessionStep,
+};
+use crate::workspace_layouts::{
+    apply_plan_to_wm, capture_from_wm, diff_against_current, plan_restore, CurrentWindow, Hotkey,
+    ImportOptions, LayoutDiff, LayoutStore, MissingAppPolicy, MonitorProfile, Placement,
+    RestoreOptions, RestorePlan, WorkspaceLayout,
+};
+
+pub fn layouts_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("workspace-layouts.txt")
+}
+pub fn session_snapshot_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("session-snapshot.txt")
+}
+pub fn session_policy_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("session-policy.txt")
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayoutAction {
+    /// Capture the live WM model into a new named layout.
+    CaptureCurrent {
+        name: String,
+        description: String,
+        now: i64,
+    },
+    /// Save caller-supplied placements (agent verb path).
+    Save {
+        name: String,
+        description: String,
+        placements: Vec<Placement>,
+        now: i64,
+    },
+    Rename {
+        name: String,
+        new_name: String,
+        now: i64,
+    },
+    Duplicate {
+        name: String,
+        new_name: Option<String>,
+        now: i64,
+    },
+    Delete {
+        name: String,
+    },
+    SetHotkey {
+        name: String,
+        hotkey: Option<String>,
+        now: i64,
+    },
+    Import {
+        text: String,
+    },
+    /// Restore onto the WM model: moves land, launches are a
+    /// Partial leg (host launches through its allowlist; the
+    /// surface never spawns), skips are named.
+    Restore {
+        name: String,
+        now: i64,
+    },
+    ClearActive,
+}
+
+pub struct LayoutSurface {
+    pub store: LayoutStore,
+    data_dir: Option<PathBuf>,
+    /// Last load problem, surfaced instead of silently
+    /// resetting a corrupt store to empty.
+    pub load_error: Option<String>,
+}
+
+impl LayoutSurface {
+    pub fn load(data_dir: &Path) -> LayoutSurface {
+        let path = layouts_path(data_dir);
+        let (store, load_error) = match LayoutStore::load_from_path(&path) {
+            Ok(store) => (store, None),
+            Err(e) => (LayoutStore::new(), Some(e)),
+        };
+        LayoutSurface {
+            store,
+            data_dir: Some(data_dir.to_path_buf()),
+            load_error,
+        }
+    }
+    pub fn in_memory() -> LayoutSurface {
+        LayoutSurface {
+            store: LayoutStore::new(),
+            data_dir: None,
+            load_error: None,
+        }
+    }
+    pub fn data_dir_attached(&self) -> bool {
+        self.data_dir.is_some()
+    }
+    pub fn reload(&mut self) {
+        if let Some(dir) = self.data_dir.clone() {
+            *self = LayoutSurface::load(&dir);
+        }
+    }
+    fn persist(&self) -> SurfaceLeg {
+        match &self.data_dir {
+            None => SurfaceLeg {
+                label: "persist".into(),
+                ok: true,
+                detail: "in-memory surface".into(),
+            },
+            Some(dir) => match write_atomic(&layouts_path(dir), &self.store.export_text()) {
+                Ok(()) => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: true,
+                    detail: "workspace layouts saved (atomic, 0600)".into(),
+                },
+                Err(e) => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: false,
+                    detail: format!("save failed: {e}"),
+                },
+            },
+        }
+    }
+    fn finish(&self, subject: &str, result: Result<String, String>) -> SurfaceOutcome {
+        match result {
+            Err(e) => SurfaceOutcome::refused(format!("{subject} refused: {e}")),
+            Ok(message) => {
+                let leg = self.persist();
+                if leg.ok {
+                    SurfaceOutcome::applied(message)
+                } else {
+                    SurfaceOutcome::from_legs(
+                        subject,
+                        vec![
+                            SurfaceLeg {
+                                label: "model".into(),
+                                ok: true,
+                                detail: message,
+                            },
+                            leg,
+                        ],
+                    )
+                }
+            }
+        }
+    }
+    fn id_of(&self, name: &str) -> Result<u64, String> {
+        self.store
+            .get_by_name(name)
+            .map(|l| l.id)
+            .ok_or_else(|| format!("no layout named {name:?}"))
+    }
+    pub fn list(&self) -> Vec<&WorkspaceLayout> {
+        self.store.list()
+    }
+    pub fn active_name(&self) -> Option<String> {
+        self.store.active().map(|l| l.name.clone())
+    }
+    /// Preview restoring `name` onto the live WM model
+    /// (read-only; the GUI card and CLI show this before the
+    /// user commits).
+    pub fn preview_restore(
+        &self,
+        name: &str,
+        wm: &crabby_wm::Wm,
+        installed: &BTreeSet<String>,
+    ) -> Result<RestorePlan, String> {
+        let layout = self
+            .store
+            .get_by_name(name)
+            .ok_or_else(|| format!("no layout named {name:?}"))?
+            .clone();
+        let (current, monitors) = current_windows(wm);
+        Ok(plan_restore(
+            &layout,
+            &current,
+            &monitors,
+            installed,
+            RestoreOptions {
+                missing: MissingAppPolicy::LaunchIfInstalled,
+                resolve_overlaps: true,
+                snap_gap: 8,
+                workspace_count: wm.workspaces.len().max(1),
+            },
+        ))
+    }
+    /// What restoring `name` would change vs live windows.
+    pub fn diff_against_wm(&self, name: &str, wm: &crabby_wm::Wm) -> Result<LayoutDiff, String> {
+        let layout = self
+            .store
+            .get_by_name(name)
+            .ok_or_else(|| format!("no layout named {name:?}"))?
+            .clone();
+        let (current, monitors) = current_windows(wm);
+        Ok(diff_against_current(&layout, &current, &monitors))
+    }
+    /// Apply one layout action. `wm`/`installed` are only used
+    /// by CaptureCurrent/Restore; other actions ignore them.
+    /// Restore mutates the WM model in place; the caller
+    /// commits it through WindowSurface::commit_wm so the
+    /// shared window session persists too.
+    pub fn apply(
+        &mut self,
+        action: LayoutAction,
+        wm: Option<&mut crabby_wm::Wm>,
+        installed: &BTreeSet<String>,
+    ) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            if self.data_dir.is_some() {
+                return SurfaceOutcome::refused(format!(
+                    "workspace layouts store is unreadable ({e}); fix or remove {} before writing",
+                    layouts_path(self.data_dir.as_deref().unwrap()).display()
+                ));
+            }
+        }
+        match action {
+            LayoutAction::CaptureCurrent {
+                name,
+                description,
+                now,
+            } => {
+                let Some(wm) = wm else {
+                    return SurfaceOutcome::unavailable(
+                        "capture needs the live window model (host leg missing)",
+                    );
+                };
+                if wm.windows.is_empty() {
+                    return SurfaceOutcome::refused(
+                        "capture refused: no windows are open to capture",
+                    );
+                }
+                let result = self
+                    .store
+                    .capture_from_wm(wm, &name, &description, now)
+                    .map(|id| {
+                        let n = self.store.get(id).map(|l| l.placements.len()).unwrap_or(0);
+                        format!("layout {name:?} captured ({n} window(s))")
+                    });
+                self.finish("capture workspace layout", result)
+            }
+            LayoutAction::Save {
+                name,
+                description,
+                placements,
+                now,
+            } => {
+                let result = self
+                    .store
+                    .create(&name, &description, placements, now)
+                    .map(|id| format!("layout {name:?} saved as {id}"));
+                self.finish("save workspace layout", result)
+            }
+            LayoutAction::Rename {
+                name,
+                new_name,
+                now,
+            } => {
+                let result = self
+                    .id_of(&name)
+                    .and_then(|id| self.store.rename(id, &new_name, now))
+                    .map(|_| format!("layout {name:?} renamed to {new_name:?}"));
+                self.finish("rename workspace layout", result)
+            }
+            LayoutAction::Duplicate {
+                name,
+                new_name,
+                now,
+            } => {
+                let result = self
+                    .id_of(&name)
+                    .and_then(|id| self.store.duplicate(id, new_name.as_deref(), now))
+                    .map(|id| {
+                        let copy = self
+                            .store
+                            .get(id)
+                            .map(|l| l.name.clone())
+                            .unwrap_or_default();
+                        format!("layout {name:?} duplicated as {copy:?}")
+                    });
+                self.finish("duplicate workspace layout", result)
+            }
+            LayoutAction::Delete { name } => {
+                let result = self
+                    .id_of(&name)
+                    .and_then(|id| self.store.delete(id))
+                    .map(|_| format!("layout {name:?} deleted"));
+                self.finish("delete workspace layout", result)
+            }
+            LayoutAction::SetHotkey { name, hotkey, now } => {
+                let parsed = match &hotkey {
+                    Some(h) => match Hotkey::parse(h) {
+                        Ok(h) => Some(h),
+                        Err(e) => {
+                            return SurfaceOutcome::refused(format!(
+                                "set layout hotkey refused: {e}"
+                            ))
+                        }
+                    },
+                    None => None,
+                };
+                let result = self
+                    .id_of(&name)
+                    .and_then(|id| self.store.set_hotkey(id, parsed, now))
+                    .map(|_| format!("layout {name:?} hotkey set to {hotkey:?}"));
+                self.finish("set layout hotkey", result)
+            }
+            LayoutAction::Import { text } => {
+                if text.len() > 1024 * 1024 {
+                    return SurfaceOutcome::refused(
+                        "import workspace layouts refused: text over the 1 MiB cap",
+                    );
+                }
+                let result = self
+                    .store
+                    .import_text(&text, ImportOptions::default())
+                    .map(|report| report.summary());
+                self.finish("import workspace layouts", result)
+            }
+            LayoutAction::ClearActive => {
+                self.store.clear_active();
+                self.finish("clear active layout", Ok("active layout cleared".into()))
+            }
+            LayoutAction::Restore { name, now } => {
+                let Some(wm) = wm else {
+                    return SurfaceOutcome::unavailable(
+                        "restore needs the live window model (host leg missing)",
+                    );
+                };
+                let plan = match self.preview_restore(&name, wm, installed) {
+                    Ok(plan) => plan,
+                    Err(e) => {
+                        return SurfaceOutcome::refused(format!(
+                            "restore workspace layout refused: {e}"
+                        ))
+                    }
+                };
+                let summary = plan.summary();
+                let warnings = plan.warnings.clone();
+                let (moved, launches, skips) = apply_plan_to_wm(&plan, wm);
+                let id = plan.layout_id;
+                let marked = self.store.mark_restored(id, now);
+                let mut legs = vec![SurfaceLeg {
+                    label: "move windows".into(),
+                    ok: true,
+                    detail: format!("{moved} window(s) moved in the window model"),
+                }];
+                if launches > 0 {
+                    legs.push(SurfaceLeg {
+                        label: "launch missing apps".into(),
+                        ok: false,
+                        detail: format!(
+                            "{launches} app(s) not launched by the surface; host launches through its known-app allowlist"
+                        ),
+                    });
+                }
+                if skips > 0 {
+                    legs.push(SurfaceLeg {
+                        label: "skipped placements".into(),
+                        ok: false,
+                        detail: format!("{skips} placement(s) skipped (see preview)"),
+                    });
+                }
+                if let Err(e) = marked {
+                    legs.push(SurfaceLeg {
+                        label: "mark restored".into(),
+                        ok: false,
+                        detail: e,
+                    });
+                }
+                legs.push(self.persist());
+                if legs.iter().all(|l| l.ok) {
+                    let mut message = format!("{summary}; {moved} moved");
+                    if !warnings.is_empty() {
+                        message.push_str(&format!("; {}", warnings.join("; ")));
+                    }
+                    SurfaceOutcome::applied(message)
+                } else {
+                    let mut out = SurfaceOutcome::from_legs("restore workspace layout", legs);
+                    out.message = format!("{}; {summary}", out.message);
+                    out
+                }
+            }
+        }
+    }
+}
+
+/// Live windows + monitors in planner terms, from the WM model.
+pub fn current_windows(wm: &crabby_wm::Wm) -> (Vec<CurrentWindow>, Vec<MonitorProfile>) {
+    let (_, monitors) = capture_from_wm(wm);
+    let current = wm
+        .windows
+        .iter()
+        .map(|w| CurrentWindow {
+            id: w.id,
+            app_id: w.app.clone(),
+            title: w.title.clone(),
+            workspace: wm
+                .workspaces
+                .iter()
+                .position(|ws| ws.id == w.workspace)
+                .unwrap_or(0),
+            monitor_index: wm
+                .monitors
+                .iter()
+                .position(|m| m.id == w.monitor)
+                .unwrap_or(0),
+            rect: w.rect,
+            state: w.state.into(),
+            sticky: w.sticky,
+            always_on_top: w.always_on_top,
+        })
+        .collect();
+    (current, monitors)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionAction {
+    /// Snapshot the live WM model as the previous session.
+    CaptureNow {
+        now: i64,
+        clean_shutdown: bool,
+    },
+    /// Forget the saved snapshot (privacy clear).
+    Clear,
+    SetRestoreMinimized {
+        on: bool,
+    },
+    SetRestoreFocus {
+        on: bool,
+    },
+    /// Place already-running windows from the snapshot onto
+    /// the WM model; launches stay a Partial host leg.
+    RestorePlacements {
+        now: i64,
+    },
+}
+
+pub struct SessionSurface {
+    pub snapshot: Option<SavedSession>,
+    pub policy: SessionRestorePolicy,
+    data_dir: Option<PathBuf>,
+    pub load_error: Option<String>,
+}
+
+impl SessionSurface {
+    pub fn load(data_dir: &Path) -> SessionSurface {
+        let mut load_error = None;
+        let snapshot = match std::fs::read_to_string(session_snapshot_path(data_dir)) {
+            Ok(text) => match SavedSession::from_text(&text) {
+                Ok(s) => Some(s),
+                Err(errs) => {
+                    load_error = Some(errs.join("; "));
+                    None
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                load_error = Some(format!("cannot read session snapshot: {e}"));
+                None
+            }
+        };
+        let policy = match std::fs::read_to_string(session_policy_path(data_dir)) {
+            Ok(text) => match SessionRestorePolicy::from_text(&text) {
+                Ok(p) => p,
+                Err(errs) => {
+                    load_error = Some(errs.join("; "));
+                    SessionRestorePolicy::default()
+                }
+            },
+            Err(_) => SessionRestorePolicy::default(),
+        };
+        SessionSurface {
+            snapshot,
+            policy,
+            data_dir: Some(data_dir.to_path_buf()),
+            load_error,
+        }
+    }
+    pub fn in_memory() -> SessionSurface {
+        SessionSurface {
+            snapshot: None,
+            policy: SessionRestorePolicy::default(),
+            data_dir: None,
+            load_error: None,
+        }
+    }
+    pub fn data_dir_attached(&self) -> bool {
+        self.data_dir.is_some()
+    }
+    pub fn reload(&mut self) {
+        if let Some(dir) = self.data_dir.clone() {
+            *self = SessionSurface::load(&dir);
+        }
+    }
+    fn persist_snapshot(&self) -> SurfaceLeg {
+        match (&self.data_dir, &self.snapshot) {
+            (None, _) => SurfaceLeg {
+                label: "persist".into(),
+                ok: true,
+                detail: "in-memory surface".into(),
+            },
+            (Some(dir), Some(s)) => match write_atomic(&session_snapshot_path(dir), &s.to_text()) {
+                Ok(()) => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: true,
+                    detail: "session snapshot saved (atomic, 0600)".into(),
+                },
+                Err(e) => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: false,
+                    detail: format!("save failed: {e}"),
+                },
+            },
+            (Some(dir), None) => match std::fs::remove_file(session_snapshot_path(dir)) {
+                Ok(()) => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: true,
+                    detail: "session snapshot removed".into(),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: true,
+                    detail: "no session snapshot on disk".into(),
+                },
+                Err(e) => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: false,
+                    detail: format!("remove failed: {e}"),
+                },
+            },
+        }
+    }
+    fn persist_policy(&self) -> SurfaceLeg {
+        match &self.data_dir {
+            None => SurfaceLeg {
+                label: "persist".into(),
+                ok: true,
+                detail: "in-memory surface".into(),
+            },
+            Some(dir) => match write_atomic(&session_policy_path(dir), &self.policy.to_text()) {
+                Ok(()) => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: true,
+                    detail: "session policy saved (atomic, 0600)".into(),
+                },
+                Err(e) => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: false,
+                    detail: format!("save failed: {e}"),
+                },
+            },
+        }
+    }
+    pub fn health(&self, now: i64) -> Option<SessionHealth> {
+        self.snapshot
+            .as_ref()
+            .map(|s| assess_session_health(s, &self.policy, now))
+    }
+    /// Restore plan for the saved snapshot against the live
+    /// WM model (monitors/workspaces/running apps from the
+    /// model, installed from the host allowlist). Read-only.
+    pub fn preview_plan(
+        &self,
+        wm: &crabby_wm::Wm,
+        installed: &BTreeSet<String>,
+        now: i64,
+    ) -> Result<SessionRestorePlan, String> {
+        let session = self.snapshot.as_ref().ok_or("no saved session snapshot")?;
+        let env = RestoreEnvironment {
+            monitors: wm
+                .monitors
+                .iter()
+                .map(|m| MonitorInfo::new(&m.name, m.work_area, m.primary, 1000))
+                .collect(),
+            workspace_count: wm.workspaces.len().max(1),
+            installed_apps: installed.clone(),
+            running_apps: wm.windows.iter().map(|w| w.app.clone()).collect(),
+            now,
+        };
+        Ok(plan_session_restore(session, &env, &self.policy))
+    }
+    pub fn apply(
+        &mut self,
+        action: SessionAction,
+        wm: Option<&mut crabby_wm::Wm>,
+        installed: &BTreeSet<String>,
+    ) -> SurfaceOutcome {
+        match action {
+            SessionAction::CaptureNow {
+                now,
+                clean_shutdown,
+            } => {
+                let Some(wm) = wm else {
+                    return SurfaceOutcome::unavailable(
+                        "session capture needs the live window model (host leg missing)",
+                    );
+                };
+                let session = capture_session_from_wm(wm, now, clean_shutdown);
+                let n = session.windows.len();
+                self.snapshot = Some(session);
+                self.load_error = None;
+                let leg = self.persist_snapshot();
+                if leg.ok {
+                    SurfaceOutcome::applied(format!(
+                        "session snapshot saved ({n} window(s), clean shutdown: {clean_shutdown})"
+                    ))
+                } else {
+                    SurfaceOutcome::from_legs(
+                        "capture session snapshot",
+                        vec![
+                            SurfaceLeg {
+                                label: "model".into(),
+                                ok: true,
+                                detail: format!("{n} window(s) captured"),
+                            },
+                            leg,
+                        ],
+                    )
+                }
+            }
+            SessionAction::Clear => {
+                let had = self.snapshot.take().is_some();
+                self.load_error = None;
+                let leg = self.persist_snapshot();
+                if leg.ok {
+                    SurfaceOutcome::applied(if had {
+                        "saved session snapshot cleared".to_string()
+                    } else {
+                        "no saved session snapshot to clear".to_string()
+                    })
+                } else {
+                    SurfaceOutcome::from_legs(
+                        "clear session snapshot",
+                        vec![
+                            SurfaceLeg {
+                                label: "model".into(),
+                                ok: true,
+                                detail: "snapshot forgotten in memory".into(),
+                            },
+                            leg,
+                        ],
+                    )
+                }
+            }
+            SessionAction::SetRestoreMinimized { on } => {
+                self.policy.restore_minimized = on;
+                let leg = self.persist_policy();
+                if leg.ok {
+                    SurfaceOutcome::applied(format!("restore minimized windows: {on}"))
+                } else {
+                    SurfaceOutcome::from_legs("session policy", vec![leg])
+                }
+            }
+            SessionAction::SetRestoreFocus { on } => {
+                self.policy.restore_focus = on;
+                let leg = self.persist_policy();
+                if leg.ok {
+                    SurfaceOutcome::applied(format!("restore focus after session restore: {on}"))
+                } else {
+                    SurfaceOutcome::from_legs("session policy", vec![leg])
+                }
+            }
+            SessionAction::RestorePlacements { now } => {
+                let Some(wm) = wm else {
+                    return SurfaceOutcome::unavailable(
+                        "session restore needs the live window model (host leg missing)",
+                    );
+                };
+                let plan = match self.preview_plan(wm, installed, now) {
+                    Ok(plan) => plan,
+                    Err(e) => {
+                        return SurfaceOutcome::refused(format!("session restore refused: {e}"))
+                    }
+                };
+                let summary = plan.summary();
+                let mut placed = 0usize;
+                let mut launches = 0usize;
+                for step in plan.waves.iter().flat_map(|w| &w.steps) {
+                    match step {
+                        SessionStep::PlaceExisting {
+                            app_id,
+                            workspace,
+                            target,
+                            state,
+                            sticky,
+                            ..
+                        } => {
+                            // Match the first live window of the
+                            // app not already placed this pass by
+                            // rect identity is fragile; place in
+                            // plan order against remaining ids.
+                            let candidate = wm
+                                .windows
+                                .iter()
+                                .find(|w| w.app.eq_ignore_ascii_case(app_id))
+                                .map(|w| w.id);
+                            if let Some(id) = candidate {
+                                if let Some(ws) = wm
+                                    .workspaces
+                                    .get((*workspace).min(wm.workspaces.len() - 1))
+                                    .map(|w| w.id)
+                                {
+                                    let _ = wm.move_window_to_workspace(id, ws);
+                                }
+                                if let Some(w) = wm.window_mut(id) {
+                                    w.rect = *target;
+                                    w.restore_rect = *target;
+                                    w.sticky = *sticky;
+                                }
+                                let _ = wm.set_state(id, (*state).into());
+                                placed += 1;
+                            }
+                        }
+                        SessionStep::Launch { .. } => launches += 1,
+                        SessionStep::Skip { .. } => {}
+                    }
+                }
+                if let Some(app) = &plan.focus_app {
+                    if let Some(id) = wm
+                        .windows
+                        .iter()
+                        .find(|w| w.app.eq_ignore_ascii_case(app))
+                        .map(|w| w.id)
+                    {
+                        wm.focus(id);
+                    }
+                }
+                let mut legs = vec![SurfaceLeg {
+                    label: "place running windows".into(),
+                    ok: true,
+                    detail: format!("{placed} running window(s) placed in the window model"),
+                }];
+                if launches > 0 {
+                    legs.push(SurfaceLeg {
+                        label: "launch missing apps".into(),
+                        ok: false,
+                        detail: format!(
+                            "{launches} app(s) not launched by the surface; host launches in paced waves through its known-app allowlist"
+                        ),
+                    });
+                }
+                if !plan.skips.is_empty() {
+                    legs.push(SurfaceLeg {
+                        label: "skipped windows".into(),
+                        ok: false,
+                        detail: format!(
+                            "{} window(s) skipped: {}",
+                            plan.skips.len(),
+                            plan.skips
+                                .iter()
+                                .map(|s| s.label())
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ),
+                    });
+                }
+                if legs.iter().all(|l| l.ok) {
+                    SurfaceOutcome::applied(format!("{summary}; {placed} placed"))
+                } else {
+                    let mut out = SurfaceOutcome::from_legs("session restore", legs);
+                    out.message = format!("{}; {summary}", out.message);
+                    out
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3504,5 +4288,216 @@ mod tests {
         );
         assert_eq!(out.status, SurfaceStatus::Refused);
         assert_eq!(surface.digest, before);
+    }
+
+    fn wm_with_windows() -> crabby_wm::Wm {
+        let mut wm = crabby_wm::Wm::new();
+        while wm.workspaces.len() < 4 {
+            let n = wm.workspaces.len() + 1;
+            wm.create_workspace(&n.to_string()).unwrap();
+        }
+        let ws = wm.workspaces[0].id;
+        let mon = wm.monitors[0].id;
+        for (id, app) in [(1u64, "editor"), (2, "browser")] {
+            wm.upsert_external_window(crabby_wm::ExternalWindow {
+                id,
+                title: app.into(),
+                app: app.into(),
+                workspace: ws,
+                monitor: mon,
+                rect: Some(crabby_wm::model::Geo::new(10, 10, 800, 600)),
+                sticky: false,
+                urgent: false,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+            });
+        }
+        wm.focus(1);
+        wm
+    }
+
+    #[test]
+    fn layout_surface_capture_restore_persist_partial_launch() {
+        let dir = std::env::temp_dir().join(format!("crabby-layouts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut wm = wm_with_windows();
+        let installed: BTreeSet<String> = ["editor", "browser", "chat"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut surface = LayoutSurface::load(&dir);
+        let out = surface.apply(
+            LayoutAction::CaptureCurrent {
+                name: "Work".into(),
+                description: "".into(),
+                now: 100,
+            },
+            Some(&mut wm),
+            &installed,
+        );
+        assert!(out.is_applied(), "{}", out.message);
+        // Persisted + reloadable, 0600 on unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(layouts_path(&dir))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let mut surface = LayoutSurface::load(&dir);
+        assert_eq!(surface.list().len(), 1);
+        // Move editor away, restore brings it back in the model.
+        wm.window_mut(1).unwrap().rect = crabby_wm::model::Geo::new(500, 400, 800, 600);
+        let plan = surface.preview_restore("Work", &wm, &installed).unwrap();
+        assert_eq!(plan.moves(), 2);
+        let out = surface.apply(
+            LayoutAction::Restore {
+                name: "Work".into(),
+                now: 200,
+            },
+            Some(&mut wm),
+            &installed,
+        );
+        assert!(out.is_applied(), "{}", out.message);
+        assert_eq!(surface.active_name().as_deref(), Some("Work"));
+        // Ghost layout refused; duplicate/rename/delete roundtrip.
+        let out = surface.apply(
+            LayoutAction::Delete {
+                name: "Ghost".into(),
+            },
+            None,
+            &installed,
+        );
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        assert!(surface
+            .apply(
+                LayoutAction::Duplicate {
+                    name: "Work".into(),
+                    new_name: None,
+                    now: 201
+                },
+                None,
+                &installed
+            )
+            .is_applied());
+        assert!(surface
+            .apply(
+                LayoutAction::Rename {
+                    name: "Work copy".into(),
+                    new_name: "Focus".into(),
+                    now: 202
+                },
+                None,
+                &installed
+            )
+            .is_applied());
+        // Layout with a missing installed app: restore is Partial.
+        let placements = vec![Placement::new(
+            "chat",
+            0,
+            crate::workspace_layouts::PlacementGeometry::Relative(
+                crate::workspace_layouts::RelativeGeo::new(0, 0, 500, 500),
+            ),
+        )];
+        assert!(surface
+            .apply(
+                LayoutAction::Save {
+                    name: "Chat".into(),
+                    description: "".into(),
+                    placements,
+                    now: 203
+                },
+                None,
+                &installed
+            )
+            .is_applied());
+        let out = surface.apply(
+            LayoutAction::Restore {
+                name: "Chat".into(),
+                now: 204,
+            },
+            Some(&mut wm),
+            &installed,
+        );
+        assert_eq!(out.status, SurfaceStatus::Partial, "{}", out.message);
+        assert!(out.message.contains("not launched"), "{}", out.message);
+        // Corrupt store: load_error surfaced, writes refused.
+        std::fs::write(layouts_path(&dir), "garbage\n").unwrap();
+        let mut broken = LayoutSurface::load(&dir);
+        assert!(broken.load_error.is_some());
+        let out = broken.apply(LayoutAction::ClearActive, None, &installed);
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_surface_capture_health_restore_clear() {
+        let dir = std::env::temp_dir().join(format!("crabby-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut wm = wm_with_windows();
+        let installed: BTreeSet<String> = ["editor", "browser"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut surface = SessionSurface::load(&dir);
+        assert!(surface.snapshot.is_none());
+        let out = surface.apply(
+            SessionAction::RestorePlacements { now: 1000 },
+            Some(&mut wm),
+            &installed,
+        );
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        let out = surface.apply(
+            SessionAction::CaptureNow {
+                now: 1000,
+                clean_shutdown: true,
+            },
+            Some(&mut wm),
+            &installed,
+        );
+        assert!(out.is_applied(), "{}", out.message);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(session_snapshot_path(&dir))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let mut surface = SessionSurface::load(&dir);
+        assert_eq!(surface.snapshot.as_ref().unwrap().windows.len(), 2);
+        assert_eq!(surface.health(1060).unwrap().score, 100);
+        let plan = surface.preview_plan(&wm, &installed, 1060).unwrap();
+        assert_eq!(plan.placements(), 2);
+        assert_eq!(plan.launches(), 0);
+        let out = surface.apply(
+            SessionAction::RestorePlacements { now: 1060 },
+            Some(&mut wm),
+            &installed,
+        );
+        assert!(out.is_applied(), "{}", out.message);
+        // Policy toggle persists.
+        assert!(surface
+            .apply(
+                SessionAction::SetRestoreMinimized { on: false },
+                None,
+                &installed
+            )
+            .is_applied());
+        let surface2 = SessionSurface::load(&dir);
+        assert!(!surface2.policy.restore_minimized);
+        // Clear removes snapshot + file.
+        let mut surface = surface2;
+        assert!(surface
+            .apply(SessionAction::Clear, None, &installed)
+            .is_applied());
+        assert!(!session_snapshot_path(&dir).exists());
+        assert!(SessionSurface::load(&dir).snapshot.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

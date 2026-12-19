@@ -2367,3 +2367,35 @@ app, the testing still owed before the app can be called done.
       real recents/history; screen-reader and native-speaker
       i18n pass for history/digest/taskbar strings;
       high-DPI renders; Windows/macOS/Linux compositors
+
+## Shell layouts/session (2026-12-19, chief/shell-next14)
+- [x] Offline unit tests (j1, debuginfo=0, incremental=0;
+      one disk-quota failure retried after cleaning own
+      incremental artifacts, not counted): crabby-shell lib
+      filtered session_restore+shell_surfaces+agent::+core::+
+      search_overlay_model 95 passed; crabby-agent lib
+      filtered catalog+shell 13 passed (catalog pin 728
+      measured, session_state sensitive gate, no lock/login
+      verb); crabby-shell binary builds
+- [x] CLI smoke in isolated data/config dirs: layouts
+      list/preview/diff, unconfirmed capture refused,
+      restore Work applied (2 moved), rename + hotkey;
+      session state/preview/capture/restore (3 placed),
+      minimized toggle; stores 0600
+- [x] Headless Light/Dark/Glass renders visually verified
+      (all 6 read; Glass cards opaque, no overlap/truncation):
+      Settings workspace-layouts card (Focus/Work, hotkey,
+      restore preview) and session-restore card (3-window
+      snapshot, health 100, full preview, policy toggles).
+      Gallery 2193 to 2199 exact
+      (header == refs == disk == TOC == 2199)
+- [ ] Real-host proof: layout capture/restore/hotkeys and
+      session capture/restore against real windows/monitors
+      and a real compositor/EWMH (moves are WM-model only;
+      missing-app launch waves are a host leg never executed
+      here); login-time session restore incl. crash-loop
+      quarantine with real crash history, monitor topology/
+      scale changes; GUI card pointer/keyboard (rename entry)
+      in a live session; screen-reader/native-speaker i18n
+      pass for layouts/session strings; high-DPI renders;
+      Windows/macOS/Linux compositors

@@ -1944,3 +1944,28 @@ real compositor/EWMH window effects and close-window menu
 entries, real-session lock enforcement (compositor
 grab/PAM/logind), workspace-layout/session-restore GUI
 depth, real-host proof in TESTING_BACKLOG.
+
+## Closed 2026-12-19 (Shell layouts/session, chief lane 5)
+
+Shell-next13's workspace-layout/session-restore GUI debt
+closed: both models were the largest remaining model-only
+shell surfaces (layouts agent-only over an in-memory store,
+session restore a planner with no snapshot persistence).
+`LayoutSurface`/`SessionSurface` in shell_surfaces persist
+atomic 0600 stores (corrupt stores refuse writes / load
+whole-or-never, never silent reset) shared by the Settings
+"layouts"/"session" cards (capture, restore preview + diff,
+duplicate/rename/delete; health, preview skips, save/clear,
+policy toggles), CLI `surfaces layouts|session ...`, and
+agent verbs (existing layout verbs now persist/reload the
+same store; new layout_restore_apply/session_state/
+session_apply, catalog 725 to 728, session state counts-only
+sensitive read, no titles). Restore moves/places windows in
+the shared WM model and commits the window session;
+missing-app launches are Partial host legs, nothing spawns.
+Search corpus + Personalization rows deep-link to the cards;
+chrome i18n en/fr/es/de/ar. Remaining shell debt: real
+compositor/EWMH window effects and close-window menu
+entries, real-session lock enforcement (compositor
+grab/PAM/logind), real login-restore/host launch-wave
+execution, real-host proof in TESTING_BACKLOG.

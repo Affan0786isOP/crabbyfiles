@@ -137,6 +137,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // recent paths; digest state reveals routine.
                 | "taskbar_pins"
                 | "digest_state"
+                // Saved-session counts/health reveal routine
+                // (when the desktop was last used, crash loops).
+                | "session_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -1417,7 +1420,12 @@ impl SemanticApp for ShellApp {
                     "desktop_state" | "lock_policy_state" | "window_state" | "tray_status" => {
                         (false, schema(&[]))
                     }
-                    "taskbar_pins" | "digest_state" => (false, schema(&[])),
+                    "taskbar_pins" | "digest_state" | "session_state" => (false, schema(&[])),
+                    "layout_restore_apply" => (true, schema(&[("name", "string", true)])),
+                    "session_apply" => (
+                        true,
+                        schema(&[("op", "string", true), ("on", "boolean", false)]),
+                    ),
                     "taskbar_pin_apply" => (
                         true,
                         schema(&[
@@ -3007,6 +3015,60 @@ impl SemanticApp for ShellApp {
                         ("message", Json::s(out.message)),
                     ]),
                     "digest policy can be changed again from Notifications or shell.digest_apply",
+                )
+            }
+
+            "layout_restore_apply" => {
+                let out = self
+                    .api
+                    .layout_restore_apply(arg_str(args, "name")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "restore another layout or move windows back; missing-app launches are a host leg",
+                )
+            }
+            "session_state" => {
+                let rows = self.api.session_state(now).map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "session_apply" => {
+                use crabby_shell::shell_surfaces::SessionAction;
+                let action = match arg_str(args, "op")? {
+                    "capture" => SessionAction::CaptureNow {
+                        now,
+                        clean_shutdown: true,
+                    },
+                    "clear" => SessionAction::Clear,
+                    "set_restore_minimized" => SessionAction::SetRestoreMinimized {
+                        on: opt_bool(args, "on", true),
+                    },
+                    "set_restore_focus" => SessionAction::SetRestoreFocus {
+                        on: opt_bool(args, "on", true),
+                    },
+                    "restore_placements" => SessionAction::RestorePlacements { now },
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown session action {other:?}"),
+                        })
+                    }
+                };
+                let out = self
+                    .api
+                    .session_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "session snapshot can be cleared or recaptured from Settings or shell.session_apply",
                 )
             }
             other => Err(unknown("shell", other)),
