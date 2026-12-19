@@ -705,6 +705,8 @@ pub struct AttrPatch {
     pub reverse: Option<bool>,
     pub hidden: Option<bool>,
     pub strike: Option<bool>,
+    pub framed: Option<bool>,
+    pub overline: Option<bool>,
     pub fg: Option<Color>,
     pub bg: Option<Color>,
     pub underline_color: Option<Color>,
@@ -721,6 +723,8 @@ impl AttrPatch {
             reverse: self.reverse.unwrap_or(base.reverse),
             hidden: self.hidden.unwrap_or(base.hidden),
             strike: self.strike.unwrap_or(base.strike),
+            framed: self.framed.unwrap_or(base.framed),
+            overline: self.overline.unwrap_or(base.overline),
             fg: self.fg.unwrap_or(base.fg),
             bg: self.bg.unwrap_or(base.bg),
             underline_color: self.underline_color.unwrap_or(base.underline_color),
@@ -739,6 +743,8 @@ impl AttrPatch {
             reverse: next.reverse.or(self.reverse),
             hidden: next.hidden.or(self.hidden),
             strike: next.strike.or(self.strike),
+            framed: next.framed.or(self.framed),
+            overline: next.overline.or(self.overline),
             fg: next.fg.or(self.fg),
             bg: next.bg.or(self.bg),
             underline_color: next.underline_color.or(self.underline_color),
@@ -764,6 +770,8 @@ impl AttrPatch {
             reverse: diff(from.reverse, to.reverse),
             hidden: diff(from.hidden, to.hidden),
             strike: diff(from.strike, to.strike),
+            framed: diff(from.framed, to.framed),
+            overline: diff(from.overline, to.overline),
             fg: diff(from.fg, to.fg),
             bg: diff(from.bg, to.bg),
             underline_color: diff(from.underline_color, to.underline_color),
@@ -989,6 +997,36 @@ mod tests {
             ..Default::default()
         });
         assert!(!composed.apply_to(base).bold);
+    }
+
+    #[test]
+    fn patch_covers_framed_and_overline() {
+        // Regression (Glint #687.7): between() used to drop
+        // framed/overline, returning an empty patch for states
+        // differing only in those flags.
+        let from = Attrs::default();
+        let to = state("51;53");
+        assert!(to.framed && to.overline);
+        let p = AttrPatch::between(from, to);
+        assert!(!p.is_empty());
+        assert_eq!(p.framed, Some(true));
+        assert_eq!(p.overline, Some(true));
+        assert_eq!(p.apply_to(from), to);
+        // And back off again.
+        let p = AttrPatch::between(to, from);
+        assert_eq!(p.apply_to(to), from);
+        // Compose: later patch wins for these fields too.
+        let composed = AttrPatch {
+            framed: Some(true),
+            overline: Some(true),
+            ..Default::default()
+        }
+        .compose(AttrPatch {
+            framed: Some(false),
+            ..Default::default()
+        });
+        let out = composed.apply_to(from);
+        assert!(!out.framed && out.overline);
     }
 
     #[test]
