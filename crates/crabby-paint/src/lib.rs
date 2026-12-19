@@ -189,6 +189,16 @@
 //! quilting with minimum-error boundary cuts, and depth
 //! from defocus, all in `leap14`. All library/agent-API
 //! only; GUI wiring is owed integration.
+//!
+//! Leap-15 depth: guided/joint edge-preserving filtering,
+//! Poisson-disk sampling and weighted stippling, Retinex
+//! illumination/reflectance separation, Gabor texture
+//! analysis, Bayer demosaicing and sensor correction
+//! (hot/dead pixels, flat-field, vignette, chromatic
+//! aberration), and phase-correlation registration with
+//! LSB steganography embed/extract/audit, all in `leap15`.
+//! All library/agent-API only; GUI wiring is owed
+//! integration.
 
 pub mod access;
 pub mod agent;
@@ -209,6 +219,7 @@ pub mod fusion;
 pub mod hough;
 pub mod imaging;
 pub mod leap14;
+pub mod leap15;
 pub mod lut3d;
 pub mod morphology;
 pub mod optical_flow;
@@ -506,4 +517,21 @@ pub use leap14::{
     MAX_GRABCUT_ITERATIONS, MAX_GRABCUT_PIXELS, MAX_LEAP14_PIXELS, MAX_NS_ITERATIONS,
     MAX_PANORAMA_DIM, MAX_PANORAMA_PIXELS, MAX_QUILT_BLOCK, MAX_QUILT_PIXELS,
     MAX_RANSAC_ITERATIONS, MAX_TELEA_RADIUS, MAX_WAVELET_LEVELS, ZIGZAG,
+};
+
+pub use leap15::{
+    apply_gain_field, bayer_mosaic, bit_plane, correct_chromatic_aberration,
+    correct_sensor_defects, crc32, demosaic, demosaic_report, detect_sensor_defects,
+    flat_field_correct, flat_field_correct_dark, flatten_illumination, gabor_bank_report,
+    gabor_features, gabor_kernel, gabor_orientation_field, gabor_response, guided_detail_enhance,
+    guided_feather, guided_filter_canvas, guided_filter_field, guided_report, guided_smooth,
+    guided_upsample, illumination_field, joint_bilateral, phase_align, phase_correlation,
+    poisson_disk, poisson_disk_canvas, poisson_disk_variable, render_stipple, retinex_msr,
+    retinex_report, retinex_ssr, sample_report, sensor_report, stego_audit, stego_capacity,
+    stego_embed, stego_extract, stipple_density, stipple_points, texture_distance,
+    translate_canvas, vignette_gain_field, BayerPattern, DemosaicMethod, DemosaicReport,
+    GaborEnergy, GaborKernel, GaborReport, GuidedReport, PhaseShift, RetinexReport, SamplePoint,
+    SampleReport, SensorDefect, SensorReport, StegoAudit, MAX_GABOR_KERNEL, MAX_GABOR_ORIENTATIONS,
+    MAX_GABOR_SCALES, MAX_GUIDED_RADIUS, MAX_LEAP15_PIXELS, MAX_LLOYD_ITERATIONS, MAX_PHASE_PIXELS,
+    MAX_RETINEX_SCALES, MAX_SAMPLE_POINTS, MAX_SENSOR_DEFECTS, MAX_STEGO_BYTES, STEGO_OVERHEAD,
 };

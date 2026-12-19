@@ -24,6 +24,7 @@ use crate::frequency::{self, SpectrumReport};
 use crate::hough::{self, LineReport, SymmetryReport};
 use crate::imaging::{self, FillMetric, ImageStats, WandReport};
 use crate::leap14::{self, DctReport, WaveletKind, WaveletReport};
+use crate::leap15::{self, GaborReport, GuidedReport, SampleReport, StegoAudit};
 use crate::png::encode_png_rgba;
 use crate::pro_tools::{
     self, DitherMethod, DitherPreview, MeasureUnit, Measurement, PathStats, SeamScore,
@@ -809,6 +810,74 @@ impl AgentApi {
         ))
     }
 
+    /// Guided-filter detail summary (read-only; Leap-15):
+    /// mean absolute detail, detail energy fraction, and
+    /// strong-detail fraction of the guided base layer.
+    pub fn guided_report(&self, radius: u32, eps: f32) -> Result<GuidedReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for guided report".into());
+        }
+        leap15::guided_report(&self.canvas, radius, eps)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Gabor texture summary (read-only; Leap-15): dominant
+    /// wavelength/orientation and orientation coherence over
+    /// a 4/8/16-pixel, 4-orientation bank.
+    pub fn texture_report(&self) -> Result<GaborReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 512 || self.canvas.height > 512 {
+            return Err("canvas too large for texture report".into());
+        }
+        leap15::gabor_bank_report(&self.canvas, &[4.0, 8.0, 16.0], 4)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Weighted-stipple summary (read-only; Leap-15):
+    /// Lloyd-relaxed stipple points under the canvas darkness
+    /// density, summarised by neighbour spacing/coverage.
+    pub fn stipple_report(&self, count: usize) -> Result<SampleReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 256 || self.canvas.height > 256 {
+            return Err("canvas too large for stipple report".into());
+        }
+        let count = count.clamp(1, 512);
+        let points = leap15::stipple_points(&self.canvas, count, 16, 1.0, 42)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))?;
+        leap15::sample_report(
+            &points,
+            self.canvas.width as f32,
+            self.canvas.height as f32,
+            8.0,
+        )
+        .ok_or_else(|| String::from("stipple produced no points"))
+    }
+
+    /// LSB steganography audit (read-only; Leap-15):
+    /// chi-square pairs-of-values suspicion, payload
+    /// capacity, and whether a framed payload is present.
+    pub fn stego_audit(&self) -> Result<StegoAudit, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for stego audit".into());
+        }
+        leap15::stego_audit(&self.canvas)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -1062,6 +1131,34 @@ impl AgentApi {
             ActionInfo {
                 name: "grabcut_report",
                 description: "GrabCut foreground count and energy (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "guided_report",
+                description: "Guided-filter detail summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "texture_report",
+                description: "Gabor texture dominant scale/orientation (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "stipple_report",
+                description: "Weighted stipple spacing/coverage (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "stego_audit",
+                description: "LSB steganography chi-square audit (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -2728,5 +2825,53 @@ mod tests {
         assert!(denied.noise_report().is_err());
         assert!(denied.hough_line_report(0.5, 10).is_err());
         assert!(denied.symmetry_report().is_err());
+    }
+
+    #[test]
+    fn leap15_read_verbs_gated_and_listed() {
+        // Striped canvas: Gabor sees texture, guided filter
+        // sees detail, stipples land, stego audit runs.
+        let mut canvas = Canvas::new(64, 64, 0xff00_0000);
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let v = if (x / 4) % 2 == 0 { 255 } else { 0 };
+                canvas.pixels[y * 64 + x] = 0xff00_0000 | (v << 16) | (v << 8) | v;
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let guided = api.guided_report(4, 0.01).unwrap();
+        assert!(guided.mean_abs_detail > 0.0, "{guided:?}");
+        let texture = api.texture_report().unwrap();
+        assert!(texture.total_energy > 0.0, "{texture:?}");
+        assert_eq!(texture.dominant_wavelength, 8.0);
+        let stipple = api.stipple_report(64).unwrap();
+        assert_eq!(stipple.count, 64);
+        assert!(stipple.mean_neighbour > 0.0);
+        let audit = api.stego_audit().unwrap();
+        assert!(audit.capacity_bytes > 0);
+        assert!(!audit.framed_payload);
+        for name in [
+            "guided_report",
+            "texture_report",
+            "stipple_report",
+            "stego_audit",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let denied = AgentApi::new(
+            Canvas::new(16, 16, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.guided_report(4, 0.01).is_err());
+        assert!(denied.texture_report().is_err());
+        assert!(denied.stipple_report(8).is_err());
+        assert!(denied.stego_audit().is_err());
     }
 }
