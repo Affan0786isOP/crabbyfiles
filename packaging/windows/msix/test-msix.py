@@ -168,6 +168,10 @@ for bad in ('CN=x" Name="evil', "CN=a&b", "Publisher", "CN="):
 
 wf = read_or_fail(ROOT / ".github/workflows/msix.yml")
 check("windows-latest" in wf and "build-msix.ps1" in wf, "CI packs MSIX on Windows")
+manifest = read_or_fail(MSIX / "AppxManifest.xml.in")
+check('Category="windows.protocol"' in manifest
+      and '<uap:Protocol Name="crabby-share" />' in manifest,
+      "manifest declares crabby-share:// protocol (macOS parity)")
 
 if failures:
     print(f"\n{len(failures)} failure(s)")

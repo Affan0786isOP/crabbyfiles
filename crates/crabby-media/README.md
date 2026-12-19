@@ -54,20 +54,27 @@ missing synthesis stage.
   view (12 keyboard/click rows, i18n en/fr/de/es; the remaining
   fields are agent/persistence-only), session persistence
   (additive `setting`/`bookmark` state lines) and agent verbs
-  (`settings`/`set_setting`/`ab_loop`/`bookmark`). Live-honoured
-  today: speed (transport position rate), A-B loop, sleep-timer
-  expiry pause, subtitle-language re-pick, seek step. DSP is
-  pure PCM library code: RBJ peaking EQ, equal-power crossfade,
-  peak-capped normalization gain, sleep fade gain, varispeed
-  resample (pitch follows speed; no time-stretch claim).
-  Sidecar `.lrc`/`.txt` lyrics parse synced/plain with offset
-  (library only, not yet shown in the UI); embedded lyrics tags
-  are not read yet. Owed: engine-sink wiring of
-  EQ/crossfade/normalize/varispeed audio/sleep fade into the
-  live output chain, honouring gapless/resume/autoplay/
-  output-sink/subtitle-size/forced/HI/scan/keep-awake settings,
-  lyrics display, and WASAPI/CoreAudio device choice (see
-  limits).
+  (`settings`/`set_setting`/`ab_loop`/`bookmark`). Live-honoured:
+  speed (varispeed resample in the engine chain, pitch follows
+  speed; no time-stretch claim), 5-band RBJ peaking EQ,
+  equal-power crossfade into the preloaded next track (exact
+  format match; otherwise gapless switch), gapless preload
+  (sink reopened on format change), peak-capped normalization
+  gain from whole-track peak/RMS measured in the waveform
+  pass (album mode currently uses the same per-track
+  measurement — no album-wide gain yet), sleep-timer fade
+  over the last 30 s plus expiry pause, A-B loop, seek step,
+  subtitle language/forced-only/prefer-HI re-pick and
+  subtitle/lyric text scale, resume-on-launch off (queue not
+  restored), autoplay-on-launch, output-sink preference
+  (auto/ALSA/pipe/decode-only from the next load; a requested
+  sink that is unavailable is labelled, never silently
+  substituted), and scan hidden/follow-symlinks (cycle-guarded)
+  from saved settings. Lyrics: sidecar `.lrc`/`.txt` plus
+  embedded ID3 SYLT/USLT, FLAC/Ogg Vorbis-comment LYRICS and
+  MP4 `©lyr`; the active line shows in the now-playing bar.
+  Owed: keep-awake (no platform idle-inhibit seam yet) and
+  WASAPI/CoreAudio device choice (see limits).
 - **UI** (`src/main.rs`): library + now-playing + up-next on the
   Crabby engine, Light/Dark/Glass, navy/crab/paper identity, vector
   icons (no emoji), click/keyboard transport, live search.
@@ -93,15 +100,20 @@ missing synthesis stage.
   transport position while a decodable audio track (PCM/
   ADPCM/MP3) plays through the same engine. Inter-frame
   codecs (HEVC/VP8/VP9/AV1/MPEG-4/...) are indexed only and
-  named as such; H.264 frames reconstruct (CABAC/CAVLC,
-  prediction, deblocking) and AAC-LC/HE-AAC synthesize,
-  including channel_configuration 0 layouts resolved from a
-  leading program config element in ADTS and MP4/M4A
-  (mono/stereo; multichannel indexed-only, CCE named
-  unsupported). Matroska/WebM demux is
-  probe-level (container/tracks/chapters/duration real,
-  embedded text subtitle cues extracted from Clusters) with
-  video/audio frame extraction not implemented yet.
+  named as such; H.264 I-pictures reconstruct and play
+  (CABAC/CAVLC, prediction, deblocking; P/B inter frames are
+  indexed and refused by name — motion compensation not
+  implemented) in AVI, MP4/MOV and Matroska, and
+  AAC-LC/HE-AAC synthesize, including channel_configuration 0
+  layouts resolved from a leading program config element in
+  ADTS and MP4/M4A (mono/stereo; multichannel HE-AAC
+  indexed-only, CCE named unsupported). Matroska/WebM demux
+  extracts real frame indexes (SimpleBlock/BlockGroup,
+  Xiph/fixed/EBML lacing, keyframe flags, payload ranges);
+  V_MJPEG frames decode, and Matroska audio plays for
+  PCM/MPEG/AAC (ADTS synthesized from CodecPrivate)/FLAC/
+  Vorbis. MP4/MOV audio plays for AAC/ALAC/MP3/FLAC/PCM
+  sample entries; other entries are named not decodable.
 - **Output**: Linux ALSA direct via `/dev/snd` ioctls (no
   libasound), else a raw PCM pipe to aplay/paplay/pw-cat when
   installed, else honest decode-only (samples really decode,
@@ -112,11 +124,12 @@ missing synthesis stage.
   windowed-sinc resampler.
 - **Subtitles**: sidecar SRT/WebVTT/ASS parsing and selection
   are real. Embedded Matroska/WebM text subtitles
-  (S_TEXT/UTF8, S_TEXT/ASS/SSA, legacy S_ASS/S_SSA, incl.
-  Xiph/fixed/EBML lacing) are extracted from Clusters and
-  shown at the transport position; bitmap (PGS/VobSub/DVB)
-  and WebVTT-in-Matroska tracks are listed as not extracted.
-  Embedded MP4 subtitle listing is not implemented yet.
+  (S_TEXT/UTF8, S_TEXT/ASS/SSA, S_TEXT/WEBVTT, legacy
+  S_ASS/S_SSA, incl. Xiph/fixed/EBML lacing) are extracted
+  from Clusters and shown at the transport position; bitmap
+  (PGS/VobSub/DVB) tracks are listed as not extracted.
+  Embedded MP4 text subtitle tracks (tx3g/text/wvtt/stpp)
+  are listed and their cues extracted.
 - **Album art**: embedded ID3 APIC / FLAC PICTURE / Ogg
   METADATA_BLOCK_PICTURE and folder cover images
   (`cover.jpg`, `folder.png`, ...) decode and show in the
@@ -145,7 +158,9 @@ missing synthesis stage.
   never follows symlinks inside a tree (counted in the
   report; an explicitly named root may be a symlink),
   enforces file/entry caps inside flooded directories,
-  and dedupes overlapping roots lexically. Folder cover,
+  and dedupes overlapping roots lexically (follow-symlinks
+  is an opt-in user setting with a canonical-directory
+  cycle guard). Folder cover,
   subtitle, and lyrics sidecars refuse planted symlinks;
   cover bytes must sniff as a real image (claimed
   mime/extension is not trusted). Smart-playlist text

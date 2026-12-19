@@ -214,5 +214,20 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertNotIn("\x1b", proc.stdout)
 
 
+    def test_glob_name_cannot_hide_unlisted_and_self_list_fails(self):
+        # A wildcard entry must not pattern-match the unlisted
+        # scan and pass a stray asset.
+        (self.dir / "stray.zip").write_bytes(b"stray")
+        text = self.good() + f"{self.hashes['a.zip']}  *.zip\n"
+        proc = self.run_verify(text)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("MALFORMED", proc.stdout)
+        (self.dir / "stray.zip").unlink()
+        text = self.good() + f"{self.hashes['a.zip']}  SHA256SUMS.txt\n"
+        proc = self.run_verify(text)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("lists itself", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

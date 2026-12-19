@@ -155,6 +155,17 @@ impl<'a> Heap<'a> {
             // and overflow stats in validate().
             || requested > total - HEADER
             || (state == STATE_FREE && requested != 0)
+            // A used block's delta word must name a payload that
+            // fits: requested alone can overstate live bytes when
+            // alignment padding eats into the block.
+            || (state == STATE_USED && {
+                let delta =
+                    usize::try_from(self.read_u64(block + 24)).unwrap_or(usize::MAX);
+                delta < HEADER
+                    || delta
+                        .checked_add(requested)
+                        .is_none_or(|e| e > total)
+            })
         {
             return Err(HeapError::Corrupt {
                 block_offset: block,
@@ -188,7 +199,15 @@ impl<'a> Heap<'a> {
                 // is not page-aligned.
                 let start = block + HEADER;
                 let addr = (self.arena.as_ptr() as usize).wrapping_add(start);
-                let payload = start + ((align - (addr % align)) % align);
+                let mut payload = start + ((align - (addr % align)) % align);
+                // Padding of 1..=7 puts the pre-payload delta word
+                // (payload-8) partially over the header delta word
+                // (block+24), corrupting both: the allocation
+                // could never be freed. Step one more alignment
+                // period so payload-block is 32 or >= 40.
+                if (1..8).contains(&(payload - start)) {
+                    payload += align;
+                }
                 if let Some(end) = payload.checked_add(size) {
                     let needed = align_up(end - block, 16).max(MIN_BLOCK);
                     if needed <= total {

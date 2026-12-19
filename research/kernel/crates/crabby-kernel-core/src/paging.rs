@@ -141,6 +141,11 @@ pub fn build_identity<S: TableStore>(
         }
         frames[i] = f;
     }
+    // Zero every allocated table: a recycled dirty frame must
+    // not leave stale present entries beyond what we link.
+    for &f in &frames[..needed] {
+        store.table_mut(f).fill(0);
+    }
     let (root, pdpt) = (frames[0], frames[1]);
     store.table_mut(root)[0] = pdpt | flags::PRESENT | flags::WRITABLE;
     for i in 0..gib {
@@ -294,6 +299,9 @@ pub fn map_page_4k<S: TableStore>(
         }
         prealloc[i] = f;
     }
+    for &f in &prealloc[..needed] {
+        store.table_mut(f).fill(0);
+    }
     let mut next = 0usize;
     let mut take = || {
         let f = prealloc[next];
@@ -355,6 +363,31 @@ pub struct Translation {
     pub page_size: u64,
 }
 
+/// Per-level entry validity: available bits 9..=11 are legal at
+/// every level; DIRTY/GLOBAL/PAT(bit12) only on leaves; HUGE
+/// only as a PDPT/PD leaf. A forged entry with reserved bits
+/// faults on the CPU, so the software walk must not vouch for it.
+fn entry_valid(entry: u64, level: u8) -> bool {
+    // level: 4=PML4, 3=PDPT, 2=PD, 1=PT leaf
+    let mut allowed = ADDR_MASK
+        | flags::PRESENT
+        | flags::WRITABLE
+        | flags::USER
+        | flags::WRITE_THROUGH
+        | flags::CACHE_DISABLE
+        | flags::ACCESSED
+        | flags::NO_EXECUTE
+        | 0xE00;
+    let huge = entry & flags::HUGE != 0;
+    if level == 1 || (huge && (level == 3 || level == 2)) {
+        allowed |= flags::DIRTY | flags::GLOBAL | (1 << 12);
+    }
+    if level == 3 || level == 2 {
+        allowed |= flags::HUGE;
+    }
+    is_present(entry) && entry & !allowed == 0
+}
+
 /// Software page walk, for verification and debugging. Returns
 /// `None` for an unmapped address (e.g. a stack guard page).
 pub fn translate<S: TableStore>(store: &S, root_phys: u64, va: u64) -> Option<Translation> {
@@ -363,11 +396,11 @@ pub fn translate<S: TableStore>(store: &S, root_phys: u64, va: u64) -> Option<Tr
     }
     let (i4, i3, i2, i1) = indices(va);
     let e4 = store.table(root_phys)[i4];
-    if !is_present(e4) {
+    if !entry_valid(e4, 4) {
         return None;
     }
     let e3 = store.table(entry_addr(e4))[i3];
-    if !is_present(e3) {
+    if !entry_valid(e3, 3) {
         return None;
     }
     if e3 & flags::HUGE != 0 {
@@ -379,7 +412,7 @@ pub fn translate<S: TableStore>(store: &S, root_phys: u64, va: u64) -> Option<Tr
         });
     }
     let e2 = store.table(entry_addr(e3))[i2];
-    if !is_present(e2) {
+    if !entry_valid(e2, 2) {
         return None;
     }
     if e2 & flags::HUGE != 0 {
@@ -391,7 +424,7 @@ pub fn translate<S: TableStore>(store: &S, root_phys: u64, va: u64) -> Option<Tr
         });
     }
     let e1 = store.table(entry_addr(e2))[i1];
-    if !is_present(e1) {
+    if !entry_valid(e1, 1) {
         return None;
     }
     Some(Translation {
@@ -421,45 +454,33 @@ pub fn user_accessible<S: TableStore>(
     // at any level blocks execution; reserved bits fault. Check
     // all of it, not just the leaf, or the syscall copy path
     // trusts a range the CPU will fault on (or worse, alias).
-    const ENTRY_ALLOWED: u64 = ADDR_MASK
-        | flags::PRESENT
-        | flags::WRITABLE
-        | flags::USER
-        | flags::WRITE_THROUGH
-        | flags::CACHE_DISABLE
-        | flags::ACCESSED
-        | flags::DIRTY
-        | flags::HUGE
-        | flags::GLOBAL
-        | flags::NO_EXECUTE;
-    let level_ok = |e: u64| {
-        is_present(e)
+    let level_ok = |e: u64, level: u8| {
+        entry_valid(e, level)
             && e & flags::USER != 0
-            && e & !ENTRY_ALLOWED == 0
             && (!write || e & flags::WRITABLE != 0)
             && (!exec || e & flags::NO_EXECUTE == 0)
     };
     let (i4, i3, i2, i1) = indices(va);
     let e4 = store.table(root_phys)[i4];
-    if !level_ok(e4) {
+    if !level_ok(e4, 4) {
         return false;
     }
     let e3 = store.table(entry_addr(e4))[i3];
-    if !level_ok(e3) {
+    if !level_ok(e3, 3) {
         return false;
     }
     if e3 & flags::HUGE != 0 {
         return true;
     }
     let e2 = store.table(entry_addr(e3))[i2];
-    if !level_ok(e2) {
+    if !level_ok(e2, 2) {
         return false;
     }
     if e2 & flags::HUGE != 0 {
         return true;
     }
     let e1 = store.table(entry_addr(e2))[i1];
-    level_ok(e1)
+    level_ok(e1, 1)
 }
 
 /// Clear one 4 KiB leaf (brk shrink / teardown). Returns the frame
@@ -473,20 +494,20 @@ pub fn unmap_page_4k<S: TableStore>(store: &mut S, root_phys: u64, va: u64) -> O
     }
     let (i4, i3, i2, i1) = indices(va);
     let e4 = store.table(root_phys)[i4];
-    if !is_present(e4) {
+    if !entry_valid(e4, 4) {
         return None;
     }
     let e3 = store.table(entry_addr(e4))[i3];
-    if !is_present(e3) || e3 & flags::HUGE != 0 {
+    if !entry_valid(e3, 3) || e3 & flags::HUGE != 0 {
         return None;
     }
     let e2 = store.table(entry_addr(e3))[i2];
-    if !is_present(e2) || e2 & flags::HUGE != 0 {
+    if !entry_valid(e2, 2) || e2 & flags::HUGE != 0 {
         return None;
     }
     let pt = entry_addr(e2);
     let e1 = store.table(pt)[i1];
-    if !is_present(e1) {
+    if !entry_valid(e1, 1) {
         return None;
     }
     store.table_mut(pt)[i1] = 0;

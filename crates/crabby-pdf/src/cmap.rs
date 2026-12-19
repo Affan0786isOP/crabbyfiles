@@ -68,6 +68,19 @@ pub struct ToUnicode {
 }
 
 impl ToUnicode {
+    /// Build a single-byte map (simple-font `/Encoding`
+    /// fallback): every code is one byte, codespace 0..=255.
+    pub fn from_single_byte(entries: &[(u8, String)]) -> Self {
+        let mut map = ToUnicode::default();
+        map.codespaces.push((1, 0, 255));
+        for (code, text) in entries {
+            if !text.is_empty() && text.chars().count() <= MAX_DST_UNITS {
+                map.insert(&[*code], &text.encode_utf16().collect::<Vec<_>>());
+            }
+        }
+        map
+    }
+
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
