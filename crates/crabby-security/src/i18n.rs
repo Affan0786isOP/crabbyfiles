@@ -277,6 +277,42 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "Coffre chiffré, codes d'authentification et passkeys, étiquetés honnêtement.",
         "Verschlüsselter Tresor, Authentifizierungscodes und Passkeys, ehrlich gekennzeichnet.",
     ),
+    (
+        "totp.enroll",
+        "Enroll TOTP",
+        "Registrar TOTP",
+        "Enregistrer TOTP",
+        "TOTP registrieren",
+    ),
+    (
+        "totp.verify",
+        "Verify code",
+        "Verificar código",
+        "Vérifier le code",
+        "Code prüfen",
+    ),
+    (
+        "totp.entry_id",
+        "Vault entry ID",
+        "ID de la entrada",
+        "ID de l'entrée",
+        "Eintrags-ID",
+    ),
+    (
+        "totp.master_password",
+        "Master password",
+        "Contraseña maestra",
+        "Mot de passe maître",
+        "Master-Passwort",
+    ),
+    (
+        "totp.code",
+        "TOTP code",
+        "Código TOTP",
+        "Code TOTP",
+        "TOTP-Code",
+    ),
+    ("totp.cancel", "Cancel", "Cancelar", "Annuler", "Abbrechen"),
 ];
 
 pub fn tr(locale: Locale, key: &'static str) -> &'static str {

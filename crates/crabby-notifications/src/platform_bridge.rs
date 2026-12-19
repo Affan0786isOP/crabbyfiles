@@ -109,7 +109,7 @@ pub const SERVER_VERSION: &str = "0.2.0";
 /// Spec version we target (Desktop Notifications Specification).
 pub const SPEC_VERSION: &str = "1.2";
 
-/// Capabilities `GetCapabilities` will advertise once wired.
+/// Capabilities `GetCapabilities` advertises (wired server).
 /// Deliberately conservative: no `icon-static`, no sound, no
 /// markup beyond plain body text until those are real.
 pub fn dbus_capabilities() -> Vec<&'static str> {
@@ -135,7 +135,7 @@ pub struct DBusNotifyParams {
 }
 
 /// Convert freedesktop Notify parameters into the center model.
-/// Pure and tested; this is the code the future transport calls.
+/// Pure and tested; `dbus_server` calls this for each Notify.
 pub fn dbus_notify_to_new(params: &DBusNotifyParams) -> NewNotification {
     // Every sender-controlled string is bounded before cloning:
     // the model caps stored fields, but conversion must not
@@ -304,7 +304,7 @@ pub fn slugify_app_id(app_name: &str) -> String {
 
 /// Parse `DBUS_SESSION_BUS_ADDRESS` (`unix:path=/run/user/1000/bus`
 /// or `unix:abstract=...,guid=...`). Returns the socket path or
-/// abstract name the future transport would connect to.
+/// abstract name for the transport to connect to.
 pub fn parse_session_bus_address(addr: &str) -> Option<String> {
     if addr.len() > 4096 {
         return None;

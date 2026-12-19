@@ -224,7 +224,19 @@ pub const DEFAULT_AUTO_LOCK_SECS: u64 = 300;
 const HEADER_LEN_V1: usize = 9 + 1 + 1 + 4 + 1 + SALT_LEN + NONCE_LEN;
 /// v2 (Argon2id): magic, ver, kdf, m/t/p u32 each, salt-len, salt, nonce.
 const HEADER_LEN_V2: usize = 9 + 1 + 1 + 12 + 1 + SALT_LEN + NONCE_LEN;
+/// Payload v1: TOTP secret only; parameters are the otpauth
+/// defaults ([`TotpParams::DEFAULT`]) by definition.
+/// Payload v2: written only when an entry carries non-default
+/// TOTP parameters, so vaults that do not use them stay
+/// byte-compatible with v1 readers, and a v1 reader meeting a
+/// v2 payload fails closed (`Unsupported`) instead of silently
+/// verifying with the wrong parameters.
 const PLAINTEXT_VERSION: u8 = 1;
+const PLAINTEXT_VERSION_TOTP_PARAMS: u8 = 2;
+/// Version of the per-entry TOTP parameter block in payload v2.
+const TOTP_PARAMS_SCHEMA_VERSION: u8 = 1;
+/// schema-version + algorithm-id + digits + period-secs (u32 BE).
+const TOTP_PARAMS_BLOCK_LEN: usize = 7;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VaultError {
@@ -495,6 +507,66 @@ impl EntryKind {
     }
 }
 
+/// Explicit TOTP parameters for a vault entry (RFC 6238):
+/// HMAC algorithm, code digits and period. Stored in payload
+/// v2 as a versioned, fixed-size block (schema version,
+/// algorithm id, digits, period as u32 BE) parsed strictly:
+/// unknown schema versions, algorithm ids or out-of-range
+/// digits/periods fail closed at unlock, never defaulted.
+/// Payload v1 entries (secret only, the format the headless
+/// `--totp-enroll`/`--totp-verify` path was landed over) mean
+/// [`TotpParams::DEFAULT`] — the otpauth defaults that path
+/// has always verified with — so existing vaults and their
+/// MAC-bound replay/throttle state keep working unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TotpParams {
+    pub algorithm: crate::totp::TotpAlgorithm,
+    pub digits: u32,
+    pub period_secs: u64,
+}
+
+impl TotpParams {
+    /// otpauth defaults: SHA-1, 6 digits, 30s period.
+    pub const DEFAULT: Self = Self {
+        algorithm: crate::totp::TotpAlgorithm::Sha1,
+        digits: 6,
+        period_secs: 30,
+    };
+
+    /// Same ranges `crate::totp::TotpAccount::new` enforces, so
+    /// a stored parameter set can never be one the verifier
+    /// would reject (or silently clamp) at verify time.
+    pub fn validate(&self) -> VaultResult<()> {
+        if !(6..=8).contains(&self.digits) {
+            return Err(VaultError::Validation(format!(
+                "TOTP digits must be 6..=8, got {}",
+                self.digits
+            )));
+        }
+        if self.period_secs == 0 || self.period_secs > 3600 {
+            return Err(VaultError::Validation(format!(
+                "TOTP period must be 1..=3600 seconds, got {}",
+                self.period_secs
+            )));
+        }
+        Ok(())
+    }
+
+    fn algorithm_id(self) -> u8 {
+        match self.algorithm {
+            crate::totp::TotpAlgorithm::Sha1 => 1,
+            crate::totp::TotpAlgorithm::Sha256 => 2,
+            crate::totp::TotpAlgorithm::Sha512 => 3,
+        }
+    }
+}
+
+impl Default for TotpParams {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// One vault entry. `secret` is the password for logins, the note
 /// body for secure notes, and empty for passkey references.
 #[derive(Clone, PartialEq, Eq)]
@@ -508,6 +580,13 @@ pub struct VaultEntry {
     pub notes: String,
     /// Base32 TOTP secret (see [`crate::totp`]), if enrolled.
     pub totp_secret_base32: Option<String>,
+    /// TOTP parameters for `totp_secret_base32`. `None` with a
+    /// secret present means the legacy/otpauth defaults
+    /// ([`TotpParams::DEFAULT`]); payload parsing normalizes
+    /// that to `Some(DEFAULT)`. Parameters without a secret are
+    /// rejected by validation — they would be dead state a
+    /// future secret could silently inherit.
+    pub totp_params: Option<TotpParams>,
     pub favorite: bool,
     pub created_unix: u64,
     pub modified_unix: u64,
@@ -524,10 +603,19 @@ impl VaultEntry {
             url: String::new(),
             notes: String::new(),
             totp_secret_base32: None,
+            totp_params: None,
             favorite: false,
             created_unix: now_unix,
             modified_unix: now_unix,
         }
+    }
+    /// Parameters verification must use for this entry: the
+    /// stored set, or the otpauth defaults for a legacy
+    /// secret-only entry. `None` when no TOTP secret is stored.
+    pub fn effective_totp_params(&self) -> Option<TotpParams> {
+        self.totp_secret_base32
+            .as_ref()
+            .map(|_| self.totp_params.unwrap_or(TotpParams::DEFAULT))
     }
     fn validate(&self) -> VaultResult<()> {
         if self.title.trim().is_empty() {
@@ -592,6 +680,15 @@ impl VaultEntry {
                 ));
             }
         }
+        match (&self.totp_secret_base32, &self.totp_params) {
+            (None, Some(_)) => {
+                return Err(VaultError::Validation(
+                    "TOTP parameters stored without a TOTP secret".into(),
+                ));
+            }
+            (_, Some(params)) => params.validate()?,
+            _ => {}
+        }
         if self.modified_unix != 0
             && self.created_unix != 0
             && self.modified_unix < self.created_unix
@@ -629,6 +726,7 @@ impl std::fmt::Debug for VaultEntry {
                 "totp_secret_base32",
                 &self.totp_secret_base32.as_ref().map(|_| "<redacted>"),
             )
+            .field("totp_params", &self.totp_params)
             .field("favorite", &self.favorite)
             .finish()
     }
@@ -788,8 +886,20 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 }
 
 fn serialize_entries(entries: &[VaultEntry], next_id: u64) -> Vec<u8> {
+    // Payload v2 only when a non-default parameter set must be
+    // represented; otherwise the exact v1 layout, so existing
+    // readers (and vaults) are unaffected. Callers validate
+    // entries before sealing, so params here are in range.
+    let version = if entries
+        .iter()
+        .any(|e| matches!(e.effective_totp_params(), Some(p) if p != TotpParams::DEFAULT))
+    {
+        PLAINTEXT_VERSION_TOTP_PARAMS
+    } else {
+        PLAINTEXT_VERSION
+    };
     let mut out = Vec::new();
-    out.push(PLAINTEXT_VERSION);
+    out.push(version);
     out.extend_from_slice(&next_id.to_be_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
     for e in entries {
@@ -807,6 +917,16 @@ fn serialize_entries(entries: &[VaultEntry], next_id: u64) -> Vec<u8> {
             Some(secret) => {
                 out.push(1);
                 put_str(&mut out, secret);
+                if version == PLAINTEXT_VERSION_TOTP_PARAMS {
+                    // Every TOTP entry in a v2 payload carries the
+                    // full parameter block (defaults included):
+                    // a missing block is corruption, not a default.
+                    let params = e.effective_totp_params().unwrap_or(TotpParams::DEFAULT);
+                    out.push(TOTP_PARAMS_SCHEMA_VERSION);
+                    out.push(params.algorithm_id());
+                    out.push(params.digits as u8);
+                    out.extend_from_slice(&(params.period_secs as u32).to_be_bytes());
+                }
             }
             None => out.push(0),
         }
@@ -856,7 +976,7 @@ impl<'a> Reader<'a> {
 fn deserialize_entries(bytes: &[u8]) -> VaultResult<(Vec<VaultEntry>, u64)> {
     let mut r = Reader { bytes, pos: 0 };
     let version = r.u8()?;
-    if version != PLAINTEXT_VERSION {
+    if version != PLAINTEXT_VERSION && version != PLAINTEXT_VERSION_TOTP_PARAMS {
         return Err(VaultError::Unsupported(format!(
             "vault payload version {version}"
         )));
@@ -894,9 +1014,49 @@ fn deserialize_entries(bytes: &[u8]) -> VaultResult<(Vec<VaultEntry>, u64)> {
         let secret = r.string()?;
         let url = r.string()?;
         let notes = r.string()?;
-        let totp_secret_base32 = match r.u8()? {
-            0 => None,
-            1 => Some(r.string()?),
+        let (totp_secret_base32, totp_params) = match r.u8()? {
+            0 => (None, None),
+            1 => {
+                let secret = r.string()?;
+                let params = if version == PLAINTEXT_VERSION_TOTP_PARAMS {
+                    // Strict v2 block: every field required, no
+                    // unknown versions/ids, no out-of-range
+                    // values, and no defaulting on any of it.
+                    let schema = r.u8()?;
+                    if schema != TOTP_PARAMS_SCHEMA_VERSION {
+                        return Err(VaultError::Malformed(format!(
+                            "unknown TOTP params schema version {schema}"
+                        )));
+                    }
+                    let algorithm = match r.u8()? {
+                        1 => crate::totp::TotpAlgorithm::Sha1,
+                        2 => crate::totp::TotpAlgorithm::Sha256,
+                        3 => crate::totp::TotpAlgorithm::Sha512,
+                        other => {
+                            return Err(VaultError::Malformed(format!(
+                                "unknown TOTP algorithm id {other}"
+                            )))
+                        }
+                    };
+                    let digits = r.u8()? as u32;
+                    let period_secs = r.u32()? as u64;
+                    let params = TotpParams {
+                        algorithm,
+                        digits,
+                        period_secs,
+                    };
+                    params.validate().map_err(|e| match e {
+                        VaultError::Validation(m) => VaultError::Malformed(m),
+                        other => other,
+                    })?;
+                    params
+                } else {
+                    // v1 secret-only entry: the otpauth defaults
+                    // the landed headless verifier always used.
+                    TotpParams::DEFAULT
+                };
+                (Some(secret), Some(params))
+            }
             other => {
                 return Err(VaultError::Malformed(format!(
                     "bad TOTP presence flag {other}"
@@ -912,6 +1072,7 @@ fn deserialize_entries(bytes: &[u8]) -> VaultResult<(Vec<VaultEntry>, u64)> {
             url,
             notes,
             totp_secret_base32,
+            totp_params,
             favorite,
             created_unix,
             modified_unix,
@@ -1189,7 +1350,11 @@ impl UnlockedVault {
                         .try_fold(n, |acc, f| acc.checked_add(4 + f.len()))
                 })
                 .and_then(|n| match &e.totp_secret_base32 {
-                    Some(t) => n.checked_add(4 + t.len()),
+                    // + parameter block when any entry forces a
+                    // v2 payload (see serialize_entries); the
+                    // precompute only bounds allocation, so
+                    // counting it for every TOTP entry is safe.
+                    Some(t) => n.checked_add(4 + t.len() + TOTP_PARAMS_BLOCK_LEN),
                     None => Some(n),
                 })
                 .ok_or_else(|| {
@@ -2736,5 +2901,123 @@ mod tests {
         with_header.push_str("site,hunter2\n");
         let report = import_csv(&with_header, 0).unwrap();
         assert_eq!(report.entries.len(), 1);
+    }
+
+    #[test]
+    fn totp_params_schema_v1_compat_and_v2_strict() {
+        // Legacy secret-only entry (the landed headless format):
+        // serializes as payload v1, byte-for-byte the old layout,
+        // and parses back with explicit default parameters.
+        let mut legacy = VaultEntry::new_login("Bank", "user", "pw", 100);
+        legacy.id = 1;
+        legacy.totp_secret_base32 = Some("GEZDGNBVGY3TQOJQ".into());
+        let v1 = serialize_entries(std::slice::from_ref(&legacy), 2);
+        assert_eq!(v1[0], PLAINTEXT_VERSION);
+        let (parsed, _) = deserialize_entries(&v1).unwrap();
+        assert_eq!(parsed[0].totp_params, Some(TotpParams::DEFAULT));
+        assert_eq!(parsed[0].effective_totp_params(), Some(TotpParams::DEFAULT));
+        // Re-sealing the parsed entry stays v1 (no format churn
+        // for vaults that do not use non-default parameters).
+        assert_eq!(serialize_entries(&parsed, 2), v1);
+
+        // Non-default parameters force payload v2 with the
+        // versioned block and round-trip exactly.
+        let params = TotpParams {
+            algorithm: crate::totp::TotpAlgorithm::Sha256,
+            digits: 8,
+            period_secs: 60,
+        };
+        let mut entry = legacy.clone();
+        entry.totp_params = Some(params);
+        let v2 = serialize_entries(std::slice::from_ref(&entry), 2);
+        assert_eq!(v2[0], PLAINTEXT_VERSION_TOTP_PARAMS);
+        // Block is the last 7 bytes: schema, algorithm, digits,
+        // period (u32 BE).
+        assert_eq!(
+            &v2[v2.len() - TOTP_PARAMS_BLOCK_LEN..],
+            &[1, 2, 8, 0, 0, 0, 60]
+        );
+        let (parsed, _) = deserialize_entries(&v2).unwrap();
+        assert_eq!(parsed[0].totp_params, Some(params));
+
+        // Strict parsing: unknown schema version / algorithm id,
+        // out-of-range digits/period, a truncated block, and
+        // trailing bytes all fail closed — never defaulted.
+        let block = v2.len() - TOTP_PARAMS_BLOCK_LEN;
+        for (offset, value) in [
+            (block, 2u8),   // schema version
+            (block + 1, 9), // algorithm id
+            (block + 2, 5), // digits below range
+            (block + 2, 9), // digits above range
+            (block + 6, 0), // period 60 -> 0 via low byte... see below
+        ] {
+            let mut bad = v2.clone();
+            bad[offset] = value;
+            if offset == block + 6 {
+                bad[block + 3..block + 7].copy_from_slice(&0u32.to_be_bytes());
+            }
+            assert!(
+                deserialize_entries(&bad).is_err(),
+                "offset {offset} value {value} must fail closed"
+            );
+        }
+        let mut bad_period = v2.clone();
+        bad_period[block + 3..block + 7].copy_from_slice(&3601u32.to_be_bytes());
+        assert!(deserialize_entries(&bad_period).is_err());
+        assert!(deserialize_entries(&v2[..v2.len() - 1]).is_err());
+        let mut trailing = v2.clone();
+        trailing.push(0);
+        assert!(deserialize_entries(&trailing).is_err());
+        // Unknown payload version is Unsupported, not guessed.
+        let mut future = v2.clone();
+        future[0] = 3;
+        assert!(matches!(
+            deserialize_entries(&future),
+            Err(VaultError::Unsupported(_))
+        ));
+
+        // Validation: parameters without a secret, and
+        // out-of-range parameters, are refused at add/seal time.
+        let mut orphan = VaultEntry::new_login("Bank", "user", "pw", 100);
+        orphan.totp_params = Some(params);
+        assert!(orphan.validate().is_err());
+        let mut bad = legacy.clone();
+        bad.totp_params = Some(TotpParams {
+            digits: 5,
+            ..TotpParams::DEFAULT
+        });
+        assert!(bad.validate().is_err());
+        bad.totp_params = Some(TotpParams {
+            period_secs: 0,
+            ..TotpParams::DEFAULT
+        });
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn totp_params_survive_seal_unlock_and_legacy_vault_migrates() {
+        // Non-default params through the real seal/unlock path.
+        let mut vault = sample_vault();
+        let mut e = VaultEntry::new_login("Issuer", "user", "pw", 100);
+        e.totp_secret_base32 = Some("GEZDGNBVGY3TQOJQ".into());
+        e.totp_params = Some(TotpParams {
+            algorithm: crate::totp::TotpAlgorithm::Sha512,
+            digits: 7,
+            period_secs: 45,
+        });
+        let id = vault.add(e, 100).unwrap();
+        let mut rng = SeqRandom(11);
+        let sealed = vault.seal(&mut rng).unwrap();
+        let unlocked = unlock_fixture(&sealed, b"correct horse battery", 200).unwrap();
+        assert_eq!(
+            unlocked.get(id).unwrap().totp_params,
+            Some(TotpParams {
+                algorithm: crate::totp::TotpAlgorithm::Sha512,
+                digits: 7,
+                period_secs: 45,
+            })
+        );
+        // The pre-existing secret-only entry reads as defaults.
+        assert_eq!(unlocked.entries()[0].totp_params, Some(TotpParams::DEFAULT));
     }
 }

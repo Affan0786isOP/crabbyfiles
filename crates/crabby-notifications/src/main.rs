@@ -2365,9 +2365,10 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
                    else UTC; fixed offset, no DST database)
   --help           This text
 
-GUI, --serve-dbus and --post share one store file (external
-writes are merged, never clobbered; no lock file yet, so a
-writer racing the final rename can still lose an update).
+GUI, --serve-dbus and --post share one store file (writers
+serialize on an advisory <store>.lock and external writes
+are three-way merged, never clobbered; see
+docs/NOTIFICATIONS.md).
 Windows toast and macOS bridges are designed
 stubs with tested payload conversion; see the Platform tab.
 ";
