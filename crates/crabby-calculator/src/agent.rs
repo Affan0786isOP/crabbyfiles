@@ -1871,6 +1871,114 @@ impl AgentApi {
         result
     }
 
+    /// Arbitrary-precision binary-float square root (Leap-14)
+    /// of a decimal literal at `precision` bits, rendered to
+    /// 50 fractional digits.
+    pub fn bigfloat_sqrt(
+        &mut self,
+        text: &str,
+        precision: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        self.read_gate("bigfloat_sqrt", now)?;
+        let result = (|| {
+            if text.len() > 4096 {
+                return Err("input too long".to_string());
+            }
+            let value = crate::leap14::BigFloat::parse(
+                text,
+                precision,
+                crate::leap14::FloatRounding::NearestEven,
+            )
+            .ok_or_else(|| "not a decimal literal or precision out of range".to_string())?;
+            value
+                .sqrt()
+                .and_then(|v| v.to_decimal_string(50))
+                .ok_or_else(|| "sqrt undefined (negative)".to_string())
+        })();
+        self.log(
+            now,
+            "bigfloat_sqrt",
+            format!("decimal text len {}, precision {precision}", text.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Distinct real roots (Leap-14 Sturm isolation) of a
+    /// polynomial with ascending integer coefficients
+    /// `c0,c1,...,cn`, as isolating intervals `(lo, hi]`.
+    pub fn sturm_roots(&mut self, coefficients: &str, now: i64) -> Result<Vec<(f64, f64)>, String> {
+        self.read_gate("sturm_roots", now)?;
+        let result = (|| {
+            if coefficients.len() > 4096 {
+                return Err("input too long".to_string());
+            }
+            let mut coeffs = Vec::new();
+            for part in coefficients.split(',') {
+                coeffs.push(
+                    part.trim()
+                        .parse::<i128>()
+                        .map_err(|_| "coefficients must be integers c0,c1,...".to_string())?,
+                );
+            }
+            let poly = crate::leap9::RatPoly::from_ints(&coeffs)
+                .ok_or_else(|| "polynomial degree too large".to_string())?;
+            let intervals = crate::leap14::poly_isolate_roots(&poly, 30)
+                .ok_or_else(|| "root isolation overflowed exact arithmetic".to_string())?;
+            Ok(intervals
+                .iter()
+                .map(|(lo, hi)| (lo.to_f64(), hi.to_f64()))
+                .collect())
+        })();
+        self.log(
+            now,
+            "sturm_roots",
+            format!("coeffs text len {}", coefficients.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Historical VaR and expected shortfall (Leap-14) of a
+    /// comma-separated return series at `confidence`.
+    pub fn var_es(
+        &mut self,
+        returns: &str,
+        confidence: f64,
+        now: i64,
+    ) -> Result<(f64, f64), String> {
+        self.read_gate("var_es", now)?;
+        let result = (|| {
+            if returns.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut values = Vec::new();
+            for part in returns.split(',') {
+                values.push(
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "returns must be comma-separated".to_string())?,
+                );
+            }
+            crate::leap14::historical_var_es(&values, confidence)
+                .ok_or_else(|| "need >= 2 finite returns and 0 < confidence < 1".to_string())
+        })();
+        self.log(
+            now,
+            "var_es",
+            format!(
+                "returns text len {}, confidence {confidence}",
+                returns.len()
+            ),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -2479,6 +2587,39 @@ impl AgentApi {
             ActionInfo::new(
                 "singular_values",
                 "Singular values of a matrix (SVD, descending)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "bigfloat_sqrt",
+                "Arbitrary-precision binary-float square root as decimal text",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "sturm_roots",
+                "Isolating intervals for distinct real roots (Sturm)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "var_es",
+                "Historical VaR and expected shortfall of a return series",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -3336,5 +3477,38 @@ mod tests {
         assert!(denied.decimal_sqrt("2", 10, 1).is_err());
         assert!(denied.symbolic_derivative("x^2", 2).is_err());
         assert!(denied.singular_values("1,0;0,1", 3).is_err());
+    }
+
+    #[test]
+    fn leap14_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert_eq!(
+            api.bigfloat_sqrt("2", 256, 1).unwrap(),
+            "1.41421356237309504880168872420969807856967187537695"
+        );
+        assert!(api.bigfloat_sqrt("-2", 256, 2).is_err());
+        assert!(api.bigfloat_sqrt("2", 4, 3).is_err());
+        let roots = api.sturm_roots("-6,11,-6,1", 4).unwrap();
+        assert_eq!(roots.len(), 3);
+        assert!(roots[0].0 < 1.0 && roots[0].1 >= 1.0);
+        assert!(api.sturm_roots("1,0,1", 5).unwrap().is_empty());
+        assert!(api.sturm_roots("a,b", 6).is_err());
+        let (var, es) = api
+            .var_es("-0.10,-0.09,-0.08,-0.07,-0.06,-0.05,-0.04,-0.03,-0.02,-0.01,0,0.01,0.02,0.03,0.04,0.05,0.06,0.07,0.08,0.09", 0.95, 7)
+            .unwrap();
+        assert!((var - 0.0905).abs() < 1e-12 && es >= var);
+        assert!(api.var_es("0.01", 0.95, 8).is_err());
+        assert_eq!(api.audit().len(), 8);
+        let actions = api.actions();
+        for name in ["bigfloat_sqrt", "sturm_roots", "var_es"] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.bigfloat_sqrt("2", 64, 1).is_err());
+        assert!(denied.sturm_roots("-2,0,1", 2).is_err());
+        assert!(denied.var_es("0.01,-0.02", 0.95, 3).is_err());
     }
 }

@@ -93,7 +93,16 @@
 //! refinement, one-sided Jacobi SVD (pseudoinverse,
 //! null-space, rank-k approximation), the matrix
 //! exponential, and stiff ODE solvers (adaptive implicit
-//! trapezoidal, BDF2).
+//! trapezoidal, BDF2). Leap-14 adds `leap14`: binary
+//! arbitrary-precision floating point with correct rounding
+//! (exp/ln/pi at guard precision), reverse-mode autodiff
+//! tape (gradient/Jacobian/VJP), exact polynomial depth
+//! (Sturm root counting/isolation, Yun squarefree
+//! factorisation, Descartes bounds, discriminant),
+//! Pollard p-1 and ECM factorisation with Pratt primality
+//! certificates, adaptive Gauss-Kronrod and tanh-sinh
+//! quadrature, and yield-curve bootstrapping with
+//! VaR/expected-shortfall depth.
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -110,6 +119,7 @@ pub mod leap10;
 pub mod leap11;
 pub mod leap12;
 pub mod leap13;
+pub mod leap14;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -329,4 +339,19 @@ pub use leap13::{
     Expr, FuncKind, LuFactorization, RoundingMode, StiffSolution, Svd, MAX_DECIMAL_DIGITS,
     MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, MAX_EXPR_BYTES, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
     MAX_LEAP13_MATRIX_DIM, MAX_NEWTON_ITERATIONS, MAX_STIFF_DIM, MAX_STIFF_STEPS, MAX_SVD_SWEEPS,
+};
+
+pub use leap14::{
+    bigfloat_e, bigfloat_exp, bigfloat_ln, bigfloat_pi, cornish_fisher_var_es, ecm_factor,
+    gauss_kronrod, historical_var_es, kupiec_lr, normal_cdf_approx, normal_quantile_approx,
+    parametric_var_es, pollard_p_minus_1, poly_cauchy_bound, poly_descartes_bounds,
+    poly_discriminant, poly_is_squarefree, poly_isolate_roots, poly_root_count,
+    poly_root_multiplicity, poly_squarefree_factorization, poly_squarefree_part, portfolio_var_es,
+    pratt_certificate, return_moments, sturm_sequence, tanh_sinh, value_and_gradient, BigFloat,
+    FloatRounding, PrattCertificate, QuadratureResult, Tape, Var, YieldCurve, MAX_CURVE_POINTS,
+    MAX_ECM_CURVES, MAX_FACTOR_BOUND, MAX_FLOAT_DECIMAL_EXPONENT, MAX_FLOAT_EXPONENT,
+    MAX_FLOAT_FRACTION_DIGITS, MAX_FLOAT_PARSE_DIGITS, MAX_FLOAT_POW_EXPONENT, MAX_FLOAT_PRECISION,
+    MAX_ISOLATION_STEPS, MAX_KRONROD_PANELS, MAX_PORTFOLIO_DIM, MAX_STURM_DEGREE,
+    MAX_TANH_SINH_LEVELS, MAX_TAPE_INPUTS, MAX_TAPE_NODES, MAX_TAPE_OUTPUTS, MAX_VAR_SAMPLES,
+    MIN_FLOAT_PRECISION,
 };
