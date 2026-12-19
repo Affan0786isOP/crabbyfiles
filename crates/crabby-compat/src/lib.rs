@@ -51,6 +51,7 @@ pub mod profile;
 pub mod qmp;
 pub mod qmp_transport;
 pub mod spice;
+pub mod spice_client;
 pub mod swtpm;
 mod textfmt;
 pub mod vfio;
