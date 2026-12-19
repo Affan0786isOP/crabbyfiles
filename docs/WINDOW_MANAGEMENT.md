@@ -106,6 +106,40 @@ with no EWMH WM (Xvfb) the snapshot honestly reports
 invents windows. This is the channel the distro's Openbox
 session answers.
 
+Foreground-app producer (`foreground` module,
+`crabby-wm --publish-foreground-app FILE [--watch-secs N]
+[--display :0]`): publishes the EWMH active window's
+`WM_CLASS` class — never its title, which arbitrary content
+can spoof — to the shell's foreground-app seam
+(`crabby-foreground-app 1` format; see
+`crates/crabby-shell/src/foreground_app.rs`, whose identity
+rules this module duplicates because the shell depends on
+this crate, not the reverse). Unsupported snapshot, no
+active window, an active id outside the client list, a
+minimized active window, or an invalid class (empty,
+over 96 bytes, control characters, reserved `none`) all
+publish the explicit `none`; a snapshot error still
+publishes `none` first (fail closed for the family gate)
+and exits 1. The write is guarded atomic 0600 — symlinked
+parent/target and `..` components refused — and the parent
+directory must already exist; nothing is created silently.
+`--watch-secs` (5..=120) re-checks on that cadence and
+republishes on identity change or at a 60s stamp age,
+inside the seam's refresh-at-least-every-120s /
+readers-fail-closed-past-600s contract; a snapshot error
+publishes `none` and keeps watching, a publish error
+exits 1. Honest limits: `WM_CLASS` is app-asserted, so the
+identity is only as trustworthy as the X session/account
+boundary; X11/EWMH only (Wayland has no generic
+active-window readout, so there this can only publish
+`none`); and nothing auto-starts it — an operator or
+session component must run it, ideally in watch mode
+pointed at `<settings dir>/applets/foreground-app.txt`.
+Unit tests cover the identity/snapshot/render/refresh
+matrices, guarded publish (including symlink refusal with
+the victim intact), and strict CLI parsing; no live-X
+behaviour is claimed from them.
+
 Update (branch `feat/shell-wm-control-ewmh-layer-notify-portal`, see
 `docs/SHELL_WM_CONTROL.md`): gated X11/EWMH control writes and a
 Wayland layer-shell codec subset landed there; the text below
