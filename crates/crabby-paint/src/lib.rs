@@ -210,6 +210,15 @@
 //! Schneider cubic Bezier), all in `leap16`. All
 //! library/agent-API only; GUI wiring is owed integration.
 
+//! Leap-17 depth: scale-space keypoints with SIFT-like
+//! descriptors, mutual matching and affine RANSAC
+//! verification, HOG descriptors, integral images with
+//! Haar-like features and local statistics, image moments
+//! (Hu invariants, shape statistics, Zernike moments), and
+//! visual saliency (spectral residual, centre-surround,
+//! fixation peaks, saliency crop), all in `leap17`. All
+//! library/agent-API only; GUI wiring is owed integration.
+
 pub mod access;
 pub mod agent;
 pub mod analyze;
@@ -231,6 +240,7 @@ pub mod imaging;
 pub mod leap14;
 pub mod leap15;
 pub mod leap16;
+pub mod leap17;
 pub mod lut3d;
 pub mod morphology;
 pub mod optical_flow;
@@ -565,4 +575,22 @@ pub use leap16::{
     MAX_CURVE_COORD, MAX_GLCM_DISTANCE, MAX_GLCM_LEVELS, MAX_LEAP16_PIXELS,
     MAX_MEAN_SHIFT_ITERATIONS, MAX_MEAN_SHIFT_SPATIAL, MAX_POLYLINE_POINTS, MAX_SEEDS,
     MAX_SNAKE_POINTS,
+};
+
+pub use leap17::{
+    apply_affine, box_blur_integral, canvas_moments, center_surround_saliency, combine_saliency,
+    describe_keypoints, descriptor_distance, detect_keypoints, estimate_affine, field_moments,
+    haar_feature_bank, haar_feature_value, haar_report, hog_cell_histograms, hog_descriptor,
+    hog_distance, hog_report, hu_distance, integral_from_field, integral_image, keypoint_report,
+    local_contrast_normalize, local_stats, local_std_canvas, luma_moments, mask_moments,
+    match_descriptors, moments_report, ransac_affine, rect_mean, rect_std, rect_sum, rect_variance,
+    render_hog, saliency_best_window, saliency_canvas, saliency_crop, saliency_peaks,
+    saliency_report, shape_stats, spectral_residual_saliency, zernike_distance, zernike_moments,
+    AffineModel, AffineRansac, DescriptorMatch, HaarFeature, HaarKind, HaarReport, HogDescriptor,
+    HogReport, HogSpec, IntegralImage, Keypoint, KeypointDescriptor, KeypointReport, KeypointSpec,
+    LocalStats, Moments, MomentsReport, SaliencyPeak, SaliencyReport, ShapeStats, ZernikeMoment,
+    DESCRIPTOR_DIM, MAX_AFFINE_POINTS, MAX_HAAR_FEATURES, MAX_HOG_CELL, MAX_HOG_DIM, MAX_KEYPOINTS,
+    MAX_KEYPOINT_OCTAVES, MAX_LEAP17_PIXELS, MAX_LEAP17_WORK, MAX_LOCAL_RADIUS, MAX_MATCH_PAIRS,
+    MAX_POINT_COORD_17, MAX_RANSAC_ITERATIONS_17, MAX_SALIENCY_PEAKS, MAX_SCALES_PER_OCTAVE,
+    MAX_ZERNIKE_ORDER,
 };

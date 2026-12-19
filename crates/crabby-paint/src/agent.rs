@@ -26,6 +26,7 @@ use crate::imaging::{self, FillMetric, ImageStats, WandReport};
 use crate::leap14::{self, DctReport, WaveletKind, WaveletReport};
 use crate::leap15::{self, GaborReport, GuidedReport, SampleReport, StegoAudit};
 use crate::leap16::{self, CannyReport, DistanceReport, GlcmReport};
+use crate::leap17::{self, HogReport, KeypointReport, SaliencyReport};
 use crate::png::encode_png_rgba;
 use crate::pro_tools::{
     self, DitherMethod, DitherPreview, MeasureUnit, Measurement, PathStats, SeamScore,
@@ -922,6 +923,51 @@ impl AgentApi {
             .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
     }
 
+    /// Scale-space keypoint summary (read-only; Leap-17):
+    /// DoG keypoint count, mean scale, strongest response and
+    /// per-octave distribution.
+    pub fn keypoint_report(&self) -> Result<KeypointReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for keypoint report".into());
+        }
+        leap17::keypoint_report(&self.canvas)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// HOG shape descriptor summary (read-only; Leap-17):
+    /// descriptor size, dominant gradient orientation and
+    /// orientation entropy.
+    pub fn hog_report(&self) -> Result<HogReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for hog report".into());
+        }
+        leap17::hog_report(&self.canvas)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Visual saliency summary (read-only; Leap-17): combined
+    /// spectral-residual/centre-surround peak, coverage,
+    /// weighted centroid and suggested crop window.
+    pub fn saliency_report(&self) -> Result<SaliencyReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for saliency report".into());
+        }
+        leap17::saliency_report(&self.canvas)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -1224,6 +1270,27 @@ impl AgentApi {
             ActionInfo {
                 name: "glcm_report",
                 description: "GLCM Haralick texture features (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "keypoint_report",
+                description: "Scale-space keypoint count/scale summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "hog_report",
+                description: "HOG gradient-orientation shape summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "saliency_report",
+                description: "Visual saliency peak/centroid/crop summary (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -2978,5 +3045,51 @@ mod tests {
         assert!(denied.canny_report(1.0).is_err());
         assert!(denied.distance_report().is_err());
         assert!(denied.glcm_report().is_err());
+    }
+
+    #[test]
+    fn leap17_read_verbs_gated_and_listed() {
+        // Textured canvas: discs on a dark ground give DoG
+        // keypoints, gradient orientations and a saliency peak.
+        let mut canvas = Canvas::new(96, 96, 0xff20_2020);
+        for (cx, cy, r) in [
+            (24.0f32, 24.0f32, 9.0f32),
+            (64.0, 30.0, 7.0),
+            (44.0, 68.0, 11.0),
+            (76.0, 76.0, 6.0),
+        ] {
+            for y in 0..96usize {
+                for x in 0..96usize {
+                    if (x as f32 - cx).hypot(y as f32 - cy) <= r {
+                        canvas.pixels[y * 96 + x] = 0xffff_ffff;
+                    }
+                }
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let keypoints = api.keypoint_report().unwrap();
+        assert!(keypoints.count > 0, "{keypoints:?}");
+        let hog = api.hog_report().unwrap();
+        assert!(hog.descriptor_dim > 0, "{hog:?}");
+        assert!(hog.mean_magnitude > 0.0, "{hog:?}");
+        let saliency = api.saliency_report().unwrap();
+        assert!(saliency.max > 0.9, "{saliency:?}");
+        for name in ["keypoint_report", "hog_report", "saliency_report"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let denied = AgentApi::new(
+            Canvas::new(16, 16, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.keypoint_report().is_err());
+        assert!(denied.hog_report().is_err());
+        assert!(denied.saliency_report().is_err());
     }
 }
