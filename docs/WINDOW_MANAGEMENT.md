@@ -108,8 +108,14 @@ session answers.
 
 Foreground-app producer (`foreground` module,
 `crabby-wm --publish-foreground-app FILE [--watch-secs N]
-[--display :0]`): publishes the EWMH active window's
-`WM_CLASS` class — never its title, which arbitrary content
+[--display :0]`): on X11 publishes the EWMH active window's
+`WM_CLASS` class; on Wayland (`WAYLAND_DISPLAY` set or
+`XDG_SESSION_TYPE=wayland`, unless `--display` pins X11)
+publishes the activated toplevel's `app_id` via
+`zwlr_foreign_toplevel_manager_v1` (`foreground_wayland`
+module, pure-std; compositors without that protocol, e.g.
+GNOME/KDE, publish `none` and exit 1 one-shot). Never the
+window title, which arbitrary content
 can spoof — to the shell's foreground-app seam
 (`crabby-foreground-app 1` format; see
 `crates/crabby-shell/src/foreground_app.rs`, whose identity
@@ -123,7 +129,8 @@ publishes `none` first (fail closed for the family gate)
 and exits 1. The write is guarded atomic 0600 — symlinked
 parent/target and `..` components refused — and the parent
 directory must already exist; nothing is created silently.
-`--watch-secs` (5..=120) re-checks on that cadence and
+`--watch-secs` (5..=120) re-checks on that cadence on X11
+(event-driven on Wayland, reconnecting after errors) and
 republishes on identity change or at a 60s stamp age,
 inside the seam's refresh-at-least-every-120s /
 readers-fail-closed-past-600s contract; a snapshot error
@@ -163,10 +170,10 @@ live: a stamp within the judged age (default 240s, capped at
 the readers' 600s) whose writer pid exists under `/proc`.
 File presence alone, a fresh stamp with a gone writer, a
 stale stamp, and a clock-skewed stamp all exit 1. Honest
-limits: `WM_CLASS` is app-asserted, so the identity is only
-as trustworthy as the X session/account boundary; X11/EWMH
-only (Wayland has no generic active-window readout, so there
-this can only publish `none`); `live` proves only that a
+limits: `WM_CLASS`/`app_id` are app-asserted, so the identity is only
+as trustworthy as the session/account boundary; the Wayland
+path is proven against fixture streams/socket servers only,
+not a live compositor; `live` proves only that a
 process with the writer pid exists (pid reuse and pid
 namespaces weaken it, as with the session-services status
 seam); and no live X/systemd session run is claimed. Unit
