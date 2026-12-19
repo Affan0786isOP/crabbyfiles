@@ -27,10 +27,20 @@ it has three structural limits:
 Classic binary buddy allocator over one naturally aligned
 power-of-two span of 4 KiB frames, orders 0..=18 (4 KiB..1 GiB):
 
-- **Metadata in caller storage.** 2 bits per tree node
-  (Free/Split/Allocated/Reserved) in a caller-provided `&mut [u64]`
-  (~4 bits per managed frame; 32 KiB for a 256 MiB span). No
-  allocation, no free lists written into the frames themselves, no
+- **Metadata in caller storage.** 2 state bits
+  (Free/Split/Allocated/Reserved) plus a 5-bit
+  largest-free-block-order summary per tree node, in a
+  caller-provided `&mut [u64]` (~14 bits per managed frame;
+  112 KiB for a 256 MiB span, 448 KiB at the 1 GiB maximum).
+  The summary guides `allocate`'s first-fit search straight
+  down one root-to-leaf path — O(MAX_ORDER) node visits on
+  any fragmentation pattern, where a left-first tree walk
+  visited O(tree nodes) when the only fitting block sat at
+  the far right of a fragmented tree (seeded test counts
+  visits; the seeded model also checks the returned block
+  against a brute-force first-fit expectation every step).
+  No allocation, no free lists written into the frames
+  themselves, no
   `unsafe` — the crate stays `#![forbid(unsafe_code)]` and every
   operation is host-testable arithmetic. Early boot is expected to
   pass a static BSS array.
