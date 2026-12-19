@@ -468,6 +468,17 @@ pub fn validate_drag_names(names: &[String]) -> Result<(), String> {
     for name in names {
         check_drag_name(name)?;
     }
+    // Duplicates (including case variants, which collide on
+    // case-insensitive filesystems the names may land on) would
+    // materialize as one file overwriting another.
+    for (i, name) in names.iter().enumerate() {
+        if names[..i]
+            .iter()
+            .any(|other| other.to_lowercase() == name.to_lowercase())
+        {
+            return Err(format!("drag-drop offer repeats file name {name:?}"));
+        }
+    }
     Ok(())
 }
 
@@ -689,6 +700,15 @@ fn check_png_ancillary(
             if rest.len() < 2 || rest[0] != 0 {
                 return bad("compression method is not 0 or profile is empty");
             }
+            // The profile is a zlib stream: validate it (bounded
+            // inflate, Adler-32, ICC-header minimum) rather than
+            // announcing a colour profile no decoder can open.
+            crate::png_inflate::validate_zlib_ancillary(
+                &rest[1..],
+                16 * 1024 * 1024,
+                crate::png_inflate::AncillaryKind::IccProfile,
+                "iCCP",
+            )?;
         }
         b"bKGD" => match colour_type {
             3 => {
@@ -743,8 +763,8 @@ fn check_png_ancillary(
                 return bad("sample depth is not 8 or 16");
             }
             let entry = if rest[0] == 8 { 6 } else { 10 };
-            if (rest.len() - 1) % entry != 0 {
-                return bad("palette entries are truncated");
+            if rest.len() < 1 + entry || (rest.len() - 1) % entry != 0 {
+                return bad("palette entries are truncated or empty");
             }
         }
         b"tIME" => {
@@ -772,6 +792,12 @@ fn check_png_ancillary(
             if rest.len() < 2 || rest[0] != 0 {
                 return bad("compression method is not 0 or text is empty");
             }
+            crate::png_inflate::validate_zlib_ancillary(
+                &rest[1..],
+                4 * 1024 * 1024,
+                crate::png_inflate::AncillaryKind::Latin1Text,
+                "zTXt",
+            )?;
         }
         b"iTXt" => {
             let rest = png_keyword_split(kind, body)?;
@@ -788,9 +814,18 @@ fn check_png_ancillary(
             };
             if !language.iter().all(|&b| (32..=126).contains(&b))
                 || std::str::from_utf8(translated).is_err()
-                || std::str::from_utf8(text).is_err()
             {
-                return bad("language, translated keyword, or text is not valid");
+                return bad("language or translated keyword is not valid");
+            }
+            if rest[0] == 1 {
+                crate::png_inflate::validate_zlib_ancillary(
+                    text,
+                    4 * 1024 * 1024,
+                    crate::png_inflate::AncillaryKind::Utf8Text,
+                    "iTXt",
+                )?;
+            } else if std::str::from_utf8(text).is_err() {
+                return bad("text is not valid UTF-8");
             }
         }
         b"sTER" => {
@@ -895,6 +930,7 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
     // seen — PLTE after one of those is out of order even
     // when the PLTE is only a suggested palette.
     let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
+    let mut seen_splt_names: Vec<Vec<u8>> = Vec::new();
     let mut seen_after_plte_chunk = false;
     let mut first = true;
     loop {
@@ -1022,7 +1058,7 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
                 const AFTER_PLTE: [&[u8; 4]; 3] = [b"bKGD", b"hIST", b"tRNS"];
                 // These precede IDAT but may sit either side
                 // of PLTE.
-                const BEFORE_IDAT: [&[u8; 4]; 3] = [b"oFFs", b"pHYs", b"sTER"];
+                const BEFORE_IDAT: [&[u8; 4]; 4] = [b"eXIf", b"oFFs", b"pHYs", b"sTER"];
                 let known = SINGLETONS.iter().any(|k| kind == *k)
                     || matches!(kind, b"sPLT" | b"tEXt" | b"zTXt" | b"iTXt");
                 if known {
@@ -1062,6 +1098,17 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
                             "clipboard PNG {} chunk follows IDAT",
                             String::from_utf8_lossy(kind)
                         ));
+                    }
+                    if kind == b"sPLT" {
+                        // Multiple sPLT chunks are legal, but
+                        // each palette name must be unique.
+                        let name = body.split(|&b| b == 0).next().unwrap_or(body);
+                        if seen_splt_names.iter().any(|n| n == name) {
+                            return Err(
+                                "clipboard PNG has two sPLT chunks with one palette name".into()
+                            );
+                        }
+                        seen_splt_names.push(name.to_vec());
                     }
                     check_png_ancillary(kind, body, colour_type, bit_depth, palette_entries)?;
                 }
@@ -1152,17 +1199,15 @@ pub(crate) fn check_clipboard_payload(format: ClipboardFormat, data: &[u8]) -> R
             // Same count cap as a drag-drop offer: without it a
             // 1 MiB frame of "a\n" lines materializes ~500k names
             // in any consumer that splits the list.
-            let mut count = 0usize;
-            for line in text.lines() {
-                count += 1;
-                if count > MAX_DRAG_FILES {
-                    return Err(format!(
-                        "clipboard file list has over {MAX_DRAG_FILES} files"
-                    ));
-                }
-                check_drag_name(line)?;
+            let names: Vec<String> = text.lines().map(str::to_string).collect();
+            if names.len() > MAX_DRAG_FILES {
+                return Err(format!(
+                    "clipboard file list has over {MAX_DRAG_FILES} files"
+                ));
             }
-            Ok(())
+            // Same per-name and duplicate rules as a drag-drop
+            // offer (validate_drag_names covers both).
+            validate_drag_names(&names)
         }
         ClipboardFormat::Png => check_png_payload(data),
     }
@@ -1243,6 +1288,11 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
             caps,
             clipboard_max_bytes,
         } => {
+            if *clipboard_max_bytes as usize > MAX_FRAME_BYTES {
+                return Err(format!(
+                    "hello-ack clipboard ceiling {clipboard_max_bytes} exceeds the {MAX_FRAME_BYTES}-byte frame cap"
+                ));
+            }
             body.extend_from_slice(&version.to_le_bytes());
             body.extend_from_slice(&caps.to_le_bytes());
             body.extend_from_slice(&clipboard_max_bytes.to_le_bytes());
@@ -1456,11 +1506,21 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
             caps: r.u32()?,
             agent_name: r.text("agent name", MAX_NAME_BYTES)?,
         },
-        2 => AgentMessage::HelloAck {
-            version: r.u16()?,
-            caps: r.u32()?,
-            clipboard_max_bytes: r.u32()?,
-        },
+        2 => {
+            let version = r.u16()?;
+            let caps = r.u32()?;
+            let clipboard_max_bytes = r.u32()?;
+            if clipboard_max_bytes as usize > MAX_FRAME_BYTES {
+                return Err(format!(
+                    "hello-ack clipboard ceiling {clipboard_max_bytes} exceeds the {MAX_FRAME_BYTES}-byte frame cap"
+                ));
+            }
+            AgentMessage::HelloAck {
+                version,
+                caps,
+                clipboard_max_bytes,
+            }
+        }
         3 => {
             let id = r.u32()?;
             check_window_id(id)?;
@@ -1790,6 +1850,14 @@ impl AgentSession {
     /// accepted outbound transfer (offset bookkeeping for the
     /// stored/abort validation).
     pub fn note_file_chunk_sent(&mut self, transfer_id: u32, len: u64) -> Result<(), String> {
+        // Same structural chunk rule as the wire: an empty or
+        // over-cap chunk cannot advance the transfer, or the
+        // bookkeeping would claim bytes no frame could carry.
+        if len == 0 || len > MAX_CHUNK_BYTES as u64 {
+            return Err(format!(
+                "outbound file chunk of {len} bytes outside the 1..={MAX_CHUNK_BYTES} rule"
+            ));
+        }
         match self.outbound_transfers.get_mut(&transfer_id) {
             Some(state) if state.accepted && !state.completed => {
                 state.received = state
@@ -1939,7 +2007,7 @@ impl AgentSession {
                         // clipboard can actually flow; otherwise 0
                         // (disabled), not a misleading promise.
                         clipboard_max_bytes: if policy.enabled && policy.guest_to_host {
-                            policy.max_bytes.min(u32::MAX as usize) as u32
+                            policy.max_bytes.min(MAX_FRAME_BYTES) as u32
                         } else {
                             0
                         },
@@ -3463,11 +3531,9 @@ mod tests {
             ])),
             "iCCP method"
         );
-        assert!(png_ok(&mk(&[
-            (b"iCCP", b"profile\0\0abc".to_vec()),
-            idat(),
-            iend()
-        ])));
+        let mut iccp = b"profile\0\0".to_vec();
+        iccp.extend_from_slice(&stored_zlib(&[0u8; 132]));
+        assert!(png_ok(&mk(&[(b"iCCP", iccp), idat(), iend()])));
         // Indexed-image ancillary rules: bKGD/hIST/tRNS are
         // bounded by the palette and follow PLTE.
         let plte = (b"PLTE", vec![0, 0, 0, 255, 255, 255]);
@@ -4089,5 +4155,213 @@ mod tests {
             .check_window_control_request(&focus)
             .unwrap_err()
             .contains("not negotiated"));
+    }
+}
+
+#[cfg(test)]
+mod proof_kc_tests {
+    use super::*;
+
+    fn stored_zlib(raw: &[u8]) -> Vec<u8> {
+        let mut a = 1u64;
+        let mut b = 0u64;
+        for &byte in raw {
+            a = (a + u64::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        let mut out = vec![0x78, 0x01, 1];
+        out.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+        out.extend_from_slice(raw);
+        out.extend_from_slice(&(((b as u32) << 16) | a as u32).to_be_bytes());
+        out
+    }
+
+    fn png(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut all: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"IHDR", ihdr)];
+        all.extend_from_slice(chunks);
+        for (kind, body) in &all {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(*kind);
+            out.extend_from_slice(body);
+            let mut crc_input = kind.to_vec();
+            crc_input.extend_from_slice(body);
+            out.extend_from_slice(&png_crc32(&crc_input).to_be_bytes());
+        }
+        out
+    }
+
+    fn idat_iend() -> Vec<(&'static [u8; 4], Vec<u8>)> {
+        vec![
+            (b"IDAT", stored_zlib(&[0, 0, 0, 0, 0])),
+            (b"IEND", Vec::new()),
+        ]
+    }
+
+    #[test]
+    fn png_exif_order_and_splt_uniqueness() {
+        let exif = (b"eXIf", b"II*\0\x08\0\0\0\0\0\0\0".to_vec());
+        let mut chunks = vec![exif.clone()];
+        chunks.extend(idat_iend());
+        assert!(check_png_payload(&png(&chunks)).is_ok(), "eXIf before IDAT");
+        let mut chunks = idat_iend();
+        chunks.insert(1, exif);
+        assert!(check_png_payload(&png(&chunks)).is_err(), "eXIf after IDAT");
+        // sPLT: palette names are unique, and a palette with
+        // no entries is not a palette.
+        let splt = |name: &[u8]| {
+            let mut body = name.to_vec();
+            body.push(0);
+            body.push(8);
+            body.extend_from_slice(&[1, 2, 3, 255, 0, 1]);
+            (b"sPLT", body)
+        };
+        let mut chunks = vec![splt(b"one"), splt(b"two")];
+        chunks.extend(idat_iend());
+        assert!(check_png_payload(&png(&chunks)).is_ok(), "distinct sPLT");
+        let mut chunks = vec![splt(b"one"), splt(b"one")];
+        chunks.extend(idat_iend());
+        assert!(
+            check_png_payload(&png(&chunks)).is_err(),
+            "duplicate sPLT name"
+        );
+        let mut chunks = vec![(b"sPLT", b"empty\0\x08".to_vec())];
+        chunks.extend(idat_iend());
+        assert!(check_png_payload(&png(&chunks)).is_err(), "empty sPLT");
+    }
+
+    #[test]
+    fn png_compressed_ancillary_streams_validated() {
+        // iCCP / zTXt / compressed iTXt carry zlib streams; a
+        // corrupt one is not a validated clipboard image.
+        let good_profile = {
+            let mut body = b"profile\0\0".to_vec();
+            body.extend_from_slice(&stored_zlib(&[0u8; 132]));
+            body
+        };
+        let bad_profile = b"profile\0\0not-a-zlib-stream".to_vec();
+        for (body, ok, what) in [
+            (good_profile, true, "iCCP valid zlib"),
+            (bad_profile, false, "iCCP corrupt zlib"),
+        ] {
+            let mut chunks = vec![(b"iCCP", body)];
+            chunks.extend(idat_iend());
+            assert_eq!(check_png_payload(&png(&chunks)).is_ok(), ok, "{what}");
+        }
+        let ztxt = |payload: &[u8]| {
+            let mut body = b"Comment\0\0".to_vec();
+            body.extend_from_slice(payload);
+            body
+        };
+        let mut chunks = vec![(b"zTXt", ztxt(&stored_zlib(b"hello")))];
+        chunks.extend(idat_iend());
+        assert!(check_png_payload(&png(&chunks)).is_ok(), "zTXt valid");
+        let mut chunks = vec![(b"zTXt", ztxt(b"garbage!!"))];
+        chunks.extend(idat_iend());
+        assert!(check_png_payload(&png(&chunks)).is_err(), "zTXt corrupt");
+        // zTXt text is Latin-1 printable like tEXt.
+        let mut chunks = vec![(b"zTXt", ztxt(&stored_zlib(b"bad\x1b[31m")))];
+        chunks.extend(idat_iend());
+        assert!(check_png_payload(&png(&chunks)).is_err(), "zTXt escapes");
+        let itxt = |payload: &[u8]| {
+            let mut body = b"Comment\0\x01\0en\0\0".to_vec();
+            body.extend_from_slice(payload);
+            body
+        };
+        let mut chunks = vec![(b"iTXt", itxt(&stored_zlib("héllo".as_bytes())))];
+        chunks.extend(idat_iend());
+        assert!(
+            check_png_payload(&png(&chunks)).is_ok(),
+            "iTXt compressed valid"
+        );
+        let mut chunks = vec![(b"iTXt", itxt(&stored_zlib(&[0xff, 0xfe])))];
+        chunks.extend(idat_iend());
+        assert!(
+            check_png_payload(&png(&chunks)).is_err(),
+            "iTXt compressed not UTF-8"
+        );
+        let mut chunks = vec![(b"iTXt", itxt(b"garbage!!"))];
+        chunks.extend(idat_iend());
+        assert!(
+            check_png_payload(&png(&chunks)).is_err(),
+            "iTXt compressed corrupt"
+        );
+    }
+
+    #[test]
+    fn duplicate_drag_and_file_list_names_refused() {
+        for names in [
+            vec!["a.txt".to_string(), "a.txt".to_string()],
+            vec!["Report.pdf".to_string(), "report.PDF".to_string()],
+        ] {
+            assert!(validate_drag_names(&names).is_err(), "{names:?}");
+            assert!(encode_message(&AgentMessage::DragDropOffer {
+                guest_to_host: true,
+                names,
+            })
+            .is_err());
+        }
+        assert!(
+            check_clipboard_payload(ClipboardFormat::FileList, b"a.txt\nA.TXT").is_err(),
+            "file-list case duplicate"
+        );
+        assert!(check_clipboard_payload(ClipboardFormat::FileList, b"a.txt\nb.txt").is_ok());
+    }
+
+    #[test]
+    fn outbound_chunk_bookkeeping_bounds_and_ack_ceiling() {
+        let pol = ClipboardPolicy {
+            enabled: true,
+            host_to_guest: true,
+            guest_to_host: true,
+            max_bytes: usize::MAX,
+        };
+        let files = FileTransferPolicy::permissive();
+        let mut session = AgentSession::new();
+        let ack = session
+            .accept(
+                &AgentMessage::Hello {
+                    version: PROTOCOL_VERSION,
+                    agent_name: "agent".into(),
+                    caps: caps::FILE_TRANSFER | caps::CLIPBOARD,
+                },
+                &pol,
+                &files,
+            )
+            .unwrap()
+            .unwrap();
+        // The advertised ceiling can never exceed a frame.
+        assert!(matches!(
+            ack,
+            AgentMessage::HelloAck { clipboard_max_bytes, .. }
+                if (clipboard_max_bytes as usize) <= MAX_FRAME_BYTES
+        ));
+        assert!(encode_message(&AgentMessage::HelloAck {
+            version: PROTOCOL_VERSION,
+            caps: caps::CLIPBOARD,
+            clipboard_max_bytes: (MAX_FRAME_BYTES + 1) as u32,
+        })
+        .is_err());
+        // Chunk bookkeeping: empty and over-cap chunks cannot
+        // advance an outbound transfer toward complete.
+        session.note_file_offer_sent(7, 600_000, &files).unwrap();
+        session
+            .accept(&AgentMessage::FileAccept { transfer_id: 7 }, &pol, &files)
+            .unwrap();
+        assert!(session.note_file_chunk_sent(7, 0).is_err(), "empty chunk");
+        assert!(
+            session
+                .note_file_chunk_sent(7, (MAX_CHUNK_BYTES + 1) as u64)
+                .is_err(),
+            "over-cap chunk"
+        );
+        assert!(session
+            .note_file_chunk_sent(7, MAX_CHUNK_BYTES as u64)
+            .is_ok());
     }
 }
