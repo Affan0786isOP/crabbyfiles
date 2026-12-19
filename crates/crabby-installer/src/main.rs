@@ -4410,6 +4410,7 @@ fn run_journal_status_cli(path: &str) -> i32 {
             manifest_digest: None,
             disk_serial,
             target_present: true,
+            target_ambiguous: false,
         },
     );
     println!("verdict: {}", verdict_summary(&verdict));

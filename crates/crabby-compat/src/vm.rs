@@ -1164,7 +1164,12 @@ pub fn build_vm_plan_with_iommu(
         }
         NetworkMode::HostOnly => {
             argv.push("-netdev".into());
-            argv.push("socket,id=net0,listen=:0".into());
+            // Loopback only: a bare "listen=:0" would bind
+            // every host interface, exposing the guest's raw
+            // Ethernet segment to the LAN. Port 0 keeps the
+            // ephemeral-port behavior; see vm_network for the
+            // honest limits of this mode.
+            argv.push("socket,id=net0,listen=127.0.0.1:0".into());
             argv.push("-device".into());
             argv.push("virtio-net-pci,netdev=net0".into());
         }

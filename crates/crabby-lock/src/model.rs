@@ -483,7 +483,13 @@ impl LockController {
         let user = self.current_user()?;
         let local = crate::time::civil_from_unix(now_unix, self.family_offset_min);
         let date = format!("{:04}-{:02}-{:02}", local.year, local.month, local.day);
-        Some(gate.evaluate(&user.id, &date, local.hour as u8))
+        Some(gate.evaluate_at(
+            &user.id,
+            &date,
+            local.hour as u8,
+            now_unix,
+            Some(crabby_auth::family_gate::MAX_FAMILY_GATE_AGE_SECS),
+        ))
     }
 
     /// Human reason when family limits currently refuse the

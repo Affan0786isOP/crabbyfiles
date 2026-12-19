@@ -16,27 +16,33 @@ use crabby_compat::gaming::{
     gaming_import_to_store, load_profile_store_for_merge, merge_import_into_store,
     parse_gaming_compat, save_merged_profile_store,
 };
+use crabby_compat::gaming_status::{
+    assess as assess_gaming, render as render_gaming_status, resolve_game,
+};
 use crabby_compat::guest_agent::{
     caps, decode_stream, AgentMessage, AgentSession, ClipboardFormat, FileTransferPolicy,
     MAX_FILE_BYTES,
 };
 use crabby_compat::guest_agent_client::{run_client_with_files, ClientFileOptions, ClientSession};
 use crabby_compat::guest_serve_status::{
-    read_serve_status, write_serve_status, GuestServeStatus, ServeState, ServeStopped,
+    read_serve_status, write_serve_status, GuestServeStatus, ServeFreshness, ServeState,
+    ServeStopped,
 };
 use crabby_compat::guest_transport::{
     serve_session_sequence_with_events, SequenceStop, ServeFileOptions, ServeSequenceEvent,
     ServeWindowControlOptions, WindowControlRequest, DEFAULT_MAX_MESSAGES,
     MAX_WINDOW_CONTROL_REQUESTS,
 };
+use crabby_compat::image_status::assess_image;
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
+use crabby_compat::learn_status::assess_learn_status;
 use crabby_compat::learning::{
-    classify_failure, load_store_file, save_store_file, LearningConsent,
+    classify_failure, load_store_file, program_key, save_store_file, LearningConsent,
 };
 use crabby_compat::lifecycle::{load_ledger_file, observed_state, save_ledger_file};
 use crabby_compat::looking_glass::{
     client_present_in, config_contents, plan_client_spawn, plan_looking_glass, prepare_shm_file,
-    spawn_client, write_looking_glass_config, LookingGlassRequest,
+    shm_size_mib, spawn_client, write_looking_glass_config, LookingGlassRequest,
 };
 use crabby_compat::media::inspect_iso;
 use crabby_compat::prefix::{
@@ -45,17 +51,29 @@ use crabby_compat::prefix::{
     plan_create_prefix, plan_delete_prefix, plan_remove_drive_mapping, register_prefix_path,
     save_registry_file, ManagedPrefix, PrefixArch, PrefixKind, PrefixPlan,
 };
+use crabby_compat::prefix_drive::{render_managed_drive_list, resolve_managed_prefix};
+use crabby_compat::prefix_run::{
+    launch_problems, launch_warnings, render_header, resolve_registered_prefix, runtime_choice_for,
+};
+use crabby_compat::prefix_status::assess_prefix;
 use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::{
     apply_store, load_profile_store_file, profile_templates, save_profile_store_file,
     CompatSettings, ProfileMatch, ProfileStore,
+};
+use crabby_compat::profile_status::{
+    assess_profile, render_profile_status, DetectedRuntimeSummary, PrefixCheck,
 };
 use crabby_compat::qmp::{
     parse_message, parse_outbound, Json, PasswordProtocol, QmpCommand, QmpMessage, QmpSession,
 };
 use crabby_compat::qmp_transport::qmp_exec_unix;
 use crabby_compat::spice::{plan_spice, read_ticket_file, SpiceDisplay, SpiceListen, SpiceRequest};
-use crabby_compat::swtpm::{detect_swtpm, plan_swtpm, SwtpmSupervisor};
+use crabby_compat::spice_client::{
+    plan_spice_client, probe_spice_socket, spawn_spice_client, SpiceClientKind, SpiceClientPlan,
+    SpiceSocketProbe,
+};
+use crabby_compat::swtpm::{detect_swtpm, plan_swtpm, SwtpmSpec, SwtpmSupervisor};
 use crabby_compat::vfio::{
     execute_vfio_steps, load_prepared_state, plan_passthrough, probe_iommu_groups,
     restore_steps_for, save_prepared_state, PassthroughRequest, PciAddress,
@@ -66,16 +84,35 @@ use crabby_compat::vm::{
     ClipboardPolicy, FirmwareSpec, GuestOs, HostCaps, LookingGlassVm, SeamlessVmSpec, SharedFolder,
     SharedFolderBackend, VmState,
 };
+use crabby_compat::vm_clone::{plan_vm_clone, render_vm_clone};
+use crabby_compat::vm_disk::{
+    probe_vm_disk, render_vm_disk_plan, render_vm_disk_status, resolve_registered_image,
+    resolve_registered_snapshot, VmDiskState,
+};
+use crabby_compat::vm_firmware::{
+    firmware_from_spec, init_vars, probe_firmware, render_firmware_plan, render_firmware_status,
+    reset_vars,
+};
+use crabby_compat::vm_resources::{
+    assess_resources, probe_host_resources, render_resource_plan, render_resource_status,
+};
+use crabby_compat::vm_shared::{
+    all_ready as shared_all_ready, daemon_argvs, folder_statuses, render_plan,
+    render_status as shared_render_status,
+};
+use crabby_compat::vm_status::{probe_vm_status, SeamState};
+use crabby_compat::vm_vfio::{all_ready, render_status, request_from_spec, status_for_spec};
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, load_image_registry_file, parse_image_size,
     parse_qemu_snapshot_list, plan_clone_image, plan_create_image, plan_resize_image,
     plan_snapshot_create, plan_snapshot_delete, plan_snapshot_revert, reconcile_internal_snapshots,
-    register_image_path, save_image_registry_file, validate_backing_chain, ImageFormat, ImagePlan,
-    Snapshot, SnapshotKind,
+    register_image_path, save_image_registry_file, valid_snapshot_name, validate_backing_chain,
+    ImageFormat, ImagePlan, Snapshot, SnapshotKind,
 };
 use crabby_compat::vmstore::{load_vm_registry_file, save_vm_registry_file};
 use crabby_compat::{
-    open_regular_file, open_store_file, read_bounded_text, read_head_bytes, MAX_TEXT_INPUT_BYTES,
+    open_regular_file, open_store_file, plan_profile_copy, read_bounded_text, read_head_bytes,
+    render_profile_copy_plan, MAX_TEXT_INPUT_BYTES,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -386,7 +423,7 @@ fn apply_profile_store_flag(
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]  [--profile-store FILE]  (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)\n  crabby-compat prefix delete <dir> [--confirm NAME] [--registry FILE]  (plan only without --confirm NAME, where NAME is the directory's own name; --registry removes the matching entry after deletion)\n  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry-run plan)\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat vfio prepare <pci-addr>... --state FILE [--primary ADDR] [--sysfs-root DIR] [--execute]  (record original drivers, then bind to vfio-pci; dry run unless --execute)\n  crabby-compat vfio restore --state FILE [--sysfs-root DIR] [--execute]  (rebind recorded original drivers; dry run unless --execute)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE] [--ticket PW|--ticket-file FILE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...] [--profile-store FILE]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH --tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry run unless --execute; TPM execute spawns guarded swtpm first)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>] [--store FILE] [--execute]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp plan set-password spice|vnc --password-file FILE [--keep-connected]  (ticket read from file, printed redacted; dry run)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N] [--max-sessions N] [--accept-timeout-secs N] [--file-inbox DIR] [--send-file PATH]... [--file-max-mib N] [--focus-window ID]... [--close-window ID]... [--status-file PATH]  (bind a 0600 Unix socket, serve up to --max-sessions guest-agent sessions, default 1, waiting up to --accept-timeout-secs, default --timeout-secs, for each connection; guest end is the crabby-guest-agent binary; --file-inbox receives guest files, each --send-file is offered to the guest until stored; each --focus-window/--close-window queues one window-control request, decimal non-zero ID, same action+ID twice refused, 64 total, sent once only when window control was negotiated and the window is known open)\n  crabby-compat guest-agent status <status-file>  (strictly parse a serve --status-file snapshot; counts/state only, last-reported not proof of life)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (set-password spice|vnc needs --password-file FILE [--keep-connected]; ticket never in argv or printed)  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat,file,window-control] [--window ID:TITLE] [--focus ID] [--focus-clear] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--send-file PATH] [--file-inbox DIR] [--file-max-mib N] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist; --send-file offers one file to the host, --file-inbox receives host files)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat prefix drive list <prefix-dir>  (read-only dosdevices mappings)\n  crabby-compat prefix drive add <prefix-dir> <letter> <abs-target-dir> [--execute]  (dry run unless --execute; existing entry never replaced)\n  crabby-compat prefix drive remove <prefix-dir> <letter> [--execute]  (dry run unless --execute; unlinks only the symlink, target untouched)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm control <registry.txt> <name> status|pause|resume|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete [tag] [--execute] [--timeout-secs N]  (managed QMP lifecycle via the saved spec socket; dry run unless --execute)\n  crabby-compat vm guest <registry.txt> <name> plan|status [--status-file PATH]|serve [--execute] [guest-agent serve flags...]  (managed guest-agent channel via the saved spec socket + clipboard policy; plan/status read-only, status --status-file adds last-reported serve counts, serve dry run unless --execute)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N|--no-spice] [--execute]  (write client.ini + tmpfiles conf into explicit dirs; dry run unless --execute, differing files refused)\n  crabby-compat profile list <store.txt>  (read-only; never creates the file)\n  crabby-compat profile resolve <store.txt> <program>  (effective settings + provenance; read-only)\n  crabby-compat profile add-template <store.txt> <template-id> [--id ID] [--name NAME]  (copy a template into the store)\n  crabby-compat profile remove <store.txt> <id>  (remove from store only)\n  crabby-compat looking-glass client --client-dir DIR [--client PATH] [--width N] [--height N] [--shm PATH] [--spice-port N|--no-spice] [--timeout-secs N] [--execute]  (spawn the host client; dry run unless --execute, shm/config/binary preflighted)\n  crabby-compat tpm plan|serve --socket PATH --state-dir DIR [--swtpm PATH] [--timeout-secs N] [--execute]  (guarded swtpm supervisor; serve holds the TPM socket for --timeout-secs, dry run unless --execute, state dir kept)\n  crabby-compat classify <exit-code|none> <stderr text...>"    );
+        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]  [--profile-store FILE]  (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)\n  crabby-compat prefix delete <dir> [--confirm NAME] [--registry FILE]  (plan only without --confirm NAME, where NAME is the directory's own name; --registry removes the matching entry after deletion)\n  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry-run plan)\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat vfio prepare <pci-addr>... --state FILE [--primary ADDR] [--sysfs-root DIR] [--execute]  (record original drivers, then bind to vfio-pci; dry run unless --execute)\n  crabby-compat vfio restore --state FILE [--sysfs-root DIR] [--execute]  (rebind recorded original drivers; dry run unless --execute)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE] [--ticket PW|--ticket-file FILE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...] [--profile-store FILE]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH --tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry run unless --execute; TPM execute spawns guarded swtpm first)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>] [--store FILE] [--execute]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp plan set-password spice|vnc --password-file FILE [--keep-connected]  (ticket read from file, printed redacted; dry run)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N] [--max-sessions N] [--accept-timeout-secs N] [--file-inbox DIR] [--send-file PATH]... [--file-max-mib N] [--focus-window ID]... [--close-window ID]... [--status-file PATH]  (bind a 0600 Unix socket, serve up to --max-sessions guest-agent sessions, default 1, waiting up to --accept-timeout-secs, default --timeout-secs, for each connection; guest end is the crabby-guest-agent binary; --file-inbox receives guest files, each --send-file is offered to the guest until stored; each --focus-window/--close-window queues one window-control request, decimal non-zero ID, same action+ID twice refused, 64 total, sent once only when window control was negotiated and the window is known open)\n  crabby-compat guest-agent status <status-file> [--require-stamp] [--max-age-secs N]  (strictly parse a serve --status-file snapshot; counts/state only, last-reported not proof of life; --require-stamp refuses unstamped legacy snapshots, --max-age-secs N makes a live snapshot older than N canonical-decimal seconds stale)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (set-password spice|vnc needs --password-file FILE [--keep-connected]; ticket never in argv or printed)  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat,file,window-control] [--window ID:TITLE] [--focus ID] [--focus-clear] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--send-file PATH] [--file-inbox DIR] [--file-max-mib N] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist; --send-file offers one file to the host, --file-inbox receives host files)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat prefix drive list <prefix-dir>  (read-only dosdevices mappings)\n  crabby-compat prefix drive add <prefix-dir> <letter> <abs-target-dir> [--execute]  (dry run unless --execute; existing entry never replaced)\n  crabby-compat prefix drive remove <prefix-dir> <letter> [--execute]  (dry run unless --execute; unlinks only the symlink, target untouched)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm control <registry.txt> <name> status|pause|resume|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete [tag] [--execute] [--timeout-secs N]  (managed QMP lifecycle via the saved spec socket; dry run unless --execute)\n  crabby-compat vm guest <registry.txt> <name> plan|status [--status-file PATH [--require-stamp] [--max-age-secs N]]|serve [--execute] [guest-agent serve flags...]  (managed guest-agent channel via the saved spec socket + clipboard policy; plan/status read-only, status --status-file adds last-reported serve counts and its freshness flags apply only with --status-file, serve dry run unless --execute)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N|--no-spice] [--execute]  (write client.ini + tmpfiles conf into explicit dirs; dry run unless --execute, differing files refused)\n  crabby-compat profile list <store.txt>  (read-only; never creates the file)\n  crabby-compat profile resolve <store.txt> <program>  (effective settings + provenance; read-only)\n  crabby-compat profile add-template <store.txt> <template-id> [--id ID] [--name NAME]  (copy a template into the store)\n  crabby-compat profile remove <store.txt> <id>  (remove from store only)\n  crabby-compat looking-glass client --client-dir DIR [--client PATH] [--width N] [--height N] [--shm PATH] [--spice-port N|--no-spice] [--timeout-secs N] [--execute]  (spawn the host client; dry run unless --execute, shm/config/binary preflighted)\n  crabby-compat tpm plan|serve --socket PATH --state-dir DIR [--swtpm PATH] [--timeout-secs N] [--execute]  (guarded swtpm supervisor; serve holds the TPM socket for --timeout-secs, dry run unless --execute, state dir kept)\n  crabby-compat spice client --socket PATH [--client remote-viewer|spicy] [--client-bin PATH] [--timeout-secs N] [--execute]  (guarded SPICE client spawn on a unix socket; dry run unless --execute, no ticket in argv)\n  crabby-compat vm display <registry.txt> <name> plan|status|client [--client remote-viewer|spicy] [--client-bin PATH] [--timeout-secs N] [--execute]  (managed SPICE display via the saved spec socket; plan/status read-only, client dry run unless --execute, --execute/--timeout-secs client-only)\n  crabby-compat vm looking-glass <registry.txt> <name> plan|status|client [--client-dir DIR] [--client PATH] [--spice-port N|--no-spice] [--timeout-secs N] [--execute]  (managed Looking Glass bridge via the saved spec shm/resolution; plan/status read-only and take no flags, client dry run unless --execute and --execute needs --client-dir)\n  crabby-compat vm status <registry.txt> <name>  (read-only aggregate probe of every seam the saved spec configures: disk, firmware, QMP/guest-agent/SPICE/TPM sockets, looking-glass shm; metadata only, nothing connected to; exit 0 only when every configured seam is present)\n  crabby-compat vm tpm <registry.txt> <name> plan|status|serve --state-dir DIR [--swtpm PATH] [--timeout-secs N] [--execute]  (managed swtpm via the saved spec socket; plan/status read-only, status takes no flags, plan/serve require --state-dir, serve dry run unless --execute)\n  crabby-compat vm vfio <registry.txt> <name> plan|status|prepare|restore [--sysfs-root DIR] [--state FILE] [--romfile ADDR=FILE]... [--execute]  (managed VFIO passthrough via the saved spec devices; plan/status read-only, prepare/restore need --state and dry run unless --execute)\n  crabby-compat vm shared <registry.txt> <name> plan|status|serve [--virtiofsd PATH] [--timeout-secs N] [--execute]  (managed shared folders via the saved spec; plan/status read-only, serve supervises the virtiofsd daemons and holds them for --timeout-secs, dry run unless --execute, 9p shares are served by QEMU itself)\n  crabby-compat vm disk <registry.txt> <name> plan|status|inspect|snapshot-create <snap>|snapshot-revert <snap>|snapshot-delete <snap>|clone <dest.qcow2>|resize <gib> [--image-registry FILE --state stopped [--execute]]  (managed disk bridge via the saved spec disk path; plan/status/inspect read-only, mutating actions require an exact-path image registry entry, dry run unless --execute)\n  crabby-compat vm network <registry.txt> <name> plan|status  (managed network plan for a registered VM; read-only, status reports the configured mode/exposure — live netdev state is not observable from the registry, nothing is probed)\n  crabby-compat vm firmware <registry.txt> <name> plan|status|init-vars --template FILE [--execute]|reset-vars --template FILE --state stopped [--execute]  (managed OVMF code/vars via the saved spec; plan/status read-only, status exits 1 unless both files are ready, init/reset dry run unless --execute)\n  crabby-compat vm resources <registry.txt> <name> plan|status [--meminfo PATH] [--kvm-path PATH]  (read-only host CPU/RAM/KVM fit report for a saved spec; defaults /proc/meminfo and /dev/kvm, flags inject fixture/operator paths; never opens /dev/kvm, creates nothing; plan always reports, status exits 0 only when the spec fits)\n  crabby-compat prefix status <registry.txt> <id>  (read-only managed-prefix readiness; exit 0 only when ready)\n  crabby-compat prefix drive <registry.txt> <id> list|add <letter> <abs-target-dir> [--execute]|remove <letter> [--execute]  (managed prefix by registry id; dry run unless --execute)\n  crabby-compat prefix run <registry.txt> <id> <program> [--execute|--dry-run] [--timeout-secs N] [--profile-store FILE] [-- args...]  (managed-prefix Wine/Proton launch; dry run unless --execute)\n  crabby-compat image status <registry.txt> <id>  (read-only managed image readiness; inspection only, ready is not proof of boot)\n  crabby-compat profile show <store.txt> <id> [--prefix-registry FILE]  (read-only readiness; exit 0 only when ready; never creates files)\n  crabby-compat vm clone <registry.txt> <name> <new-name> --disk FILE [--strip-unique] [--execute]  (clone a registered spec under a new name and disk; spec only, disk not copied; dry run unless --execute)\n  crabby-compat prefix lifecycle status <ledger.txt> <registry.txt> <id>  (read-only recorded-vs-observed status for one prefix; creates nothing)\n  crabby-compat profile copy <src-store.txt> <id> <dst-store.txt> [--as NEWID] [--execute]  (copy one profile between stores; dry run unless --execute; env values never printed)\n  crabby-compat gaming status <settings.txt> [--game <exe>]  (read-only readiness report; exit 1 when not ready)\n  crabby-compat learn status <store.txt> [--program KEY]  (store consistency + one program's learned state and recommendation; read-only, missing store rc1 and never created, rc0 only when ready)\n  crabby-compat classify <exit-code|none> <stderr text...>"    );
     ExitCode::from(2)
 }
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
@@ -946,11 +983,31 @@ fn guest_agent_serve(args: &[String]) -> ExitCode {
 }
 
 /// Print one parsed serve `--status-file` snapshot. Counts
-/// and state only; the snapshot is last-reported state, not
-/// proof the serve process is still alive. Shared by
-/// `guest-agent status` and `vm guest ... status
+/// and state only. A v2 snapshot's stamp proves the writer
+/// and socket identity at publish time and (via the
+/// freshness verdict) writer liveness now, but it is still
+/// not a heartbeat: the counts are last-reported state and
+/// nothing here proves a guest is attached. A legacy v1
+/// snapshot carries no stamp, so its freshness is unknown;
+/// accepting one is a migration window, and
+/// `--require-stamp` refuses unstamped snapshots. The
+/// snapshot age is advisory unless `max_age_secs` is given,
+/// in which case a live snapshot older than it is
+/// `stale-age`; a stamp ahead of the reader's clock beyond
+/// tolerance is `clock-skew`, not proof of life. `socket`
+/// is the guest-agent socket path when the caller knows it
+/// (`vm guest status`), so socket identity can be checked;
+/// `guest-agent status` passes `None`. A stamped snapshot
+/// with no bound socket identity says so when a socket
+/// path is known: that identity was not verified. Returns
+/// the freshness verdict for the caller's exit-code rule.
+/// Shared by `guest-agent status` and `vm guest ... status
 /// --status-file PATH`.
-fn print_serve_status(status: &GuestServeStatus) {
+fn print_serve_status(
+    status: &GuestServeStatus,
+    socket: Option<&std::path::Path>,
+    max_age_secs: Option<u64>,
+) -> ServeFreshness {
     println!("state: {}", status.state.token());
     println!("stopped: {}", status.stopped.token());
     println!(
@@ -970,22 +1027,136 @@ fn print_serve_status(status: &GuestServeStatus) {
         "window control sent {}, unsent {}",
         status.window_control_sent, status.window_control_unsent
     );
-    println!("note: last-reported snapshot; not proof the serve process is alive");
+    let now_epoch_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let freshness = status.freshness_at(now_epoch_secs, socket, max_age_secs);
+    match freshness {
+        ServeFreshness::Legacy => {
+            println!(
+                "freshness: legacy snapshot (no writer stamp; freshness unknown; \
+                 legacy v1 acceptance is a migration window, and --require-stamp \
+                 refuses unstamped snapshots)"
+            );
+            println!("note: last-reported snapshot; not proof the serve process is alive");
+        }
+        ServeFreshness::Live { age_secs } => {
+            println!(
+                "freshness: live (writer pid {}, snapshot age {}s)",
+                status.writer_pid, age_secs
+            );
+            println!(
+                "note: last-reported snapshot; the stamp proves writer/socket \
+                 identity at publish and writer liveness now, still not a \
+                 heartbeat or proof a guest is attached"
+            );
+            if max_age_secs.is_none() {
+                println!("note: snapshot age is advisory unless --max-age-secs is given");
+            }
+        }
+        ServeFreshness::WriterGone { age_secs } => {
+            println!(
+                "freshness: writer-gone (writer pid {}, snapshot age {}s)",
+                status.writer_pid, age_secs
+            );
+            println!(
+                "note: last-reported snapshot; the stamped writer is gone, so \
+                 a live state here is stale, not proof of life"
+            );
+        }
+        ServeFreshness::SocketMismatch { age_secs } => {
+            println!(
+                "freshness: socket-mismatch (writer pid {}, snapshot age {}s)",
+                status.writer_pid, age_secs
+            );
+            println!(
+                "note: last-reported snapshot; the socket now at the path is \
+                 not the one the writer bound, so a live state here is \
+                 stale, not proof of life"
+            );
+        }
+        ServeFreshness::ClockSkew { ahead_secs } => {
+            println!(
+                "freshness: clock-skew (writer pid {}, stamp ahead of reader \
+                 clock by {}s)",
+                status.writer_pid, ahead_secs
+            );
+            println!(
+                "note: last-reported snapshot; a stamp ahead of the reader \
+                 clock is clock skew, not proof of life"
+            );
+        }
+        ServeFreshness::StaleAge { age_secs } => {
+            println!(
+                "freshness: stale-age (writer pid {}, snapshot age {}s)",
+                status.writer_pid, age_secs
+            );
+            match max_age_secs {
+                Some(max) => println!(
+                    "note: last-reported snapshot; age {}s exceeds \
+                     --max-age-secs {}, so a live state here is stale, not \
+                     proof of life",
+                    age_secs, max
+                ),
+                None => println!(
+                    "note: last-reported snapshot; age {}s exceeds the \
+                     maximum age given, so a live state here is stale, not \
+                     proof of life",
+                    age_secs
+                ),
+            }
+        }
+    }
+    if status.is_stamped() && !status.identity_bound() && socket.is_some() {
+        println!("note: socket identity is unbound in the snapshot and was not verified");
+    }
+    freshness
 }
 
-/// `guest-agent status <status-file>`: strictly parse a
-/// serve `--status-file` snapshot and print it.
+/// `guest-agent status <status-file> [--require-stamp]
+/// [--max-age-secs N]`: strictly parse a serve
+/// `--status-file` snapshot and print it. Exit 1 when the
+/// snapshot claims a live state (listening/serving) while
+/// its freshness verdict is stale (writer gone, socket
+/// mismatch, clock skew, or older than `--max-age-secs`),
+/// and exit 1 under `--require-stamp` for an unstamped
+/// (legacy) snapshot in any state; a terminal snapshot
+/// keeps exit 0 even when its stamp is old or its writer
+/// is gone, and without `--require-stamp` legacy keeps the
+/// old exit-0 behaviour. Corrupt or missing snapshots are
+/// refused with exit 1; malformed flags are usage, exit 2.
 fn guest_agent_status(args: &[String]) -> ExitCode {
-    let [path] = args else {
+    let Some((path, rest)) = args.split_first() else {
         return usage();
     };
-    if path.starts_with("--") {
+    if path.is_empty() || path.starts_with("--") {
         return usage();
     }
+    let Some((require_stamp, max_age_secs)) = parse_status_freshness_flags(rest) else {
+        return usage();
+    };
     match read_serve_status(std::path::Path::new(path)) {
         Ok(status) => {
-            print_serve_status(&status);
-            ExitCode::SUCCESS
+            let freshness = print_serve_status(&status, None, max_age_secs);
+            let live = matches!(status.state, ServeState::Listening | ServeState::Serving);
+            if require_stamp && freshness == ServeFreshness::Legacy {
+                println!(
+                    "note: --require-stamp refuses unstamped (legacy) snapshots; \
+                     this snapshot carries no writer stamp"
+                );
+                ExitCode::from(1)
+            } else if live && freshness_is_stale(freshness) {
+                println!(
+                    "note: stale: snapshot reports {} but its freshness \
+                     verdict ({}) proves it is no longer live as reported",
+                    status.state.token(),
+                    freshness.token()
+                );
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(e) => {
             eprintln!("refused: {e}");
@@ -1025,16 +1196,26 @@ fn run_guest_serve(
         // not kill a live guest session.
         let status = std::rc::Rc::new(std::cell::RefCell::new(GuestServeStatus::default()));
         let status_write_failed = std::rc::Rc::new(std::cell::Cell::new(false));
-        let publish = |status: &GuestServeStatus| -> bool {
+        // Every publish stamps first (writer pid, publish
+        // time, socket dev/ino) so readers can tell a live
+        // serve from a stale snapshot; `socket` is `None`
+        // only for the bind-error publish, where no socket
+        // was ever bound. The initial publish happens after
+        // bind, so its socket identity is real.
+        let publish = |status: &GuestServeStatus, socket: Option<&std::path::Path>| -> bool {
             match &status_file {
                 None => true,
-                Some(file) => match write_serve_status(file, status) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        eprintln!("warning: cannot publish serve status: {e}");
-                        false
+                Some(file) => {
+                    let mut stamped = *status;
+                    stamped.stamp(socket);
+                    match write_serve_status(file, &stamped) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!("warning: cannot publish serve status: {e}");
+                            false
+                        }
                     }
-                },
+                }
             }
         };
         let listener = match bind_guest_socket(&path) {
@@ -1044,11 +1225,11 @@ fn run_guest_serve(
                 let mut failed = GuestServeStatus::default();
                 failed.state = ServeState::Failed;
                 failed.stopped = ServeStopped::BindError;
-                let _ = publish(&failed);
+                let _ = publish(&failed, None);
                 return ExitCode::from(1);
             }
         };
-        if !publish(&status.borrow()) {
+        if !publish(&status.borrow(), Some(&path)) {
             remove_guest_socket(&path);
             eprintln!("refused: --status-file seam is not writable; not serving without it");
             return ExitCode::from(1);
@@ -1086,7 +1267,7 @@ fn run_guest_serve(
                 let mut failed = *status.borrow();
                 failed.state = ServeState::Failed;
                 failed.stopped = ServeStopped::AcceptError;
-                let _ = publish(&failed);
+                let _ = publish(&failed, Some(&path));
                 ExitCode::from(1)
             }
             Ok(()) => {
@@ -1148,6 +1329,7 @@ fn run_guest_serve(
                 let event_status = std::rc::Rc::clone(&status);
                 let event_failed = std::rc::Rc::clone(&status_write_failed);
                 let event_file = status_file.clone();
+                let event_socket = path.clone();
                 let mut on_event = move |event: ServeSequenceEvent<'_>| {
                     let mut current = event_status.borrow_mut();
                     match event {
@@ -1164,7 +1346,9 @@ fn run_guest_serve(
                         }
                     }
                     if let Some(file) = &event_file {
-                        if let Err(e) = write_serve_status(file, &current) {
+                        let mut stamped = *current;
+                        stamped.stamp(Some(&event_socket));
+                        if let Err(e) = write_serve_status(file, &stamped) {
                             eprintln!("warning: cannot publish serve status: {e}");
                             event_failed.set(true);
                         }
@@ -1251,7 +1435,7 @@ fn run_guest_serve(
                             SequenceStop::MaxSessions => ServeStopped::MaxSessions,
                             SequenceStop::NoMoreConnections => ServeStopped::AcceptTimeout,
                         };
-                        if !publish(&final_status) {
+                        if !publish(&final_status, Some(&path)) {
                             status_write_failed.set(true);
                         }
                         if status_write_failed.get() {
@@ -1268,7 +1452,7 @@ fn run_guest_serve(
                         let mut final_status = *status.borrow();
                         final_status.state = ServeState::Failed;
                         final_status.stopped = ServeStopped::AcceptError;
-                        let _ = publish(&final_status);
+                        let _ = publish(&final_status, Some(&path));
                         ExitCode::from(1)
                     }
                 }
@@ -1309,8 +1493,25 @@ fn learn_cmd(args: &[String], roots: &ProbeRoots) -> ExitCode {
     // Validate subcommand + arity + value shapes before
     // touching the store file, so a malformed invocation never
     // opens it (same rule as profile_cli).
+    // `status` is the strict bridge: its store path and
+    // --program value shapes are validated here, before the
+    // file is opened, so every malformed form is rc2 against
+    // even a nonexistent store.
+    let status_args_ok = !store_path.is_empty()
+        && !store_path.chars().any(char::is_control)
+        && (args.len() == 3
+            || (args.len() == 5
+                && args[3] == "--program"
+                && !args[4].is_empty()
+                && !args[4].starts_with("--")
+                && !args[4].chars().any(char::is_control)
+                && matches!(
+                    program_key(std::path::Path::new(&args[4])).as_str(),
+                    key if !key.is_empty() && key != "." && key != ".."
+                )));
     let arity_ok = match sub {
         "show" => args.len() == 3,
+        "status" => status_args_ok,
         "consent" => args.len() == 4 && matches!(args[3].as_str(), "on" | "off"),
         "record-failure" => {
             (args.len() == 6 || (args.len() == 8 && args[6] == "--stderr-file"))
@@ -1364,6 +1565,40 @@ fn learn_cmd(args: &[String], roots: &ProbeRoots) -> ExitCode {
                 println!("excluded: {key}");
             }
             ExitCode::SUCCESS
+        }
+        "status" if args.len() == 3 || args.len() == 5 => {
+            // Unlike `show`, a missing store is rc1 here: status
+            // assesses an existing store, and a typo'd path must
+            // not read as a clean bill of health. Never created.
+            if !existed {
+                eprintln!(
+                    "learn status: no store at {}; check the path, or create one \
+                     with `learn consent {} on`",
+                    store_path.display(),
+                    store_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let program = (args.len() == 5).then(|| std::path::Path::new(&args[4]));
+            let status = assess_learn_status(&store, now, skipped, program);
+            // Recommendation summary only for a known program;
+            // an unknown one is already a problem in the report.
+            let recommendation = match (program, &status.program) {
+                (Some(path), Some(resolved)) if resolved.known => {
+                    Some(store.recommend(path, &detect_runtimes(roots)))
+                }
+                _ => None,
+            };
+            print!("{}", status.render(recommendation.as_ref()));
+            if status.ready() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         "consent" if args.len() == 4 => {
             let consent = match args[3].as_str() {
@@ -1563,16 +1798,24 @@ fn describe_settings(s: &CompatSettings) -> String {
     }
 }
 
-/// `profile templates|list|resolve|add-template|remove ...`:
-/// per-app profile store (profile.rs). list/resolve are
-/// read-only and never create the file; add-template copies a
-/// built-in template into the store (templates are unverified
+/// `profile templates|list|show|resolve|add-template|remove|copy
+/// ...`: per-app profile store (profile.rs). list/show/resolve
+/// are read-only and never create the file; add-template copies
+/// a built-in template into the store (templates are unverified
 /// starting points, not per-title claims); remove edits the
-/// store only. Nothing here launches anything.
-fn profile_cli(args: &[String]) -> ExitCode {
+/// store only; copy duplicates one profile into another store
+/// (dry run unless `--execute`). Nothing here launches
+/// anything.
+fn profile_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
     let Some(sub) = args.get(1).map(String::as_str) else {
         return usage();
     };
+    if sub == "show" {
+        return profile_show_cli(args, roots);
+    }
+    if sub == "copy" {
+        return profile_copy_cli(args);
+    }
     if sub == "templates" {
         if args.len() != 2 {
             return usage();
@@ -1958,7 +2201,8 @@ fn probe_guest_socket(
 }
 
 /// `vm guest <registry.txt> <name> plan|status
-/// [--status-file PATH]|serve [--execute] [guest-agent
+/// [--status-file PATH [--require-stamp]
+/// [--max-age-secs N]]|serve [--execute] [guest-agent
 /// serve flags...]` — managed guest-agent channel for a
 /// registered VM, the counterpart of `vm control` for the
 /// QMP socket: resolve the saved spec's guest-agent socket
@@ -1971,9 +2215,17 @@ fn probe_guest_socket(
 /// the socket path without connecting (connecting would
 /// consume a guest session) and, with `--status-file PATH`,
 /// also strictly reads that serve snapshot and prints its
-/// last-reported counts/state alongside the socket verdict
-/// (exit 0 only when the socket is present and the snapshot
-/// parses as listening/serving), `serve` is dry-run unless
+/// last-reported counts/state and freshness verdict
+/// alongside the socket verdict (exit 0 only when the
+/// socket is present, the snapshot parses as
+/// listening/serving, and its stamp is live, or legacy
+/// without `--require-stamp`; a stale verdict —
+/// writer-gone, socket-mismatch, clock-skew, or
+/// stale-age past `--max-age-secs` — exits 1, as does an
+/// unstamped snapshot under `--require-stamp`; the two
+/// freshness flags are only valid after `--status-file`),
+/// `serve`
+/// is dry-run unless
 /// `--execute`. A spec without `--guest-agent-socket` is
 /// refused: the channel is opt-in surface and planning a
 /// spec without it creates no virtio-serial port for QEMU
@@ -1999,10 +2251,18 @@ fn vm_guest_cli(args: &[String]) -> ExitCode {
         }
         "status" => match rest {
             [] => (None, None),
-            [flag, path]
+            // --status-file first, then the freshness flags
+            // in any order; --require-stamp/--max-age-secs
+            // without --status-file (or before it) is usage.
+            [flag, path, flags @ ..]
                 if flag == "--status-file" && !path.is_empty() && !path.starts_with("--") =>
             {
-                (None, Some(path.as_str()))
+                match parse_status_freshness_flags(flags) {
+                    Some((require_stamp, max_age_secs)) => {
+                        (None, Some((path.as_str(), require_stamp, max_age_secs)))
+                    }
+                    None => return usage(),
+                }
             }
             _ => return usage(),
         },
@@ -2066,9 +2326,10 @@ fn vm_guest_cli(args: &[String]) -> ExitCode {
                 socket.display()
             );
             println!(
-                "managed status: crabby-compat vm guest {} {} status [--status-file PATH] \
-                 (socket probe, plus last-reported serve counts/state from the status \
-                 file when given)",
+                "managed status: crabby-compat vm guest {} {} status \
+                 [--status-file PATH [--require-stamp] [--max-age-secs N]] \
+                 (socket probe, plus last-reported serve counts/state and \
+                 freshness verdict from the status file when given)",
                 file.display(),
                 name
             );
@@ -2084,7 +2345,7 @@ fn vm_guest_cli(args: &[String]) -> ExitCode {
             // Probe without connecting: a connect would be
             // accepted as a guest session by a running serve.
             let probe = probe_guest_socket(socket, &file, name);
-            let Some(status_path) = status_file else {
+            let Some((status_path, require_stamp, max_age_secs)) = status_file else {
                 return if probe == GuestSocketProbe::Present {
                     ExitCode::SUCCESS
                 } else {
@@ -2097,8 +2358,9 @@ fn vm_guest_cli(args: &[String]) -> ExitCode {
             // channel up when both agree it is live.
             match read_serve_status(std::path::Path::new(status_path)) {
                 Ok(status) => {
-                    print_serve_status(&status);
+                    let freshness = print_serve_status(&status, Some(socket), max_age_secs);
                     let live = matches!(status.state, ServeState::Listening | ServeState::Serving);
+                    let stale = freshness_is_stale(freshness);
                     if live && probe == GuestSocketProbe::Absent {
                         println!(
                             "note: inconsistent: status file reports {} but the \
@@ -2114,7 +2376,35 @@ fn vm_guest_cli(args: &[String]) -> ExitCode {
                             status.state.token()
                         );
                     }
-                    if live && probe == GuestSocketProbe::Present {
+                    // Exit 0 only when socket present, state
+                    // live, and freshness is Live, or Legacy
+                    // without --require-stamp (legacy keeps
+                    // the old behaviour, with the
+                    // unknown-freshness caveat printed above).
+                    // A live snapshot with a stale verdict
+                    // (writer-gone, socket-mismatch,
+                    // clock-skew, stale-age) exits 1 even
+                    // when a socket file is present: two
+                    // stale artefacts no longer agree into
+                    // rc0. --require-stamp refuses an
+                    // unstamped snapshot in any state.
+                    if require_stamp && freshness == ServeFreshness::Legacy {
+                        println!(
+                            "note: --require-stamp refuses unstamped (legacy) \
+                             snapshots; this snapshot carries no writer stamp"
+                        );
+                        ExitCode::from(1)
+                    } else if live && stale {
+                        println!(
+                            "note: stale: status file reports {} but its \
+                             freshness verdict ({}) proves it is no longer \
+                             live as reported; the socket present at the \
+                             path does not make this snapshot fresh",
+                            status.state.token(),
+                            freshness.token()
+                        );
+                        ExitCode::from(1)
+                    } else if live && probe == GuestSocketProbe::Present {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::from(1)
@@ -2513,6 +2803,2985 @@ fn vm_registry_cli(args: &[String]) -> ExitCode {
     }
 }
 
+/// Strict `--max-age-secs N` value: canonical decimal
+/// `u64` (digits only, no sign, no leading zero unless the
+/// value is exactly `0`, which is allowed and means any
+/// positive age is stale). Anything else is a usage error,
+/// never clamped or reparsed leniently.
+fn parse_max_age_secs(raw: &str) -> Option<u64> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+/// Shared strict parser for the status-reader freshness
+/// flags, in any order, each at most once:
+/// `[--require-stamp] [--max-age-secs N]`. An unknown flag,
+/// a repeat, a missing value, or a non-canonical `N` is
+/// `None` (the caller answers usage, exit 2). Returns
+/// `(require_stamp, max_age_secs)`.
+fn parse_status_freshness_flags(rest: &[String]) -> Option<(bool, Option<u64>)> {
+    let mut require_stamp = false;
+    let mut max_age_secs = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--require-stamp" if !require_stamp => {
+                require_stamp = true;
+                i += 1;
+            }
+            "--max-age-secs" if max_age_secs.is_none() => {
+                max_age_secs = Some(parse_max_age_secs(rest.get(i + 1)?)?);
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    Some((require_stamp, max_age_secs))
+}
+
+/// Whether a freshness verdict proves a snapshot claiming
+/// a live state is not live as reported: the writer is
+/// gone, the socket was replaced, the stamp is implausibly
+/// in the future, or the snapshot is older than the
+/// caller's `--max-age-secs`. `Live` and `Legacy` (unknown
+/// freshness) are not stale verdicts.
+fn freshness_is_stale(freshness: ServeFreshness) -> bool {
+    matches!(
+        freshness,
+        ServeFreshness::WriterGone { .. }
+            | ServeFreshness::SocketMismatch { .. }
+            | ServeFreshness::ClockSkew { .. }
+            | ServeFreshness::StaleAge { .. }
+    )
+}
+
+/// Client selection shared by `spice client` and
+/// `vm display ... client`: which SPICE client, an explicit
+/// binary override, an optional spawn timeout, and whether
+/// to actually spawn (dry run by default, like every other
+/// guarded spawn in this CLI).
+struct SpiceClientOptions {
+    kind: Option<SpiceClientKind>,
+    client_bin: Option<PathBuf>,
+    timeout_secs: Option<u64>,
+    execute: bool,
+}
+
+/// Strictly parse the SPICE-client flags (`--client`,
+/// `--client-bin`, `--timeout-secs`, `--execute`, plus
+/// `--socket` when `allow_socket`). `None` is a usage error
+/// (rc2 at the caller): unknown or positional arguments,
+/// repeated flags, missing or flag-swallowing values, a bad
+/// `--client` value, and a non-canonical or out-of-range
+/// `--timeout-secs` (canonical positive decimal, 1..=3600,
+/// like `vm control`) all refuse. Callers validate before
+/// reading any registry, so a malformed invocation never
+/// opens it.
+fn parse_spice_client_flags(
+    args: &[String],
+    allow_socket: bool,
+) -> Option<(Option<PathBuf>, SpiceClientOptions)> {
+    let mut socket: Option<PathBuf> = None;
+    let mut options = SpiceClientOptions {
+        kind: None,
+        client_bin: None,
+        timeout_secs: None,
+        execute: false,
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if seen.contains(&flag) {
+            eprintln!("{flag} given twice");
+            return None;
+        }
+        seen.push(flag);
+        if flag == "--execute" {
+            options.execute = true;
+            i += 1;
+            continue;
+        }
+        let value = args
+            .get(i + 1)
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))?;
+        match flag {
+            "--socket" if allow_socket => socket = Some(PathBuf::from(value)),
+            "--client" => match SpiceClientKind::parse(value) {
+                Some(kind) => options.kind = Some(kind),
+                None => {
+                    eprintln!("--client needs remote-viewer|spicy, got {value:?}");
+                    return None;
+                }
+            },
+            "--client-bin" => options.client_bin = Some(PathBuf::from(value)),
+            "--timeout-secs" => match value.parse::<u64>() {
+                Ok(n) if (1..=3600).contains(&n) && value == &n.to_string() => {
+                    options.timeout_secs = Some(n)
+                }
+                _ => {
+                    eprintln!("--timeout-secs must be a canonical positive number, 1..=3600");
+                    return None;
+                }
+            },
+            other => {
+                eprintln!("unknown flag {other}");
+                return None;
+            }
+        }
+        i += 2;
+    }
+    Some((socket, options))
+}
+
+/// PATH directories for client-binary resolution, split from
+/// the environment exactly as the shell would search them.
+fn env_path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default()
+}
+
+fn print_spice_client_plan(plan: &SpiceClientPlan) {
+    println!("spice client: {}", plan.kind.label());
+    println!("socket: {}", plan.socket_path.display());
+    println!("uri: {}", plan.uri);
+    println!("argv: {}", plan.argv.join(" "));
+    for warning in &plan.warnings {
+        println!("  warning: {warning}");
+    }
+}
+
+/// Plan (and, only on `--execute`, spawn) a SPICE client
+/// against `socket`. Shared by raw `spice client` and the
+/// `vm display` bridge so both enforce the same guarded
+/// spawn: dry run by default, plan errors printed one per
+/// line (rc1), and rc0 only when the client exits 0 without
+/// timing out. No ticket ever rides in argv: the socket is
+/// unix-only and filesystem permissions are the access
+/// control.
+fn run_spice_client(socket: &std::path::Path, options: SpiceClientOptions) -> ExitCode {
+    let kind = options.kind.unwrap_or(SpiceClientKind::RemoteViewer);
+    let plan = match plan_spice_client(
+        socket,
+        kind,
+        options.client_bin.as_deref(),
+        &env_path_dirs(),
+    ) {
+        Ok(plan) => plan,
+        Err(errors) => {
+            for e in &errors {
+                eprintln!("refused: {e}");
+            }
+            return ExitCode::from(1);
+        }
+    };
+    print_spice_client_plan(&plan);
+    if !options.execute {
+        println!("dry run; nothing spawned (pass --execute to start the client)");
+        return ExitCode::SUCCESS;
+    }
+    // A GUI client normally runs until closed; no
+    // --timeout-secs means wait for it (the looking-glass
+    // client default).
+    let timeout = match options.timeout_secs {
+        Some(n) => Duration::from_secs(n),
+        None => Duration::from_secs(365 * 24 * 3600),
+    };
+    match spawn_spice_client(&plan, timeout) {
+        Ok(outcome) => {
+            if !outcome.stdout.is_empty() {
+                print!("{}", outcome.stdout);
+            }
+            if !outcome.stderr.is_empty() {
+                eprint!("{}", outcome.stderr);
+            }
+            if outcome.truncated {
+                eprintln!("(client output truncated at capture cap)");
+            }
+            if outcome.timed_out {
+                eprintln!(
+                    "client timed out after {}s and was killed",
+                    options.timeout_secs.unwrap_or(0)
+                );
+                return ExitCode::from(1);
+            }
+            match outcome.exit_code {
+                Some(0) => {
+                    println!("client exited with code 0");
+                    ExitCode::SUCCESS
+                }
+                Some(code) => {
+                    eprintln!("client exited with code {code}");
+                    ExitCode::from(1)
+                }
+                None => {
+                    eprintln!("client ended by signal");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Err(errors) => {
+            for e in &errors {
+                eprintln!("refused: {e}");
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `spice client --socket PATH [--client remote-viewer|spicy]
+/// [--client-bin PATH] [--timeout-secs N] [--execute]` —
+/// guarded spawn of a SPICE client against an already-bound
+/// unix socket (QEMU binds it at VM start). Dry run by
+/// default; the raw counterpart of `vm display ... client`,
+/// which resolves the socket from a registered spec instead.
+fn spice_client_cli(args: &[String]) -> ExitCode {
+    let Some((socket, options)) = parse_spice_client_flags(&args[2..], true) else {
+        return usage();
+    };
+    let Some(socket) = socket else {
+        eprintln!("spice client needs --socket PATH");
+        return usage();
+    };
+    run_spice_client(&socket, options)
+}
+
+/// `vm display <registry.txt> <name> plan|status|client
+/// [--client remote-viewer|spicy] [--client-bin PATH]
+/// [--timeout-secs N] [--execute]` — managed SPICE display
+/// for a registered VM, the counterpart of `vm control`
+/// (QMP socket) and `vm guest` (guest-agent socket) for the
+/// saved spec's SPICE socket. `plan` prints the resolved
+/// display and the equivalent raw `spice client` command,
+/// `status` probes the socket path without connecting
+/// (presence is not proof a VM is running — a stale socket
+/// looks the same), `client` is dry-run unless `--execute`.
+/// `--client`/`--client-bin` are allowed on `plan` so the
+/// equivalent command shows the chosen client;
+/// `--execute`/`--timeout-secs` are client-only. A spec
+/// without `--spice-socket` is refused: its plan has no
+/// SPICE server surface for a client to attach to.
+fn vm_display_cli(args: &[String]) -> ExitCode {
+    let (Some(registry_file), Some(name), Some(action)) = (args.get(2), args.get(3), args.get(4))
+    else {
+        return usage();
+    };
+    if registry_file.starts_with("--") || name.starts_with("--") {
+        return usage();
+    }
+    if !matches!(action.as_str(), "plan" | "status" | "client") {
+        return usage();
+    }
+    // Validate the flags before reading the registry, so a
+    // malformed invocation never opens it (same rule as
+    // vm control / vm guest).
+    let Some((_, options)) = parse_spice_client_flags(&args[5..], false) else {
+        return usage();
+    };
+    match action.as_str() {
+        "plan" => {
+            if options.execute || options.timeout_secs.is_some() {
+                eprintln!("--execute/--timeout-secs are client-only");
+                return usage();
+            }
+        }
+        "status" => {
+            if options.execute
+                || options.timeout_secs.is_some()
+                || options.kind.is_some()
+                || options.client_bin.is_some()
+            {
+                eprintln!(
+                    "status takes no client flags; --client/--client-bin belong to \
+                     plan/client and --execute/--timeout-secs to client"
+                );
+                return usage();
+            }
+        }
+        _ => {}
+    }
+    let file = PathBuf::from(registry_file);
+    let (registry, skipped, _) = match load_vm_registry_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+    }
+    let Some(spec) = registry.get(name) else {
+        eprintln!("refused: no VM named {name:?} in {}", file.display());
+        return ExitCode::from(1);
+    };
+    let Some(socket) = &spec.spice_socket else {
+        eprintln!(
+            "refused: VM {name:?} was registered without --spice-socket, so its plan \
+             has no SPICE server for a client to attach to; re-register it with \
+             --spice-socket /abs/path.sock and restart it with vm-run --registry"
+        );
+        return ExitCode::from(1);
+    };
+    match action.as_str() {
+        "plan" => {
+            let policy = ClipboardPolicy::from_spec(spec);
+            println!("vm: {} ({})", spec.name, spec.guest.label());
+            println!("spice socket: {}", socket.display());
+            println!(
+                "clipboard policy: {}",
+                if policy.enabled {
+                    "enabled (both directions, via spice-vdagent in the guest)"
+                } else {
+                    "disabled by spec (--no-clipboard)"
+                }
+            );
+            let kind_label = options
+                .kind
+                .as_ref()
+                .map(|kind| kind.label())
+                .unwrap_or("remote-viewer");
+            let mut equivalent = format!(
+                "crabby-compat spice client --socket {} --client {kind_label}",
+                socket.display()
+            );
+            if let Some(bin) = &options.client_bin {
+                equivalent.push_str(&format!(" --client-bin {}", bin.display()));
+            }
+            println!("equivalent raw command: {equivalent}");
+            println!(
+                "note: QEMU binds this socket at VM start (vm-run --registry {} {}), \
+                 so start the VM first and attach the client after; the socket is \
+                 unix-only and carries no ticket in argv",
+                file.display(),
+                name
+            );
+            println!("dry run; nothing spawned (plan only; use the client action to attach)");
+            ExitCode::SUCCESS
+        }
+        "status" => match probe_spice_socket(socket) {
+            SpiceSocketProbe::Absent => {
+                println!(
+                    "absent: {} (no SPICE server bound; start the VM with \
+                     `vm-run --registry {} {}` — QEMU binds the socket at VM \
+                     start — or check the registered --spice-socket path)",
+                    socket.display(),
+                    file.display(),
+                    name
+                );
+                ExitCode::from(1)
+            }
+            SpiceSocketProbe::Present => {
+                println!(
+                    "present: {} is a socket (status does not connect, so this is \
+                     not proof a VM is running; a stale socket left behind by a \
+                     finished VM looks the same)",
+                    socket.display()
+                );
+                ExitCode::SUCCESS
+            }
+            SpiceSocketProbe::Refused(reason) => {
+                eprintln!("refused: {reason}");
+                ExitCode::from(1)
+            }
+        },
+        "client" => run_spice_client(socket, options),
+        _ => usage(),
+    }
+}
+
+/// Canonical decimal in `min..=max`: digits only, no sign,
+/// no leading zeros (`007` refuses, like `+7`/`7.0`/` 7`).
+/// `None` is a usage error (rc2 at the caller).
+fn parse_canonical_u64(value: &str, min: u64, max: u64) -> Option<u64> {
+    if value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return None;
+    }
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|n| (min..=max).contains(n))
+}
+
+/// `vm looking-glass <registry.txt> <name>
+/// plan|status|client [client flags]` — managed Looking
+/// Glass bridge for a registered VM, the counterpart of
+/// `vm guest` for the IVSHMEM surface: width/height/shm
+/// always come from the saved spec (`--looking-glass
+/// WxH:/abs/shm-path` at registration), never from flags
+/// here, so the client cannot drift from the device QEMU
+/// was planned with. `plan` prints the resolved bridge and
+/// the equivalent raw `looking-glass client` command,
+/// `status` probes the shm path by metadata only (content
+/// is never opened; a size match does not prove the VM or
+/// the guest host service is running), and `client` is
+/// dry-run unless `--execute`, spawning through the same
+/// preflighted `plan_client_spawn`/`spawn_client` path as
+/// the raw client. The raw client has no implicit
+/// `--client-dir` default (never a guessed real home), so
+/// neither does this bridge: `plan`/`status` need none,
+/// `client` dry-run without one prints the unresolved
+/// spawn plan, and `client --execute` requires it. SPICE
+/// defaults to 127.0.0.1:5900, matching the raw client;
+/// the spec stores no SPICE port. A spec without
+/// `--looking-glass` is refused: planning it creates no
+/// IVSHMEM device for a client to read.
+fn vm_looking_glass_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
+    let (Some(registry_file), Some(name), Some(action)) = (args.get(2), args.get(3), args.get(4))
+    else {
+        return usage();
+    };
+    if registry_file.starts_with("--") || name.starts_with("--") {
+        return usage();
+    }
+    let rest = &args[5..];
+    // Validate the action and client flags before reading
+    // the registry, so a malformed invocation never opens
+    // it (same rule as vm guest / vm control).
+    let mut client_dir: Option<PathBuf> = None;
+    let mut client_binary: Option<String> = None;
+    let mut spice_port: Option<u16> = Some(5900);
+    let mut timeout_secs: Option<u64> = None;
+    let mut execute = false;
+    match action.as_str() {
+        "plan" | "status" => {
+            if !rest.is_empty() {
+                eprintln!("vm looking-glass {action} takes no flags");
+                return usage();
+            }
+        }
+        "client" => {
+            let mut seen: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let flag = rest[i].as_str();
+                if seen.contains(&flag) {
+                    eprintln!("{flag} given twice");
+                    return usage();
+                }
+                seen.push(flag);
+                let value = rest
+                    .get(i + 1)
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"));
+                match flag {
+                    "--execute" => execute = true,
+                    "--no-spice" => {
+                        if seen.contains(&"--spice-port") {
+                            eprintln!("--spice-port and --no-spice conflict");
+                            return usage();
+                        }
+                        spice_port = None;
+                    }
+                    "--client-dir" | "--client" | "--spice-port" | "--timeout-secs" => {
+                        let Some(value) = value else {
+                            eprintln!("{flag} needs a value");
+                            return usage();
+                        };
+                        match flag {
+                            "--client-dir" => client_dir = Some(PathBuf::from(value)),
+                            "--client" => client_binary = Some(value.clone()),
+                            "--spice-port" => {
+                                if seen.contains(&"--no-spice") {
+                                    eprintln!("--spice-port and --no-spice conflict");
+                                    return usage();
+                                }
+                                // Same bounds plan_looking_glass
+                                // enforces, checked here so a bad
+                                // port is rc2 before the registry.
+                                let Some(port) = parse_canonical_u64(value, 1024, 65535) else {
+                                    eprintln!(
+                                        "--spice-port needs a canonical decimal port \
+                                         1024..=65535, got {value:?}"
+                                    );
+                                    return usage();
+                                };
+                                spice_port = Some(port as u16);
+                            }
+                            _ => {
+                                let Some(secs) = parse_canonical_u64(value, 1, 3600) else {
+                                    eprintln!(
+                                        "--timeout-secs needs a canonical decimal \
+                                         1..=3600, got {value:?}"
+                                    );
+                                    return usage();
+                                };
+                                timeout_secs = Some(secs);
+                            }
+                        }
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("unknown flag {other}");
+                        return usage();
+                    }
+                }
+                i += 1;
+            }
+            if execute && client_dir.is_none() {
+                eprintln!(
+                    "client --execute needs --client-dir DIR (the .../looking-glass \
+                     config dir written by looking-glass write-config; there is no \
+                     implicit home default)"
+                );
+                return usage();
+            }
+        }
+        _ => return usage(),
+    }
+    let file = PathBuf::from(registry_file);
+    let (registry, skipped, _) = match load_vm_registry_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+    }
+    let Some(spec) = registry.get(name) else {
+        eprintln!("refused: no VM named {name:?} in {}", file.display());
+        return ExitCode::from(1);
+    };
+    let Some(lg) = &spec.looking_glass else {
+        eprintln!(
+            "refused: VM {name:?} was registered without --looking-glass, so its \
+             plan has no IVSHMEM shared-memory surface; re-register it (remove it \
+             first) with --looking-glass WxH:/abs/shm-path and restart it with \
+             vm-run --registry"
+        );
+        return ExitCode::from(1);
+    };
+    let req = LookingGlassRequest {
+        width: lg.width,
+        height: lg.height,
+        guest: spec.guest,
+        shm_path: lg.shm_path.clone(),
+        spice_port,
+        client_binary: client_binary
+            .clone()
+            .unwrap_or_else(|| LookingGlassRequest::default().client_binary),
+        ..LookingGlassRequest::default()
+    };
+    let plan = match plan_looking_glass(&req) {
+        Ok(plan) => plan,
+        Err(errors) => {
+            for e in &errors {
+                eprintln!("refused: {e}");
+            }
+            return ExitCode::from(1);
+        }
+    };
+    let size_mib = shm_size_mib(lg.width, lg.height);
+    let expected_bytes = u64::from(size_mib) * 1024 * 1024;
+    debug_assert_eq!(plan.shm_size_mib, size_mib);
+    let spice_arg = match spice_port {
+        Some(port) => format!(" --spice-port {port}"),
+        None => " --no-spice".to_string(),
+    };
+    let client_arg = match &client_binary {
+        Some(client) => format!(" --client {client}"),
+        None => String::new(),
+    };
+    // `DIR` stays a placeholder until the operator names a
+    // client dir; width/height/shm are the saved spec's.
+    let raw_client_command = |dir: &str| {
+        format!(
+            "crabby-compat looking-glass client --client-dir {dir}{client_arg} \
+             --width {} --height {} --shm {}{spice_arg}",
+            lg.width,
+            lg.height,
+            lg.shm_path.display()
+        )
+    };
+    match action.as_str() {
+        "plan" => {
+            println!("vm: {} ({})", spec.name, spec.guest.label());
+            println!("shm path: {}", lg.shm_path.display());
+            println!("resolution: {}x{}", lg.width, lg.height);
+            println!("shm size: {size_mib} MiB ({expected_bytes} bytes)");
+            println!(
+                "spice: {}",
+                match spice_port {
+                    Some(port) => format!(
+                        "127.0.0.1:{port} (raw client default; the spec stores no \
+                         SPICE port, override on client with --spice-port/--no-spice)"
+                    ),
+                    None => "off".to_string(),
+                }
+            );
+            println!("equivalent raw command: {}", raw_client_command("DIR"));
+            println!(
+                "managed client: crabby-compat vm looking-glass {} {} client \
+                 --client-dir DIR [--execute]",
+                file.display(),
+                name
+            );
+            println!(
+                "managed status: crabby-compat vm looking-glass {} {} status \
+                 (shm metadata probe only)",
+                file.display(),
+                name
+            );
+            for warning in &plan.warnings {
+                println!("  warning: {warning}");
+            }
+            println!(
+                "note: frames only flow with a passed-through GPU in the VM, the \
+                 Looking Glass host service/app running inside the {} guest at \
+                 {}x{}, and the host client below; the IVSHMEM device alone \
+                 displays nothing",
+                spec.guest.label(),
+                lg.width,
+                lg.height
+            );
+            println!(
+                "note: prepare and write-config are separate steps, not done here: \
+                 `crabby-compat looking-glass prepare --width {} --height {} \
+                 --shm {} --execute` creates the exact-size shm file, and \
+                 `crabby-compat looking-glass write-config --client-dir DIR \
+                 --tmpfiles-dir DIR --user NAME --shm {}{spice_arg} --execute` \
+                 writes client.ini + tmpfiles conf",
+                lg.width,
+                lg.height,
+                lg.shm_path.display(),
+                lg.shm_path.display()
+            );
+            println!("read-only plan: nothing created, probed, or spawned");
+            ExitCode::SUCCESS
+        }
+        "status" => {
+            // Metadata only: the shm content is a live
+            // framebuffer and is never opened here.
+            match std::fs::symlink_metadata(&lg.shm_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    println!(
+                        "absent: {} (no shm file; prepare it with `crabby-compat \
+                         looking-glass prepare --width {} --height {} --shm {} \
+                         --execute`, or let tmpfiles.d create it at boot, then \
+                         start the VM)",
+                        lg.shm_path.display(),
+                        lg.width,
+                        lg.height,
+                        lg.shm_path.display()
+                    );
+                    if let Some(parent) = lg.shm_path.parent() {
+                        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                            println!(
+                                "note: parent directory {} does not exist; \
+                                 prepare would fail until it is created",
+                                parent.display()
+                            );
+                        }
+                    }
+                    ExitCode::from(1)
+                }
+                Err(e) => {
+                    eprintln!("refused: cannot stat {}: {e}", lg.shm_path.display());
+                    ExitCode::from(1)
+                }
+                Ok(md) if md.file_type().is_symlink() => {
+                    eprintln!(
+                        "refused: {} is a symlink; the client spawn refuses \
+                         symlinked shm paths, remove it or re-register with a \
+                         real path (target untouched)",
+                        lg.shm_path.display()
+                    );
+                    ExitCode::from(1)
+                }
+                Ok(md) if !md.is_file() => {
+                    eprintln!(
+                        "refused: {} exists and is not a regular file; prepare \
+                         and the client spawn would refuse it (left untouched)",
+                        lg.shm_path.display()
+                    );
+                    ExitCode::from(1)
+                }
+                Ok(md) if md.len() != expected_bytes => {
+                    eprintln!(
+                        "refused: shm file {} is {} bytes, expected {expected_bytes} \
+                         bytes ({size_mib} MiB for {}x{}): size mismatch, the VM \
+                         side is not set up as registered (file left untouched; \
+                         remove it yourself once no VM/client is using it, then \
+                         prepare again)",
+                        lg.shm_path.display(),
+                        md.len(),
+                        lg.width,
+                        lg.height
+                    );
+                    ExitCode::from(1)
+                }
+                Ok(md) => {
+                    println!(
+                        "present: {} is a regular file, {} bytes (expected \
+                         {expected_bytes} bytes, {size_mib} MiB for {}x{}); size \
+                         matches",
+                        lg.shm_path.display(),
+                        md.len(),
+                        lg.width,
+                        lg.height
+                    );
+                    println!(
+                        "note: metadata only, content not opened; a size match \
+                         does not prove the VM or the guest host service is running"
+                    );
+                    ExitCode::SUCCESS
+                }
+            }
+        }
+        "client" => {
+            let timeout_note = match timeout_secs {
+                Some(secs) => format!("{secs}s timeout"),
+                None => "no timeout (waits for the client to close)".to_string(),
+            };
+            let Some(client_dir) = client_dir else {
+                // Dry run only (--execute required the dir
+                // above): print the unresolved spawn plan
+                // without claiming any preflight.
+                println!("vm: {} ({})", spec.name, spec.guest.label());
+                println!(
+                    "would spawn looking-glass client for {}x{}, shm {} \
+                     ({size_mib} MiB, {expected_bytes} bytes), spice {}, \
+                     {timeout_note}",
+                    lg.width,
+                    lg.height,
+                    lg.shm_path.display(),
+                    match spice_port {
+                        Some(port) => format!("127.0.0.1:{port}"),
+                        None => "off".to_string(),
+                    }
+                );
+                if req.client_binary.contains('/') {
+                    println!(
+                        "client binary: {} (as given, not preflighted)",
+                        req.client_binary
+                    );
+                } else {
+                    match client_present_in(&req.client_binary, &roots.path_dirs) {
+                        Some(p) => println!(
+                            "client binary: {} (present on PATH, not spawned)",
+                            p.display()
+                        ),
+                        None => println!(
+                            "client binary: {} not found on PATH (honest: install \
+                             it or pass --client PATH before use)",
+                            req.client_binary
+                        ),
+                    }
+                }
+                println!("equivalent raw command: {}", raw_client_command("DIR"));
+                for warning in &plan.warnings {
+                    println!("  warning: {warning}");
+                }
+                println!(
+                    "dry run: no --client-dir given, so shm/config/binary were \
+                     not preflighted and nothing was spawned; pass --client-dir \
+                     DIR (the .../looking-glass config dir from write-config; \
+                     no implicit home default) to preflight, and --execute to \
+                     start the client"
+                );
+                return ExitCode::SUCCESS;
+            };
+            let spawn_plan = match plan_client_spawn(&req, &client_dir, &roots.path_dirs) {
+                Ok(spawn_plan) => spawn_plan,
+                Err(errors) => {
+                    for e in &errors {
+                        eprintln!("refused: {e}");
+                    }
+                    return ExitCode::from(1);
+                }
+            };
+            println!("vm: {} ({})", spec.name, spec.guest.label());
+            println!(
+                "looking-glass client: {} (config {}, shm {} {} bytes, {}x{}, \
+                 spice {}, {timeout_note})",
+                spawn_plan.argv.join(" "),
+                spawn_plan.client_ini_path.display(),
+                spawn_plan.shm_path.display(),
+                spawn_plan.shm_size_bytes,
+                lg.width,
+                lg.height,
+                match spice_port {
+                    Some(port) => format!("127.0.0.1:{port}"),
+                    None => "off".to_string(),
+                }
+            );
+            for (key, value) in &spawn_plan.env {
+                println!("  env {key}={value}");
+            }
+            for warning in &spawn_plan.warnings {
+                println!("  warning: {warning}");
+            }
+            if !execute {
+                println!(
+                    "dry run: preflight passed, nothing was spawned (pass \
+                     --execute to start the client)"
+                );
+                return ExitCode::SUCCESS;
+            }
+            // A GUI client normally runs until closed; no
+            // --timeout-secs means wait for it, as the raw
+            // client does.
+            let timeout = match timeout_secs {
+                None => Duration::from_secs(365 * 24 * 3600),
+                Some(secs) => Duration::from_secs(secs),
+            };
+            match spawn_client(&spawn_plan, timeout) {
+                Ok(outcome) => {
+                    if !outcome.stdout.is_empty() {
+                        print!("{}", outcome.stdout);
+                    }
+                    if !outcome.stderr.is_empty() {
+                        eprint!("{}", outcome.stderr);
+                    }
+                    if outcome.truncated {
+                        eprintln!("(client output truncated at capture cap)");
+                    }
+                    if outcome.timed_out {
+                        eprintln!("client killed after {}s timeout", timeout_secs.unwrap_or(0));
+                        return ExitCode::from(1);
+                    }
+                    match outcome.exit_code {
+                        Some(0) => ExitCode::SUCCESS,
+                        Some(code) => {
+                            eprintln!("client exited with code {code}");
+                            ExitCode::from(1)
+                        }
+                        None => {
+                            eprintln!("client ended by signal");
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+                Err(errors) => {
+                    for e in &errors {
+                        eprintln!("refused: {e}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => usage(),
+    }
+}
+
+/// `vm status <registry.txt> <name>` — read-only aggregate
+/// over every seam the saved spec configures (disk,
+/// firmware code/vars, QMP/guest-agent/SPICE/TPM sockets,
+/// looking-glass shm), the one-glance counterpart of the
+/// per-channel `vm control`/`vm guest` probes. The probe is
+/// metadata-only: nothing is connected to (a connect to the
+/// guest-agent socket would consume a guest session), so a
+/// present socket may be stale and presence is not proof
+/// the VM is running. Exit 0 only when every configured
+/// seam is present; an absent or refused seam exits 1.
+fn vm_status_cli(args: &[String]) -> ExitCode {
+    // Validate strictly before reading the registry, so a
+    // malformed invocation never opens it (same rule as
+    // vm control/vm guest).
+    let (Some(registry_file), Some(name)) = (args.get(2), args.get(3)) else {
+        return usage();
+    };
+    if args.len() > 4 || registry_file.starts_with("--") || name.starts_with("--") {
+        return usage();
+    }
+    let file = PathBuf::from(registry_file);
+    let (registry, skipped, _) = match load_vm_registry_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+    }
+    let Some(spec) = registry.get(name) else {
+        eprintln!("refused: no VM named {name:?} in {}", file.display());
+        return ExitCode::from(1);
+    };
+    let report = probe_vm_status(spec);
+    println!("vm: {}", report.name);
+    for seam in &report.seams {
+        let state = match seam.state {
+            SeamState::NotConfigured => "not-configured",
+            SeamState::Absent => "absent",
+            SeamState::Present => "present",
+            SeamState::Refused => "refused",
+        };
+        println!("{}: {state} — {}", seam.seam, seam.detail);
+    }
+    println!(
+        "summary: {} configured, {} present, {} absent, {} refused",
+        report.configured(),
+        report.present(),
+        report.absent(),
+        report.refused()
+    );
+    println!(
+        "note: metadata-only probe; nothing was connected to, and a present \
+         socket may be stale (left behind by a finished process), so presence \
+         is not proof the VM is running"
+    );
+    if report.all_present() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// Print the swtpm argv, QEMU fragment, and binary verdict
+/// shared by raw `tpm plan|serve` and `vm tpm plan|serve`.
+fn print_swtpm_plan(spec: &SwtpmSpec, binary: Option<&std::path::Path>) {
+    println!("tpm plan: {}", spec.argv().join(" "));
+    println!(
+        "  QEMU: -chardev socket,id=chrtpm,path={} \
+         -tpmdev emulator,id=tpm0,chardev=chrtpm \
+         -device tpm-tis,tpmdev=tpm0",
+        spec.socket_path.display()
+    );
+    match binary {
+        Some(path) => println!("  swtpm binary: {}", path.display()),
+        None => println!("  swtpm binary: not found on PATH (unavailable)"),
+    }
+}
+
+/// Spawn the guarded swtpm supervisor, hold it for `hold`,
+/// then stop it (socket removed, state dir kept), shared by
+/// raw `tpm serve --execute` and `vm tpm serve --execute`.
+/// `SwtpmSupervisor::spawn` already refuses an existing
+/// socket path instead of replacing it, so callers must not
+/// pre-probe the socket (that would be a racy double check).
+fn execute_swtpm_serve(spec: &SwtpmSpec, binary: &std::path::Path, hold: Duration) -> ExitCode {
+    let mut supervisor = match SwtpmSupervisor::spawn(spec, binary, Duration::from_secs(10)) {
+        Ok(supervisor) => supervisor,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    println!(
+        "swtpm serving {} (state {}); holding for {:?}",
+        spec.socket_path.display(),
+        spec.state_dir.display(),
+        hold
+    );
+    std::thread::sleep(hold);
+    supervisor.stop();
+    println!("swtpm stopped; socket removed, state dir kept");
+    ExitCode::SUCCESS
+}
+
+/// `vm tpm <registry.txt> <name> plan|status|serve
+/// --state-dir DIR [--swtpm PATH] [--timeout-secs N]
+/// [--execute]` — managed swtpm for a registered VM, the
+/// counterpart of `vm control`/`vm guest` for the TPM
+/// socket: resolve the saved spec's `tpm_socket` instead of
+/// making the operator retype it for raw `tpm serve`. The
+/// spec does not store a state dir, so `plan`/`serve`
+/// require `--state-dir DIR` explicitly; `status` takes no
+/// flags and probes the socket path metadata only, never
+/// connecting (connecting would consume the TPM channel).
+/// `plan`/`status` are read-only; `serve` is dry-run unless
+/// `--execute`. A spec without `--tpm-socket` is refused.
+fn vm_tpm_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
+    let (Some(registry_file), Some(name), Some(action)) = (args.get(2), args.get(3), args.get(4))
+    else {
+        return usage();
+    };
+    if registry_file.starts_with("--") || name.starts_with("--") {
+        return usage();
+    }
+    if !matches!(action.as_str(), "plan" | "status" | "serve") {
+        return usage();
+    }
+    // Validate the action and flags before reading the
+    // registry, so a malformed invocation never opens it
+    // (same rule as vm guest/vm control). Repeats, unknown
+    // flags, positionals, missing values, and values
+    // starting with `--` are all usage errors.
+    let mut state_dir: Option<PathBuf> = None;
+    let mut swtpm: Option<PathBuf> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut execute = false;
+    let rest = &args[5..];
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--execute" => {
+                if execute {
+                    return usage();
+                }
+                execute = true;
+                i += 1;
+            }
+            "--state-dir" | "--swtpm" => {
+                let slot = if rest[i] == "--state-dir" {
+                    &mut state_dir
+                } else {
+                    &mut swtpm
+                };
+                match rest.get(i + 1) {
+                    Some(v) if !v.starts_with("--") && slot.is_none() => {
+                        *slot = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    _ => return usage(),
+                }
+            }
+            "--timeout-secs" => match rest.get(i + 1) {
+                Some(v) if timeout_secs.is_none() && !v.starts_with("--") => {
+                    match v.parse::<u64>() {
+                        // Mirror raw `tpm`: 0..=3600.
+                        Ok(n) if n <= 3600 => timeout_secs = Some(n),
+                        _ => return usage(),
+                    }
+                    i += 2;
+                }
+                _ => return usage(),
+            },
+            _ => return usage(),
+        }
+    }
+    // Per-action flag rules: status takes no flags at all;
+    // plan/serve require --state-dir (the spec does not
+    // store it); --swtpm/--timeout-secs/--execute are
+    // serve-only.
+    let flags_ok = match action.as_str() {
+        "status" => state_dir.is_none() && swtpm.is_none() && timeout_secs.is_none() && !execute,
+        "plan" => state_dir.is_some() && swtpm.is_none() && timeout_secs.is_none() && !execute,
+        "serve" => state_dir.is_some(),
+        _ => false,
+    };
+    if !flags_ok {
+        return usage();
+    }
+    let file = PathBuf::from(registry_file);
+    let (registry, skipped, _) = match load_vm_registry_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+    }
+    let Some(spec) = registry.get(name) else {
+        eprintln!("refused: no VM named {name:?} in {}", file.display());
+        return ExitCode::from(1);
+    };
+    let Some(socket) = &spec.tpm_socket else {
+        eprintln!(
+            "refused: VM {name:?} was registered without --tpm-socket, so it has no \
+             TPM socket to plan or serve; re-register it with --tpm-socket \
+             /abs/path.sock and restart it with vm-run --registry"
+        );
+        return ExitCode::from(1);
+    };
+    if action == "status" {
+        // Probe metadata only, never connect: connecting
+        // would consume the TPM channel QEMU dials.
+        // symlink_metadata so a symlink is reported as one
+        // (and left untouched), not followed to its target.
+        return match std::fs::symlink_metadata(socket) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                println!(
+                    "absent: {} (no swtpm serving; start `crabby-compat vm tpm {} {} \
+                     serve --state-dir DIR --execute`, or run the VM with \
+                     vm-run --registry --tpm-state-dir DIR, which spawns swtpm \
+                     automatically)",
+                    socket.display(),
+                    file.display(),
+                    name
+                );
+                if let Some(parent) = socket.parent() {
+                    if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                        println!(
+                            "note: parent directory {} does not exist; binding \
+                             would fail until it is created",
+                            parent.display()
+                        );
+                    }
+                }
+                ExitCode::from(1)
+            }
+            Err(e) => {
+                eprintln!("refused: cannot stat {}: {e}", socket.display());
+                ExitCode::from(1)
+            }
+            Ok(md) if md.file_type().is_symlink() => {
+                eprintln!(
+                    "refused: {} is a symlink; swtpm refuses symlinked socket \
+                     paths, remove it or re-register with a real path \
+                     (left untouched)",
+                    socket.display()
+                );
+                ExitCode::from(1)
+            }
+            Ok(md) => {
+                #[cfg(unix)]
+                let is_socket = {
+                    use std::os::unix::fs::FileTypeExt;
+                    md.file_type().is_socket()
+                };
+                #[cfg(not(unix))]
+                let is_socket = false;
+                if is_socket {
+                    println!(
+                        "present: {} is a socket (presence is not proof swtpm is \
+                         alive: a stale socket may have been left behind, and \
+                         status does not connect, so it cannot tell which)",
+                        socket.display()
+                    );
+                    ExitCode::SUCCESS
+                } else {
+                    eprintln!(
+                        "refused: {} exists but is not a socket; swtpm would \
+                         refuse to bind over it (left untouched)",
+                        socket.display()
+                    );
+                    ExitCode::from(1)
+                }
+            }
+        };
+    }
+    let state_dir = state_dir.expect("plan/serve require --state-dir, validated above");
+    let tpm_spec = match plan_swtpm(socket, &state_dir) {
+        Ok(spec) => spec,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    // plan takes no --swtpm, so this is detection there;
+    // serve honours an explicit --swtpm over detection.
+    let binary = match &swtpm {
+        Some(path) => Some(path.clone()),
+        None => detect_swtpm(&roots.path_dirs),
+    };
+    println!("vm: {} ({})", spec.name, spec.guest.label());
+    println!("tpm socket: {}", socket.display());
+    println!("tpm state dir: {}", state_dir.display());
+    print_swtpm_plan(&tpm_spec, binary.as_deref());
+    println!(
+        "equivalent raw command: crabby-compat tpm serve --socket {} --state-dir {}",
+        socket.display(),
+        state_dir.display()
+    );
+    println!(
+        "note: state dir is the TPM identity and is kept; swtpm must serve before \
+         QEMU starts (vm-run --registry --tpm-state-dir spawns it automatically)"
+    );
+    if action == "plan" {
+        println!("dry run: nothing spawned");
+        return ExitCode::SUCCESS;
+    }
+    if !execute {
+        println!("dry run: nothing spawned (pass --execute to serve)");
+        return ExitCode::SUCCESS;
+    }
+    let Some(binary) = binary else {
+        eprintln!("unavailable: swtpm not found on PATH; nothing spawned");
+        return ExitCode::from(1);
+    };
+    if swtpm.is_some() && std::fs::symlink_metadata(&binary).is_err() {
+        eprintln!(
+            "unavailable: swtpm binary {} not found; nothing spawned",
+            binary.display()
+        );
+        return ExitCode::from(1);
+    }
+    // No socket pre-probe here: SwtpmSupervisor::spawn
+    // already refuses an existing socket path (see
+    // execute_swtpm_serve), and probing first would race it.
+    execute_swtpm_serve(
+        &tpm_spec,
+        &binary,
+        Duration::from_secs(timeout_secs.unwrap_or(30)),
+    )
+}
+
+/// `vm vfio <registry.txt> <name> plan|status|prepare|restore
+/// [flags]` — managed VFIO passthrough for a registered VM,
+/// the counterpart of `vm control`/`vm guest` for the saved
+/// spec's `vfio-device`/`vfio-primary` lines: resolve the
+/// recorded devices instead of making the operator retype
+/// them for raw `vfio plan|prepare|restore`. `plan` is the
+/// raw dry-run plan plus the equivalent raw command line,
+/// `status` reports per-device readiness from a sysfs
+/// snapshot (exit 0 only when every device is bound to
+/// `vfio-pci`), and `prepare`/`restore` mirror the raw
+/// execution and `--state` handling exactly (original drivers
+/// recorded before prepare touches sysfs, rollback attempted
+/// on prepare failure, state removed after a clean restore),
+/// dry-run unless `--execute`. A spec with no VFIO devices is
+/// refused with the re-register remedy for every action, and
+/// a managed restore refuses a state record naming devices
+/// outside the spec, so it can never rebind a foreign device.
+/// All argument validation happens before the registry is
+/// read, so a malformed invocation never opens it.
+fn vm_vfio_cli(args: &[String], path_dirs: &[PathBuf]) -> ExitCode {
+    let (Some(registry_file), Some(name), Some(action)) = (args.get(2), args.get(3), args.get(4))
+    else {
+        return usage();
+    };
+    if registry_file.starts_with("--") || name.starts_with("--") {
+        return usage();
+    }
+    if !matches!(action.as_str(), "plan" | "status" | "prepare" | "restore") {
+        return usage();
+    }
+    let mut sysfs_root = PathBuf::from("/sys");
+    let mut sysfs_root_seen = false;
+    let mut state_file: Option<PathBuf> = None;
+    let mut execute = false;
+    let mut romfiles: Vec<(PciAddress, PathBuf)> = Vec::new();
+    let rest = &args[5..];
+    let mut i = 0;
+    while i < rest.len() {
+        // A flag value may not be empty or swallow the next
+        // flag, matching the other subcommands.
+        let value = rest
+            .get(i + 1)
+            .filter(|v| !v.is_empty() && !v.starts_with("--"));
+        match rest[i].as_str() {
+            "--sysfs-root" => {
+                let Some(v) = value.filter(|_| !sysfs_root_seen) else {
+                    return usage();
+                };
+                sysfs_root_seen = true;
+                sysfs_root = PathBuf::from(v);
+                i += 2;
+            }
+            "--state" => {
+                let Some(v) = value.filter(|_| state_file.is_none()) else {
+                    return usage();
+                };
+                state_file = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--romfile" => {
+                let Some((addr, file)) = value.and_then(|v| v.split_once('=')) else {
+                    return usage();
+                };
+                let Ok(addr) = PciAddress::parse(addr) else {
+                    return usage();
+                };
+                if file.is_empty() || romfiles.iter().any(|(a, _)| *a == addr) {
+                    return usage();
+                }
+                romfiles.push((addr, PathBuf::from(file)));
+                i += 2;
+            }
+            "--execute" => {
+                if execute {
+                    return usage();
+                }
+                execute = true;
+                i += 1;
+            }
+            flag if flag.starts_with("--") => {
+                eprintln!("unknown flag {flag}");
+                return usage();
+            }
+            _ => return usage(),
+        }
+    }
+    // Flag/action compatibility, still before the registry:
+    // plan/status are read-only, prepare/restore need the
+    // original-driver record, and romfiles only shape a plan.
+    match action.as_str() {
+        "plan" if execute || state_file.is_some() => return usage(),
+        "status" if execute || state_file.is_some() || !romfiles.is_empty() => return usage(),
+        "prepare" | "restore" if state_file.is_none() => {
+            eprintln!("vm vfio {action} requires --state FILE (original-driver record)");
+            return usage();
+        }
+        "restore" if !romfiles.is_empty() => return usage(),
+        _ => {}
+    }
+    let file = PathBuf::from(registry_file);
+    let (registry, skipped, _) = match load_vm_registry_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+    }
+    let Some(spec) = registry.get(name) else {
+        eprintln!("refused: no VM named {name:?} in {}", file.display());
+        return ExitCode::from(1);
+    };
+    let mut request = match request_from_spec(spec) {
+        Ok(request) => request,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    for (addr, rom) in romfiles {
+        if !request.devices.contains(&addr) {
+            eprintln!(
+                "refused: romfile given for {addr}, which is not a VFIO device of VM {name:?}"
+            );
+            return ExitCode::from(1);
+        }
+        request.romfiles.insert(addr, rom);
+    }
+    // The sysfs root spelled back into equivalent/hint
+    // command lines only when the operator overrode it.
+    let sysfs_flag = if sysfs_root_seen {
+        format!(" --sysfs-root {}", sysfs_root.display())
+    } else {
+        String::new()
+    };
+    match action.as_str() {
+        "plan" => {
+            println!("vm: {} ({})", spec.name, spec.guest.label());
+            for addr in &request.devices {
+                println!(
+                    "vfio-device: {addr}{}",
+                    if request.primary_gpu == Some(*addr) {
+                        " (primary GPU, x-vga=on)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            let mut raw = String::from("crabby-compat vfio plan");
+            for addr in &request.devices {
+                raw.push_str(&format!(" {addr}"));
+            }
+            if let Some(primary) = request.primary_gpu {
+                raw.push_str(&format!(" --primary {primary}"));
+            }
+            for (addr, rom) in &request.romfiles {
+                raw.push_str(&format!(" --romfile {addr}={}", rom.display()));
+            }
+            raw.push_str(&sysfs_flag);
+            println!("equivalent raw command: {raw}");
+            let groups = probe_iommu_groups(&sysfs_root);
+            match plan_passthrough(&request, &groups) {
+                Ok(plan) => {
+                    for device in &plan.devices {
+                        println!("device: {}", device.describe());
+                    }
+                    println!("qemu args: {}", plan.qemu_args.join(" "));
+                    for step in &plan.prepare_steps {
+                        println!("prepare: {}", step.describe());
+                    }
+                    for step in &plan.restore_steps {
+                        println!("restore: {}", step.describe());
+                    }
+                    for w in &plan.warnings {
+                        println!("warning: {w}");
+                    }
+                    println!(
+                        "note: prepare must run before vm-run --registry (vm vfio {} {} prepare --state FILE --execute{sysfs_flag}); QEMU cannot claim a device still bound to its host driver",
+                        file.display(),
+                        name
+                    );
+                    println!("dry run: nothing was unbound, written, or executed");
+                    ExitCode::SUCCESS
+                }
+                Err(errors) => {
+                    for e in &errors {
+                        eprintln!("refused: {e}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "status" => match status_for_spec(spec, &sysfs_root) {
+            Ok(statuses) => {
+                print!("{}", render_status(name, &statuses));
+                if all_ready(&statuses) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("refused: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "prepare" => {
+            let state = state_file.expect("prepare --state validated above");
+            println!("vm: {} ({})", spec.name, spec.guest.label());
+            let groups = probe_iommu_groups(&sysfs_root);
+            match plan_passthrough(&request, &groups) {
+                Ok(plan) => {
+                    for step in &plan.prepare_steps {
+                        println!("prepare: {}", step.describe());
+                    }
+                    for w in &plan.warnings {
+                        println!("warning: {w}");
+                    }
+                    if !execute {
+                        println!(
+                            "dry run: would record {} device(s) in {} and execute the steps above; nothing was unbound, written, or executed",
+                            plan.recorded_drivers.len(),
+                            state.display()
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    if plan.recorded_drivers.is_empty() {
+                        println!("nothing to prepare: every device is already on vfio-pci");
+                        return ExitCode::SUCCESS;
+                    }
+                    // Record originals before touching sysfs;
+                    // an existing record is never clobbered.
+                    if let Err(e) = save_prepared_state(&state, &plan.recorded_drivers) {
+                        eprintln!("refused: cannot write state {}: {e}", state.display());
+                        return ExitCode::from(1);
+                    }
+                    match execute_vfio_steps(&plan.prepare_steps, &sysfs_root, path_dirs) {
+                        Ok(report) => {
+                            for done in &report.completed {
+                                println!("done: {done}");
+                            }
+                            println!(
+                                "prepared; restore with: crabby-compat vm vfio {} {} restore --state {} --execute{sysfs_flag}",
+                                file.display(),
+                                name,
+                                state.display()
+                            );
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "prepare failed after {} completed step(s): {}",
+                                err.completed.len(),
+                                err.message
+                            );
+                            for done in &err.completed {
+                                eprintln!("completed before failure: {done}");
+                            }
+                            // Best-effort rollback to the
+                            // recorded original drivers; the
+                            // state file stays either way so
+                            // restore can be retried.
+                            match execute_vfio_steps(&plan.restore_steps, &sysfs_root, path_dirs) {
+                                Ok(_) => eprintln!(
+                                    "rollback to original drivers completed; state kept at {}",
+                                    state.display()
+                                ),
+                                Err(rb) => eprintln!(
+                                    "rollback also failed: {}; state kept at {} for manual restore",
+                                    rb.message,
+                                    state.display()
+                                ),
+                            }
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+                Err(errors) => {
+                    for e in &errors {
+                        eprintln!("refused: {e}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "restore" => {
+            let state = state_file.expect("restore --state validated above");
+            println!("vm: {} ({})", spec.name, spec.guest.label());
+            match load_prepared_state(&state) {
+                Ok(recorded) => {
+                    // Managed restore only ever rebinds this
+                    // VM's recorded devices; a state record
+                    // naming anything else is foreign and
+                    // refused whole, before any step runs.
+                    let foreign: Vec<String> = recorded
+                        .iter()
+                        .map(|(addr, _)| addr)
+                        .filter(|addr| !request.devices.contains(addr))
+                        .map(|addr| addr.to_string())
+                        .collect();
+                    if !foreign.is_empty() {
+                        eprintln!(
+                            "refused: state {} records device(s) {} that are not VFIO devices of VM {name:?}; managed restore will not rebind foreign devices (use raw vfio restore --state {} if that record is really yours)",
+                            state.display(),
+                            foreign.join(", "),
+                            state.display()
+                        );
+                        return ExitCode::from(1);
+                    }
+                    let steps = restore_steps_for(&recorded);
+                    for step in &steps {
+                        println!("restore: {}", step.describe());
+                    }
+                    if !execute {
+                        println!("dry run: nothing was unbound, written, or executed");
+                        return ExitCode::SUCCESS;
+                    }
+                    match execute_vfio_steps(&steps, &sysfs_root, path_dirs) {
+                        Ok(report) => {
+                            for done in &report.completed {
+                                println!("done: {done}");
+                            }
+                            match std::fs::remove_file(&state) {
+                                Ok(()) => {
+                                    println!("restored; state {} removed", state.display())
+                                }
+                                Err(e) => println!(
+                                    "restored; could not remove state {}: {e}",
+                                    state.display()
+                                ),
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "restore failed after {} completed step(s): {}",
+                                err.completed.len(),
+                                err.message
+                            );
+                            for done in &err.completed {
+                                eprintln!("completed before failure: {done}");
+                            }
+                            eprintln!("state kept at {} for retry", state.display());
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => usage(),
+    }
+}
+
+/// Print a core-rendered block, guaranteeing exactly the
+/// trailing newline the following `println!` notes need.
+fn print_block(block: &str) {
+    print!("{block}");
+    if !block.ends_with('\n') {
+        println!();
+    }
+}
+
+/// `vm shared <registry.txt> <name> plan|status|serve
+/// [--virtiofsd PATH] [--timeout-secs N] [--execute]` —
+/// managed shared folders for a registered VM, the
+/// counterpart of `vm control` / `vm guest` for the saved
+/// spec's `--share` / `--share-virtiofs` folders: resolve
+/// them from the registry instead of making the operator
+/// retype tags and host paths. `plan` prints the resolved
+/// folders and daemon argvs, `status` probes host paths
+/// and virtiofs sockets by metadata only (never connects;
+/// exit 0 only when every folder is ready), `serve`
+/// supervises the virtiofsd daemons through the guarded
+/// [`DaemonSupervisor`] and holds them for `--timeout-secs`
+/// (default 30, as `tpm serve`), dry-run unless
+/// `--execute`. 9p folders need no daemon — QEMU serves
+/// them built-in — so a 9p-only spec's serve dry-run just
+/// prints the plan and that note, while `--execute`
+/// refuses honestly rather than hold nothing. A spec
+/// without shared folders is refused with the re-register
+/// remedy. Arguments are validated strictly (exit 2)
+/// before the registry is read, as in `vm guest`.
+fn vm_shared_cli(args: &[String]) -> ExitCode {
+    let (Some(registry_file), Some(name), Some(action)) = (args.get(2), args.get(3), args.get(4))
+    else {
+        return usage();
+    };
+    if registry_file.starts_with("--") || name.starts_with("--") {
+        return usage();
+    }
+    let rest = &args[5..];
+    // Validate the action and serve flags before reading
+    // the registry, so a malformed invocation never opens
+    // it (same rule as vm guest / vm control). The serve
+    // flags are serve-only: plan/status take no rest args.
+    let mut execute = false;
+    let mut virtiofsd: Option<PathBuf> = None;
+    let mut timeout_secs: Option<u64> = None;
+    match action.as_str() {
+        "plan" | "status" => {
+            if !rest.is_empty() {
+                return usage();
+            }
+        }
+        "serve" => {
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--execute" => {
+                        if execute {
+                            eprintln!("repeated --execute");
+                            return usage();
+                        }
+                        execute = true;
+                    }
+                    "--virtiofsd" => {
+                        if virtiofsd.is_some() {
+                            return usage();
+                        }
+                        match rest.get(i + 1) {
+                            Some(v) if !v.is_empty() && !v.starts_with("--") => {
+                                virtiofsd = Some(PathBuf::from(v));
+                                i += 1;
+                            }
+                            _ => return usage(),
+                        }
+                    }
+                    "--timeout-secs" => {
+                        if timeout_secs.is_some() {
+                            return usage();
+                        }
+                        // Canonical decimal only (`+5`, `05`,
+                        // `0x10` refuse), 1..=3600 as in
+                        // vm control / tpm serve.
+                        let parsed = rest.get(i + 1).and_then(|v| {
+                            let canonical = !v.is_empty()
+                                && v.bytes().all(|b| b.is_ascii_digit())
+                                && !(v.len() > 1 && v.starts_with('0'));
+                            canonical.then(|| v.parse::<u64>().ok()).flatten()
+                        });
+                        match parsed {
+                            Some(n) if (1..=3600).contains(&n) => {
+                                timeout_secs = Some(n);
+                                i += 1;
+                            }
+                            _ => {
+                                eprintln!("--timeout-secs must be 1..=3600");
+                                return usage();
+                            }
+                        }
+                    }
+                    flag if flag.starts_with("--") => {
+                        eprintln!("unknown flag {flag}");
+                        return usage();
+                    }
+                    _ => return usage(),
+                }
+                i += 1;
+            }
+        }
+        _ => return usage(),
+    }
+    let file = PathBuf::from(registry_file);
+    let (registry, skipped, _) = match load_vm_registry_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+    }
+    let Some(spec) = registry.get(name) else {
+        eprintln!("refused: no VM named {name:?} in {}", file.display());
+        return ExitCode::from(1);
+    };
+    if spec.shared_folders.is_empty() {
+        eprintln!(
+            "refused: VM {name:?} was registered without --share/--share-virtiofs, so it \
+             has no shared folders to plan, probe, or serve; re-register it with \
+             --share tag=/abs/path[:ro] and/or --share-virtiofs tag=/abs/path[:ro] and \
+             restart it with vm-run --registry"
+        );
+        return ExitCode::from(1);
+    }
+    match action.as_str() {
+        "plan" => {
+            print_block(&render_plan(spec));
+            println!(
+                "managed serve: crabby-compat vm shared {} {} serve [--execute] \
+                 (supervises the virtiofsd daemons only; 9p shares are served by \
+                 QEMU itself, and virtiofsd must be listening before QEMU starts)",
+                file.display(),
+                name
+            );
+            ExitCode::SUCCESS
+        }
+        "status" => {
+            // Metadata only: core never connects to a
+            // virtiofs socket, so a running daemon is not
+            // disturbed and a stale socket cannot pass as
+            // live beyond what its state label claims.
+            let statuses = folder_statuses(spec);
+            print_block(&shared_render_status(&statuses));
+            if shared_all_ready(&statuses) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        "serve" => {
+            let argvs = daemon_argvs(spec);
+            if argvs.is_empty() {
+                // 9p-only: QEMU serves the shares built-in,
+                // there is no daemon to supervise. Dry-run
+                // still shows the plan; execute refuses
+                // rather than pretend to hold something.
+                if !execute {
+                    print_block(&render_plan(spec));
+                    println!(
+                        "note: every shared folder uses 9p, which QEMU serves \
+                         built-in; no virtiofsd daemon to supervise"
+                    );
+                    println!("dry run: nothing spawned (pass --execute to serve)");
+                    return ExitCode::SUCCESS;
+                }
+                eprintln!(
+                    "refused: VM {name:?} has only 9p shared folders, which QEMU \
+                     serves built-in; there is no virtiofsd daemon to supervise, \
+                     so serve --execute would hold nothing (start the VM with \
+                     vm-run --registry instead)"
+                );
+                return ExitCode::from(1);
+            }
+            let binary = match virtiofsd {
+                Some(path) => Some(path),
+                None => detect_virtiofsd(&ProbeRoots::from_env().path_dirs),
+            };
+            if !execute {
+                for argv in &argvs {
+                    println!("would spawn: {}", argv.join(" "));
+                }
+                match &binary {
+                    Some(path) => println!("virtiofsd binary: {}", path.display()),
+                    None => {
+                        println!("virtiofsd binary: not found on PATH or in libexec (unavailable)")
+                    }
+                }
+                println!(
+                    "would hold {} virtiofsd daemon(s) for {}s, then stop them \
+                     and remove their sockets",
+                    argvs.len(),
+                    timeout_secs.unwrap_or(30)
+                );
+                println!("dry run: nothing spawned (pass --execute to serve)");
+                return ExitCode::SUCCESS;
+            }
+            let Some(binary) = binary else {
+                eprintln!(
+                    "unavailable: virtiofsd not found on PATH or in libexec; \
+                     nothing spawned (pass --virtiofsd PATH to pin one)"
+                );
+                return ExitCode::from(1);
+            };
+            // spawn_all re-validates the pinned binary
+            // (absolute, executable, named virtiofsd) and
+            // every argv shape before spawning anything.
+            let mut supervisor =
+                match DaemonSupervisor::spawn_all(&argvs, &binary, Duration::from_secs(10)) {
+                    Ok(supervisor) => supervisor,
+                    Err(e) => {
+                        eprintln!("refused: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+            let hold = Duration::from_secs(timeout_secs.unwrap_or(30));
+            println!(
+                "virtiofsd serving {} daemon(s) for VM {name:?}; holding for {:?}",
+                supervisor.len(),
+                hold
+            );
+            std::thread::sleep(hold);
+            supervisor.stop();
+            println!("virtiofsd stopped; sockets removed");
+            ExitCode::SUCCESS
+        }
+        _ => usage(),
+    }
+}
+
+/// Print a core-rendered report, guaranteeing exactly the
+/// renderer's text plus a terminating newline.
+fn print_rendered(text: &str) {
+    print!("{text}");
+    if !text.ends_with('\n') {
+        println!();
+    }
+}
+
+/// `vm disk <registry.txt> <name> plan|status|inspect|
+/// snapshot-create <snap>|snapshot-revert <snap>|
+/// snapshot-delete <snap>|clone <dest.qcow2>|resize <gib>
+/// [--image-registry FILE --state stopped [--execute]]` —
+/// managed disk bridge for a registered VM: resolve the
+/// saved spec's disk path instead of making the operator
+/// retype it (and its image-registry id) for raw
+/// `image snapshot-*|clone|resize`. `plan`/`status`/
+/// `inspect` are read-only probes of that path. Mutating
+/// actions require `--image-registry FILE` holding an
+/// entry for the exact spec disk path (snapshots are
+/// resolved by name within that image) plus the operator's
+/// `--state stopped` assertion — the stopped state is
+/// asserted, never probed — and are dry-run unless
+/// `--execute`, delegating to the same vmimage plans,
+/// guarded executor, and registry write-back as the raw
+/// image CLI. All argument validation is strict (exit 2)
+/// and happens before either registry is read.
+fn vm_disk_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
+    let (Some(registry_file), Some(name), Some(action)) = (args.get(2), args.get(3), args.get(4))
+    else {
+        return usage();
+    };
+    if registry_file.starts_with("--") || name.starts_with("--") {
+        return usage();
+    }
+    let read_only = matches!(action.as_str(), "plan" | "status" | "inspect");
+    let mutating = matches!(
+        action.as_str(),
+        "snapshot-create" | "snapshot-revert" | "snapshot-delete" | "clone" | "resize"
+    );
+    if !read_only && !mutating {
+        return usage();
+    }
+    // Strict flag/positional parse before any registry read
+    // (same rule as vm control / vm guest).
+    let mut positional: Vec<&str> = Vec::new();
+    let mut image_registry: Option<&str> = None;
+    let mut state: Option<&str> = None;
+    let mut execute = false;
+    let rest = &args[5..];
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--execute" => {
+                if execute {
+                    eprintln!("--execute given twice");
+                    return usage();
+                }
+                execute = true;
+            }
+            "--image-registry" => {
+                if image_registry.is_some() {
+                    eprintln!("--image-registry given twice");
+                    return usage();
+                }
+                match rest
+                    .get(i + 1)
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                {
+                    Some(v) => image_registry = Some(v.as_str()),
+                    None => return usage(),
+                }
+                i += 1;
+            }
+            "--state" => {
+                if state.is_some() {
+                    eprintln!("--state given twice");
+                    return usage();
+                }
+                match rest
+                    .get(i + 1)
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                {
+                    Some(v) => state = Some(v.as_str()),
+                    None => return usage(),
+                }
+                i += 1;
+            }
+            flag if flag.starts_with("--") => {
+                eprintln!("unknown flag {flag}");
+                return usage();
+            }
+            other => positional.push(other),
+        }
+        i += 1;
+    }
+    // Flag/action matrix: the mutating flags belong only to
+    // mutating actions, and there --image-registry plus an
+    // exact `--state stopped` assertion are required.
+    if read_only && (image_registry.is_some() || state.is_some() || execute) {
+        eprintln!(
+            "--image-registry/--state/--execute apply only to \
+             snapshot-create|snapshot-revert|snapshot-delete|clone|resize"
+        );
+        return usage();
+    }
+    if mutating && image_registry.is_none() {
+        eprintln!("{action} requires --image-registry FILE");
+        return usage();
+    }
+    if mutating && state != Some("stopped") {
+        eprintln!("{action} requires --state stopped (the stopped state is operator-asserted)");
+        return usage();
+    }
+    let operand: Option<&str> = match (read_only, positional.as_slice()) {
+        (true, []) => None,
+        (false, [one]) if !one.is_empty() => Some(one),
+        _ => return usage(),
+    };
+    // Operand shape is validated here too, before any
+    // registry read: snapshot names use the vmimage rule,
+    // resize takes a canonical positive GiB count.
+    let mut resize_gib: Option<u32> = None;
+    match action.as_str() {
+        "snapshot-create" | "snapshot-revert" | "snapshot-delete" => {
+            if !valid_snapshot_name(operand.unwrap_or_default()) {
+                eprintln!("invalid snapshot name {:?}", operand.unwrap_or_default());
+                return usage();
+            }
+        }
+        "resize" => {
+            let raw = operand.unwrap_or_default();
+            let parsed = raw.parse::<u32>().ok().filter(|gib| *gib > 0);
+            match parsed {
+                Some(gib) if gib.to_string() == raw => resize_gib = Some(gib),
+                _ => {
+                    eprintln!("resize <gib> must be a canonical positive integer");
+                    return usage();
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let file = PathBuf::from(registry_file);
+    let (registry, skipped, _) = match load_vm_registry_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+    }
+    let Some(spec) = registry.get(name) else {
+        eprintln!("refused: no VM named {name:?} in {}", file.display());
+        return ExitCode::from(1);
+    };
+
+    if read_only {
+        let report = probe_vm_disk(spec);
+        let ready = matches!(report.state, VmDiskState::Ready);
+        match action.as_str() {
+            "plan" => {
+                print_rendered(&render_vm_disk_plan(spec, &report));
+                ExitCode::SUCCESS
+            }
+            "status" => {
+                print_rendered(&render_vm_disk_status(&report));
+                if ready {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            _ => {
+                // inspect: status plus the inspection detail
+                // behind the verdict.
+                print_rendered(&render_vm_disk_status(&report));
+                if let Some(got) = &report.inspection {
+                    println!("path: {}", got.path.display());
+                    println!(
+                        "format: {}{}",
+                        got.format.label(),
+                        if got.format_verified {
+                            " (verified by header)"
+                        } else {
+                            " (by extension only)"
+                        }
+                    );
+                    println!("size on disk: {} bytes", got.size_on_disk_bytes);
+                    if let Some(h) = &got.qcow2 {
+                        println!("qcow2 version: {}", h.version);
+                        println!(
+                            "virtual size: {} GiB",
+                            h.virtual_size_bytes / (1024 * 1024 * 1024)
+                        );
+                        println!("internal snapshots: {}", h.internal_snapshots);
+                        if let Some(backing) = &h.backing_file {
+                            println!("backing file: {backing}");
+                        }
+                    }
+                    for w in &got.warnings {
+                        println!("warning: {w}");
+                    }
+                }
+                if ready {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+        }
+    } else {
+        let image_registry_file = image_registry.expect("required above");
+        let (mut images, skipped, existed) =
+            match load_image_registry_file(std::path::Path::new(image_registry_file)) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("cannot read registry {image_registry_file}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+        if !existed {
+            eprintln!("cannot read registry {image_registry_file}: does not exist");
+            return ExitCode::from(1);
+        }
+        if skipped > 0 {
+            println!("warning: {skipped} registry line(s) skipped as invalid");
+        }
+        // Exact-path resolution first: an unregistered disk
+        // (or unknown snapshot name) is refused with the
+        // core remedy before qemu-img is even probed.
+        let image = match resolve_registered_image(&images, spec) {
+            Ok(image) => image.clone(),
+            Err(e) => {
+                eprintln!("refused: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let snapshot = match action.as_str() {
+            "snapshot-revert" | "snapshot-delete" => {
+                match resolve_registered_snapshot(&images, &image.id, operand.unwrap_or_default()) {
+                    Ok(snapshot) => Some(snapshot.clone()),
+                    Err(e) => {
+                        eprintln!("refused: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            _ => None,
+        };
+        let tools = probe_tools(&roots.path_dirs);
+        let Some(qemu_img) = tools.qemu_img.path.as_ref() else {
+            eprintln!("{}", tools.qemu_img.describe());
+            return ExitCode::from(1);
+        };
+        let qemu_img = qemu_img.to_string_lossy().into_owned();
+        // Registry write-back action, applied only after
+        // exit 0, exactly as the raw image CLI does.
+        enum WriteBack {
+            None,
+            AddSnapshot(Snapshot),
+            RemoveSnapshot(String),
+        }
+        let mut write_back = WriteBack::None;
+        let plan: Result<ImagePlan, Vec<String>> = match action.as_str() {
+            "snapshot-create" => {
+                let snap_name = operand.unwrap_or_default();
+                let snap = Snapshot {
+                    id: format!("qemu-{}-{snap_name}", image.id),
+                    image_id: image.id.clone(),
+                    name: snap_name.to_string(),
+                    parent: None,
+                    kind: SnapshotKind::Internal,
+                    overlay_path: None,
+                    created_unix: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0),
+                    description: "created via crabby-compat vm disk snapshot-create".into(),
+                };
+                let plan = plan_snapshot_create(&image, &snap, VmState::Stopped, &qemu_img);
+                if plan.is_ok() {
+                    write_back = WriteBack::AddSnapshot(snap);
+                }
+                plan
+            }
+            "snapshot-revert" => plan_snapshot_revert(
+                &images,
+                &snapshot.expect("resolved above").id,
+                VmState::Stopped,
+                &qemu_img,
+            ),
+            "snapshot-delete" => {
+                let snapshot_id = snapshot.expect("resolved above").id;
+                let plan = plan_snapshot_delete(&images, &snapshot_id, VmState::Stopped, &qemu_img);
+                if plan.is_ok() {
+                    write_back = WriteBack::RemoveSnapshot(snapshot_id);
+                }
+                plan
+            }
+            "clone" => plan_clone_image(
+                &image,
+                &PathBuf::from(operand.unwrap_or_default()),
+                VmState::Stopped,
+                &qemu_img,
+            ),
+            "resize" => plan_resize_image(
+                &image,
+                resize_gib.expect("validated above"),
+                VmState::Stopped,
+                &qemu_img,
+            ),
+            _ => return usage(),
+        };
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(errors) => {
+                for e in &errors {
+                    eprintln!("refused: {e}");
+                }
+                return ExitCode::from(1);
+            }
+        };
+        for step in &plan.steps {
+            println!("step: {step}");
+        }
+        for w in &plan.warnings {
+            println!("warning: {w}");
+        }
+        let mode = if execute {
+            ExecMode::Execute
+        } else {
+            ExecMode::DryRun
+        };
+        match execute_image_plan(&plan, mode) {
+            Ok(outcome) => {
+                print_outcome(&outcome);
+                let code = outcome_exit_code(&outcome);
+                if execute && code == ExitCode::SUCCESS {
+                    let changed = match write_back {
+                        WriteBack::None => false,
+                        WriteBack::AddSnapshot(snap) => match images.add_snapshot(snap) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: snapshot created but registry not updated: {e}"
+                                );
+                                false
+                            }
+                        },
+                        WriteBack::RemoveSnapshot(id) => match images.remove_snapshot(&id) {
+                            Ok(_) => true,
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: snapshot deleted but registry not updated: {e}"
+                                );
+                                false
+                            }
+                        },
+                    };
+                    if changed {
+                        match save_image_registry_file(
+                            std::path::Path::new(image_registry_file),
+                            &images,
+                        ) {
+                            Ok(()) => println!("registry updated: {image_registry_file}"),
+                            Err(e) => eprintln!("warning: cannot write registry: {e}"),
+                        }
+                    }
+                } else if !execute {
+                    println!("dry run: nothing executed (pass --execute to run qemu-img)");
+                }
+                code
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+/// `vm network <registry.txt> <name> plan|status` — managed
+/// network view for a registered VM, the counterpart of
+/// `vm control`/`vm guest` for the saved spec's network mode:
+/// resolve the mode from the registry and print the QEMU
+/// netdev argv fragments and exposure class it plans, instead
+/// of making the operator re-derive them from `vm-plan`
+/// output. Both actions are read-only and take no flags.
+/// `status` reports the same configured mode/exposure plus an
+/// honest runtime line: QEMU owns the netdev and nothing
+/// about its live state is recorded anywhere this command can
+/// read, so there is no live probe to run — it does not
+/// connect or bind anything and never fakes one. Every mode
+/// is a valid configured state (`off` included), so a spec
+/// that resolves exits 0 for both actions.
+fn vm_network_cli(args: &[String]) -> ExitCode {
+    let (Some(registry_file), Some(name), Some(action)) = (args.get(2), args.get(3), args.get(4))
+    else {
+        return usage();
+    };
+    // Validate everything before reading the registry, so a
+    // malformed invocation never opens it (same rule as
+    // vm control/guest): no flags are defined, so any extra
+    // positional or flag — unknown or repeated — is refused.
+    if registry_file.starts_with("--") || name.starts_with("--") || args.len() > 5 {
+        return usage();
+    }
+    if !matches!(action.as_str(), "plan" | "status") {
+        return usage();
+    }
+    let file = PathBuf::from(registry_file);
+    let (registry, skipped, existed) = match load_vm_registry_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+    }
+    if !existed {
+        eprintln!(
+            "refused: no VM registry at {}; register a VM first with \
+             `vm registry add {} <name> --disk FILE [--network nat|host-only|off]` \
+             (this command never creates the registry file)",
+            file.display(),
+            file.display()
+        );
+        return ExitCode::from(1);
+    }
+    let Some(spec) = registry.get(name) else {
+        eprintln!(
+            "refused: no VM named {name:?} in {}; register it with \
+             `vm registry add {} {name} --disk FILE [--network nat|host-only|off]`, \
+             or list registered VMs with `vm registry list {}`",
+            file.display(),
+            file.display(),
+            file.display()
+        );
+        return ExitCode::from(1);
+    };
+    let plan = crabby_compat::vm_network::network_plan(spec.network);
+    println!("vm: {} ({})", spec.name, spec.guest.label());
+    println!("network mode: {}", plan.mode_word);
+    println!("exposure: {}", plan.exposure);
+    println!("qemu argv:");
+    for fragment in &plan.argv {
+        println!("  {fragment}");
+    }
+    for note in &plan.notes {
+        println!("note: {note}");
+    }
+    if action == "status" {
+        println!(
+            "runtime: not observable from the registry — QEMU owns the \
+             netdev and nothing about its live state is recorded, so \
+             this is the configured mode/exposure only; status does \
+             not connect or bind anything to probe it"
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// `vm firmware <registry.txt> <name>
+/// plan|status|init-vars|reset-vars ...` — managed OVMF
+/// code/vars bridge for a registered VM, the counterpart of
+/// `vm control`/`vm guest` for the saved spec's firmware:
+/// resolve the registered code/vars paths instead of making
+/// the operator retype them. `plan`/`status` are read-only
+/// (status exits 0 only when both files are ready);
+/// `init-vars` copies a vars template to a missing per-VM
+/// vars file and `reset-vars` replaces an existing one,
+/// both dry-run unless `--execute`. Reset additionally
+/// requires `--state stopped`: replacing vars under a
+/// running guest would corrupt its boot entries, and the
+/// stopped state is operator-asserted (nothing here can
+/// prove QEMU is not running). A spec registered without
+/// firmware is refused with the core remedy. Arguments are
+/// validated strictly (usage, exit 2) before the registry
+/// is read, same rule as `vm control`/`vm guest`.
+fn vm_firmware_cli(args: &[String]) -> ExitCode {
+    let (Some(registry_file), Some(name), Some(action)) = (args.get(2), args.get(3), args.get(4))
+    else {
+        return usage();
+    };
+    if registry_file.is_empty()
+        || registry_file.starts_with("--")
+        || name.is_empty()
+        || name.starts_with("--")
+    {
+        return usage();
+    }
+    if !matches!(
+        action.as_str(),
+        "plan" | "status" | "init-vars" | "reset-vars"
+    ) {
+        return usage();
+    }
+    // Strict flag parse: known flags only, each at most
+    // once, values present, non-empty, and not swallowing
+    // the next flag; no extra positionals.
+    let rest = &args[5..];
+    let mut template: Option<&str> = None;
+    let mut state: Option<&str> = None;
+    let mut execute = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--template" | "--state" => {
+                let slot = if rest[i] == "--template" {
+                    &mut template
+                } else {
+                    &mut state
+                };
+                if slot.is_some() {
+                    return usage();
+                }
+                let Some(value) = rest.get(i + 1).map(String::as_str) else {
+                    return usage();
+                };
+                if value.is_empty() || value.starts_with("--") {
+                    return usage();
+                }
+                *slot = Some(value);
+                i += 1;
+            }
+            "--execute" => {
+                if execute {
+                    return usage();
+                }
+                execute = true;
+            }
+            _ => return usage(),
+        }
+        i += 1;
+    }
+    // Flag/action matrix: plan/status take no flags at
+    // all; init-vars needs a template and forbids --state
+    // (nothing is replaced, so no stopped assertion);
+    // reset-vars needs a template plus exactly
+    // `--state stopped`.
+    let matrix_ok = match action.as_str() {
+        "plan" | "status" => template.is_none() && state.is_none() && !execute,
+        "init-vars" => template.is_some() && state.is_none(),
+        "reset-vars" => template.is_some() && state == Some("stopped"),
+        _ => false,
+    };
+    if !matrix_ok {
+        return usage();
+    }
+    let file = PathBuf::from(registry_file);
+    let (registry, skipped, _) = match load_vm_registry_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+    }
+    let Some(spec) = registry.get(name) else {
+        eprintln!("refused: no VM named {name:?} in {}", file.display());
+        return ExitCode::from(1);
+    };
+    let fw = match firmware_from_spec(spec) {
+        Ok(fw) => fw,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match action.as_str() {
+        "plan" => {
+            let status = probe_firmware(fw);
+            print_rendered(&render_firmware_plan(name, fw, &status));
+            ExitCode::SUCCESS
+        }
+        "status" => {
+            let status = probe_firmware(fw);
+            print_rendered(&render_firmware_status(name, fw, &status));
+            if status.all_ready() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        "init-vars" | "reset-vars" => {
+            let template = std::path::Path::new(template.expect("matrix checked above"));
+            let outcome = if action == "init-vars" {
+                init_vars(fw, template, execute)
+            } else {
+                reset_vars(fw, template, execute)
+            };
+            match outcome {
+                Ok(vars_action) => {
+                    print_rendered(&vars_action.render(action));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => usage(),
+    }
+}
+
+/// `vm resources <registry.txt> <name> plan|status
+/// [--meminfo PATH] [--kvm-path PATH]` — read-only host
+/// resource fit report for a registered VM: probe the
+/// host CPU count, total/available RAM (bounded
+/// `/proc/meminfo` read), and KVM device presence, then
+/// assess the saved spec's vCPUs, RAM, and KVM want
+/// against that snapshot. The KVM path is only ever
+/// inspected by metadata — never opened — and a symlink
+/// or non-character-device there is reported, not
+/// followed into use. `--meminfo`/`--kvm-path` inject
+/// fixture or operator-chosen probe paths instead of the
+/// `/proc/meminfo` and `/dev/kvm` defaults. `plan` is a
+/// report and exits 0 even when the spec does not fit
+/// (the problems are printed inside it); `status` prints
+/// the same assessment ending in a fit/unfit verdict and
+/// exits 0 only when the spec fits. Nothing is created,
+/// connected to, or spawned.
+fn vm_resources_cli(args: &[String]) -> ExitCode {
+    let (Some(registry_file), Some(name), Some(action)) = (args.get(2), args.get(3), args.get(4))
+    else {
+        return usage();
+    };
+    if registry_file.starts_with("--") || name.starts_with("--") {
+        return usage();
+    }
+    if !matches!(action.as_str(), "plan" | "status") {
+        return usage();
+    }
+    // Validate the flags before reading the registry, so a
+    // malformed invocation never opens it (same rule as
+    // vm guest): only --meminfo/--kvm-path, each at most
+    // once, each with a non-empty, non-flag value, and no
+    // extra arguments.
+    let mut meminfo: Option<&str> = None;
+    let mut kvm_path: Option<&str> = None;
+    let mut rest = &args[5..];
+    while !rest.is_empty() {
+        let [flag, value, tail @ ..] = rest else {
+            return usage();
+        };
+        if value.is_empty() || value.starts_with("--") {
+            return usage();
+        }
+        let slot = match flag.as_str() {
+            "--meminfo" => &mut meminfo,
+            "--kvm-path" => &mut kvm_path,
+            _ => return usage(),
+        };
+        if slot.is_some() {
+            return usage();
+        }
+        *slot = Some(value.as_str());
+        rest = tail;
+    }
+    let file = PathBuf::from(registry_file);
+    let (registry, skipped, _) = match load_vm_registry_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+    }
+    let Some(spec) = registry.get(name) else {
+        eprintln!("refused: no VM named {name:?} in {}", file.display());
+        return ExitCode::from(1);
+    };
+    let host = probe_host_resources(
+        std::path::Path::new(meminfo.unwrap_or("/proc/meminfo")),
+        std::path::Path::new(kvm_path.unwrap_or("/dev/kvm")),
+    );
+    let print_report = |text: String| {
+        print!("{text}");
+        if !text.ends_with('\n') {
+            println!();
+        }
+    };
+    match action.as_str() {
+        "plan" => {
+            print_report(render_resource_plan(spec, &host));
+            ExitCode::SUCCESS
+        }
+        _ => {
+            let fit = assess_resources(spec, &host).is_fit();
+            print_report(render_resource_status(spec, &host));
+            if fit {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+/// `profile show <store.txt> <id> [--prefix-registry FILE]`:
+/// read-only readiness for one stored profile (profile_status).
+/// Arguments are validated strictly before either file is read,
+/// so a malformed invocation never opens the store or registry.
+/// A missing store/registry exits 1 and is never created;
+/// corrupt lines are warned and skipped, mirroring the other
+/// profile/registry commands. Detection is presence-only, so a
+/// ready verdict is not proof the program launches. Exit 0 only
+/// when the profile is ready.
+fn profile_show_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut prefix_registry: Option<PathBuf> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prefix-registry" => {
+                if prefix_registry.is_some() {
+                    eprintln!("--prefix-registry given twice");
+                    return usage();
+                }
+                // A flag-like value is refused, never swallowed:
+                // `--prefix-registry --bogus` is a usage error,
+                // not a registry file named `--bogus`.
+                let Some(value) = args.get(i + 1).filter(|v| !v.starts_with("--")) else {
+                    eprintln!("--prefix-registry needs a value");
+                    return usage();
+                };
+                prefix_registry = Some(PathBuf::from(value));
+                i += 1;
+            }
+            flag if flag.starts_with("--") => {
+                eprintln!("unknown flag {flag}");
+                return usage();
+            }
+            other => positional.push(other),
+        }
+        i += 1;
+    }
+    let [store_arg, id] = positional.as_slice() else {
+        return usage();
+    };
+    let file = PathBuf::from(store_arg);
+    let (store, skipped, existed) = match load_profile_store_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt profile line(s) skipped");
+    }
+    if !existed {
+        eprintln!(
+            "refused: no profile store at {} (profile show never creates it)",
+            file.display()
+        );
+        return ExitCode::from(1);
+    }
+    let Some(profile) = store.profiles().iter().find(|p| p.id == *id) else {
+        eprintln!(
+            "refused: no profile {id:?} in the store (see `profile list {}`)",
+            file.display()
+        );
+        return ExitCode::from(1);
+    };
+    // The registry, when named, is loaded even if the profile
+    // pins no prefix: a missing/corrupt registry the caller
+    // explicitly pointed at must not pass silently.
+    let registry = match &prefix_registry {
+        Some(registry_file) => {
+            let (registry, skipped, existed) = match load_registry_file(registry_file) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            if skipped > 0 {
+                eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+            }
+            if !existed {
+                eprintln!(
+                    "refused: no prefix registry at {} (profile show never creates it)",
+                    registry_file.display()
+                );
+                return ExitCode::from(1);
+            }
+            Some(registry)
+        }
+        None => None,
+    };
+    let prefix_check = match (&profile.settings.prefix_id, &registry) {
+        (Some(prefix_id), Some(registry)) => Some(match registry.get(prefix_id) {
+            Some(entry) => PrefixCheck::Found {
+                path: entry.path.display().to_string(),
+                health: inspect_prefix(&entry.path).health.label(),
+            },
+            None => PrefixCheck::MissingFromRegistry,
+        }),
+        (Some(_), None) => Some(PrefixCheck::NotChecked),
+        (None, _) => None,
+    };
+    let detected: Vec<DetectedRuntimeSummary> = detect_runtimes(roots)
+        .iter()
+        .map(DetectedRuntimeSummary::from_install)
+        .collect();
+    let status = assess_profile(profile, &detected, prefix_check.as_ref());
+    let rendered = render_profile_status(profile, &status, &detected, prefix_check.as_ref());
+    print!("{rendered}");
+    if !rendered.ends_with('\n') {
+        println!();
+    }
+    if status.is_ready() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// `vm clone <registry.txt> <name> <new-name> --disk FILE
+/// [--strip-unique] [--execute]` — clone a registered spec
+/// under a new name pointing at a new disk. Spec only: the
+/// disk image itself is never copied (that is `image clone`
+/// territory, against the image registry). Dry run unless
+/// `--execute`, which registers the clone spec and saves the
+/// registry; a missing registry is refused, never created.
+/// Arguments are validated strictly (exit 2) before the
+/// registry is read, same rule as `vm control`/`vm guest`.
+fn vm_clone_cli(args: &[String]) -> ExitCode {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut disk: Option<&str> = None;
+    let mut strip_unique = false;
+    let mut execute = false;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--disk" => {
+                if disk.is_some() {
+                    return usage();
+                }
+                let Some(v) = args
+                    .get(i + 1)
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                else {
+                    return usage();
+                };
+                disk = Some(v);
+                i += 1;
+            }
+            "--strip-unique" => {
+                if strip_unique {
+                    return usage();
+                }
+                strip_unique = true;
+            }
+            "--execute" => {
+                if execute {
+                    return usage();
+                }
+                execute = true;
+            }
+            flag if flag.starts_with("--") => {
+                eprintln!("unknown flag {flag}");
+                return usage();
+            }
+            other => positional.push(other),
+        }
+        i += 1;
+    }
+    let (Some(registry_file), Some(name), Some(new_name)) =
+        (positional.first(), positional.get(1), positional.get(2))
+    else {
+        return usage();
+    };
+    if positional.len() > 3 {
+        return usage();
+    }
+    let Some(disk) = disk else {
+        eprintln!("--disk FILE is required (the clone spec points at it; nothing is copied)");
+        return usage();
+    };
+    let file = PathBuf::from(registry_file);
+    let (mut registry, skipped, existed) = match load_vm_registry_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+    }
+    if !existed {
+        eprintln!(
+            "refused: no VM registry file at {}; register a VM first with \
+             vm registry add (clone never creates the registry)",
+            file.display()
+        );
+        return ExitCode::from(1);
+    }
+    let Some(source) = registry.get(name).cloned() else {
+        eprintln!(
+            "refused: no VM named {name:?} in {}; run vm registry list {} \
+             to see the registered VMs",
+            file.display(),
+            file.display()
+        );
+        return ExitCode::from(1);
+    };
+    // Duplicate new name is refused before anything is
+    // planned or written, dry run included; registry.add
+    // would refuse it too, but only after a dry run had
+    // already printed a plan that cannot land.
+    if registry.get(new_name).is_some() {
+        eprintln!(
+            "refused: a VM named {new_name:?} is already registered in {}; \
+             remove it first or pick another new name",
+            file.display()
+        );
+        return ExitCode::from(1);
+    }
+    let plan = match plan_vm_clone(&source, new_name, std::path::Path::new(disk), strip_unique) {
+        Ok(plan) => plan,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if execute {
+        if let Err(e) = registry.add(plan.spec.clone()) {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+        if let Err(e) = save_vm_registry_file(&file, &registry) {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    let text = render_vm_clone(name, &plan, execute);
+    print!("{text}");
+    if !text.ends_with('\n') {
+        println!();
+    }
+    ExitCode::SUCCESS
+}
+
+/// A profile id as typed on the command line: non-empty, no
+/// whitespace or control characters, no leading `-` (which
+/// would read as a flag).
+fn valid_profile_id_arg(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// `profile copy <src-store.txt> <id> <dst-store.txt>
+/// [--as NEWID] [--execute]`: copy one profile between stores
+/// (profile_copy.rs). Dry run by default: prints the plan and
+/// writes nothing — a missing destination is not created and
+/// an existing one stays byte-for-byte unchanged. `--execute`
+/// adds the planned profile to the destination store and saves
+/// only that file (creating it if needed); the source is never
+/// written, so copying within one store needs `--as` to avoid
+/// the id collision. Env values are never printed.
+fn profile_copy_cli(args: &[String]) -> ExitCode {
+    // Strict validation before any file is read, so a malformed
+    // invocation never opens either store.
+    let (Some(src), Some(id), Some(dst)) = (args.get(2), args.get(3), args.get(4)) else {
+        return usage();
+    };
+    if src.starts_with("--") || dst.starts_with("--") || !valid_profile_id_arg(id) {
+        return usage();
+    }
+    let mut as_id: Option<&str> = None;
+    let mut execute = false;
+    let mut i = 5;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--execute" => {
+                if execute {
+                    eprintln!("repeated flag --execute");
+                    return usage();
+                }
+                execute = true;
+                i += 1;
+            }
+            "--as" => {
+                if as_id.is_some() {
+                    eprintln!("repeated flag --as");
+                    return usage();
+                }
+                let Some(value) = args.get(i + 1).filter(|v| !v.starts_with("--")) else {
+                    eprintln!("--as needs a value");
+                    return usage();
+                };
+                if !valid_profile_id_arg(value) {
+                    return usage();
+                }
+                as_id = Some(value);
+                i += 2;
+            }
+            _ => return usage(),
+        }
+    }
+    let src_path = PathBuf::from(src);
+    let dst_path = PathBuf::from(dst);
+    let (src_store, src_skipped, src_existed) = match load_profile_store_file(&src_path) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if !src_existed {
+        eprintln!(
+            "refused: no profile store at {} (source is never created)",
+            src_path.display()
+        );
+        return ExitCode::from(1);
+    }
+    if src_skipped > 0 {
+        eprintln!("warning: {src_skipped} corrupt profile line(s) skipped in source store");
+    }
+    let (mut dst_store, dst_skipped, _dst_existed) = match load_profile_store_file(&dst_path) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if dst_skipped > 0 {
+        eprintln!("warning: {dst_skipped} corrupt profile line(s) skipped in destination store");
+    }
+    let plan = match plan_profile_copy(&src_store, id, &dst_store, as_id) {
+        Ok(plan) => plan,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if !execute {
+        let text = render_profile_copy_plan(&plan, src, dst, false);
+        print!("{text}");
+        if !text.ends_with('\n') {
+            println!();
+        }
+        return ExitCode::SUCCESS;
+    }
+    // Render before the profile moves into the store; print
+    // only after the save succeeds so the report never claims
+    // a copy that did not land.
+    let text = render_profile_copy_plan(&plan, src, dst, true);
+    let copied_id = plan.profile.id.clone();
+    if let Err(e) = dst_store.add(plan.profile) {
+        eprintln!("refused: {e}");
+        return ExitCode::from(1);
+    }
+    if let Err(e) = save_profile_store_file(&dst_path, &dst_store) {
+        eprintln!("refused: {e}");
+        return ExitCode::from(1);
+    }
+    print!("{text}");
+    if !text.ends_with('\n') {
+        println!();
+    }
+    println!("copied profile {copied_id:?} to {}", dst_path.display());
+    ExitCode::SUCCESS
+}
+
+/// `gaming status <settings.txt> [--game <exe>]`: read-only
+/// readiness report over the same bounded read + parser path as
+/// `gaming import`. Strict argument validation (usage, exit 2)
+/// runs before the settings file is touched; a missing or
+/// unparseable file and a not-ready assessment exit 1. Nothing
+/// is written or launched.
+fn gaming_status_cli(args: &[String]) -> ExitCode {
+    let Some(file) = args.first() else {
+        return usage();
+    };
+    if file.is_empty() || file.starts_with("--") {
+        eprintln!("gaming status needs a settings file path");
+        return usage();
+    }
+    let mut game: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--game" => {
+                if game.is_some() {
+                    eprintln!("repeated flag --game");
+                    return usage();
+                }
+                match args.get(i + 1) {
+                    Some(exe) if !exe.is_empty() && !exe.starts_with("--") => {
+                        game = Some(exe.clone());
+                        i += 1;
+                    }
+                    _ => {
+                        eprintln!("--game needs an executable name");
+                        return usage();
+                    }
+                }
+            }
+            other if other.starts_with("--") => {
+                eprintln!("unknown flag {other}");
+                return usage();
+            }
+            other => {
+                eprintln!("unexpected argument {other}");
+                return usage();
+            }
+        }
+        i += 1;
+    }
+    let text = match read_bounded_text(std::path::Path::new(file), MAX_TEXT_INPUT_BYTES) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("cannot read {file}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let import = match parse_gaming_compat(&text) {
+        Ok(v) => v,
+        Err(errors) => {
+            for e in &errors {
+                eprintln!("refused: {e}");
+            }
+            return ExitCode::from(1);
+        }
+    };
+    let assessment = assess_gaming(&import);
+    let shown = render_gaming_status(&import, &assessment, game.as_deref());
+    print!("{shown}");
+    if !shown.ends_with('\n') {
+        println!();
+    }
+    match &game {
+        None => {
+            if assessment.is_ready() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some(exe) => match resolve_game(&import, exe) {
+            None => {
+                println!(
+                    "no game assignment for {exe}: check the executable \
+                     name, or add an assignment for it in Settings"
+                );
+                ExitCode::from(1)
+            }
+            Some(resolved) => {
+                if resolved.profile.is_some() && assessment.is_ready() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+        },
+    }
+}
+
 /// Collect argv as UTF-8 strings. `std::env::args()` panics
 /// (rc101) on a non-UTF8 argument; a usage error is the honest
 /// refusal, so collect via `args_os` and convert explicitly.
@@ -2814,6 +6083,23 @@ fn main() -> ExitCode {
         Some("vm") if args.get(1).map(String::as_str) == Some("registry") => vm_registry_cli(&args),
         Some("vm") if args.get(1).map(String::as_str) == Some("control") => vm_control_cli(&args),
         Some("vm") if args.get(1).map(String::as_str) == Some("guest") => vm_guest_cli(&args),
+        Some("vm") if args.get(1).map(String::as_str) == Some("display") => vm_display_cli(&args),
+        Some("vm") if args.get(1).map(String::as_str) == Some("looking-glass") => {
+            vm_looking_glass_cli(&args, &roots)
+        }
+        Some("vm") if args.get(1).map(String::as_str) == Some("status") => vm_status_cli(&args),
+        Some("vm") if args.get(1).map(String::as_str) == Some("tpm") => vm_tpm_cli(&args, &roots),
+        Some("vm") if args.get(1).map(String::as_str) == Some("vfio") => {
+            vm_vfio_cli(&args, &roots.path_dirs)
+        }
+        Some("vm") if args.get(1).map(String::as_str) == Some("shared") => vm_shared_cli(&args),
+        Some("vm") if args.get(1).map(String::as_str) == Some("disk") => vm_disk_cli(&args, &roots),
+        Some("vm") if args.get(1).map(String::as_str) == Some("network") => vm_network_cli(&args),
+        Some("vm") if args.get(1).map(String::as_str) == Some("firmware") => vm_firmware_cli(&args),
+        Some("vm") if args.get(1).map(String::as_str) == Some("resources") => {
+            vm_resources_cli(&args)
+        }
+        Some("vm") if args.get(1).map(String::as_str) == Some("clone") => vm_clone_cli(&args),
         Some("vm-plan") => {
             let Some((
                 guest,
@@ -4606,8 +7892,410 @@ fn main() -> ExitCode {
                                 }
                             };
                         }
-                        _ => return usage(),
+                        _ => {
+                            // Managed form: `prefix drive <registry.txt>
+                            // <id> list|add <letter> <abs-target>
+                            // [--execute]|remove <letter> [--execute]`.
+                            // Strict shape validation (rc2) happens
+                            // before the registry file is read.
+                            let (Some(registry_file), Some(id), Some(action)) =
+                                (args.get(2), args.get(3), args.get(4).map(String::as_str))
+                            else {
+                                return usage();
+                            };
+                            if registry_file.is_empty()
+                                || id.is_empty()
+                                || registry_file.starts_with("--")
+                                || id.starts_with("--")
+                            {
+                                return usage();
+                            }
+                            let mut letter: Option<char> = None;
+                            let mut target: Option<PathBuf> = None;
+                            let mut execute = false;
+                            match action {
+                                "list" => {
+                                    if args.len() != 5 {
+                                        return usage();
+                                    }
+                                }
+                                "add" => {
+                                    if args.len() != 7 && args.len() != 8 {
+                                        return usage();
+                                    }
+                                    let Some(parsed) = parse_letter(&args[5]) else {
+                                        return usage();
+                                    };
+                                    letter = Some(parsed);
+                                    if args[6].starts_with("--") {
+                                        return usage();
+                                    }
+                                    target = Some(PathBuf::from(&args[6]));
+                                    execute = match &args[7..] {
+                                        [] => false,
+                                        [f] if f == "--execute" => true,
+                                        _ => return usage(),
+                                    };
+                                }
+                                "remove" => {
+                                    if args.len() != 6 && args.len() != 7 {
+                                        return usage();
+                                    }
+                                    let Some(parsed) = parse_letter(&args[5]) else {
+                                        return usage();
+                                    };
+                                    letter = Some(parsed);
+                                    execute = match &args[6..] {
+                                        [] => false,
+                                        [f] if f == "--execute" => true,
+                                        _ => return usage(),
+                                    };
+                                }
+                                _ => return usage(),
+                            }
+                            let file = PathBuf::from(registry_file);
+                            let (registry, skipped, existed) = match load_registry_file(&file) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    eprintln!("refused: {e}");
+                                    return ExitCode::from(1);
+                                }
+                            };
+                            if skipped > 0 {
+                                eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+                            }
+                            if !existed {
+                                eprintln!(
+                                    "refused: no registry file yet ({}); \
+                                     register a prefix first (nothing created)",
+                                    file.display()
+                                );
+                                return ExitCode::from(1);
+                            }
+                            let resolved = match resolve_managed_prefix(&registry, id) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    eprintln!("refused: {e}");
+                                    return ExitCode::from(1);
+                                }
+                            };
+                            match action {
+                                "list" => {
+                                    let got = inspect_prefix(&resolved.path);
+                                    let rendered = render_managed_drive_list(&resolved, &got);
+                                    print!("{rendered}");
+                                    if !rendered.ends_with('\n') {
+                                        println!();
+                                    }
+                                    return if got.health
+                                        == crabby_compat::prefix::PrefixHealth::Initialized
+                                    {
+                                        ExitCode::SUCCESS
+                                    } else {
+                                        ExitCode::from(1)
+                                    };
+                                }
+                                "add" => {
+                                    let (Some(letter), Some(target)) = (letter, target) else {
+                                        return usage();
+                                    };
+                                    println!(
+                                        "prefix: {} ({})",
+                                        resolved.id,
+                                        resolved.path.display()
+                                    );
+                                    if !execute {
+                                        let code = print_prefix_plan(plan_add_drive_mapping(
+                                            &resolved.path,
+                                            letter,
+                                            &target,
+                                        ));
+                                        if code == ExitCode::SUCCESS {
+                                            println!(
+                                                "nothing created; re-run with --execute to add"
+                                            );
+                                        }
+                                        return code;
+                                    }
+                                    return match execute_add_drive_mapping(
+                                        &resolved.path,
+                                        letter,
+                                        &target,
+                                    ) {
+                                        Ok(r) => {
+                                            println!(
+                                                "added drive {}: {} -> {}",
+                                                r.letter,
+                                                r.link.display(),
+                                                r.target.display()
+                                            );
+                                            for w in &r.warnings {
+                                                println!("warning: {w}");
+                                            }
+                                            ExitCode::SUCCESS
+                                        }
+                                        Err(errs) => {
+                                            for e in errs {
+                                                eprintln!("refused: {e}");
+                                            }
+                                            ExitCode::from(1)
+                                        }
+                                    };
+                                }
+                                "remove" => {
+                                    let Some(letter) = letter else {
+                                        return usage();
+                                    };
+                                    println!(
+                                        "prefix: {} ({})",
+                                        resolved.id,
+                                        resolved.path.display()
+                                    );
+                                    if !execute {
+                                        let code = print_prefix_plan(plan_remove_drive_mapping(
+                                            &resolved.path,
+                                            letter,
+                                        ));
+                                        if code == ExitCode::SUCCESS {
+                                            println!(
+                                                "nothing removed; re-run with --execute to remove"
+                                            );
+                                        }
+                                        return code;
+                                    }
+                                    return match execute_remove_drive_mapping(
+                                        &resolved.path,
+                                        letter,
+                                    ) {
+                                        Ok(r) => {
+                                            println!(
+                                                "removed drive {}: {} (was -> {}; target untouched)",
+                                                r.letter,
+                                                r.link.display(),
+                                                r.target.display()
+                                            );
+                                            ExitCode::SUCCESS
+                                        }
+                                        Err(errs) => {
+                                            for e in errs {
+                                                eprintln!("refused: {e}");
+                                            }
+                                            ExitCode::from(1)
+                                        }
+                                    };
+                                }
+                                _ => return usage(),
+                            }
+                        }
                     }
+                }
+                Some("run") => {
+                    // Managed-prefix launch: the registered entry
+                    // supplies the prefix path, kind, and runtime
+                    // choice; everything else mirrors the raw
+                    // top-level `run` Wine/Proton path. Dry run
+                    // unless --execute.
+                    let (Some(registry_file), Some(id), Some(program_arg)) =
+                        (args.get(2), args.get(3), args.get(4))
+                    else {
+                        return usage();
+                    };
+                    if registry_file.starts_with("--")
+                        || id.starts_with("--")
+                        || program_arg.starts_with("--")
+                    {
+                        return usage();
+                    }
+                    // Strict flag validation before the registry
+                    // file or the program is read, so a repeated
+                    // or conflicting flag is a usage error (rc2)
+                    // even when those paths are also bad.
+                    let mut mode: Option<ExecMode> = None;
+                    let mut timeout: Option<Duration> = None;
+                    let mut profile_store: Option<PathBuf> = None;
+                    let mut prog_args: Vec<String> = Vec::new();
+                    let mut i = 5;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--execute" | "--dry-run" => {
+                                if mode.is_some() {
+                                    eprintln!("--execute/--dry-run given twice");
+                                    return usage();
+                                }
+                                mode = Some(if args[i] == "--execute" {
+                                    ExecMode::Execute
+                                } else {
+                                    ExecMode::DryRun
+                                });
+                            }
+                            "--profile-store" => {
+                                if profile_store.is_some() {
+                                    eprintln!("--profile-store given twice");
+                                    return usage();
+                                }
+                                i += 1;
+                                match args.get(i).filter(|v| !v.starts_with("--")) {
+                                    Some(p) => profile_store = Some(PathBuf::from(p)),
+                                    None => return usage(),
+                                }
+                            }
+                            "--timeout-secs" => {
+                                // Mirrors raw `run` exactly: a plain
+                                // u64 parse, no zero refusal and no
+                                // upper cap.
+                                if timeout.is_some() {
+                                    eprintln!("--timeout-secs given twice");
+                                    return usage();
+                                }
+                                i += 1;
+                                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                                    Some(n) => timeout = Some(Duration::from_secs(n)),
+                                    None => return usage(),
+                                }
+                            }
+                            "--" => {
+                                prog_args.extend(args[i + 1..].iter().cloned());
+                                break;
+                            }
+                            other => {
+                                eprintln!("unknown flag {other}");
+                                return usage();
+                            }
+                        }
+                        i += 1;
+                    }
+                    let registry_path = PathBuf::from(registry_file);
+                    let (registry, skipped, existed) = match load_registry_file(&registry_path) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("refused: {e}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    if skipped > 0 {
+                        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+                    }
+                    if !existed {
+                        eprintln!(
+                            "refused: no registry file yet ({}); nothing run",
+                            registry_path.display()
+                        );
+                        return ExitCode::from(1);
+                    }
+                    let prefix = match resolve_registered_prefix(registry.prefixes(), id) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("refused: {e}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    let program_input = PathBuf::from(program_arg);
+                    println!("{}", render_header(&prefix, &program_input));
+                    let inspection = inspect_prefix(&prefix.path);
+                    let warnings = launch_warnings(&prefix, &inspection);
+                    for w in inspection.warnings.iter().chain(warnings.iter()) {
+                        println!("  warning: {w}");
+                    }
+                    let problems = launch_problems(&prefix, &inspection);
+                    if !problems.is_empty() {
+                        for p in &problems {
+                            eprintln!("refused: {p}");
+                        }
+                        return ExitCode::from(1);
+                    }
+                    let program = match std::fs::canonicalize(&program_input) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("cannot read {}: {e}", program_input.display());
+                            return ExitCode::from(1);
+                        }
+                    };
+                    let sniffed = match sniff_file(&program) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("cannot sniff {}: {e}", program.display());
+                            return ExitCode::from(1);
+                        }
+                    };
+                    let installs = detect_runtimes(&roots);
+                    let tools = probe_tools(&roots.path_dirs);
+                    let decision =
+                        decide_route(sniffed.clone(), &installs, &tools, host_elf_arch());
+                    println!("{}: {}", program.display(), sniffed.label());
+                    println!("route: {}", decision.route.label());
+                    for r in &decision.reasons {
+                        println!("  {r}");
+                    }
+                    match decision.route {
+                        Route::WineOrProton => {}
+                        Route::Native | Route::QemuUser | Route::SeamlessVm => {
+                            // Prefix-scoped: a registered prefix
+                            // must not silently launch native (or
+                            // emulated/VM) code that ignores it.
+                            eprintln!(
+                                "refused: prefix run serves Wine/Proton programs only; \
+                                 the {} route does not use a registered prefix — \
+                                 use `crabby-compat run <program>` for this program",
+                                decision.route.label()
+                            );
+                            return ExitCode::from(1);
+                        }
+                        Route::Unavailable | Route::Reject => {
+                            eprintln!("not running: route is {}", decision.route.label());
+                            return ExitCode::from(1);
+                        }
+                    }
+                    let (kind, arch) = match &sniffed {
+                        Sniffed::Pe { arch } => {
+                            (crabby_compat::detection::BinaryKind::PeExecutable, *arch)
+                        }
+                        Sniffed::MsiInstaller => {
+                            (crabby_compat::detection::BinaryKind::MsiInstaller, None)
+                        }
+                        _ => (crabby_compat::detection::BinaryKind::BatchScript, None),
+                    };
+                    let mut req = LaunchRequest::new(program.clone(), kind, prefix.path.clone());
+                    req.program_arch = arch;
+                    req.args = prog_args;
+                    req.choice = runtime_choice_for(&prefix);
+                    if let Some(store_path) = &profile_store {
+                        let pinned = req.choice.clone();
+                        if let Err(e) = apply_profile_store_flag(store_path, &program, &mut req) {
+                            eprintln!("{e}");
+                            return ExitCode::from(1);
+                        }
+                        if req.choice != pinned {
+                            println!(
+                                "  warning: profile runtime choice ignored; \
+                                 the registered prefix kind/runtime wins"
+                            );
+                            req.choice = pinned;
+                        }
+                    }
+                    let cmd = match build_launch_plan(&req, &installs, None) {
+                        Ok(plan) => plan_wine_launch(&plan, timeout, true),
+                        Err(e) => {
+                            eprintln!("cannot plan launch: {e}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    let cmd = match cmd {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    return match execute(&cmd, mode.unwrap_or(ExecMode::DryRun)) {
+                        Ok(outcome) => {
+                            print_outcome(&outcome);
+                            outcome_exit_code(&outcome)
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            ExitCode::from(1)
+                        }
+                    };
                 }
                 Some("registry") => {
                     let (Some(sub), Some(file)) = (args.get(2).map(String::as_str), args.get(3))
@@ -4748,6 +8436,95 @@ fn main() -> ExitCode {
                     else {
                         return usage();
                     };
+                    if sub == "status" {
+                        // Read-only single-id join of the lifecycle
+                        // ledger, the prefix registry, and a fresh
+                        // inspection. Strict args are validated
+                        // BEFORE loading any file, and nothing is
+                        // ever created or written.
+                        if args.len() != 6 {
+                            return usage();
+                        }
+                        let reg_file = &args[4];
+                        let id = &args[5];
+                        if file.starts_with("--")
+                            || reg_file.starts_with("--")
+                            || id.starts_with("--")
+                        {
+                            return usage();
+                        }
+                        let (ledger, skipped, existed) =
+                            match load_ledger_file(&PathBuf::from(file)) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    eprintln!("refused: {e}");
+                                    return ExitCode::from(1);
+                                }
+                            };
+                        if skipped > 0 {
+                            eprintln!("warning: {skipped} corrupt ledger line(s) skipped");
+                        }
+                        if !existed {
+                            eprintln!("refused: ledger {file} does not exist");
+                            return ExitCode::from(1);
+                        }
+                        let (registry, rskipped, rexisted) =
+                            match load_registry_file(&PathBuf::from(reg_file)) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    eprintln!("refused: {e}");
+                                    return ExitCode::from(1);
+                                }
+                            };
+                        if rskipped > 0 {
+                            eprintln!("warning: {rskipped} corrupt registry line(s) skipped");
+                        }
+                        if !rexisted {
+                            eprintln!("refused: registry {reg_file} does not exist");
+                            return ExitCode::from(1);
+                        }
+                        let Some(managed) = registry.get(id) else {
+                            eprintln!("refused: prefix id {id:?} is not registered");
+                            return ExitCode::from(1);
+                        };
+                        // A symlinked registered path is never
+                        // inspected through the link: the target
+                        // (which may not be Crabby's at all) stays
+                        // untouched and unexamined.
+                        let path_is_symlink = std::fs::symlink_metadata(&managed.path)
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false);
+                        let inspection = if path_is_symlink {
+                            None
+                        } else {
+                            Some(inspect_prefix(&managed.path))
+                        };
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let status = crabby_compat::lifecycle_status::assess(
+                            ledger.get(id),
+                            managed,
+                            inspection.as_ref(),
+                            path_is_symlink,
+                            now,
+                        );
+                        let text = crabby_compat::lifecycle_status::render(
+                            &status,
+                            managed,
+                            inspection.as_ref(),
+                        );
+                        print!("{text}");
+                        if !text.ends_with('\n') {
+                            println!();
+                        }
+                        return if status.consistent() {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::from(1)
+                        };
+                    }
                     let file = PathBuf::from(file);
                     let (mut ledger, skipped, existed) = match load_ledger_file(&file) {
                         Ok(v) => v,
@@ -4936,6 +8713,47 @@ fn main() -> ExitCode {
                         _ => usage(),
                     };
                 }
+                Some("status") => {
+                    // Managed readiness: resolve <id> through
+                    // the registry, then assess the registered
+                    // directory read-only. Args are validated
+                    // strictly before the registry is read, so
+                    // a malformed invocation is usage (rc2)
+                    // even when the registry path is bogus.
+                    let (Some(registry_file), Some(id)) = (args.get(2), args.get(3)) else {
+                        return usage();
+                    };
+                    if args.len() != 4
+                        || registry_file.is_empty()
+                        || id.is_empty()
+                        || registry_file.starts_with("--")
+                        || id.starts_with("--")
+                    {
+                        return usage();
+                    }
+                    let (registry, skipped, _existed) =
+                        match load_registry_file(std::path::Path::new(registry_file)) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("refused: {e}");
+                                return ExitCode::from(1);
+                            }
+                        };
+                    if skipped > 0 {
+                        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+                    }
+                    let Some(prefix) = registry.get(id) else {
+                        eprintln!("refused: prefix id {id:?} is not registered");
+                        return ExitCode::from(1);
+                    };
+                    let status = assess_prefix(prefix);
+                    print!("{}", status.render());
+                    return if status.is_ready() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    };
+                }
                 Some("inspect") => {}
                 _ => return usage(),
             }
@@ -4978,6 +8796,57 @@ fn main() -> ExitCode {
                 println!("warning: {w}");
             }
             ExitCode::SUCCESS
+        }
+        Some("image") if args.get(1).map(String::as_str) == Some("status") => {
+            // Managed image readiness: resolve a registered
+            // image and assess it read-only. Flagless, so the
+            // exact shape is validated before the registry
+            // file is touched: a malformed invocation is a
+            // usage error (rc2) even when the registry does
+            // not exist.
+            let [_, _, reg_file, id] = args.as_slice() else {
+                return usage();
+            };
+            if reg_file.is_empty()
+                || id.is_empty()
+                || reg_file.starts_with('-')
+                || id.starts_with('-')
+            {
+                return usage();
+            }
+            let (registry, skipped, existed) =
+                match load_image_registry_file(std::path::Path::new(reg_file)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("cannot read registry {reg_file}: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+            if !existed {
+                eprintln!("cannot read registry {reg_file}: does not exist");
+                return ExitCode::from(1);
+            }
+            if skipped > 0 {
+                println!("warning: {skipped} registry line(s) skipped as invalid");
+            }
+            let Some(image) = registry.image(id) else {
+                eprintln!(
+                    "image {id:?} is not registered; \
+                     run `crabby-compat image registry list {reg_file}` to see registered ids"
+                );
+                return ExitCode::from(1);
+            };
+            let status = assess_image(&registry, image);
+            let rendered = status.render(image);
+            print!("{rendered}");
+            if !rendered.ends_with('\n') {
+                println!();
+            }
+            if status.is_ready() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
         }
         Some("image") if args.get(1).map(String::as_str) == Some("registry") => {
             // Image registry file surface: list/orphans are
@@ -5413,6 +9282,9 @@ fn main() -> ExitCode {
             }
         }
         Some("gaming") => {
+            if args.get(1).map(String::as_str) == Some("status") {
+                return gaming_status_cli(&args[2..]);
+            }
             if args.get(1).map(String::as_str) != Some("import") {
                 return usage();
             }
@@ -5895,8 +9767,11 @@ fn main() -> ExitCode {
             }
             _ => usage(),
         },
-        Some("profile") => profile_cli(&args),
+        Some("profile") => profile_cli(&args, &roots),
         Some("spice") => {
+            if args.get(1).map(String::as_str) == Some("client") {
+                return spice_client_cli(&args);
+            }
             if args.get(1).map(String::as_str) != Some("plan") {
                 return usage();
             }
@@ -6468,17 +10343,7 @@ fn main() -> ExitCode {
                 Some(path) => Some(path),
                 None => detect_swtpm(&roots.path_dirs),
             };
-            println!("tpm plan: {}", spec.argv().join(" "));
-            println!(
-                "  QEMU: -chardev socket,id=chrtpm,path={} \
-                 -tpmdev emulator,id=tpm0,chardev=chrtpm \
-                 -device tpm-tis,tpmdev=tpm0",
-                spec.socket_path.display()
-            );
-            match &binary {
-                Some(path) => println!("  swtpm binary: {}", path.display()),
-                None => println!("  swtpm binary: not found on PATH (unavailable)"),
-            }
+            print_swtpm_plan(&spec, binary.as_deref());
             if !serve {
                 return ExitCode::SUCCESS;
             }
@@ -6490,25 +10355,11 @@ fn main() -> ExitCode {
                 eprintln!("unavailable: swtpm not found on PATH; nothing spawned");
                 return ExitCode::from(1);
             };
-            let hold = Duration::from_secs(timeout_secs.unwrap_or(30));
-            let mut supervisor =
-                match SwtpmSupervisor::spawn(&spec, &binary, Duration::from_secs(10)) {
-                    Ok(supervisor) => supervisor,
-                    Err(e) => {
-                        eprintln!("refused: {e}");
-                        return ExitCode::from(1);
-                    }
-                };
-            println!(
-                "swtpm serving {} (state {}); holding for {:?}",
-                spec.socket_path.display(),
-                spec.state_dir.display(),
-                hold
-            );
-            std::thread::sleep(hold);
-            supervisor.stop();
-            println!("swtpm stopped; socket removed, state dir kept");
-            ExitCode::SUCCESS
+            execute_swtpm_serve(
+                &spec,
+                &binary,
+                Duration::from_secs(timeout_secs.unwrap_or(30)),
+            )
         }
         Some("vfio") => {
             // Probing/planning read sysfs only. Prepare/restore
