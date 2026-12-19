@@ -250,7 +250,8 @@ pub use persist::{
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};
 pub use playlist_io::{
-    export_m3u, export_pls, normalize_path, parse_m3u, parse_playlist, parse_pls,
+    export_m3u, export_pls, export_xspf, normalize_path, parse_m3u, parse_playlist, parse_pls,
+    parse_xspf,
     playlist_from_import, relative_path, resolve_import, ExportReport, ImportReport,
     ParsedPlaylist, PlaylistEntry, PlaylistFormat, MAX_PLAYLIST_BYTES, MAX_PLAYLIST_ENTRIES,
 };
