@@ -98,7 +98,8 @@
 //!     [--tz-offset-secs N | --tz-file PATH]
 //!     [--lock-idle-secs N] [--dry-run] [--family-child NAME]
 //!     [--no-family-gate-publish]
-//!     [--activity-file PATH] [--power-root PATH]
+//!     [--activity-file PATH] [--activity-input-dir PATH]
+//!     [--power-root PATH]
 //!     [--session-kind x11|wayland|unknown]
 //!     [--status-file PATH]
 //!   crabby-shell session-services --status
@@ -112,8 +113,14 @@
 //!     created 0600 if missing, parent must already exist,
 //!     symlinks and non-regular files refused; conflicts with
 //!     every loop flag above)
-//! Honest limits: user activity is only the --activity-file
-//! mtime seam (no input events are read); the family date/hour
+//! Honest limits: user activity is the --activity-file
+//! mtime seam and/or, only when explicitly opted in with
+//! --activity-input-dir PATH (e.g. /dev/input), the mtime
+//! metadata of event<digits> entries in that directory
+//! (bounded scan; input devices are never opened and no
+//! input events are read; a missing/unreadable directory
+//! counts as no activity; live-session proof still owed);
+//! the family date/hour
 //! use the fixed --tz-offset-secs, or the DST-aware offset
 //! from a --tz-file TZif database loaded once at startup
 //! (never re-read; no system-zone discovery); a
@@ -10440,7 +10447,8 @@ usage: crabby-shell session-services [--once | --max-ticks N]
          [--tz-offset-secs N | --tz-file PATH]
          [--lock-idle-secs N] [--dry-run] [--family-child NAME]
          [--no-family-gate-publish]
-         [--activity-file PATH] [--power-root PATH]
+         [--activity-file PATH] [--activity-input-dir PATH]
+         [--power-root PATH]
          [--session-kind x11|wayland|unknown]
          [--status-file PATH]
        crabby-shell session-services --status
@@ -10475,6 +10483,16 @@ usage: crabby-shell session-services [--once | --max-ticks N]
                        surfaced and audited, as before)
   --activity-file PATH activity seam: a file whose mtime advancing
                        counts as user activity (no input events read)
+  --activity-input-dir PATH
+                       opt-in input-device activity directory
+                       (e.g. /dev/input): an advancing mtime on
+                       an event<digits> entry counts as user
+                       activity, alongside or instead of the
+                       --activity-file seam. Metadata only --
+                       input devices are never opened and no
+                       input events are read; a missing or
+                       unreadable directory counts as no
+                       activity. Conflicts with --touch-activity
   --touch-activity     producer mode: touch the --activity-file seam
                        (advance its mtime; created 0600 if missing,
                        parent must already exist, symlinks and
@@ -10483,7 +10501,8 @@ usage: crabby-shell session-services [--once | --max-ticks N]
                        loop flag (--once/--max-ticks/--wake-cap-secs/
                        --tz-offset-secs/--tz-file/--lock-idle-secs/
                        --dry-run/--family-child/
-                       --no-family-gate-publish/--power-root/
+                       --no-family-gate-publish/
+                       --activity-input-dir/--power-root/
                        --session-kind/--status-file/--status)
   --power-root PATH    power-supply sysfs root
                        (default /sys/class/power_supply)
@@ -10525,6 +10544,12 @@ struct SessionServicesArgs {
     /// without one, like the flag itself).
     no_family_gate_publish: bool,
     activity_file: Option<std::path::PathBuf>,
+    /// Opt-in input-device activity directory (e.g.
+    /// `/dev/input`): `event<digits>` entry mtime metadata
+    /// only, never opened or read for events; a missing or
+    /// unreadable directory counts as no activity. Parse
+    /// guarantees it is not combined with `--touch-activity`.
+    activity_input_dir: Option<std::path::PathBuf>,
     /// Producer mode: touch `activity_file` and exit instead
     /// of running the loop (parse guarantees the file is set
     /// and no loop flag is present).
@@ -10575,6 +10600,7 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     let mut family_child: Option<String> = None;
     let mut no_family_gate_publish = false;
     let mut activity_file: Option<std::path::PathBuf> = None;
+    let mut activity_input_dir: Option<std::path::PathBuf> = None;
     let mut touch_activity = false;
     let mut status_file: Option<std::path::PathBuf> = None;
     let mut status = false;
@@ -10689,6 +10715,16 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                 }
                 activity_file = Some(std::path::PathBuf::from(value));
             }
+            "--activity-input-dir" => {
+                if activity_input_dir.is_some() {
+                    return Err("--activity-input-dir given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--activity-input-dir")?;
+                if value.is_empty() {
+                    return Err("--activity-input-dir must be non-empty".into());
+                }
+                activity_input_dir = Some(std::path::PathBuf::from(value));
+            }
             "--status-file" => {
                 if status_file.is_some() {
                     return Err("--status-file given more than once".into());
@@ -10802,6 +10838,8 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
             Some("--family-child")
         } else if no_family_gate_publish {
             Some("--no-family-gate-publish")
+        } else if activity_input_dir.is_some() {
+            Some("--activity-input-dir")
         } else if power_root.is_some() {
             Some("--power-root")
         } else if session_kind.is_some() {
@@ -10830,6 +10868,7 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
         family_child,
         no_family_gate_publish,
         activity_file,
+        activity_input_dir,
         touch_activity,
         status_file,
         status,
@@ -11096,8 +11135,14 @@ fn print_session_services_tick(report: &crabby_shell::session_services::SessionT
 /// services or running any command; in loop mode
 /// `--status-file` publishes that seam on start, each tick,
 /// and finish, with publishing errors counted, never fatal.
-/// Honest limits: user activity is only the `--activity-file`
-/// mtime seam (no input events are read), the family
+/// Honest limits: user activity is the `--activity-file`
+/// mtime seam and/or, only when explicitly opted in with
+/// `--activity-input-dir PATH` (e.g. `/dev/input`), the
+/// mtime metadata of `event<digits>` entries in that
+/// directory (bounded scan; input devices are never opened
+/// and no input events are read; a missing/unreadable
+/// directory counts as no activity; live-session proof
+/// still owed), the family
 /// date/hour use the fixed `--tz-offset-secs` or, with
 /// `--tz-file`, the per-tick offset from that TZif database
 /// (loaded once at startup, never re-read, no system-zone
@@ -11220,7 +11265,8 @@ fn session_services_cli(args: &[String]) -> i32 {
         status_family_child_configured: parsed.family_child.is_some(),
     };
     let clock = SystemClock;
-    let mut probe = SysfsProbe::new(parsed.power_root, parsed.activity_file);
+    let mut probe = SysfsProbe::new(parsed.power_root, parsed.activity_file)
+        .with_input_activity_dir(parsed.activity_input_dir);
     let mut on_tick = |report: &crabby_shell::session_services::SessionTickReport| {
         print_session_services_tick(report);
     };
@@ -13456,6 +13502,7 @@ mod session_services_cli_tests {
             &["--dry-run"],
             &["--family-child", "kid"],
             &["--no-family-gate-publish"],
+            &["--activity-input-dir", "/dev/input"],
             &["--power-root", "/tmp"],
             &["--session-kind", "x11"],
             &["--status-file", "/tmp/status"],
@@ -13520,6 +13567,88 @@ mod session_services_cli_tests {
         .err()
         .expect("repeated --touch-activity is an error");
         assert!(err.contains("given more than once"), "{err}");
+    }
+
+    #[test]
+    fn session_services_activity_input_dir_parse_and_strict_errors() {
+        // Opt-in only: absent by default, parses alone and
+        // alongside the --activity-file seam.
+        let parsed = parse_session_services_args(&ss_args(&["--once"])).expect("loop args parse");
+        assert!(parsed.activity_input_dir.is_none());
+        let parsed = parse_session_services_args(&ss_args(&[
+            "--once",
+            "--activity-input-dir",
+            "/dev/input",
+        ]))
+        .expect("--activity-input-dir parses");
+        assert_eq!(
+            parsed.activity_input_dir.as_deref(),
+            Some(std::path::Path::new("/dev/input"))
+        );
+        assert!(parsed.activity_file.is_none());
+        let parsed = parse_session_services_args(&ss_args(&[
+            "--activity-file",
+            "/tmp/seam",
+            "--activity-input-dir",
+            "/dev/input",
+        ]))
+        .expect("--activity-input-dir parses alongside --activity-file");
+        assert_eq!(
+            parsed.activity_file.as_deref(),
+            Some(std::path::Path::new("/tmp/seam"))
+        );
+        assert_eq!(
+            parsed.activity_input_dir.as_deref(),
+            Some(std::path::Path::new("/dev/input"))
+        );
+
+        // Repeated, value-less (end of args or followed by
+        // another flag), and empty values are strict rc2
+        // usage errors, mirroring --activity-file.
+        for (args, expected) in [
+            (
+                ss_args(&[
+                    "--activity-input-dir",
+                    "/dev/input",
+                    "--activity-input-dir",
+                    "/dev/input",
+                ]),
+                "--activity-input-dir given more than once",
+            ),
+            (
+                ss_args(&["--activity-input-dir"]),
+                "--activity-input-dir needs a value",
+            ),
+            (
+                ss_args(&["--activity-input-dir", "--once"]),
+                "--activity-input-dir needs a value",
+            ),
+            (
+                ss_args(&["--activity-input-dir", ""]),
+                "--activity-input-dir must be non-empty",
+            ),
+        ] {
+            let err = parse_session_services_args(&args)
+                .err()
+                .unwrap_or_else(|| panic!("{args:?} must be a parse error"));
+            assert_eq!(err, expected, "{args:?}");
+            assert_eq!(session_services_cli(&args), 2, "{args:?} exits 2");
+        }
+
+        // Producer mode conflicts: touching the seam must not
+        // silently ignore an input-activity directory.
+        let args = ss_args(&[
+            "--touch-activity",
+            "--activity-file",
+            "/tmp/seam",
+            "--activity-input-dir",
+            "/dev/input",
+        ]);
+        let err = parse_session_services_args(&args)
+            .err()
+            .expect("--activity-input-dir must conflict with --touch-activity");
+        assert_eq!(err, "--touch-activity conflicts with --activity-input-dir");
+        assert_eq!(session_services_cli(&args), 2, "conflict exits 2");
     }
 
     #[test]
@@ -13885,9 +14014,7 @@ mod session_services_cli_tests {
 
     #[test]
     fn session_services_status_line_format() {
-        use crabby_shell::session_services_status::{
-            SessionServicesState, SessionServicesStatus,
-        };
+        use crabby_shell::session_services_status::{SessionServicesState, SessionServicesStatus};
         let status = SessionServicesStatus {
             state: SessionServicesState::Running,
             started_epoch_secs: 1_700_000_000,
