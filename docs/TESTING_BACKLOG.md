@@ -452,7 +452,19 @@ app, the testing still owed before the app can be called done.
       7-Zip binary not yet)
 - [ ] Crabby-written ZIP/TAR/7z extracted by third-party tools
       (7-Zip, WinRAR, libarchive, py7zr) with exact contents
-- [ ] Password-path mutation/truncation sweeps (KDF cost noted)
+- [x] Password-path mutation/truncation sweeps (KDF cost noted)
+      (2026-12-18: `password_sweep` tests sweep ZipCrypto,
+      WinZip AES AE-1/AE-2, 7z AES folder/header, RAR5
+      entry/headers and RAR4 entry/headers through the app
+      model — every truncation/offset for the cheap-KDF
+      formats, strided for RAR (fixed 262144-round RAR4 KDF,
+      RAR5 kdf_count-12 fixture), cycles=19 7z fixtures
+      excluded for KDF cost; structural salt/IV/check-value/
+      KDF-parameter mutations pin wrong-password vs corrupt
+      and the NumCyclesPower/kdf_count <= 24 caps refuse
+      before hashing. Still owed above: real WinRAR/7-Zip
+      binary interop; a hostile header can still force one
+      bounded 2^24 derivation at the cap)
 - [x] ZIP64 read/write: python zipfile + Info-ZIP unzip interop,
       saturated-field and extra-field edge cases (2026-12-17:
       python force_zip64 archive opens/tests clean; Crabby

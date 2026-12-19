@@ -611,8 +611,12 @@ fn derive_7z_aes_key(
 /// so non-UTF-8 bytes cannot be a 7z password and are refused
 /// rather than hashed as something the user did not type.
 fn password_utf16le(password: &[u8]) -> Result<Vec<u8>> {
+    // Unsupported, not Invalid: decode_folder relabels Invalid
+    // failures in an AES folder as wrong-password-or-corrupt,
+    // and a non-UTF-8 password is neither — it must reach the
+    // caller by name, like the NumCyclesPower cap refusal.
     let text = std::str::from_utf8(password).map_err(|_| {
-        ArchiveError::Invalid("7z password is not valid UTF-8 (7z passwords are Unicode)")
+        ArchiveError::Unsupported("7z password is not valid UTF-8 (7z passwords are Unicode)")
     })?;
     let mut out = Vec::with_capacity(text.len() * 2);
     for unit in text.encode_utf16() {

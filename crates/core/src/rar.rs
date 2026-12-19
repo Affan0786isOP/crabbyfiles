@@ -1732,16 +1732,26 @@ fn rar4_derive_key_iv(password: &[u8], salt: &[u8; 8]) -> Result<([u8; 16], [u8;
 /// AES-128-CBC decrypt `data` (a whole number of blocks) under
 /// the RAR 3.x key/IV derived from `password` and `salt`.
 fn rar4_decrypt(password: &[u8], salt: &[u8; 8], data: &[u8]) -> Result<Vec<u8>> {
+    let (mut key, iv) = rar4_derive_key_iv(password, salt)?;
+    let out = rar4_decrypt_with_key_iv(&key, &iv, data);
+    key.fill(0);
+    out
+}
+
+/// [`rar4_decrypt`] with an already-derived key/IV, so a
+/// caller decrypting the same salt's data in two stages (the
+/// encrypted-header walk peeks at the first block to learn the
+/// header size, then decrypts the whole padded header) pays
+/// the fixed 262144-round derivation once, not per stage.
+fn rar4_decrypt_with_key_iv(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
     if data.len() % 16 != 0 {
         return Err(ArchiveError::Invalid(
             "rar4 encrypted data is not a whole number of AES blocks",
         ));
     }
-    let (key, iv) = rar4_derive_key_iv(password, salt)?;
-    let aes =
-        foundation::aes::Aes::new(&key).ok_or(ArchiveError::Invalid("rar4 AES key length"))?;
+    let aes = foundation::aes::Aes::new(key).ok_or(ArchiveError::Invalid("rar4 AES key length"))?;
     let mut out = Vec::with_capacity(data.len());
-    let mut previous = iv;
+    let mut previous = *iv;
     for block in data.chunks_exact(16) {
         let cipher: [u8; 16] = block.try_into().expect("16-byte block");
         let plain = aes.decrypt_block(&cipher);
@@ -1791,20 +1801,29 @@ fn parse_volume_rar4(
             let first = data
                 .get(offset + 8..offset + 24)
                 .ok_or(ArchiveError::Invalid("rar4 encrypted header truncated"))?;
-            let first_plain = rar4_decrypt(password, &salt, first)?;
+            // One derivation for both stages (first-block peek
+            // and the full padded header): the KDF is a fixed
+            // 262144 SHA-1 rounds, so deriving per stage would
+            // double the cost of every encrypted header.
+            let (mut key, iv) = rar4_derive_key_iv(password, &salt)?;
+            let first_plain = rar4_decrypt_with_key_iv(&key, &iv, first)?;
             let head_size = u16_le(&first_plain, 5)? as usize;
             if head_size < 7 {
+                key.fill(0);
                 return Err(ArchiveError::Invalid(
                     "wrong password or corrupt encrypted rar4 header",
                 ));
             }
             let padded = head_size.div_ceil(16) * 16;
-            let cipher = data
-                .get(offset + 8..offset + 8 + padded)
-                .ok_or(ArchiveError::Invalid(
+            let Some(cipher) = data.get(offset + 8..offset + 8 + padded) else {
+                key.fill(0);
+                return Err(ArchiveError::Invalid(
                     "wrong password or corrupt encrypted rar4 header",
-                ))?;
-            let plain = rar4_decrypt(password, &salt, cipher)?;
+                ));
+            };
+            let plain = rar4_decrypt_with_key_iv(&key, &iv, cipher);
+            key.fill(0);
+            let plain = plain?;
             (plain[..head_size].to_vec(), offset + 8 + padded)
         } else {
             let head_size = u16_le(data, offset + 5)? as usize;
