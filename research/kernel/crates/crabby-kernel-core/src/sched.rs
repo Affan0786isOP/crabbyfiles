@@ -139,7 +139,12 @@ impl<const N: usize> Scheduler<N> {
     pub fn spawn(&mut self, name: &'static str, priority: u8) -> Result<TaskId, SchedError> {
         // Names end up in boot logs: bounded printable ASCII,
         // no log-line injection through a task name.
-        if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+        if name.is_empty()
+            || name.len() > 64
+            || name.starts_with(' ')
+            || name.ends_with(' ')
+            || !name.bytes().all(|b| (0x20..0x7F).contains(&b))
+        {
             return Err(SchedError::InvalidTask);
         }
         if priority >= PRIORITY_LEVELS {
@@ -369,6 +374,9 @@ impl<const N: usize> Scheduler<N> {
             TaskState::Blocked | TaskState::Sleeping => {
                 t.state = TaskState::Ready;
                 t.wait_ticks = 0;
+                // No stale deadline may outlive the wake.
+                t.sleep_forever = false;
+                t.sleep_until_tick = 0;
                 Ok(())
             }
             TaskState::Ready | TaskState::Running => Ok(()),
@@ -783,5 +791,23 @@ mod proof3_tests {
         assert_eq!(t.effective_priority, 7);
         assert_eq!(t.wait_ticks, 0);
         assert_eq!(t.slice_remaining, Task::quantum(7));
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_blank_names_and_wake_clears_sleep_state() {
+        let mut s = Scheduler::<4>::new();
+        assert!(s.spawn("   ", 2).is_err(), "blank task name");
+        assert!(s.spawn(" x", 2).is_err(), "leading-space task name");
+        let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
+        let a = s.spawn("a", 2).unwrap();
+        assert_eq!(s.pick_next(), Some(a));
+        s.tick();
+        assert_eq!(s.sleep_current(u64::MAX).unwrap(), Some(idle));
+        assert!(s.task(a).unwrap().sleep_forever);
+        s.wake(a).unwrap();
+        let t = s.task(a).unwrap();
+        assert_eq!(t.state, TaskState::Ready);
+        assert!(!t.sleep_forever, "stale sleep_forever after wake");
+        assert_eq!(t.sleep_until_tick, 0);
     }
 }

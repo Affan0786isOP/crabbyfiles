@@ -1509,10 +1509,30 @@ fn hash_r56(
 }
 
 /// Parse one crypt filter selection (`/StrF` or `/StmF`) for
-/// `/V 4`/`/V 5`; `default` applies when the key is absent.
-fn crypt_filter(dict: &[(Vec<u8>, Value)], key: &[u8], default: Cipher) -> Result<Cipher> {
-    let Some(name) = dict_get(dict, key).and_then(Value::as_name) else {
+/// `/V 4`/`/V 5`; `default` applies only when the key is
+/// absent. A selection present but not a name, a `/CFM`
+/// that does not belong to this `/V` (AESV3 is `/V 5`-only;
+/// V2/AESV2 are `/V 4`-only), an `/AuthEvent` other than
+/// `/DocOpen`, or a crypt-filter `/Length` disagreeing
+/// with the cipher's key length are refused, never
+/// defaulted: defaulting would report a cipher the file
+/// does not declare and decrypt (or not) under it.
+/// `key_len` is the file-key length in bytes.
+fn crypt_filter(
+    dict: &[(Vec<u8>, Value)],
+    key: &[u8],
+    default: Cipher,
+    version: i64,
+    key_len: usize,
+) -> Result<Cipher> {
+    let Some(selection) = dict_get(dict, key) else {
         return Ok(default);
+    };
+    let Some(name) = selection.as_name() else {
+        return Err(corrupt(format!(
+            "/{} is not a crypt filter name",
+            String::from_utf8_lossy(key)
+        )));
     };
     if name == b"Identity" {
         return Ok(Cipher::Identity);
@@ -1523,16 +1543,76 @@ fn crypt_filter(dict: &[(Vec<u8>, Value)], key: &[u8], default: Cipher) -> Resul
     let filter = dict_get(cf, name)
         .and_then(Value::as_dict)
         .ok_or_else(|| corrupt("named crypt filter missing from /CF"))?;
-    match dict_get(filter, b"CFM").and_then(Value::as_name) {
-        Some(b"None") => Ok(Cipher::Identity),
-        Some(b"V2") => Ok(Cipher::Rc4),
-        Some(b"AESV2") => Ok(Cipher::Aes128),
-        Some(b"AESV3") => Ok(Cipher::Aes256),
-        Some(other) => Err(unsupported(format!(
-            "crypt filter method /{}",
-            String::from_utf8_lossy(other)
-        ))),
-        None => Err(corrupt("crypt filter missing /CFM")),
+    if let Some(event) = dict_get(filter, b"AuthEvent") {
+        match event.as_name() {
+            Some(b"DocOpen") => {}
+            Some(other) => {
+                return Err(unsupported(format!(
+                    "crypt filter AuthEvent /{} (only /DocOpen decrypts at open)",
+                    String::from_utf8_lossy(other)
+                )))
+            }
+            None => return Err(corrupt("crypt filter /AuthEvent is not a name")),
+        }
+    }
+    let cipher = match dict_get(filter, b"CFM").and_then(Value::as_name) {
+        Some(b"None") => Cipher::Identity,
+        Some(b"V2") if version == 4 => Cipher::Rc4,
+        Some(b"AESV2") if version == 4 => Cipher::Aes128,
+        Some(b"AESV3") if version == 5 => Cipher::Aes256,
+        Some(b"V2") | Some(b"AESV2") | Some(b"AESV3") => {
+            return Err(unsupported(format!(
+                "crypt filter method does not belong to /V {version}"
+            )))
+        }
+        Some(other) => {
+            return Err(unsupported(format!(
+                "crypt filter method /{}",
+                String::from_utf8_lossy(other)
+            )))
+        }
+        None => return Err(corrupt("crypt filter missing /CFM")),
+    };
+    if let Some(length) = dict_get(filter, b"Length") {
+        let expected = match cipher {
+            Cipher::Identity => 0,
+            Cipher::Rc4 => key_len as i64,
+            Cipher::Aes128 => 16,
+            Cipher::Aes256 => 32,
+        };
+        match length.as_int() {
+            Some(n) if n == expected => {}
+            _ => {
+                return Err(corrupt(format!(
+                    "crypt filter /Length disagrees with its cipher (expected {expected} bytes)"
+                )))
+            }
+        }
+    }
+    Ok(cipher)
+}
+
+/// Refuse an embedded-file crypt filter (`/EFF`) that
+/// differs from `/StmF`: embedded files would be decrypted
+/// under the stream cipher and reported as a clean rewrite.
+/// `/EFF` naming the same filter as `/StmF` is fine.
+fn check_eff(dict: &[(Vec<u8>, Value)], version: i64) -> Result<()> {
+    let Some(eff) = dict_get(dict, b"EFF") else {
+        return Ok(());
+    };
+    if version < 4 {
+        return Err(unsupported("embedded-file crypt filter (/EFF) before /V 4"));
+    }
+    let eff_name = eff
+        .as_name()
+        .ok_or_else(|| corrupt("/EFF is not a crypt filter name"))?;
+    let stm_name = dict_get(dict, b"StmF").and_then(Value::as_name);
+    if stm_name == Some(eff_name) {
+        Ok(())
+    } else {
+        Err(unsupported(
+            "embedded-file crypt filter (/EFF) differing from /StmF is not implemented",
+        ))
     }
 }
 
@@ -1553,19 +1633,45 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
             "public-key security handler (/SubFilter) is not implemented",
         ));
     }
-    match dict_get(dict, b"Filter").and_then(Value::as_name) {
-        Some(b"Standard") | None => {}
-        Some(other) => {
-            return Err(unsupported(format!(
-                "security handler /{} is not implemented",
-                String::from_utf8_lossy(other)
-            )))
-        }
+    match dict_get(dict, b"Filter") {
+        Some(value) => match value.as_name() {
+            Some(b"Standard") => {}
+            Some(other) => {
+                return Err(unsupported(format!(
+                    "security handler /{} is not implemented",
+                    String::from_utf8_lossy(other)
+                )))
+            }
+            None => return Err(corrupt("/Filter is not a name")),
+        },
+        None => return Err(corrupt("/Filter missing from encryption dictionary")),
     }
     let version = dict_get(dict, b"V").and_then(Value::as_int).unwrap_or(0);
     let revision = dict_get(dict, b"R").and_then(Value::as_int).unwrap_or(0);
-    let permissions = dict_get(dict, b"P").and_then(Value::as_int).unwrap_or(0) as i32;
-    let encrypt_metadata = !matches!(dict_get(dict, b"EncryptMetadata"), Some(Value::Bool(false)));
+    // /V and /R pair up (R2=/V1, R3=/V2, R4=/V4, R5/R6=/V5);
+    // a mismatch would select crypt-filter rules for a
+    // handler revision the file does not declare.
+    let paired = matches!(
+        (revision, version),
+        (2, 1) | (3, 2) | (4, 4) | (5, 5) | (6, 5)
+    );
+    if !paired {
+        return Err(unsupported(format!(
+            "Standard handler revision R{revision} with /V {version}"
+        )));
+    }
+    check_eff(dict, version)?;
+    // /P feeds the R2-R4 key derivation, so a missing or
+    // non-integer value must not silently become 0.
+    let permissions = match dict_get(dict, b"P").and_then(Value::as_int) {
+        Some(p) if i32::try_from(p).is_ok() => p as i32,
+        _ => return Err(corrupt("/P missing or not a 32-bit integer")),
+    };
+    let encrypt_metadata = match dict_get(dict, b"EncryptMetadata") {
+        None | Some(Value::Bool(true)) => true,
+        Some(Value::Bool(false)) => false,
+        Some(_) => return Err(corrupt("/EncryptMetadata is not a boolean")),
+    };
     let entry = |key: &[u8]| -> Result<Vec<u8>> {
         dict_get(dict, key)
             .and_then(Value::as_str)
@@ -1580,6 +1686,13 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
 
     let (file_key, key_bits, string_cipher, stream_cipher, authenticated_as) = match revision {
         2 | 3 | 4 => {
+            if revision == 2 {
+                if let Some(bits) = dict_get(dict, b"Length") {
+                    if bits.as_int() != Some(40) {
+                        return Err(unsupported("key length other than 40 bits at R2"));
+                    }
+                }
+            }
             let key_len = if revision == 2 {
                 5
             } else {
@@ -1593,16 +1706,16 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
             };
             let (string_cipher, stream_cipher) = if version >= 4 {
                 (
-                    crypt_filter(dict, b"StrF", Cipher::Identity)?,
-                    crypt_filter(dict, b"StmF", Cipher::Identity)?,
+                    crypt_filter(dict, b"StrF", Cipher::Identity, version, key_len)?,
+                    crypt_filter(dict, b"StmF", Cipher::Identity, version, key_len)?,
                 )
             } else {
                 (Cipher::Rc4, Cipher::Rc4)
             };
             let o = entry(b"O")?;
             let u = entry(b"U")?;
-            if o.len() < 32 || u.len() < 32 {
-                return Err(corrupt("/O or /U shorter than 32 bytes"));
+            if o.len() != 32 || u.len() != 32 {
+                return Err(corrupt("/O or /U is not exactly 32 bytes"));
             }
             let check = |padded: &[u8; 32]| -> Option<Vec<u8>> {
                 let key = file_key_r234(
@@ -1639,17 +1752,19 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
             }
         }
         5 | 6 => {
-            if version != 5 {
-                return Err(unsupported(format!("/V {version} with /R {revision}")));
+            if let Some(bits) = dict_get(dict, b"Length") {
+                if bits.as_int() != Some(256) {
+                    return Err(unsupported("key length other than 256 bits at R5/R6"));
+                }
             }
-            let string_cipher = crypt_filter(dict, b"StrF", Cipher::Aes256)?;
-            let stream_cipher = crypt_filter(dict, b"StmF", Cipher::Aes256)?;
+            let string_cipher = crypt_filter(dict, b"StrF", Cipher::Aes256, version, 32)?;
+            let stream_cipher = crypt_filter(dict, b"StmF", Cipher::Aes256, version, 32)?;
             let o = entry(b"O")?;
             let u = entry(b"U")?;
             let oe = entry(b"OE")?;
             let ue = entry(b"UE")?;
-            if o.len() < 48 || u.len() < 48 || oe.len() < 32 || ue.len() < 32 {
-                return Err(corrupt("/O, /U, /OE or /UE too short for R5/R6"));
+            if o.len() != 48 || u.len() != 48 || oe.len() != 32 || ue.len() != 32 {
+                return Err(corrupt("/O, /U, /OE or /UE has the wrong length for R5/R6"));
             }
             // Passwords are UTF-8, truncated to 127 bytes.
             let password = &password[..password.len().min(127)];
@@ -2762,6 +2877,88 @@ mod tests {
         assert_eq!(decrypted.info.permissions, -3904);
         // The rewrite itself is a plain PDF now.
         assert!(decrypt_pdf(&decrypted.bytes, b"").unwrap().is_none());
+    }
+
+    #[test]
+    fn handler_dict_mismatches_are_refused_not_defaulted() {
+        // A valid R4/AESV2 dictionary with the empty user
+        // password, mutated one entry at a time. Each mutant
+        // must be refused (corrupt/unsupported), never
+        // authenticated under a silently defaulted cipher.
+        let id = *b"crabby-fixture!!";
+        let (o, u, _) = entries_r234(b"", b"ownerpw", -3904, &id, 4, 16, true);
+        let base = format!(
+            "<< /Filter /Standard /V 4 /Length 128 /R 4 /P -3904 /O <{}> /U <{}> \
+             /CF << /StdCF << /CFM /AESV2 /Length 16 /AuthEvent /DocOpen >> >> \
+             /StmF /StdCF /StrF /StdCF >>",
+            hex(&o),
+            hex(&u)
+        );
+        let auth = |dict: &str| {
+            let mut lex = Lexer::new(dict.as_bytes(), 0);
+            let value = lex.value(0).expect("dict parses");
+            authenticate(value.as_dict().expect("dict"), &id, b"")
+        };
+        assert!(auth(&base).is_ok(), "base dictionary authenticates");
+        let mutants: Vec<(&str, String)> = vec![
+            // Selection present but not a name: no defaulting.
+            (
+                "StrF not a name",
+                base.replace("/StrF /StdCF", "/StrF 12345"),
+            ),
+            (
+                "StmF not a name",
+                base.replace("/StmF /StdCF", "/StmF 12345"),
+            ),
+            // Embedded-file filter differing from /StmF is
+            // documented unsupported, so it must refuse.
+            (
+                "EFF differs",
+                base.replace("/StmF /StdCF", "/EFF /Identity /StmF /StdCF"),
+            ),
+            // AESV3 belongs to /V 5, not /V 4.
+            ("AESV3 in V4", base.replace("/CFM /AESV2", "/CFM /AESV3")),
+            // A filter that only opens for embedded files
+            // does not decrypt the document at open.
+            (
+                "AuthEvent EFOpen",
+                base.replace("/AuthEvent /DocOpen", "/AuthEvent /EFOpen"),
+            ),
+            // Crypt-filter key length disagreeing with CFM.
+            (
+                "CF length mismatch",
+                base.replace("/CFM /AESV2 /Length 16", "/CFM /AESV2 /Length 5"),
+            ),
+            // /V and /R must pair (R4 is /V 4).
+            ("V/R mismatch", base.replace("/V 4", "/V 2")),
+            // /O and /U are exactly 32 bytes at R4.
+            (
+                "O oversized",
+                base.replace(&format!("/O <{}>", hex(&o)), &format!("/O <{}00>", hex(&o))),
+            ),
+            // /Filter is required and must name the handler.
+            ("Filter missing", base.replace("/Filter /Standard ", "")),
+            (
+                "Filter not a name",
+                base.replace("/Filter /Standard", "/Filter 7"),
+            ),
+            // /P is required (it feeds the key derivation).
+            ("P missing", base.replace("/P -3904 ", "")),
+            (
+                "EncryptMetadata not bool",
+                base.replace("/StmF", "/EncryptMetadata 1 /StmF"),
+            ),
+        ];
+        for (name, dict) in mutants {
+            assert!(
+                matches!(
+                    auth(&dict),
+                    Err(DecryptError::Corrupt(_)) | Err(DecryptError::Unsupported(_))
+                ),
+                "{name} must be refused, got {:?}",
+                auth(&dict).map(|h| h.info)
+            );
+        }
     }
 
     #[test]

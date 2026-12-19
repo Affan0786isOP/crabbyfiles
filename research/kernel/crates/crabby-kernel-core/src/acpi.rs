@@ -63,6 +63,14 @@ pub fn parse_rsdp(bytes: &[u8]) -> Result<Rsdp, AcpiError> {
         // and SDTs are at least 4-byte aligned.
         return Err(AcpiError::BadLength);
     }
+    // OEM id is a printable label; control bytes are log
+    // injection material, not firmware identity.
+    if bytes[9..15]
+        .iter()
+        .any(|&b| b != 0 && !(0x20..=0x7E).contains(&b))
+    {
+        return Err(AcpiError::BadSignature);
+    }
     let mut oem_id = [0u8; 6];
     oem_id.copy_from_slice(&bytes[9..15]);
     let xsdt_addr = if revision >= 2 {
@@ -79,7 +87,9 @@ pub fn parse_rsdp(bytes: &[u8]) -> Result<Rsdp, AcpiError> {
             return Err(AcpiError::BadChecksum);
         }
         let xsdt = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        if xsdt == 0 || xsdt % 4 != 0 {
+        if xsdt == 0 || xsdt % 4 != 0 || xsdt == rsdt_addr as u64 {
+            // RSDT and XSDT are different tables (4- vs 8-byte
+            // entries); one address cannot be both.
             return Err(AcpiError::BadLength);
         }
         Some(xsdt)
@@ -114,6 +124,23 @@ pub fn parse_sdt(bytes: &[u8]) -> Result<SdtHeader, AcpiError> {
     }
     if !checksum_ok(&bytes[..length as usize]) {
         return Err(AcpiError::BadChecksum);
+    }
+    // Signature is a printable ASCII label; OEM id likewise,
+    // zero-padding aside.
+    if bytes[0..4].iter().any(|&b| !(0x20..=0x7E).contains(&b))
+        || bytes[10..16]
+            .iter()
+            .any(|&b| b != 0 && !(0x20..=0x7E).contains(&b))
+        // OEM table id (16..24) and creator id (28..32) are
+        // printable labels too, zero padding aside.
+        || bytes[16..24]
+            .iter()
+            .any(|&b| b != 0 && !(0x20..=0x7E).contains(&b))
+        || bytes[28..32]
+            .iter()
+            .any(|&b| b != 0 && !(0x20..=0x7E).contains(&b))
+    {
+        return Err(AcpiError::BadSignature);
     }
     let mut signature = [0u8; 4];
     signature.copy_from_slice(&bytes[0..4]);
@@ -195,6 +222,18 @@ fn sdt_entry(bytes: &[u8], signature: &[u8; 4], entry_size: usize, i: usize) -> 
     };
     if addr == 0 || addr % 4 != 0 {
         return None;
+    }
+    // A table listed twice is not two tables: the second
+    // occurrence yields nothing to chase/process again.
+    for j in 0..i {
+        let off = 36 + j * entry_size;
+        let prev = match entry_size {
+            8 => u64::from_le_bytes(bytes.get(off..off + 8)?.try_into().unwrap()),
+            _ => u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().unwrap()) as u64,
+        };
+        if prev == addr {
+            return None;
+        }
     }
     Some(addr)
 }
@@ -373,6 +412,18 @@ pub fn decode_gas(bytes: &[u8]) -> Option<Gas> {
     let access_bits = [0u16, 8, 16, 32, 64][gas.access_size as usize];
     if access_bits != 0 && gas.bit_offset as u16 >= access_bits {
         return None;
+    }
+    // System I/O addresses are port numbers (64K space); a
+    // system-memory access must be naturally aligned for its
+    // encoded width.
+    if gas.address_space == 1 && gas.address > 0xFFFF {
+        return None;
+    }
+    if gas.address_space == 0 && access_bits >= 8 {
+        let access_bytes = (access_bits / 8) as u64;
+        if gas.address % access_bytes != 0 {
+            return None;
+        }
     }
     Some(gas)
 }
@@ -595,10 +646,29 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
     // Preferred PM profile values past 7 are reserved, as
     // are byte 111 and (when present) bytes 129..132 between
     // the reset value and X_FACS.
-    if bytes[45] > 7 || bytes[111] != 0 || (len >= 132 && bytes[129..132].iter().any(|&b| b != 0)) {
+    if bytes[44] != 0
+        || bytes[45] > 7
+        || bytes[111] != 0
+        || (len >= 132 && bytes[129..132].iter().any(|&b| b != 0))
+    {
         return Err(AcpiError::BadLength);
     }
     let flags = u32_at(112);
+    // Flags bits past 21 (LOW_POWER_S0_IDLE) and IAPC bits
+    // past 5 are reserved. RTC alarm/century fields are CMOS
+    // indices with defined ranges (0 = absent; century must
+    // not name an RTC control register 0x0A..=0x0D). The duty
+    // throttle field must fit the 16-bit PM1 control register.
+    let iapc = u16::from_le_bytes(bytes[109..111].try_into().unwrap());
+    if flags >> 22 != 0
+        || iapc >> 6 != 0
+        || bytes[106] > 31
+        || bytes[107] > 12
+        || (bytes[108] != 0 && !(0x0E..=0x7F).contains(&bytes[108]))
+        || (bytes[105] != 0 && bytes[104] as u16 + bytes[105] as u16 > 16)
+    {
+        return Err(AcpiError::BadLength);
+    }
     // X_ register blocks start at 148, 12 bytes each:
     // PM1a_EVT 148, PM1b_EVT 160, PM1a_CNT 172, PM1b_CNT 184,
     // PM2_CNT 196, PM_TMR 208, GPE0 220, GPE1 232.
@@ -673,6 +743,15 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
         None
     };
     let sci_interrupt = u16::from_le_bytes(bytes[46..48].try_into().unwrap());
+    // SCI 0 is the timer IRQ, never the ACPI SCI; SMI
+    // enable/disable values must differ when an SMI command
+    // port exists to receive them.
+    if sci_interrupt == 0
+        || (u32_at(48) != 0 && bytes[52] == bytes[53])
+        || (u32_at(48) == 0 && (bytes[52] != 0 || bytes[53] != 0))
+    {
+        return Err(AcpiError::BadLength);
+    }
     let smi_command_port = u32_at(48);
     let pm1a_evt = gas_at(bytes, 148, len, pm1_event_len)?
         .or_else(|| io_block_gas(u32_at(56), pm1_event_len.saturating_mul(8)));
@@ -719,7 +798,8 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
     resolved[6] = x_block(220, bytes[92], u32_at(80))?;
     resolved[7] = x_block(232, bytes[93], u32_at(84))?;
     // Sleep control/status registers are byte registers.
-    for off in [244usize, 256] {
+    let mut sleep_regs: [Option<(u8, u64, u8)>; 2] = [None; 2];
+    for (i, off) in [244usize, 256].into_iter().enumerate() {
         if off + 12 <= len && bytes[off..off + 12].iter().any(|&b| b != 0) {
             let raw = &bytes[off..off + 12];
             let address = u64::from_le_bytes(raw[4..12].try_into().unwrap());
@@ -732,6 +812,39 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
                 || (raw[0] == 1 && address > 0xFFFF)
             {
                 return Err(AcpiError::BadLength);
+            }
+            sleep_regs[i] = Some((raw[0], address, 1));
+        }
+    }
+    // GPE1_BASE is an event number for a present GPE1 block:
+    // zero without one, a multiple of 8 with one, and past
+    // every GPE0 event (GPE0_LEN/2 status bytes * 8) so the
+    // two blocks never claim the same GPE number.
+    let gpe1_base = bytes[94];
+    if resolved[7].is_none() {
+        if gpe1_base != 0 {
+            return Err(AcpiError::BadLength);
+        }
+    } else if gpe1_base % 8 != 0 || (gpe1_base as u16) < bytes[92] as u16 * 4 {
+        return Err(AcpiError::BadLength);
+    }
+    // Reset and sleep registers must not alias a resolved PM
+    // block or each other: writing reset/sleep would drive
+    // the aliased register instead.
+    let extra_regs = [
+        reset.map(|(g, _)| (g.address_space, g.address, 1u8)),
+        sleep_regs[0],
+        sleep_regs[1],
+    ];
+    for (i, a) in extra_regs.iter().enumerate() {
+        for b in resolved.iter().chain(&extra_regs[..i]) {
+            if let (Some((a_space, a_addr, a_len)), Some((b_space, b_addr, b_len))) = (a, b) {
+                if a_space == b_space
+                    && *a_addr < b_addr + *b_len as u64
+                    && *b_addr < a_addr + *a_len as u64
+                {
+                    return Err(AcpiError::BadLength);
+                }
             }
         }
     }
@@ -850,6 +963,7 @@ pub fn parse_hpet(bytes: &[u8]) -> Result<Hpet, AcpiError> {
         || base.address.checked_add(0x400).is_none()
         || base.bit_width != 64
         || base.bit_offset != 0
+        || !matches!(base.access_size, 0 | 4)
         || u16::from_le_bytes(bytes[53..55].try_into().unwrap()) == 0
     {
         return Err(AcpiError::BadLength);
@@ -1523,6 +1637,8 @@ mod proof_kc_tests {
         b[45] = 1;
         b[46..48].copy_from_slice(&9u16.to_le_bytes());
         b[48..52].copy_from_slice(&0xB2u32.to_le_bytes());
+        b[52] = 0xA0;
+        b[53] = 0xA1;
         b[56..60].copy_from_slice(&0x400u32.to_le_bytes());
         b[64..68].copy_from_slice(&0x404u32.to_le_bytes());
         b[76..80].copy_from_slice(&0x408u32.to_le_bytes());
@@ -1718,7 +1834,10 @@ mod proof3_tests {
         b[8] = 6;
         b[36..40].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
         b[40..44].copy_from_slice(&0x7FFE_0000u32.to_le_bytes());
+        b[46..48].copy_from_slice(&9u16.to_le_bytes());
         b[48..52].copy_from_slice(&0xB2u32.to_le_bytes());
+        b[52] = 0xA0;
+        b[53] = 0xA1;
         b[56..60].copy_from_slice(&0x600u32.to_le_bytes());
         b[64..68].copy_from_slice(&0x604u32.to_le_bytes());
         b[76..80].copy_from_slice(&0x608u32.to_le_bytes());
@@ -1871,6 +1990,8 @@ mod proof6_unwalked_fields_tests {
         b[45] = 1;
         b[46..48].copy_from_slice(&9u16.to_le_bytes());
         b[48..52].copy_from_slice(&0xB2u32.to_le_bytes());
+        b[52] = 0xA0;
+        b[53] = 0xA1;
         b[56..60].copy_from_slice(&0x400u32.to_le_bytes()); // PM1a_EVT
         b[64..68].copy_from_slice(&0x404u32.to_le_bytes()); // PM1a_CNT
         b[76..80].copy_from_slice(&0x408u32.to_le_bytes()); // PM_TMR
@@ -2035,5 +2156,201 @@ mod proof6_unwalked_fields_tests {
         bad[36..56].copy_from_slice(&b[36..56]);
         fix(&mut bad[..64]);
         assert!(parse_hpet(&bad[..64]).is_err(), "length 64");
+    }
+
+    #[test]
+    fn proof7_fadt_hpet_sdt_reserved_and_ranges_walked() {
+        // FADT byte 44 is reserved; flags bits past 21 and IAPC
+        // bits past 5 are reserved; alarm/century fields are RTC
+        // indices with defined ranges (0 = absent).
+        for (why, off, val) in [
+            ("reserved byte 44", 44usize, 1u8),
+            ("day alarm 32", 106, 32),
+            ("month alarm 13", 107, 13),
+        ] {
+            let mut bad = fadt();
+            bad[off] = val;
+            fix(&mut bad);
+            assert!(parse_fadt(&bad).is_err(), "{why}");
+        }
+        let mut bad = fadt();
+        bad[112..116].copy_from_slice(&(1u32 << 22).to_le_bytes());
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "flags reserved bit");
+        let mut bad = fadt();
+        bad[109..111].copy_from_slice(&(1u16 << 6).to_le_bytes());
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "iapc reserved bit");
+        // GPE1 base is an event number: multiple of 8, and past
+        // the GPE0 events (fixture GPE0_LEN=4 => 16 events) when
+        // both blocks are present.
+        let mut bad = fadt();
+        bad[84..88].copy_from_slice(&0x420u32.to_le_bytes()); // GPE1 block
+        bad[93] = 4; // GPE1_LEN
+        bad[94] = 8; // base inside GPE0's event range
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "gpe1 base overlaps gpe0 events");
+        let mut ok = fadt();
+        ok[84..88].copy_from_slice(&0x420u32.to_le_bytes());
+        ok[93] = 4;
+        ok[94] = 16;
+        fix(&mut ok);
+        assert!(parse_fadt(&ok).is_ok(), "sane gpe1");
+        // SDT signature/OEM id are printable ASCII labels; a
+        // control byte is log-injection material, not a table.
+        let mut bad = sdt(b"XSDT", 36);
+        bad[11] = 0x1B;
+        fix(&mut bad[..36]);
+        assert!(parse_sdt(&bad[..36]).is_err(), "oem id control byte");
+        // HPET base GAS access size describes the 64-bit block:
+        // undefined (0) or qword (4), never a byte access.
+        let mut b = sdt(b"HPET", 56);
+        let block_id: u32 = 1 | (2 << 8) | (1 << 13) | (0x8086 << 16);
+        b[36..40].copy_from_slice(&block_id.to_le_bytes());
+        b[41] = 64;
+        b[43] = 1;
+        b[44..52].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
+        b[53..55].copy_from_slice(&0x80u16.to_le_bytes());
+        fix(&mut b[..56]);
+        assert!(parse_hpet(&b[..56]).is_err(), "hpet access size byte");
+    }
+
+    #[test]
+    fn proof7_fadt_reserved_and_alias_fields_walked() {
+        assert!(parse_fadt(&fadt()).is_ok());
+        // Byte 44 is reserved between DSDT and PM profile.
+        let mut bad = fadt();
+        bad[44] = 1;
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "reserved byte 44");
+        // FADT flags bits 22..31 are reserved.
+        let mut bad = fadt();
+        bad[112..116].copy_from_slice(&(1u32 << 22).to_le_bytes());
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "flags reserved bit 22");
+        // IAPC boot-arch bits 6..15 are reserved.
+        let mut bad = fadt();
+        bad[109..111].copy_from_slice(&(1u16 << 6).to_le_bytes());
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "iapc reserved bit 6");
+        // Duty offset+width must fit the PM1 control register
+        // throttle field (offset 104, width 105; width <= 8 and
+        // offset+width <= 16 in the 16-bit PM1_CNT).
+        let mut bad = fadt();
+        bad[104] = 12;
+        bad[105] = 8;
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "duty field past PM1_CNT");
+        let mut ok = fadt();
+        ok[104] = 1;
+        ok[105] = 3;
+        fix(&mut ok);
+        assert!(parse_fadt(&ok).is_ok(), "sane duty field");
+        // GPE1_BASE without a GPE1 block, and a base that is not
+        // a multiple of the GPE1 block length, are forged.
+        let mut bad = fadt();
+        bad[94] = 32;
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "gpe1_base without block");
+        // Century RTC index: 0 (absent) or a plausible CMOS
+        // register; values in the reserved RTC range are bogus.
+        let mut bad = fadt();
+        bad[108] = 0x0A;
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "century in RTC control range");
+        let mut ok = fadt();
+        ok[108] = 0x32;
+        fix(&mut ok);
+        assert!(parse_fadt(&ok).is_ok(), "century 0x32");
+        // Reset register aliasing PM1a_CNT (0x404) must not be
+        // recorded as a register to write on reset.
+        let mut bad = fadt();
+        bad[112..116].copy_from_slice(&(1u32 << 10).to_le_bytes());
+        gas(&mut bad, 116, 1, 8, 0x404);
+        bad[128] = 6;
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "reset aliases PM1a_CNT");
+        // Sleep control GAS aliasing PM1a_CNT likewise.
+        let mut bad = fadt();
+        gas(&mut bad, 244, 1, 8, 0x404);
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "sleep ctl aliases PM1a_CNT");
+        // Sleep control and status aliasing each other.
+        let mut bad = fadt();
+        gas(&mut bad, 244, 1, 8, 0x430);
+        gas(&mut bad, 256, 1, 8, 0x430);
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "sleep ctl/status alias");
+    }
+
+    #[test]
+    fn proof7_rsdp_xsdt_alias_and_dupes_walked() {
+        // RSDT and XSDT naming the same table is forged.
+        let mut b = [0u8; 36];
+        b[0..8].copy_from_slice(b"RSD PTR ");
+        b[9..15].copy_from_slice(b"CRABBY");
+        b[15] = 2;
+        b[16..20].copy_from_slice(&0xF_0000u32.to_le_bytes());
+        b[20..24].copy_from_slice(&36u32.to_le_bytes());
+        b[24..32].copy_from_slice(&0xF_0000u64.to_le_bytes());
+        let s: u8 = b[0..20].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[8] = 0u8.wrapping_sub(s);
+        let s: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[32] = 0u8.wrapping_sub(s);
+        assert!(parse_rsdp(&b).is_err(), "rsdt == xsdt");
+        // Duplicate XSDT entries: second occurrence is not a
+        // distinct table to chase.
+        let mut b = sdt(b"XSDT", 52);
+        b[36..44].copy_from_slice(&0xF_1000u64.to_le_bytes());
+        b[44..52].copy_from_slice(&0xF_1000u64.to_le_bytes());
+        fix(&mut b[..52]);
+        assert_eq!(xsdt_entry(&b[..52], 0), Some(0xF_1000));
+        assert_eq!(xsdt_entry(&b[..52], 1), None, "duplicate xsdt entry");
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_sdt_labels_gas_io_and_fadt_sci_walked() {
+        // OEM table id / creator id are printable labels.
+        let mut b = [0u8; 36];
+        b[0..4].copy_from_slice(b"XSDT");
+        b[4..8].copy_from_slice(&36u32.to_le_bytes());
+        b[8] = 1;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[16] = 0x01; // OEM table id control byte
+        fix(&mut b[..36]);
+        assert!(parse_sdt(&b).is_err(), "OEM table id control");
+        let mut b = [0u8; 36];
+        b[0..4].copy_from_slice(b"XSDT");
+        b[4..8].copy_from_slice(&36u32.to_le_bytes());
+        b[8] = 1;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[28] = 0x7F; // creator id DEL
+        fix(&mut b[..36]);
+        assert!(parse_sdt(&b).is_err(), "creator id DEL");
+        // System-I/O GAS past the 64K port space, and a
+        // misaligned system-memory qword access.
+        let mut gas = [0u8; 12];
+        gas[0] = 1;
+        gas[1] = 8;
+        gas[3] = 1;
+        gas[4..12].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert!(decode_gas(&gas).is_none(), "IO GAS past port space");
+        let mut gas = [0u8; 12];
+        gas[0] = 0;
+        gas[1] = 64;
+        gas[3] = 4;
+        gas[4..12].copy_from_slice(&0x1004u64.to_le_bytes());
+        assert!(decode_gas(&gas).is_none(), "misaligned qword GAS");
+        // FADT with SCI interrupt 0 (the timer IRQ, never SCI)
+        // and SMI enable/disable claiming the same value.
+        let mut bad = fadt();
+        bad[46..48].copy_from_slice(&0u16.to_le_bytes());
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "SCI 0");
+        let mut bad = fadt();
+        bad[52] = 0xA0;
+        bad[53] = 0xA0;
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "acpi enable == disable");
     }
 }

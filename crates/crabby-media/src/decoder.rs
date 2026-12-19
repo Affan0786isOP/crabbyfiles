@@ -602,6 +602,7 @@ impl<R: Read + Seek> WavDecoder<R> {
 
         let mut fmt: Option<(WavEncoding, AudioFormat, u16, u16, u32, Vec<(i32, i32)>)> = None;
         let mut ds64_data_len: Option<u64> = None;
+        let mut saw_ds64 = false;
         let mut data: Option<(u64, u64)> = None;
 
         let mut chunk_count = 0usize;
@@ -622,6 +623,9 @@ impl<R: Read + Seek> WavDecoder<R> {
             let body = chunk_pos + 8;
             match &id {
                 b"fmt " => {
+                    if fmt.is_some() {
+                        return Err(DecodeError::Invalid("WAV has duplicate fmt chunk".into()));
+                    }
                     let take = size.min(1024) as usize;
                     let mut buf = vec![0u8; take];
                     reader
@@ -636,23 +640,44 @@ impl<R: Read + Seek> WavDecoder<R> {
                     let block_align = u16e(&buf[12..14]);
                     let bits = u16e(&buf[14..16]);
                     if audio_format == 0xFFFE {
-                        // WAVE_FORMAT_EXTENSIBLE: SubFormat GUID at 24,
-                        // first two bytes are the real format tag; valid
-                        // bits at offset 18.
-                        if buf.len() >= 40 {
-                            // `bits` stays the container width
-                            // (the stride conversion reads);
-                            // valid bits only describe how
-                            // many of them carry signal and
-                            // must not exceed the container.
-                            let valid_bits = u16e(&buf[18..20]);
-                            if valid_bits > bits {
-                                return Err(DecodeError::Invalid(
-                                    "WAV extensible valid bits exceed container bits".into(),
-                                ));
-                            }
-                            audio_format = u16::from_le_bytes([buf[24], buf[25]]);
+                        // WAVE_FORMAT_EXTENSIBLE: cbSize(2) at 16,
+                        // valid bits at 18, channel mask at 20,
+                        // SubFormat GUID at 24. The GUID's first
+                        // two bytes are the real format tag, but
+                        // only inside the KSDATAFORMAT subtype
+                        // GUID: a zeroed/random tail is some
+                        // other subformat, not PCM by prefix.
+                        if buf.len() < 40 {
+                            return Err(DecodeError::Invalid(
+                                "WAV extensible fmt chunk too small for its GUID".into(),
+                            ));
                         }
+                        if u16e(&buf[16..18]) < 22 {
+                            return Err(DecodeError::Invalid(
+                                "WAV extensible fmt cbSize does not cover its fields".into(),
+                            ));
+                        }
+                        const GUID_TAIL: [u8; 14] = [
+                            0, 0, 0, 0, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+                        ];
+                        if buf[26..40] != GUID_TAIL {
+                            return Err(DecodeError::Unsupported(
+                                "WAV extensible subformat GUID is not a KSDATAFORMAT subtype"
+                                    .into(),
+                            ));
+                        }
+                        // `bits` stays the container width
+                        // (the stride conversion reads);
+                        // valid bits only describe how
+                        // many of them carry signal and
+                        // must not exceed the container.
+                        let valid_bits = u16e(&buf[18..20]);
+                        if valid_bits > bits {
+                            return Err(DecodeError::Invalid(
+                                "WAV extensible valid bits exceed container bits".into(),
+                            ));
+                        }
+                        audio_format = u16::from_le_bytes([buf[24], buf[25]]);
                     }
                     let encoding = match audio_format {
                         1 => WavEncoding::Int,
@@ -708,22 +733,39 @@ impl<R: Read + Seek> WavDecoder<R> {
                     reader.seek(SeekFrom::Start(body + size + (size & 1)))?;
                 }
                 b"ds64" => {
-                    // RF64: riffSize(8) dataSize(8) sampleCount(8) ...
-                    let mut buf = [0u8; 24];
-                    let take = size.min(24) as usize;
-                    reader
-                        .read_exact(&mut buf[..take])
-                        .map_err(|_| DecodeError::Invalid("truncated ds64 chunk".into()))?;
-                    if take >= 16 {
-                        ds64_data_len = Some(u64::from_le_bytes([
-                            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-                        ]));
+                    if saw_ds64 {
+                        return Err(DecodeError::Invalid("WAV has duplicate ds64 chunk".into()));
                     }
+                    saw_ds64 = true;
+                    // RF64 ds64: riffSize(8) dataSize(8)
+                    // sampleCount(8) tableLength(4) table...
+                    // 28 bytes is the smallest honest ds64.
+                    if size < 28 {
+                        return Err(DecodeError::Invalid(format!(
+                            "ds64 chunk is {size} bytes (minimum 28)"
+                        )));
+                    }
+                    let mut buf = [0u8; 24];
+                    reader
+                        .read_exact(&mut buf)
+                        .map_err(|_| DecodeError::Invalid("truncated ds64 chunk".into()))?;
+                    ds64_data_len = Some(u64::from_le_bytes([
+                        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+                    ]));
                     reader.seek(SeekFrom::Start(body + size + (size & 1)))?;
                 }
                 b"data" => {
                     let len = if rf64 && size == 0xFFFF_FFFF {
-                        ds64_data_len.unwrap_or(0)
+                        // The sentinel means "real size in
+                        // ds64"; without a preceding ds64 the
+                        // length is unknown, not zero. Opening
+                        // as a silent empty file is false-ready.
+                        ds64_data_len.ok_or_else(|| {
+                            DecodeError::Invalid(
+                                "RF64 data chunk uses the size sentinel but no ds64 chunk precedes it"
+                                    .into(),
+                            )
+                        })?
                     } else {
                         size
                     };
@@ -1982,7 +2024,10 @@ mod tests {
         fmt.extend_from_slice(&16u16.to_le_bytes()); // valid bits
         fmt.extend_from_slice(&0u32.to_le_bytes()); // channel mask
         fmt.extend_from_slice(&1u16.to_le_bytes()); // subformat = PCM
-        fmt.extend_from_slice(&[0u8; 14]); // rest of GUID
+                                                    // KSDATAFORMAT_SUBTYPE_PCM GUID tail.
+        fmt.extend_from_slice(&[
+            0, 0, 0, 0, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+        ]);
         let mut out = Vec::new();
         out.extend_from_slice(b"RIFF");
         out.extend_from_slice(&0u32.to_le_bytes());
@@ -2000,5 +2045,147 @@ mod tests {
         let (format, samples) = decode_all(out);
         assert_eq!(format.sample_rate, 22050);
         assert_eq!(samples, vec![0.5, -0.5]);
+    }
+}
+
+#[cfg(test)]
+mod proof8_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn fmt_pcm() -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&22050u32.to_le_bytes());
+        fmt.extend_from_slice(&44100u32.to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+        chunk(b"fmt ", &fmt)
+    }
+
+    fn riff(form: &[u8; 4], chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(form);
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        for c in chunks {
+            out.extend_from_slice(c);
+        }
+        out
+    }
+
+    fn ds64(data_size: u64, sample_count: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u64.to_le_bytes()); // riffSize
+        body.extend_from_slice(&data_size.to_le_bytes());
+        body.extend_from_slice(&sample_count.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes()); // tableLength
+        chunk(b"ds64", &body)
+    }
+
+    fn data_sentinel(samples: &[i16]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        for s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn proof8_rf64_sentinel_without_ds64_is_refused() {
+        // RF64 data size is the 0xFFFFFFFF sentinel and the
+        // real size lives in ds64. Without a preceding ds64
+        // the decoder must refuse, not open as a silent
+        // zero-frame file.
+        let bytes = riff(b"RF64", &[fmt_pcm(), data_sentinel(&[16384, -16384])]);
+        match WavDecoder::new(Cursor::new(bytes)) {
+            Err(DecodeError::Invalid(m)) => assert!(m.contains("ds64"), "{m}"),
+            other => panic!(
+                "expected Invalid ds64 error, got {:?}",
+                other.map(|d| d.total_frames())
+            ),
+        }
+        // A ds64 too small to carry dataSize is the same lie.
+        let tiny = chunk(b"ds64", &[0u8; 8]);
+        let bytes = riff(b"RF64", &[tiny, fmt_pcm(), data_sentinel(&[1, 2])]);
+        assert!(WavDecoder::new(Cursor::new(bytes)).is_err());
+    }
+
+    #[test]
+    fn proof8_rf64_ds64_data_size_honoured() {
+        let bytes = riff(
+            b"RF64",
+            &[ds64(4, 2), fmt_pcm(), data_sentinel(&[16384, -16384])],
+        );
+        let mut dec = WavDecoder::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(dec.total_frames(), Some(2));
+        let mut out = Vec::new();
+        assert_eq!(dec.read_frames(&mut out, 8).unwrap(), 2);
+        assert_eq!(out, vec![0.5, -0.5]);
+    }
+
+    #[test]
+    fn proof8_wav_duplicate_fmt_and_ds64_refused() {
+        // A second fmt silently replacing the first is a
+        // Franken-format (AIFF duplicate COMM already refuses).
+        let data = chunk(b"data", &[0, 0, 0, 0]);
+        let bytes = riff(b"RIFF", &[fmt_pcm(), fmt_pcm(), data]);
+        match WavDecoder::new(Cursor::new(bytes)) {
+            Err(DecodeError::Invalid(m)) => assert!(m.contains("duplicate"), "{m}"),
+            other => panic!("expected duplicate fmt error, got {:?}", other.map(|_| ())),
+        }
+        let bytes = riff(
+            b"RF64",
+            &[ds64(4, 2), ds64(4, 2), fmt_pcm(), data_sentinel(&[1, 2])],
+        );
+        assert!(WavDecoder::new(Cursor::new(bytes)).is_err());
+    }
+
+    #[test]
+    fn proof8_wav_extensible_guid_and_cbsize_validated() {
+        let build = |cb_size: u16, guid_tail: [u8; 14]| {
+            let mut fmt = Vec::new();
+            fmt.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            fmt.extend_from_slice(&1u16.to_le_bytes());
+            fmt.extend_from_slice(&22050u32.to_le_bytes());
+            fmt.extend_from_slice(&44100u32.to_le_bytes());
+            fmt.extend_from_slice(&2u16.to_le_bytes());
+            fmt.extend_from_slice(&16u16.to_le_bytes());
+            fmt.extend_from_slice(&cb_size.to_le_bytes());
+            fmt.extend_from_slice(&16u16.to_le_bytes()); // valid bits
+            fmt.extend_from_slice(&0u32.to_le_bytes()); // channel mask
+            fmt.extend_from_slice(&1u16.to_le_bytes()); // subformat PCM
+            fmt.extend_from_slice(&guid_tail);
+            let data = chunk(b"data", &[0, 64, 0, 192]);
+            riff(b"RIFF", &[chunk(b"fmt ", &fmt), data])
+        };
+        // Real KSDATAFORMAT_SUBTYPE_PCM tail.
+        let real_tail = [
+            0, 0, 0, 0, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+        ];
+        let mut dec = WavDecoder::new(Cursor::new(build(22, real_tail))).unwrap();
+        assert_eq!(dec.total_frames(), Some(2));
+        // A zeroed GUID tail is not the PCM subformat GUID:
+        // the first two bytes alone must not claim PCM.
+        match WavDecoder::new(Cursor::new(build(22, [0u8; 14]))) {
+            Err(DecodeError::Unsupported(m)) => assert!(m.contains("GUID"), "{m}"),
+            other => panic!("expected GUID refusal, got {:?}", other.map(|_| ())),
+        }
+        // cbSize must cover the extensible fields it claims.
+        assert!(WavDecoder::new(Cursor::new(build(0, real_tail))).is_err());
     }
 }

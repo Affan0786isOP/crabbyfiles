@@ -1696,7 +1696,14 @@ fn unescape(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        // Both escape bytes must be ASCII hex before slicing:
+        // `%a` + a multi-byte char otherwise slices across a
+        // char boundary and panics on a hostile manifest.
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
             if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                 out.push(v);
                 i += 3;
@@ -7162,6 +7169,12 @@ mod tests {
         assert!(check_rel_path("a/b.txt").is_ok());
         let evil = m.to_text().replace("0-documents/a b.txt", "../escape");
         assert!(SnapshotManifest::from_text(&evil).is_err());
+        // A '%' followed by one ASCII byte and a multi-byte char
+        // must not slice across the char boundary (panic on a
+        // hostile manifest); the escape is simply not valid hex.
+        let hostile = m.to_text().replace("My%09Documents %25100", "%a\u{e9}");
+        let parsed = SnapshotManifest::from_text(&hostile).unwrap();
+        assert_eq!(parsed.job_name, "%a\u{e9}");
     }
 
     #[test]
