@@ -1,7 +1,7 @@
 //! Per-widget card rendering for the board: header with a
 //! drawn vector icon, kind-specific content, and a footer
 //! naming the real data source. No emojis anywhere; every
-//! icon is painter shapes. Honest stubs (weather, media,
+//! icon is painter shapes. Honest stubs (weather, absent media session,
 //! absent battery, non-Linux system readout) render their
 //! not-connected state plainly instead of sample data.
 
@@ -120,7 +120,7 @@ pub fn draw_card(
         WidgetKind::Weather => draw_weather(text, p, content, widget, ctx, pal, hits),
         WidgetKind::System => draw_system(text, p, content, ctx, pal),
         WidgetKind::Notes => draw_notes(text, p, content, widget, ctx, pal, hits),
-        WidgetKind::Media => draw_media(text, p, content, ctx, pal),
+        WidgetKind::Media => draw_media(text, p, content, ctx, pal, hits),
         WidgetKind::Battery => draw_battery(text, p, content, ctx, pal),
         WidgetKind::Network => draw_network(text, p, content, ctx, pal),
     }
@@ -1093,9 +1093,9 @@ fn draw_notes(
     }
 }
 
-// ---------- media (honest stub) ----------
+// ---------- media (live MPRIS on Linux) ----------
 
-fn draw_media(text: &Text, p: &mut Painter, r: Rect, ctx: &CardCtx, pal: &Pal) {
+fn draw_media(text: &Text, p: &mut Painter, r: Rect, ctx: &CardCtx, pal: &Pal, hits: &mut Hits) {
     // Disc artwork placeholder: drawn rings, not a fake cover.
     let disc = Point::new(r.x() + 30.0, r.y() + 34.0);
     p.circle(disc, 28.0, pal.chip);
@@ -1112,11 +1112,12 @@ fn draw_media(text: &Text, p: &mut Painter, r: Rect, ctx: &CardCtx, pal: &Pal) {
     for (i, line) in lines.iter().enumerate() {
         text.draw(p, line, tx, r.y() + 44.0 + i as f32 * 16.0, 12.0, pal.muted);
     }
-    // Transport controls: visibly disabled, no hits registered,
-    // until a real media session backend is connected.
+    // Transport controls: live hits only with a real session
+    // carrying an MPRIS destination; otherwise visibly disabled.
     let cy = r.y() + r.height() - 16.0;
     let cx = r.x() + r.width() / 2.0;
-    let grey = pal.faint.with_alpha(150);
+    let enabled = ctx.media.controls_enabled();
+    let grey = if enabled { pal.ink } else { pal.faint.with_alpha(150) };
     // Previous.
     p.polygon(
         &[
@@ -1147,7 +1148,11 @@ fn draw_media(text: &Text, p: &mut Painter, r: Rect, ctx: &CardCtx, pal: &Pal) {
         grey,
     );
     p.fill_rect(Rect::new(cx + 65.0, cy - 7.0, 3.0, 14.0), grey);
-    if !ctx.media.controls_enabled() {
+    if enabled {
+        hits.push(Rect::new(cx - 72.0, cy - 14.0, 28.0, 28.0), "media-prev");
+        hits.push(Rect::new(cx - 15.0, cy - 15.0, 30.0, 30.0), "media-play");
+        hits.push(Rect::new(cx + 44.0, cy - 14.0, 28.0, 28.0), "media-next");
+    } else {
         text.draw_right(
             p,
             "controls disabled",

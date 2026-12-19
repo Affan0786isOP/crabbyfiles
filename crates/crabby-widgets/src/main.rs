@@ -33,7 +33,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
-use crabby_widgets::media::{MediaProvider, MediaState, StubMediaProvider};
+use crabby_widgets::media::{
+    send_transport, MediaProvider, MediaState, MprisMediaProvider, StubMediaProvider,
+    TransportAction,
+};
 use crabby_widgets::model::{Board, TodoItem, WidgetConfig, WidgetKind, BOARD_COLUMNS};
 use crabby_widgets::suite_data::{load_suite_data, SuiteData, SuitePaths};
 use crabby_widgets::system::{cpu_busy_percent, read_snapshot, CpuTimes, SystemSnapshot};
@@ -95,6 +98,7 @@ struct App {
     suite_paths: SuitePaths,
     suite: SuiteData,
     last_suite_refresh: Instant,
+    media_cache: Option<(Instant, MediaState)>,
 }
 
 impl App {
@@ -178,6 +182,7 @@ impl App {
             suite: SuiteData::default(),
             suite_paths,
             last_suite_refresh: Instant::now(),
+            media_cache: None,
         };
         app.suite = load_suite_data(&app.suite_paths, app.now_unix(), app.offset_min);
         app.refresh_snapshot(true);
@@ -251,8 +256,21 @@ impl App {
         StubWeatherProvider.fetch(&location, self.now_unix())
     }
 
-    fn media_state(&self) -> MediaState {
-        StubMediaProvider.current()
+    /// Live MPRIS session (Linux), cached 2s so rendering never
+    /// blocks on the bus per frame. Demo mode stays on the stub:
+    /// a frozen board must not show the host's real track.
+    fn media_state(&mut self) -> MediaState {
+        if self.demo {
+            return StubMediaProvider.current();
+        }
+        if let Some((at, state)) = &self.media_cache {
+            if at.elapsed() < Duration::from_secs(2) {
+                return state.clone();
+            }
+        }
+        let state = MprisMediaProvider.current();
+        self.media_cache = Some((Instant::now(), state.clone()));
+        state
     }
 
     fn click(&mut self, pt: Point) {
@@ -275,6 +293,26 @@ impl App {
             return;
         }
         match id {
+            "media-prev" | "media-play" | "media-next" => {
+                let action = match id {
+                    "media-prev" => TransportAction::Previous,
+                    "media-next" => TransportAction::Next,
+                    _ => TransportAction::PlayPause,
+                };
+                let bus_name = match self.media_state() {
+                    MediaState::Session(s) => s.bus_name,
+                    MediaState::NotConnected => String::new(),
+                };
+                self.status = if bus_name.is_empty() {
+                    "No media session to control".into()
+                } else {
+                    match send_transport(&bus_name, action) {
+                        Ok(()) => format!("Sent {} to media player", action.method()),
+                        Err(e) => e,
+                    }
+                };
+                self.media_cache = None;
+            }
             "edit-toggle" => {
                 self.edit_mode = !self.edit_mode;
                 self.status = if self.edit_mode {
