@@ -488,7 +488,9 @@ pub fn mixed_script_tokens(text: &str) -> Vec<(usize, String)> {
 /// font question, not a skeleton one), invisibles and combining
 /// marks dropped, case folded.
 pub fn skeleton(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    // Pre-allocation is capped like the scan: hostile input length
+    // must not dictate allocation (chief review #687).
+    let mut out = String::with_capacity(text.len().min(MAX_ANALYZE_CHARS));
     for c in text.chars().take(MAX_ANALYZE_CHARS) {
         if is_invisible(c) || explicit_of(c).is_some() {
             continue;
@@ -854,6 +856,8 @@ mod tests {
         let r = analyze(&long);
         assert!(r.truncated);
         assert_eq!(r.chars, MAX_ANALYZE_CHARS);
+        // Skeleton scan (and its pre-allocation) is capped too.
+        assert_eq!(skeleton(&long).len(), MAX_ANALYZE_CHARS);
     }
 
     #[test]
