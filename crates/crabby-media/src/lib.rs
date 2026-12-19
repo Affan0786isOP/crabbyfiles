@@ -222,10 +222,11 @@ pub use h264_recon::{
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
 pub use lyrics::{load_sidecar as load_sidecar_lyrics, parse_lrc, LyricLine, Lyrics};
 pub use matroska::{
-    codec_label as matroska_codec_label, embedded_subtitle_codec_supported, extract_subtitle_cues,
-    looks_like_ebml, parse_matroska, Chapter, DocType, MatroskaError, MatroskaInfo,
-    MatroskaSubtitleCue, MatroskaSubtitleCues, MatroskaSubtitleExtraction, MatroskaTrack,
-    SkippedSubtitleTrack, TrackKind as MatroskaTrackKind,
+    codec_label as matroska_codec_label, embedded_subtitle_codec_supported, extract_frames,
+    extract_subtitle_cues, looks_like_ebml, parse_matroska, Chapter, DocType, MatroskaError,
+    MatroskaFrame, MatroskaFrameExtraction, MatroskaInfo, MatroskaSubtitleCue,
+    MatroskaSubtitleCues, MatroskaSubtitleExtraction, MatroskaTrack, SkippedSubtitleTrack,
+    TrackKind as MatroskaTrackKind,
 };
 pub use mp4::{
     codec_label as mp4_codec_label,
