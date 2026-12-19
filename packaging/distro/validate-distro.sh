@@ -25,6 +25,11 @@
 #    (write/check/absent) is fixture-tested against a temp home
 #    and the QEMU persistence harness builds+verifies its
 #    labelled ext4 fixture image in --dry-run (no ISO boot here)
+#  - power-loss harness fixtures: the five scenario journals
+#    dry-run, strict args/env, overwrite/symlink refusal and
+#    fixture-classify plumbing against a stub installer
+#    (classifier contract only; no QEMU boot here, the green
+#    power-loss run stays owed)
 #  - prose drift: check-doc-drift.py proves the current-state
 #    docs match the catalog count, installer test count, hook,
 #    probe/harness markers, workflow and package list, and its
@@ -243,9 +248,24 @@ for pkg in polkitd pkexec cryptsetup efibootmgr grub-efi-amd64 \
   grub-pc systemd-boot-efi dosfstools e2fsprogs btrfs-progs \
   snapper timeshift pulseaudio-utils udisks2 upower rfkill \
   brightnessctl locales keyboard-configuration console-setup \
-  tzdata; do
+  tzdata libglib2.0-bin gsettings-desktop-schemas dconf-service \
+  x11-xkb-utils xdg-user-dirs power-profiles-daemon cups-client \
+  cups libnotify-bin exfatprogs xfsprogs ntfs-3g \
+  systemd-timesyncd fonts-noto-color-emoji fonts-noto-cjk; do
   grep -qx "$pkg" "$CFG/package-lists/crabby.list.chroot" \
     || err "package list missing $pkg (invoked/staged tool would dead-end in the live image)"
+done
+# Core session packages pinned by name: the session the docs
+# promise (LightDM + pinned greeter, Openbox, NetworkManager,
+# Xorg, live-config, sudo, fonts) and the polkit authentication
+# agent without which auth_admin prompts can never appear.
+for pkg in lightdm lightdm-gtk-greeter lxpolkit openbox \
+  network-manager xserver-xorg-core xserver-xorg-video-all \
+  xserver-xorg-input-all x11-xserver-utils dbus-x11 live-boot \
+  live-config live-config-systemd sudo libx11-6 libxcb1 \
+  fonts-dejavu-core fonts-noto-core; do
+  grep -qx "$pkg" "$CFG/package-lists/crabby.list.chroot" \
+    || err "package list missing core session package $pkg"
 done
 # No duplicate package lines (live-build would silently merge
 # them; a duplicate usually means a group was pasted twice).
@@ -305,6 +325,24 @@ grep -q 'crabby-shell' "$CFG/includes.chroot/etc/skel/.config/openbox/autostart"
   || err "openbox autostart does not start crabby-shell"
 grep -q 'crabby-first-boot' "$CFG/includes.chroot/etc/skel/.config/openbox/autostart" \
   || err "openbox autostart does not run the first-boot hook"
+# System-wide autostart fallback + polkit agent + recovery
+# surface in BOTH autostarts (skel overrides system when present,
+# so each must carry the whole session contract).
+SYS_AUTOSTART="$CFG/includes.chroot/etc/xdg/openbox/autostart"
+[ -f "$SYS_AUTOSTART" ] || err "missing system-wide /etc/xdg/openbox/autostart fallback"
+for autostart in "$CFG/includes.chroot/etc/skel/.config/openbox/autostart" \
+                 "$SYS_AUTOSTART"; do
+  grep -q 'crabby-shell' "$autostart" \
+    || err "$autostart does not start crabby-shell"
+  grep -q 'crabby-first-boot' "$autostart" \
+    || err "$autostart does not run the first-boot hook"
+  grep -q 'lxpolkit' "$autostart" \
+    || err "$autostart does not start the lxpolkit polkit agent"
+  grep -q 'crabby.recovery=1' "$autostart" \
+    || err "$autostart does not surface recovery status on recovery boot"
+  grep -q 'crabby-recovery-status' "$autostart" \
+    || err "$autostart does not run crabby-recovery-status on recovery boot"
+done
 # Honest session wiring: crabby-login/crabby-lock are previews, not a
 # greeter or secure lock, and crabby-wm is not the session WM yet.
 # They ship NoDisplay; nothing may wire them as session/lock.
@@ -342,17 +380,24 @@ if grep -qE 'auth_admin_keep|>yes<' "$POLICY"; then
   err "polkit policy grants auth_admin_keep/yes for the destructive step"
 fi
 
-# --- shell syntax ---
-for f in "$DISTRO/build-iso.sh" "$DISTRO/validate-distro.sh" "$DISTRO/stage-suite.sh" \
-         "$DISTRO/qemu-boot-test.sh" "$DISTRO/qemu-persistence-test.sh" \
-         "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" \
+# --- shell syntax (glob sweep: every script/hook/wrapper) ---
+# Includes qemu-install/powerloss harnesses and every shipped
+# wrapper (crabby-update*, crabby-recovery-status, ...): a syntax
+# error in any of them must fail here, not in-guest. Read-only.
+for f in "$DISTRO"/*.sh \
+         "$CFG"/includes.chroot/usr/local/bin/* \
          "$CFG/includes.chroot/etc/skel/.config/openbox/autostart" \
-         "$CFG/includes.chroot/usr/local/bin/crabby-first-boot" \
-         "$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup" \
-         "$CFG/includes.chroot/usr/local/bin/crabby-snapshot-setup" \
+         "$CFG/includes.chroot/etc/xdg/openbox/autostart" \
          "$CFG"/hooks/normal/*.hook.*; do
   sh -n "$f" || err "shell syntax: $f"
 done
+# Python syntax: every checker + the serial driver, compiled
+# in-memory (no __pycache__ written into the tree).
+for f in "$DISTRO"/check-*.py "$DISTRO/qemu-serial-driver.py"; do
+  python3 -c 'import os,stat,sys; path=sys.argv[1]; fd=os.open(path,os.O_RDONLY|getattr(os,"O_NONBLOCK",0)); st=os.fstat(fd); assert stat.S_ISREG(st.st_mode) and st.st_size<=1048576, "non-regular/oversize"; data=os.read(fd,1048577); os.close(fd); assert len(data)<=1048576; compile(data,path,"exec")' "$f" \
+    || err "python syntax: $f"
+done
+echo "syntax sweep: all distro shell scripts/hooks/wrappers + python checkers parse"
 
 # --- splash dimensions (PNG IHDR width/height, big-endian) ---
 python3 - "$CFG/includes.binary/isolinux/splash.png" <<'PY' || FAIL=1
@@ -486,11 +531,67 @@ assert (inc / "usr/share/icons/hicolor/256x256/apps/crabbyfiles.png").is_file()
 helper = inc / "usr/local/bin/crabby-installer-helper"
 assert helper.stat().st_mode & 0o111, "helper not staged executable"
 assert not (inc / "usr/share/applications/crabby-installer-helper.desktop").exists()
-print(f"dry-run staging: {len(rows)} binaries + desktop entries staged, mimeapps mirrored")
+# Suite manifest: every binary/desktop/helper/policy/wrapper the
+# boot smoke will verify in-guest, exactly staged modes.
+manifest = _text(inc / "usr/share/crabby/suite-manifest")
+entries = [l.split(" ", 1) for l in manifest.splitlines()
+           if l and not l.startswith("#")]
+entry_set = {(k, v) for k, v in entries}
+assert len(entries) == len(entry_set), "duplicate suite-manifest entries"
+for _id, bin_, *_rest in rows:
+    assert ("exec", f"usr/local/bin/{bin_}") in entry_set, bin_
+    assert ("file", f"usr/share/applications/{bin_}.desktop") in entry_set, bin_
+    mode = (inc / "usr/local/bin" / bin_).stat().st_mode & 0o777
+    assert mode == 0o755, (bin_, oct(mode))
+for wrapper in ("crabby-boot-smoke", "crabby-first-boot",
+                "crabby-persistence-setup", "crabby-recovery-status",
+                "crabby-snapshot-setup", "crabby-update",
+                "crabby-update-check", "crabby-installer-helper"):
+    assert ("exec", f"usr/local/bin/{wrapper}") in entry_set, wrapper
+    mode = (inc / "usr/local/bin" / wrapper).stat().st_mode & 0o777
+    assert mode == 0o755, (wrapper, oct(mode))
+assert ("file", "usr/share/polkit-1/actions/"
+        "org.crabbyfiles.installer.policy") in entry_set
+assert ("file", "usr/share/xsessions/crabby.desktop") in entry_set
+for kind, rel in entries:
+    assert kind in ("exec", "file"), (kind, rel)
+    assert (inc / rel).is_file() and not (inc / rel).is_symlink(), rel
+mmode = (inc / "usr/share/crabby/suite-manifest").stat().st_mode & 0o777
+assert mmode == 0o644, oct(mmode)
+for autostart in ("etc/skel/.config/openbox/autostart",
+                  "etc/xdg/openbox/autostart"):
+    mode = (inc / autostart).stat().st_mode & 0o777
+    assert mode == 0o755, (autostart, oct(mode))
+print(f"dry-run staging: {len(rows)} binaries + desktop entries staged, mimeapps mirrored, suite-manifest whole")
 PY
 else
   err "dry-run staging via stage-suite.sh failed"
 fi
+# Boot-smoke payload fixture: plain mode over the staged root
+# (fixture-verify path) passes whole, then a removed manifest
+# entry fails closed with the entry named.
+printf 'ID=crabby\n' > "$STAGE_TMP/includes.chroot/etc/os-release"
+printf 'crabby.smoke=1\n' > "$STAGE_TMP/smoke-cmdline"
+SMOKE_FIXTURE_OUT=$(CRABBY_SMOKE_CMDLINE_FILE="$STAGE_TMP/smoke-cmdline" \
+  CRABBY_INSTALL_ROOT="$STAGE_TMP/includes.chroot" \
+  CRABBY_SMOKE_SERIAL="$STAGE_TMP/smoke-serial" \
+  CRABBY_SMOKE_NO_POWEROFF=1 \
+  sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null \
+  | tail -n 1)
+[ "$SMOKE_FIXTURE_OUT" = "CRABBY_BOOT_OK" ] \
+  || err "boot-smoke plain fixture over staged root: $SMOKE_FIXTURE_OUT"
+rm "$STAGE_TMP/includes.chroot/usr/local/bin/crabby-agent-mcp"
+SMOKE_FIXTURE_OUT=$(CRABBY_SMOKE_CMDLINE_FILE="$STAGE_TMP/smoke-cmdline" \
+  CRABBY_INSTALL_ROOT="$STAGE_TMP/includes.chroot" \
+  CRABBY_SMOKE_SERIAL="$STAGE_TMP/smoke-serial" \
+  CRABBY_SMOKE_NO_POWEROFF=1 \
+  sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null \
+  | tail -n 1)
+case "$SMOKE_FIXTURE_OUT" in
+  CRABBY_BOOT_FAIL:*suite-manifest-missing:usr/local/bin/crabby-agent-mcp*) ;;
+  *) err "boot-smoke missing manifest entry not refused: $SMOKE_FIXTURE_OUT" ;;
+esac
+echo "boot-smoke fixture: staged payload whole ok, missing manifest entry fails closed"
 # Missing-binary staging must fail loudly, never ship a partial suite.
 rm "$STAGE_TMP/release/crabby-agent-mcp"
 if sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" "$STAGE_TMP/includes.chroot" 2>/dev/null; then
@@ -646,6 +747,14 @@ EOS
 cat > "$STAGE_TMP/stubbin/crabby-installer" <<'EOS'
 #!/bin/sh
 echo "installer $*" >> "$HOME/first-boot-runs"
+# Simulate a successful Finish apply: the wizard writes the
+# done marker itself (the hook must not mark done for it).
+case "${XDG_CONFIG_HOME:-}" in
+  /*) CFG_HOME=$XDG_CONFIG_HOME ;;
+  *) CFG_HOME="$HOME/.config" ;;
+esac
+mkdir -p "$CFG_HOME/crabby"
+: > "$CFG_HOME/crabby/first-boot-done"
 EOS
 chmod 755 "$STAGE_TMP/stubbin/crabbyfiles" "$STAGE_TMP/stubbin/crabby-installer"
 FB="$CFG/includes.chroot/usr/local/bin/crabby-first-boot"
@@ -695,6 +804,14 @@ fi
 cat > "$STAGE_TMP/stubbin/crabby-installer" <<'EOS'
 #!/bin/sh
 echo "installer $*" >> "$HOME/first-boot-runs"
+# Simulate a successful Finish apply: the wizard writes the
+# done marker itself (the hook must not mark done for it).
+case "${XDG_CONFIG_HOME:-}" in
+  /*) CFG_HOME=$XDG_CONFIG_HOME ;;
+  *) CFG_HOME="$HOME/.config" ;;
+esac
+mkdir -p "$CFG_HOME/crabby"
+: > "$CFG_HOME/crabby/first-boot-done"
 EOS
 chmod 755 "$STAGE_TMP/stubbin/crabby-installer"
 HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB" \
@@ -781,6 +898,27 @@ HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TM
 grep -qx keep "$STAGE_TMP/fbvictim/pid" || err "first-boot reclaimed through a symlinked lock dir (victim pid gone/changed)"
 [ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "first-boot ran wizard despite symlinked lock dir"
 rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs" "$STAGE_TMP/fbcwd" "$STAGE_TMP/fbvictim"
+# Installer exiting 0 without writing the marker (closed without
+# Finish, or apply failed) must not be marked done by the hook:
+# the wizard retries on the next login.
+cat > "$STAGE_TMP/stubbin/crabby-installer" <<'EOS'
+#!/bin/sh
+echo "installer $*" >> "$HOME/first-boot-runs"
+EOS
+chmod 755 "$STAGE_TMP/stubbin/crabby-installer"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB"
+[ ! -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "hook marked first-boot done without wizard Finish"
+RUNS=$(wc -l < "$STAGE_TMP/home/first-boot-runs" 2>/dev/null || echo 0)
+[ "$RUNS" = "2" ] || err "first-boot no-Finish retry ran $RUNS times, want 2"
+# Symlinked state dir is refused, never written through.
+rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
+mkdir -p "$STAGE_TMP/home/.config" "$STAGE_TMP/fbvictim2"
+ln -s "$STAGE_TMP/fbvictim2" "$STAGE_TMP/home/.config/crabby"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB"
+[ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "first-boot ran wizard despite symlinked state dir"
+[ ! -e "$STAGE_TMP/fbvictim2/first-boot-done" ] || err "first-boot wrote marker through symlinked state dir"
+rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs" "$STAGE_TMP/fbvictim2"
 echo "first-boot: once per home, installer preferred, fallback + opt-out + recovery skip + failure retry + stale-lock recovery honored"
 # Shipped live scripts refuse extra/unknown args (rc2), never ignore them.
 PS="$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup"
@@ -1051,7 +1189,68 @@ fi
 if grep -Eq 'bootappend-live.*persistence' "$DISTRO/build-iso.sh"; then
   err "build-iso.sh enables persistence by default (design is opt-in only)"
 fi
-echo "boot smoke: gated on crabby.smoke=1, enabled, normal boot untouched"
+# Exact default bootappend tokens: username/hostname/boot=live/
+# components and NOTHING else (no persistence, no smoke, no
+# recovery) -- the opt-in entries are derived by the hook.
+grep -qx '  --bootappend-live "boot=live components hostname=crabby username=crabby"' \
+  "$DISTRO/build-iso.sh" \
+  || err "build-iso.sh --bootappend-live is not exactly 'boot=live components hostname=crabby username=crabby'"
+# Key lb config flags pinned against docs/apt sources: trixie,
+# amd64, iso-hybrid, no debian-installer, Debian mirrors and
+# archive areas matching the shipped apt sources components.
+for flag in '--mode debian' '--distribution trixie' \
+            '--architectures amd64' '--binary-images iso-hybrid' \
+            '--debian-installer none' '--security true' \
+            '--mirror-bootstrap http://deb.debian.org/debian' \
+            '--mirror-binary http://deb.debian.org/debian' \
+            '--archive-areas "main contrib non-free-firmware"'; do
+  grep -qF -- "$flag" "$DISTRO/build-iso.sh" \
+    || err "build-iso.sh lost lb flag: $flag"
+done
+APT_SRC="$CFG/includes.chroot/etc/apt/sources.list.d/crabby-debian.sources"
+grep -qx 'URIs: http://deb.debian.org/debian' "$APT_SRC" \
+  || err "apt sources URI does not match build-iso.sh mirrors"
+grep -qx 'Components: main contrib non-free-firmware' "$APT_SRC" \
+  || err "apt sources components do not match build-iso.sh archive areas"
+grep -q 'Suites: trixie' "$APT_SRC" \
+  || err "apt sources suite does not match build-iso.sh distribution trixie"
+echo "boot smoke: gated on crabby.smoke=1, enabled, normal boot untouched; bootappend + lb flags pinned"
+# Marker contract pinned harness<->probe both sides (like the
+# persistence markers in check-doc-drift): every marker a
+# harness asserts must be emitted by crabby-boot-smoke, and the
+# install harness must expect STARTED (preconditions), never a
+# completion marker nobody emits yet.
+SMOKE_SRC="$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke"
+for marker in CRABBY_BOOT_OK CRABBY_BOOT_FAIL \
+              CRABBY_PERSIST_WRITE_OK CRABBY_PERSIST_CHECK_OK \
+              CRABBY_PERSIST_ABSENT_OK CRABBY_PERSIST_FAIL \
+              CRABBY_INSTALL_STARTED CRABBY_INSTALLED_BOOT_OK \
+              CRABBY_INSTALL_FAIL CRABBY_RECOVERY_FAIL \
+              CRABBY_RECOVERY_RESUME \
+              CRABBY_RECOVERY_MANUAL_DESTRUCTIVE \
+              CRABBY_RECOVERY_NOT_STARTED \
+              CRABBY_RECOVERY_COMPLETED CRABBY_RECOVERY_CORRUPT; do
+  grep -q "$marker" "$SMOKE_SRC" \
+    || err "boot-smoke does not emit $marker (harness contract)"
+done
+grep -q 'CRABBY_INSTALL_STARTED' "$DISTRO/qemu-install-test.sh" \
+  || err "install harness does not expect CRABBY_INSTALL_STARTED"
+grep -q 'CRABBY_INSTALLED_BOOT_OK' "$DISTRO/qemu-install-test.sh" \
+  || err "install harness does not expect CRABBY_INSTALLED_BOOT_OK"
+grep -q 'expect_install=CRABBY_INSTALL_STARTED' "$DISTRO/qemu-install-test.sh" \
+  || err "install manifest does not record expect_install=CRABBY_INSTALL_STARTED"
+if grep -q 'expect_install=CRABBY_INSTALL_OK' "$DISTRO/qemu-install-test.sh"; then
+  err "install harness expects CRABBY_INSTALL_OK, which no guest code emits (execute_real owed)"
+fi
+for marker in CRABBY_RECOVERY_RESUME CRABBY_RECOVERY_MANUAL_DESTRUCTIVE \
+              CRABBY_RECOVERY_NOT_STARTED CRABBY_RECOVERY_COMPLETED \
+              CRABBY_RECOVERY_CORRUPT CRABBY_RECOVERY_FAIL \
+              CRABBY_INSTALL_STARTED; do
+  grep -q "$marker" "$DISTRO/qemu-powerloss-test.sh" \
+    || grep -q 'CRABBY_RECOVERY_%s' "$DISTRO/qemu-powerloss-test.sh" \
+    || err "powerloss harness does not assert $marker"
+done
+echo "marker contract: harness expectations pinned to boot-smoke emissions"
 
 # --- persistence checker over checked-in fixtures (read-only) ---
 python3 "$DISTRO/check-persistence.py" >/dev/null \
@@ -1098,9 +1297,11 @@ for bad_args in "--bogus" "--full-union --full-union"; do
   python3 "$DISTRO/check-persistence.py" $bad_args >/dev/null 2>&1 || rc=$?
   [ "$rc" -eq 2 ] || err "persistence checker accepted bad args: $bad_args"
 done
-for bad_file in bad.conf big.conf missing.conf; do
+mkfifo "$PERSIST_TMP/fifo.conf"
+ln -s "$DISTRO/fixtures/persistence/persistence.conf" "$PERSIST_TMP/link.conf"
+for bad_file in bad.conf big.conf missing.conf fifo.conf link.conf; do
   rc=0
-  out=$(python3 "$DISTRO/check-persistence.py" "$PERSIST_TMP/$bad_file" 2>&1) || rc=$?
+  out=$(timeout 10 python3 "$DISTRO/check-persistence.py" "$PERSIST_TMP/$bad_file" 2>&1) || rc=$?
   [ "$rc" -eq 1 ] || err "persistence checker rc != 1 for $bad_file"
   case "$out" in *Traceback*) err "persistence checker tracebacked on $bad_file";; esac
 done
@@ -1323,7 +1524,9 @@ grep -q '\[redacted\]' "$HARNESS_TMP/driver-echo.log" \
 # exits the validator before the $? check can run.
 set +e
 for bad in "--passphrase-fd 0" "--passphrase-fd 2" "--timeout -5" \
-           "--timeout inf" "--max-prompts 0"; do
+           "--timeout inf" "--timeout 99999" "--max-prompts 0" \
+           "--log $HARNESS_TMP/dup.log" "--expect Y" \
+           "--fail-closed"; do
   # shellcheck disable=SC2086
   python3 "$DISTRO/qemu-serial-driver.py" \
       --log "$HARNESS_TMP/driver-bad.log" --expect X $bad \
@@ -1331,6 +1534,20 @@ for bad in "--passphrase-fd 0" "--passphrase-fd 2" "--timeout -5" \
   [ "$?" = "2" ] || err "serial driver bad args not rc2: $bad"
 done
 set -e
+# Passphrase with leading/trailing spaces must not be mangled
+# by strip(): the fake guest expects the exact spaced value.
+cat > "$HARNESS_TMP/space-guest.sh" <<'SPACE'
+#!/bin/sh
+printf 'Please unlock disk sda1: '
+IFS= read -r pass
+if [ "$pass" = " fixture pass " ]; then echo; echo CRABBY_PERSIST_CHECK_OK; exit 0; fi
+echo; echo CRABBY_PERSIST_FAIL; exit 0
+SPACE
+printf ' fixture pass \n' | python3 "$DISTRO/qemu-serial-driver.py" \
+    --log "$HARNESS_TMP/driver-space.log" --timeout 30 \
+    --expect CRABBY_PERSIST_CHECK_OK --passphrase-fd 3 \
+    -- /bin/sh "$HARNESS_TMP/space-guest.sh" 3<&0 >/dev/null \
+  || err "serial driver mangled a spaced passphrase"
 # Log destination guard: the driver truncates --log for the
 # whole boot, so a symlinked log/parent, a non-regular log, and
 # a system path must refuse rc2 with the victim intact (same
@@ -1380,6 +1597,27 @@ PLAN_TMP=$(mktemp -d)
 python3 -c 'import sys; sys.stdout.write("x" * 70000)' > "$PLAN_TMP/oversized.conf"
 sed "s/^disk_size_gib=.*/disk_size_gib=$(python3 -c 'print("9" * 5000)')/" \
   "$DISTRO/fixtures/install/plan.conf" > "$PLAN_TMP/huge-digits.conf"
+# root_fs xfs is not an installer root choice (ext4/btrfs only,
+# even though xfsprogs ships for the disk manager); strict CLI
+# flags/duplicates are rc2; symlinked/fifo plans refuse.
+sed 's/^root_fs=.*/root_fs=xfs/' "$DISTRO/fixtures/install/plan.conf" \
+  > "$PLAN_TMP/xfs-root.conf"
+if python3 "$DISTRO/check-install-plan.py" "$PLAN_TMP/xfs-root.conf" >/dev/null 2>&1; then
+  err "install plan checker accepted root_fs=xfs"
+fi
+ln -s "$DISTRO/fixtures/install/plan.conf" "$PLAN_TMP/link.conf"
+mkfifo "$PLAN_TMP/fifo.conf"
+for bad_plan in "$PLAN_TMP/link.conf" "$PLAN_TMP/fifo.conf"; do
+  rc=0; timeout 10 python3 "$DISTRO/check-install-plan.py" "$bad_plan" >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 1 ] || err "install plan checker $bad_plan rc=$rc, want 1"
+done
+set +e
+python3 "$DISTRO/check-install-plan.py" --bogus >/dev/null 2>&1
+[ "$?" = 2 ] || err "install plan checker accepted a flag (want rc2)"
+python3 "$DISTRO/check-install-plan.py" "$DISTRO/fixtures/install/plan.conf" \
+  "$DISTRO/fixtures/install/plan.conf" >/dev/null 2>&1
+[ "$?" = 2 ] || err "install plan checker accepted duplicate plans (want rc2)"
+set -e
 for bad in oversized huge-digits; do
   if python3 "$DISTRO/check-install-plan.py" \
       "$PLAN_TMP/$bad.conf" >"$PLAN_TMP/$bad.log" 2>&1; then
@@ -1397,8 +1635,12 @@ if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP" \
     || err "install harness dry-run did not report DRY-RUN OK"
   [ -f "$INSTALL_TMP/install-disk.img" ] \
     || err "install harness dry-run built no virtual disk"
-  grep -q 'guest_probe=verify-mode' "$INSTALL_TMP/install-manifest.txt" \
-    || err "install manifest does not state guest probe verify mode"
+  grep -q 'guest_probe=install+verify-modes' "$INSTALL_TMP/install-manifest.txt" \
+    || err "install manifest does not state guest probe install+verify modes"
+  grep -qx 'expect_install=CRABBY_INSTALL_STARTED' "$INSTALL_TMP/install-manifest.txt" \
+    || err "install manifest expect_install is not CRABBY_INSTALL_STARTED"
+  grep -qx 'expect_boot=CRABBY_INSTALLED_BOOT_OK' "$INSTALL_TMP/install-manifest.txt" \
+    || err "install manifest expect_boot is not CRABBY_INSTALLED_BOOT_OK"
   grep -q 'token_marker=/var/lib/crabby/install-probe-token' "$INSTALL_TMP/install-manifest.txt" \
     || err "install manifest does not state token marker path"
   grep -q 'execute_real=owed' "$INSTALL_TMP/install-manifest.txt" \
@@ -1438,7 +1680,7 @@ if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP" \
     >/dev/null 2>&1; then
   err "install harness dry-run overwrote an existing virtual disk"
 fi
-grep -q 'guest_probe=verify-mode' "$INSTALL_TMP/install-manifest.txt" \
+grep -q 'guest_probe=install+verify-modes' "$INSTALL_TMP/install-manifest.txt" \
   || err "install harness dry-run re-run clobbered the manifest"
 ln -s ../victim/keep.txt "$INSTALL_TMP/linkwork/install-manifest.txt"
 if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP/linkwork" \
@@ -1501,21 +1743,231 @@ fi
   || err "LUKS dry-run overwrote plan symlink target"
 rm -rf "$INSTALL_TMP"
 echo "install harness: plan fixtures ok, dry-run disk ok, missing ISO refused; LUKS dry-run plan ok"
+
+# --- QEMU power-loss harness fixtures (gate 3 groundwork) ---
+# Scenario journal fixtures + manifest in --dry-run, strict
+# args/env, overwrite/symlink refusal, and --fixture-classify
+# plumbing. None of this boots QEMU or cuts power: execute_real,
+# guest journal writing and a green power-loss run stay owed
+# (docs/DISTRO_HELPER.md, TESTING_BACKLOG).
+if [ -f "$DISTRO/qemu-powerloss-test.sh" ]; then
+  PL_TMP=$(mktemp -d)
+  for scenario in resume manual-destructive not-started completed corrupt; do
+    set +e
+    env -u CRABBY_INSTALLER_BIN -u CRABBY_POWERLOSS_HARNESS_ACK \
+        QEMU_TIMEOUT_SECS=420 QEMU_MEMORY_MB=2048 KEEP_WORK=0 \
+      sh "$DISTRO/qemu-powerloss-test.sh" --dry-run \
+        "$PL_TMP/$scenario" "$scenario" \
+        > "$PL_TMP/$scenario.log" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" = "0" ] \
+      || err "powerloss dry-run $scenario rc=$rc: $(cat "$PL_TMP/$scenario.log")"
+    [ -f "$PL_TMP/$scenario/install-journal.txt" ] \
+      && [ ! -L "$PL_TMP/$scenario/install-journal.txt" ] \
+      || err "powerloss dry-run $scenario wrote no journal fixture"
+    [ -f "$PL_TMP/$scenario/powerloss-manifest.txt" ] \
+      && [ ! -L "$PL_TMP/$scenario/powerloss-manifest.txt" ] \
+      || err "powerloss dry-run $scenario wrote no manifest"
+    grep -q 'DRY-RUN OK' "$PL_TMP/$scenario.log" \
+      || err "powerloss dry-run $scenario did not report DRY-RUN OK"
+    grep -q "$scenario" "$PL_TMP/$scenario.log" \
+      || err "powerloss dry-run $scenario output does not name the scenario"
+    grep -qx "scenario=$scenario" \
+        "$PL_TMP/$scenario/powerloss-manifest.txt" 2>/dev/null \
+      || err "powerloss manifest does not record scenario=$scenario"
+    grep -q 'execute_real=owed' \
+        "$PL_TMP/$scenario/powerloss-manifest.txt" 2>/dev/null \
+      || err "powerloss manifest $scenario does not state execute_real owed"
+  done
+  # Strict scenario/args/env: a typo must refuse rc2 before
+  # any fixture is written, never run a default scenario.
+  set +e
+  sh "$DISTRO/qemu-powerloss-test.sh" --dry-run \
+      "$PL_TMP/unknown" bogus >/dev/null 2>&1
+  [ "$?" = "2" ] || err "powerloss dry-run accepted an unknown scenario"
+  sh "$DISTRO/qemu-powerloss-test.sh" --dry-run \
+      "$PL_TMP/extra" resume extra >/dev/null 2>&1
+  [ "$?" = "2" ] || err "powerloss dry-run accepted extra arguments"
+  sh "$DISTRO/qemu-powerloss-test.sh" --fixture-classify \
+      "$PL_TMP/fx-extra" extra >/dev/null 2>&1
+  [ "$?" = "2" ] || err "powerloss fixture-classify accepted extra arguments"
+  QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-powerloss-test.sh" \
+      --dry-run "$PL_TMP/bad-timeout" resume >/dev/null 2>&1
+  [ "$?" = "2" ] || err "powerloss harness accepted QEMU_TIMEOUT_SECS=abc"
+  QEMU_MEMORY_MB=abc sh "$DISTRO/qemu-powerloss-test.sh" \
+      --dry-run "$PL_TMP/bad-memory" resume >/dev/null 2>&1
+  [ "$?" = "2" ] || err "powerloss harness accepted QEMU_MEMORY_MB=abc"
+  KEEP_WORK=yes sh "$DISTRO/qemu-powerloss-test.sh" \
+      --dry-run "$PL_TMP/bad-keep" resume >/dev/null 2>&1
+  [ "$?" = "2" ] || err "powerloss harness accepted KEEP_WORK=yes"
+  set -e
+  # Re-running into the same dir must refuse rather than
+  # overwrite the journal fixture (recovery evidence is never
+  # silently replaced); the first journal stays byte-identical.
+  if [ -f "$PL_TMP/resume/install-journal.txt" ]; then
+    PL_JOURNAL_BEFORE=$(cat "$PL_TMP/resume/install-journal.txt")
+    set +e
+    sh "$DISTRO/qemu-powerloss-test.sh" --dry-run \
+        "$PL_TMP/resume" resume >/dev/null 2>&1
+    rc=$?
+    set -e
+    [ "$rc" != "0" ] \
+      || err "powerloss dry-run overwrote an existing journal fixture"
+    [ "$(cat "$PL_TMP/resume/install-journal.txt")" = "$PL_JOURNAL_BEFORE" ] \
+      || err "powerloss dry-run re-run clobbered the journal fixture"
+  fi
+  # A symlinked work dir must refuse with the target untouched:
+  # fixtures land where the spelled path says, never through
+  # a link planted in a work dir.
+  mkdir "$PL_TMP/link-target"
+  printf 'keep\n' > "$PL_TMP/link-target/keep.txt"
+  ln -s "$PL_TMP/link-target" "$PL_TMP/link-work"
+  set +e
+  sh "$DISTRO/qemu-powerloss-test.sh" --dry-run \
+      "$PL_TMP/link-work" resume >/dev/null 2>&1
+  rc=$?
+  set -e
+  [ "$rc" != "0" ] \
+    || err "powerloss dry-run accepted a symlinked work dir"
+  [ "$(cat "$PL_TMP/link-target/keep.txt")" = "keep" ] \
+    || err "powerloss dry-run wrote through symlinked work dir"
+  [ ! -e "$PL_TMP/link-target/install-journal.txt" ] \
+    && [ ! -e "$PL_TMP/link-target/powerloss-manifest.txt" ] \
+    || err "powerloss dry-run left fixtures in the symlink target"
+  # Fixture-classify without a real installer binary refuses
+  # rc2, never a fake green; a missing or symlinked binary
+  # refuses the same way.
+  set +e
+  env -u CRABBY_INSTALLER_BIN \
+    sh "$DISTRO/qemu-powerloss-test.sh" --fixture-classify \
+      "$PL_TMP/fx-unset" >/dev/null 2>&1
+  [ "$?" = "2" ] \
+    || err "powerloss fixture-classify without CRABBY_INSTALLER_BIN not rc2"
+  CRABBY_INSTALLER_BIN=/nonexistent \
+    sh "$DISTRO/qemu-powerloss-test.sh" --fixture-classify \
+      "$PL_TMP/fx-missing" >/dev/null 2>&1
+  [ "$?" = "2" ] \
+    || err "powerloss fixture-classify with missing installer not rc2"
+  set -e
+  # Stub installer: canned verdict lines keyed by the scenario
+  # dir name in the journal path, rc1 with no verdict line for
+  # corrupt (the --journal-status load-refusal shape). This
+  # proves the harness plumbing against the classifier
+  # contract only -- it is NOT the real classifier, and a green
+  # here says nothing about classify() itself; that proof is
+  # the same mode run with the real crabby-installer binary.
+  cat > "$PL_TMP/fake-crabby-installer" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = "--journal-status" ] && [ "$#" = 2 ] || exit 2
+case "$2" in
+  */manual-destructive/*)
+    echo 'verdict: manual intervention required: destructive-job-interrupted: job partition was Started when the install stopped; the disk may be half-rewritten' ;;
+  */not-started/*)
+    echo 'verdict: not started: nothing destructive happened; the install may start from the beginning' ;;
+  */completed/*)
+    echo 'verdict: completed: the install already finished' ;;
+  */corrupt/*)
+    echo "crabby-installer: cannot read install journal $2: corrupt fixture" >&2
+    exit 1 ;;
+  */resume/*)
+    echo 'verdict: resume: continue the install from job 1' ;;
+  *)
+    echo "fake installer: unknown scenario journal path: $2" >&2
+    exit 1 ;;
+esac
+EOF
+  chmod +x "$PL_TMP/fake-crabby-installer"
+  ln -s "$PL_TMP/fake-crabby-installer" "$PL_TMP/linked-installer"
+  set +e
+  CRABBY_INSTALLER_BIN="$PL_TMP/linked-installer" \
+    sh "$DISTRO/qemu-powerloss-test.sh" --fixture-classify \
+      "$PL_TMP/fx-linked" >/dev/null 2>&1
+  [ "$?" = "2" ] \
+    || err "powerloss fixture-classify accepted a symlinked installer"
+  set -e
+  if CRABBY_INSTALLER_BIN="$PL_TMP/fake-crabby-installer" \
+      sh "$DISTRO/qemu-powerloss-test.sh" --fixture-classify \
+        "$PL_TMP/fx" > "$PL_TMP/fx.log" 2>&1; then
+    grep -q 'FIXTURE-CLASSIFY OK' "$PL_TMP/fx.log" \
+      || err "powerloss fixture-classify did not report FIXTURE-CLASSIFY OK"
+  else
+    err "powerloss fixture-classify (stub installer) failed: $(cat "$PL_TMP/fx.log")"
+  fi
+  # Real mode: a missing ISO refuses rc1; a present dummy ISO
+  # without the ack refuses before any boot -- rc1 where
+  # qemu/xorriso are absent, rc2 (execute_real owed) where
+  # they are present. Either way it must not pass, and the
+  # output must say why. No qemu boot is attempted here.
+  set +e
+  env -u CRABBY_POWERLOSS_HARNESS_ACK \
+    sh "$DISTRO/qemu-powerloss-test.sh" "$PL_TMP/no.iso" \
+      > "$PL_TMP/real-missing.log" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" = "1" ] \
+    || err "powerloss real mode missing ISO rc=$rc, want 1"
+  printf 'not an iso\n' > "$PL_TMP/dummy.iso"
+  set +e
+  env -u CRABBY_POWERLOSS_HARNESS_ACK \
+    sh "$DISTRO/qemu-powerloss-test.sh" "$PL_TMP/dummy.iso" \
+      "$PL_TMP/real-log" resume > "$PL_TMP/real-noack.log" 2>&1
+  rc=$?
+  set -e
+  case "$rc" in
+    1|2) ;;
+    *) err "powerloss real mode without ack rc=$rc, want 1 (tools absent) or 2 (owed)" ;;
+  esac
+  grep -qi 'owed\|not installed' "$PL_TMP/real-noack.log" \
+    || err "powerloss real mode refusal does not mention owed/not installed: $(cat "$PL_TMP/real-noack.log")"
+  rm -rf "$PL_TMP"
+  echo "powerloss harness: five scenario dry-runs ok, strict args/env + overwrite/symlink refused, fixture-classify plumbing ok (stub installer), real mode refuses without ack; green power-loss run owed"
+else
+  echo "powerloss harness: qemu-powerloss-test.sh not in this tree yet (fixtures skipped; harness + green power-loss run owed)"
+fi
 # --- guest install probe (fixture installed root, no poweroff) ---
 # Fail-closed: only a non-live boot whose root UUID matches
-# fstab, with the harness token marker and suite binaries,
-# reports CRABBY_INSTALL_OK. Live params, overlay root, UUID
-# mismatch, and wrong token must all fail.
+# fstab, with the harness token marker and whole suite payload,
+# reports CRABBY_INSTALLED_BOOT_OK. Live params, overlay root,
+# UUID mismatch, and wrong token must all fail. Install mode
+# reports CRABBY_INSTALL_STARTED on preconditions only; recovery
+# mode reports CRABBY_RECOVERY_<SCENARIO> only on a matching
+# classifier verdict.
 IP_TMP=$(mktemp -d)
 mkdir -p "$IP_TMP/root/etc" "$IP_TMP/root/var/lib/crabby" \
   "$IP_TMP/root/usr/local/bin"
 printf 'ID=crabby\n' > "$IP_TMP/root/etc/os-release"
 printf 'UUID=1111-2222 / ext4 defaults 0 1\n' > "$IP_TMP/root/etc/fstab"
 printf 'tok-9\n' > "$IP_TMP/root/var/lib/crabby/install-probe-token"
-for b in crabbyfiles crabby-shell; do
+mkdir -p "$IP_TMP/root/usr/share/crabby" \
+  "$IP_TMP/root/usr/share/polkit-1/actions" \
+  "$IP_TMP/root/var/lib/crabby-installer"
+printf 'policy\n' > "$IP_TMP/root/usr/share/polkit-1/actions/org.crabbyfiles.installer.policy"
+for b in crabbyfiles crabby-shell crabby-installer-helper \
+         crabby-recovery-status; do
   printf '#!/bin/sh\n' > "$IP_TMP/root/usr/local/bin/$b"
   chmod +x "$IP_TMP/root/usr/local/bin/$b"
 done
+# Stub installer: canned --journal-status verdicts keyed by a
+# scenario word in the journal (classifier contract only).
+cat > "$IP_TMP/root/usr/local/bin/crabby-installer" <<'STUB'
+#!/bin/sh
+[ "$1" = "--journal-status" ] || exit 2
+case "$(cat "$2")" in
+  *resume*) echo 'verdict: resume: continue the install from job 1' ;;
+  *manual*) echo 'verdict: manual intervention required: x' ;;
+  *not-started*) echo 'verdict: not started: x' ;;
+  *completed*) echo 'verdict: completed: x' ;;
+  *) echo 'cannot read journal' >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$IP_TMP/root/usr/local/bin/crabby-installer"
+printf '%s\n' 'exec usr/local/bin/crabbyfiles' \
+  'exec usr/local/bin/crabby-shell' \
+  'exec usr/local/bin/crabby-installer' \
+  'exec usr/local/bin/crabby-installer-helper' \
+  'file usr/share/polkit-1/actions/org.crabbyfiles.installer.policy' \
+  > "$IP_TMP/root/usr/share/crabby/suite-manifest"
 printf '/dev/vda2 / ext4 rw 0 0\n' > "$IP_TMP/mounts"
 iprobe() { # cmdline [mounts] -> stdout marker
   printf '%s\n' "$1" > "$IP_TMP/cmdline"
@@ -1527,8 +1979,40 @@ iprobe() { # cmdline [mounts] -> stdout marker
     sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null
 }
 IBASE="root=UUID=1111-2222 ro crabby.smoke=1 crabby.installprobe=verify crabby.installtoken=tok-9"
-[ "$(iprobe "$IBASE")" = "CRABBY_INSTALL_OK" ] \
-  || err "install probe on good fixture did not report INSTALL_OK"
+[ "$(iprobe "$IBASE")" = "CRABBY_INSTALLED_BOOT_OK" ] \
+  || err "install probe on good fixture did not report INSTALLED_BOOT_OK"
+# Install mode: live-boot preconditions -> STARTED (never OK);
+# non-live or persistence params fail closed.
+[ "$(iprobe "boot=live components crabby.smoke=1 crabby.installprobe=install crabby.installtoken=tok-9")" \
+    = "CRABBY_INSTALL_STARTED" ] \
+  || err "install probe install mode did not report INSTALL_STARTED"
+case "$(iprobe "crabby.smoke=1 crabby.installprobe=install crabby.installtoken=tok-9")" in
+  CRABBY_INSTALL_FAIL:*not-live-boot*) ;;
+  *) err "install probe install mode accepted a non-live boot" ;;
+esac
+case "$(iprobe "boot=live persistence crabby.smoke=1 crabby.installprobe=install crabby.installtoken=tok-9")" in
+  CRABBY_INSTALL_FAIL:*persistence-param*) ;;
+  *) err "install probe install mode accepted persistence param" ;;
+esac
+# Recovery mode: matching verdict -> scenario marker; missing
+# journal and verdict/scenario mismatch fail closed.
+printf 'resume journal\n' > "$IP_TMP/root/var/lib/crabby-installer/install-journal.txt"
+[ "$(iprobe "boot=live crabby.smoke=1 crabby.installprobe=recovery crabby.installtoken=tok-9 crabby.powerlossscenario=resume")" \
+    = "CRABBY_RECOVERY_RESUME" ] \
+  || err "recovery probe resume fixture did not report RECOVERY_RESUME"
+case "$(iprobe "boot=live crabby.smoke=1 crabby.installprobe=recovery crabby.installtoken=tok-9 crabby.powerlossscenario=completed")" in
+  CRABBY_RECOVERY_FAIL:*verdict-mismatch*) ;;
+  *) err "recovery probe accepted a verdict/scenario mismatch" ;;
+esac
+printf 'garbage\n' > "$IP_TMP/root/var/lib/crabby-installer/install-journal.txt"
+[ "$(iprobe "boot=live crabby.smoke=1 crabby.installprobe=recovery crabby.installtoken=tok-9 crabby.powerlossscenario=corrupt")" \
+    = "CRABBY_RECOVERY_CORRUPT" ] \
+  || err "recovery probe corrupt fixture did not report RECOVERY_CORRUPT"
+rm "$IP_TMP/root/var/lib/crabby-installer/install-journal.txt"
+case "$(iprobe "boot=live crabby.smoke=1 crabby.installprobe=recovery crabby.installtoken=tok-9 crabby.powerlossscenario=resume")" in
+  CRABBY_RECOVERY_FAIL:*journal-missing*) ;;
+  *) err "recovery probe accepted a missing journal" ;;
+esac
 case "$(iprobe "boot=live $IBASE")" in
   CRABBY_INSTALL_FAIL:*live-boot-param*) ;;
   *) err "install probe accepted a live boot" ;;
@@ -1613,7 +2097,7 @@ case "$OUT" in
   *) err "install probe did not refuse a fifo fstab: $OUT" ;;
 esac
 rm -rf "$IP_TMP"
-echo "install probe: good fixture ok, live/persistence/overlay/uuid/token refusals fail closed, fifo/oversized probe inputs refused"
+echo "install probe: verify/install/recovery modes ok, live/persistence/overlay/uuid/token/journal refusals fail closed, fifo/oversized probe inputs refused"
 
 # --- update channel wiring (Debian base only, Crabby channel gated) ---
 APT_SOURCES="$CFG/includes.chroot/etc/apt/sources.list.d/crabby-debian.sources"
@@ -1628,10 +2112,13 @@ fi
 grep -q -- '--security true' "$DISTRO/build-iso.sh" \
   || err "build-iso.sh does not enable the Debian security suite"
 UPDATE_CHECK="$CFG/includes.chroot/usr/local/bin/crabby-update-check"
-CRABBY_APT_SOURCES="$APT_SOURCES" sh "$UPDATE_CHECK" --status \
+UC_TMP=$(mktemp -d)
+printf 'fixture-keyring\n' > "$UC_TMP/keyring.gpg"
+sed "s|Signed-By: .*|Signed-By: $UC_TMP/keyring.gpg|" "$APT_SOURCES" > "$UC_TMP/shipped.sources"
+CRABBY_APT_SOURCES="$UC_TMP/shipped.sources" sh "$UPDATE_CHECK" --status \
   | grep -q 'debian base channel: configured' \
   || err "crabby-update-check does not report Debian channel configured"
-CRABBY_APT_SOURCES="$APT_SOURCES" sh "$UPDATE_CHECK" --status \
+CRABBY_APT_SOURCES="$UC_TMP/shipped.sources" sh "$UPDATE_CHECK" --status \
   | grep -q 'crabby suite channel: none' \
   || err "crabby-update-check must honestly report no Crabby channel"
 if sh "$UPDATE_CHECK" --apply >/dev/null 2>&1; then
@@ -1639,8 +2126,7 @@ if sh "$UPDATE_CHECK" --apply >/dev/null 2>&1; then
 fi
 # --status must parse deb822 stanzas, not substring-grep: a comment
 # mentioning trixie-security is not a configured security suite.
-UC_TMP=$(mktemp -d)
-printf '# trixie-security in a comment only\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nSigned-By: /x.gpg\n' > "$UC_TMP/comment.sources"
+printf '# trixie-security in a comment only\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nSigned-By: %s\n' "$UC_TMP/keyring.gpg" > "$UC_TMP/comment.sources"
 if CRABBY_APT_SOURCES="$UC_TMP/comment.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted comment-only trixie-security"
 fi
@@ -1648,7 +2134,7 @@ printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-up
 if CRABBY_APT_SOURCES="$UC_TMP/unsigned.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted unsigned stanza"
 fi
-printf 'Types: deb\nURIs: http://example.invalid/debian\nSuites: trixie trixie-updates trixie-security\nSigned-By: /x.gpg\n' > "$UC_TMP/foreign.sources"
+printf 'Types: deb\nURIs: http://example.invalid/debian\nSuites: trixie trixie-updates trixie-security\nSigned-By: %s\n' "$UC_TMP/keyring.gpg" > "$UC_TMP/foreign.sources"
 if CRABBY_APT_SOURCES="$UC_TMP/foreign.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted non-Debian URI"
 fi
@@ -1659,21 +2145,21 @@ if CRABBY_APT_SOURCES="$UC_TMP/empty-signed.sources" sh "$UPDATE_CHECK" --status
   err "crabby-update-check --status accepted empty Signed-By"
 fi
 # A disabled stanza configures nothing, however complete it looks.
-printf 'Types: deb\nEnabled: no\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/disabled.sources"
+printf 'Types: deb\nEnabled: no\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: %s\n' "$UC_TMP/keyring.gpg" > "$UC_TMP/disabled.sources"
 if CRABBY_APT_SOURCES="$UC_TMP/disabled.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted Enabled: no stanza"
 fi
 # Trusted: yes bypasses signature verification; refused by policy
 # even alongside a Signed-By.
-printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\nTrusted: yes\n' > "$UC_TMP/trusted.sources"
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: %s\nTrusted: yes\n' "$UC_TMP/keyring.gpg" > "$UC_TMP/trusted.sources"
 if CRABBY_APT_SOURCES="$UC_TMP/trusted.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted Trusted: yes"
 fi
-printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: contrib\nSigned-By: /x.gpg\n' > "$UC_TMP/nomain.sources"
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: contrib\nSigned-By: %s\n' "$UC_TMP/keyring.gpg" > "$UC_TMP/nomain.sources"
 if CRABBY_APT_SOURCES="$UC_TMP/nomain.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted stanza without main"
 fi
-printf 'Types: deb\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/duplicate.sources"
+printf 'Types: deb\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: %s\n' "$UC_TMP/keyring.gpg" > "$UC_TMP/duplicate.sources"
 if CRABBY_APT_SOURCES="$UC_TMP/duplicate.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted duplicate field"
 fi
@@ -1684,25 +2170,25 @@ if sh "$UPDATE_CHECK" --status --apply >/dev/null 2>&1; then
 fi
 # deb822 as apt parses it: field names are case-insensitive and a
 # continuation line extends the previous field.
-printf 'types: deb\nuris: http://deb.debian.org/debian\nsuites: trixie\n trixie-updates trixie-security\ncomponents: main\nsigned-by: /x.gpg\n' > "$UC_TMP/lowercase.sources"
+printf 'types: deb\nuris: http://deb.debian.org/debian\nsuites: trixie\n trixie-updates trixie-security\ncomponents: main\nsigned-by: %s\n' "$UC_TMP/keyring.gpg" > "$UC_TMP/lowercase.sources"
 CRABBY_APT_SOURCES="$UC_TMP/lowercase.sources" sh "$UPDATE_CHECK" --status \
   | grep -q 'debian base channel: configured' \
   || err "crabby-update-check --status rejected lowercase/continuation deb822"
 # Continuations apply to booleans too, garbage booleans fail
 # closed, and a whitespace-only line separates stanzas.
-printf 'Types: deb\nEnabled:\n no\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/enabled-cont.sources"
+printf 'Types: deb\nEnabled:\n no\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: %s\n' "$UC_TMP/keyring.gpg" > "$UC_TMP/enabled-cont.sources"
 if CRABBY_APT_SOURCES="$UC_TMP/enabled-cont.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted Enabled continuation no"
 fi
-printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\nTrusted:\n yes\n' > "$UC_TMP/trusted-cont.sources"
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: %s\nTrusted:\n yes\n' "$UC_TMP/keyring.gpg" > "$UC_TMP/trusted-cont.sources"
 if CRABBY_APT_SOURCES="$UC_TMP/trusted-cont.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted Trusted continuation yes"
 fi
-printf 'Types: deb\nEnabled: maybe\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/enabled-maybe.sources"
+printf 'Types: deb\nEnabled: maybe\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: %s\n' "$UC_TMP/keyring.gpg" > "$UC_TMP/enabled-maybe.sources"
 if CRABBY_APT_SOURCES="$UC_TMP/enabled-maybe.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted garbage Enabled value"
 fi
-printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie\nComponents: main\nSigned-By: /x.gpg\n   \nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/ws-sep.sources"
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie\nComponents: main\nSigned-By: %s\n   \nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-updates trixie-security\nComponents: main\nSigned-By: %s\n' "$UC_TMP/keyring.gpg" "$UC_TMP/keyring.gpg" > "$UC_TMP/ws-sep.sources"
 CRABBY_APT_SOURCES="$UC_TMP/ws-sep.sources" sh "$UPDATE_CHECK" --status \
   | grep -q 'debian base channel: configured' \
   || err "crabby-update-check --status rejected whitespace-separated stanzas"
@@ -1715,7 +2201,7 @@ timeout 10 env CRABBY_APT_SOURCES="$UC_TMP/fifo.sources" sh "$UPDATE_CHECK" --st
 rc=$?
 set -e
 [ "$rc" = "3" ] || err "crabby-update-check fifo sources rc=$rc, want 3 (no hang)"
-{ printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n#'
+{ printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: %s\n#'
   head -c 300000 /dev/zero | tr '\0' 'x'
   printf '\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie\nComponents: main\n'
 } > "$UC_TMP/oversized.sources"
@@ -1724,7 +2210,6 @@ timeout 10 env CRABBY_APT_SOURCES="$UC_TMP/oversized.sources" sh "$UPDATE_CHECK"
 rc=$?
 set -e
 [ "$rc" = "3" ] || err "crabby-update-check oversized sources rc=$rc, want 3"
-rm -rf "$UC_TMP"
 echo "update channel: Debian trixie+updates+security wired, Crabby channel honestly absent, apply refused"
 
 # --- update apply flow (crabby-update: plan/download/apply gated) ---
@@ -1737,7 +2222,7 @@ printf 'root=UUID=x quiet\n' > "$UP_TMP/cmdline"
 printf '#!/bin/sh\necho "FAKE-APT $@"\n' > "$UP_TMP/apt-get"
 chmod +x "$UP_TMP/apt-get"
 up_env() {
-  env CRABBY_UPDATE_CHECK_BIN="$UPDATE_CHECK" CRABBY_APT_SOURCES="$APT_SOURCES" \
+  env CRABBY_UPDATE_CHECK_BIN="$UPDATE_CHECK" CRABBY_APT_SOURCES="$UC_TMP/shipped.sources" \
     CRABBY_CMDLINE_FILE="$UP_TMP/cmdline" CRABBY_BOOT_DIR="$UP_TMP/boot" \
     CRABBY_APT_GET="$UP_TMP/apt-get" CRABBY_APT_SIM_FILE="$UP_TMP/sim.txt" "$@"
 }
@@ -1750,11 +2235,11 @@ up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=none sh "$UPDATE_TOOL" --apply >/dev/n
 rc=$?
 set -e
 [ "$rc" = "3" ] || err "crabby-update --apply without snapshot rc=$rc, want 3"
-up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=none sh "$UPDATE_TOOL" --apply --i-understand-no-snapshot \
-  | grep -q 'FAKE-APT -y -o APT::Get::AllowUnauthenticated=false' \
-  || err "crabby-update --apply did not exec the gated apt upgrade"
-up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=snapper sh "$UPDATE_TOOL" --download \
-  | grep -q 'FAKE-APT -y --download-only' \
+up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=none CRABBY_UPDATE_STATE_DIR="$UP_TMP/state-apply" sh "$UPDATE_TOOL" --apply --i-understand-no-snapshot \
+  | grep -q 'FAKE-APT -y -o Dir::Etc::sourcelist=.*-o Dir::Etc::sourceparts=- .*install --no-install-recommends openssl=3.5.1-1' \
+  || err "crabby-update --apply did not exec the gated pinned apt install"
+up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=snapper CRABBY_UPDATE_STATE_DIR="$UP_TMP/state-apply" sh "$UPDATE_TOOL" --download \
+  | grep -q 'FAKE-APT -y --download-only -o Dir::Etc::sourcelist=' \
   || err "crabby-update --download did not exec download-only apt"
 set +e
 up_env CRABBY_UID=1000 CRABBY_SNAPSHOT_STATE=snapper sh "$UPDATE_TOOL" --download >/dev/null 2>&1
@@ -1795,7 +2280,7 @@ set -e
 [ "$rc" = "3" ] || err "crabby-update kernel apply without fallback rc=$rc, want 3"
 mkfifo "$UP_TMP/sim-fifo.txt"
 set +e
-timeout 10 env CRABBY_UPDATE_CHECK_BIN="$UPDATE_CHECK" CRABBY_APT_SOURCES="$APT_SOURCES" \
+timeout 10 env CRABBY_UPDATE_CHECK_BIN="$UPDATE_CHECK" CRABBY_APT_SOURCES="$UC_TMP/shipped.sources" \
   CRABBY_APT_SIM_FILE="$UP_TMP/sim-fifo.txt" CRABBY_SNAPSHOT_STATE=snapper \
   sh "$UPDATE_TOOL" --plan >/dev/null 2>&1
 rc=$?
@@ -1817,7 +2302,7 @@ rc=$?
 set -e
 [ "$rc" = "3" ] || err "crabby-update --rollback-plan without snapshot rc=$rc, want 3"
 up_env CRABBY_SNAPSHOT_STATE=snapper CRABBY_UPDATE_STATE_DIR="$UP_TMP/state" \
-  sh "$UPDATE_TOOL" --rollback-plan | grep -q 'snapper rollback' \
+  sh "$UPDATE_TOOL" --rollback-plan | grep -q 'snapper -c root rollback' \
   || err "crabby-update --rollback-plan snapper steps missing"
 up_env CRABBY_SNAPSHOT_STATE=timeshift CRABBY_UPDATE_STATE_DIR="$UP_TMP/state" \
   sh "$UPDATE_TOOL" --rollback-plan | grep -q 'timeshift --restore' \
@@ -1841,7 +2326,7 @@ set -e
 [ "$rc" = "3" ] || err "crabby-update symlinked journal rc=$rc, want 3"
 grep -qx 'victim' "$UP_TMP/victim.txt" \
   || err "crabby-update journal symlink overwrote the victim"
-rm -rf "$UP_TMP"
+rm -rf "$UP_TMP" "$UC_TMP"
 echo "update apply: plan/download/apply gated (downgrade/removal/unauthenticated/live/no-snapshot/no-kernel-fallback refused); status/rollback-plan/journal guarded"
 
 # --- snapshot setup staging (crabby-snapshot-setup) ---
@@ -2514,8 +2999,31 @@ PERSIST_IMAGE_MB=999999999 sh "$DISTRO/qemu-persistence-test.sh" --dry-run >/dev
 [ "$?" = "2" ] || err "qemu-persistence-test.sh accepted huge PERSIST_IMAGE_MB"
 sh "$DISTRO/qemu-persistence-test.sh" --luks --luks x.iso >/dev/null 2>&1
 [ "$?" = "2" ] || err "qemu-persistence-test.sh accepted repeated --luks"
+# ISO path injection: comma/leading-dash refused rc2 in every
+# harness before tool checks; symlinked log dirs refused in
+# install/persistence (mirror powerloss); root UUID charset
+# checked before cmdline interpolation.
+for harness in qemu-boot-test.sh qemu-install-test.sh \
+               qemu-persistence-test.sh qemu-powerloss-test.sh; do
+  sh "$DISTRO/$harness" 'a,b.iso' >/dev/null 2>&1
+  [ "$?" = 2 ] || err "$harness accepted a comma ISO path"
+  sh "$DISTRO/$harness" -- '-x.iso' >/dev/null 2>&1
+  [ "$?" = 2 ] || err "$harness accepted a leading-dash ISO path"
+done
+GUARD_TMP=$(mktemp -d)
+mkdir -p "$GUARD_TMP/real-log"
+ln -s "$GUARD_TMP/real-log" "$GUARD_TMP/link-log"
+printf 'iso\n' > "$GUARD_TMP/dummy.iso"
+sh "$DISTRO/qemu-install-test.sh" "$GUARD_TMP/dummy.iso" "$GUARD_TMP/link-log" >/dev/null 2>&1
+[ "$?" = 2 ] || err "qemu-install-test.sh accepted a symlinked log dir"
+sh "$DISTRO/qemu-persistence-test.sh" "$GUARD_TMP/dummy.iso" "$GUARD_TMP/link-log" >/dev/null 2>&1
+[ "$?" = 2 ] || err "qemu-persistence-test.sh accepted a symlinked log dir"
+CRABBY_INSTALL_ROOT_UUID='x crabby.smoke=0' \
+  sh "$DISTRO/qemu-install-test.sh" "$GUARD_TMP/dummy.iso" >/dev/null 2>&1
+[ "$?" = 2 ] || err "qemu-install-test.sh accepted a smuggled root UUID"
+rm -rf "$GUARD_TMP"
 set -e
-echo "qemu harness strict: extra args/bad env/repeated --luks refused rc2"
+echo "qemu harness strict: extra args/bad env/repeated --luks/ISO injection/log-dir symlink/root-UUID charset refused rc2"
 # --- build-iso.sh strict args/env/workdir ---
 set +e
 sh "$DISTRO/build-iso.sh" a b >/dev/null 2>&1
@@ -2543,9 +3051,42 @@ for bad_work in "//etc/crabby-build" "/tmp/../etc/crabby-build" \
 done
 [ ! -e "$ISO_TMP/victim/config" ] \
   || err "build-iso.sh staged the profile through a symlinked workdir"
+# Stale workdir config: a payload file removed from the profile
+# must not keep shipping from a merged $WORK/config. Fixture
+# root + stub lb + stub release binaries; SKIP_CARGO=1.
+mkdir -p "$ISO_TMP/fixroot/packaging/distro/live-build" \
+         "$ISO_TMP/fixroot/assets/icons" "$ISO_TMP/fixroot/target/release" \
+         "$ISO_TMP/stubbin" "$ISO_TMP/work/config/includes.chroot/stale"
+cp "$DISTRO/build-iso.sh" "$DISTRO/stage-suite.sh" \
+   "$ISO_TMP/fixroot/packaging/distro/"
+cp "$MANIFEST" "$ISO_TMP/fixroot/packaging/suite-apps.tsv"
+cp -r "$CFG" "$ISO_TMP/fixroot/packaging/distro/live-build/config"
+printf 'png' > "$ISO_TMP/fixroot/assets/icons/crabbyfiles-256.png"
+cp -r "$ROOT/assets/icons/suite" "$ISO_TMP/fixroot/assets/icons/suite" 2>/dev/null || true
+for bin in $BINS crabby-installer-helper; do
+  printf '#!/bin/sh\nexit 0\n' > "$ISO_TMP/fixroot/target/release/$bin"
+  chmod 755 "$ISO_TMP/fixroot/target/release/$bin"
+done
+cat > "$ISO_TMP/stubbin/lb" <<'LB'
+#!/bin/sh
+if [ "$1" = build ]; then printf 'iso' > crabby.iso; fi
+exit 0
+LB
+chmod +x "$ISO_TMP/stubbin/lb"
+printf 'stale payload\n' > "$ISO_TMP/work/config/includes.chroot/stale/removed.bin"
+if PATH="$ISO_TMP/stubbin:$PATH" SKIP_CARGO=1 \
+    sh "$ISO_TMP/fixroot/packaging/distro/build-iso.sh" "$ISO_TMP/work" \
+    > "$ISO_TMP/build.log" 2>&1; then
+  [ ! -e "$ISO_TMP/work/config/includes.chroot/stale/removed.bin" ] \
+    || err "build-iso.sh shipped stale workdir config payload"
+  [ -f "$ISO_TMP/work/config/includes.chroot/usr/share/crabby/suite-manifest" ] \
+    || err "build-iso.sh staged no suite-manifest"
+else
+  err "build-iso.sh stale-config fixture failed: $(cat "$ISO_TMP/build.log")"
+fi
 rm -rf "$ISO_TMP"
 set -e
-echo "build-iso strict: extra args/system workdir/bad SKIP_CARGO/spelled+symlinked workdir refused rc2"
+echo "build-iso strict: extra args/system workdir/bad SKIP_CARGO/spelled+symlinked workdir refused rc2; stale config swapped fresh"
 
 # --- prose drift (current-state docs vs tree) ---
 python3 "$DISTRO/check-doc-drift.py" || FAIL=1

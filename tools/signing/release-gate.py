@@ -38,13 +38,142 @@ import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 TAIL_CHARS = 4000
 DEFAULT_TIMEOUT = 900
+MAX_TIMEOUT = 86400
+
+
+class _Once(argparse.Action):
+    """Refuse a repeated flag instead of silently last-winning."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest + "_seen", False):
+            parser.error(f"{option_string} given more than once")
+        setattr(namespace, self.dest + "_seen", True)
+        setattr(namespace, self.dest, values)
+
+
+class _OnceTrue(_Once):
+    def __init__(self, option_strings, dest, default=False, **kw):
+        super().__init__(option_strings, dest, nargs=0, const=True,
+                         default=default, **kw)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, True, option_string)
+
+
+_SECRET_KEY_RE = re.compile(
+    r"SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|KEY", re.I)
+
+
+def secret_values(env=None):
+    """Values of secret-looking env vars, longest first.
+
+    Gate subprocesses inherit the environment (some need it);
+    their output must never echo a credential into the report
+    tail or the JSON file. Very short values are skipped:
+    redacting a 1-3 char string would mangle ordinary output
+    and cannot be a real credential.
+    """
+    env = os.environ if env is None else env
+    values = {v for k, v in env.items()
+              if _SECRET_KEY_RE.search(k) and len(v) >= 4}
+    return sorted(values, key=len, reverse=True)
+
+
+def scrub(text, secrets):
+    for value in secrets:
+        text = text.replace(value, "[redacted]")
+    return text
+
+
+SYSTEM_JSON_PREFIXES = (
+    "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot",
+    "/proc", "/sys", "/dev", "/root", "/opt", "/System", "/Library",
+    "/private/etc",
+)
+
+
+def check_json_destination(raw):
+    """Problem string unless --json PATH is safe to write.
+
+    Refuses control/doubled-slash/dot spellings, system paths, a
+    symlinked path component, and an existing destination that
+    is a symlink or non-regular (fifo/device/dir). The parent
+    must already exist; the report is written temp+replace, so
+    a hardlinked destination is not written through either.
+    """
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return f"--json {raw!r} contains control characters"
+    parts = raw.split("/")
+    if "" in parts[1:-1] or "." in parts or ".." in parts:
+        return (f"--json {raw!r} has doubled-slash or dot "
+                "components; spell the report path plainly")
+    path = Path(raw)
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    spelled = str(absolute)
+    if spelled in ("/", "/home", "/var") or any(
+            spelled == prefix or spelled.startswith(prefix + "/")
+            for prefix in SYSTEM_JSON_PREFIXES):
+        return f"--json {raw!r} is inside a system directory"
+    current = Path(absolute.anchor)
+    for part in absolute.parent.parts[1:]:
+        current = current / part
+        try:
+            mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            return f"--json parent directory {current} does not exist"
+        except OSError as exc:
+            return f"cannot stat --json path component {current}: {exc}"
+        if stat.S_ISLNK(mode):
+            if str(current) in ("/tmp", "/var") and os.readlink(
+                    current) in ("private/tmp", "private/var",
+                                 "/private/tmp", "/private/var"):
+                continue
+            return (f"--json path component {current} is a symlink; "
+                    "refusing to write the report through it")
+        if not stat.S_ISDIR(mode):
+            return f"--json path component {current} is not a directory"
+    try:
+        mode = os.lstat(absolute).st_mode
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"cannot stat --json destination {absolute}: {exc}"
+    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+        return (f"--json destination {absolute} exists and is not "
+                "a regular file; refusing to write through it")
+    return None
+
+
+def write_json_report(raw, text):
+    """Atomic temp+replace write; problem string or None."""
+    path = Path(raw)
+    parent = path.parent if str(path.parent) else Path(".")
+    try:
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix=".release-gate-")
+    except OSError as exc:
+        return f"cannot write --json {raw}: {exc}"
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return f"cannot write --json {raw}: {exc}"
+    return None
 
 MANUAL_STEPS = [
     ("signing-decision", "Authenticode/Developer ID decision (Roshan)"),
@@ -93,29 +222,41 @@ def gate_defs(root, with_setup, with_tests):
 
 
 def run_gate(argv, root, timeout):
-    """Run one gate; return (status, seconds, detail, tail)."""
+    """Run one gate; return (status, seconds, detail, tail).
+
+    The gate runs in its own session/process group so a timeout
+    kills the whole tree (a gate that spawned a sleeper must not
+    leave it running past the report).
+    """
     env = dict(os.environ)
     env["CARGO_TERM_COLOR"] = "never"
     env["CRABBY_RELEASE_GATE"] = "1"
     start = time.monotonic()
     try:
-        proc = subprocess.run(
-            argv, cwd=root, env=env, timeout=timeout,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, errors="replace")
-    except subprocess.TimeoutExpired as exc:
-        out = exc.output or ""
-        if isinstance(out, bytes):
-            out = out.decode("utf-8", "replace")
-        return ("fail", time.monotonic() - start,
-                f"timed out after {timeout}s", out)
+        proc = subprocess.Popen(
+            argv, cwd=root, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, errors="replace",
+            start_new_session=True)
     except OSError as exc:
         return ("fail", time.monotonic() - start,
                 f"could not start: {exc}", "")
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (OSError, AttributeError):
+            proc.kill()
+        try:
+            out, _ = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            out = ""
+        return ("fail", time.monotonic() - start,
+                f"timed out after {timeout}s", out or "")
     secs = time.monotonic() - start
     if proc.returncode == 0:
-        return ("pass", secs, "", proc.stdout or "")
-    return ("fail", secs, f"exit {proc.returncode}", proc.stdout or "")
+        return ("pass", secs, "", out or "")
+    return ("fail", secs, f"exit {proc.returncode}", out or "")
 
 
 def count_passed_tests(output):
@@ -138,26 +279,35 @@ def parse_id_list(value, known, flag):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Offline RELEASE_CHECKLIST quality gates, one report.")
-    parser.add_argument("--root", type=Path, default=None,
+        description="Offline RELEASE_CHECKLIST quality gates, one report.",
+        allow_abbrev=False)
+    parser.add_argument("--root", action=_Once, type=Path, default=None,
                         help="checkout root (default: two levels up)")
-    parser.add_argument("--with-setup", action="store_true",
+    parser.add_argument("--with-setup", action=_OnceTrue,
                         help="dry run expects the setup.exe asset too")
-    parser.add_argument("--with-tests", action="store_true",
+    parser.add_argument("--with-tests", action=_OnceTrue,
                         help="also run cargo test --workspace (slow)")
-    parser.add_argument("--only", default=None,
+    parser.add_argument("--only", action=_Once, default=None,
                         help="comma-separated gate ids to run")
-    parser.add_argument("--skip", default=None,
+    parser.add_argument("--skip", action=_Once, default=None,
                         help="comma-separated gate ids to skip")
-    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
+    parser.add_argument("--timeout", action=_Once, type=int,
+                        default=DEFAULT_TIMEOUT,
                         help="per-gate timeout seconds (default 900)")
-    parser.add_argument("--json", default=None, metavar="PATH",
+    parser.add_argument("--json", action=_Once, default=None,
+                        metavar="PATH",
                         help="write JSON report to PATH ('-' = stdout)")
     args = parser.parse_args(argv)
 
-    if args.timeout <= 0:
-        print("release-gate: --timeout must be positive", file=sys.stderr)
+    if not 1 <= args.timeout <= MAX_TIMEOUT:
+        print(f"release-gate: --timeout must be between 1 and "
+              f"{MAX_TIMEOUT} seconds", file=sys.stderr)
         return 2
+    if args.json and args.json != "-":
+        problem = check_json_destination(args.json)
+        if problem:
+            print(f"release-gate: {problem}", file=sys.stderr)
+            return 2
     root = (args.root or Path(__file__).resolve().parents[2]).resolve()
     if not (root / "Cargo.toml").is_file() or \
             not (root / "packaging").is_dir():
@@ -193,6 +343,9 @@ def main(argv=None):
                             "detail": skip_reason or "unavailable"})
             continue
         status, secs, detail, output = run_gate(cmd, root, args.timeout)
+        secrets = secret_values()
+        detail = scrub(detail, secrets)
+        output = scrub(output, secrets)
         entry = {"id": gate_id, "label": label, "status": status,
                  "seconds": round(secs, 2), "detail": detail}
         if gate_id == "workspace-tests" and status == "pass":
@@ -208,9 +361,11 @@ def main(argv=None):
     passed = [r for r in results if r["status"] == "pass"]
     skipped = [r for r in results if r["status"] == "skip"]
 
+    report_text = scrub(json.dumps(
+        {"root": str(root), "gates": results, "manual": manual},
+        indent=2) + "\n", secret_values())
     if args.json == "-":
-        print(json.dumps({"root": str(root), "gates": results,
-                          "manual": manual}, indent=2))
+        print(report_text, end="")
     else:
         for r in results:
             mark = {"pass": "PASS", "fail": "FAIL",
@@ -227,9 +382,10 @@ def main(argv=None):
         print(f"release-gate: {len(passed)} passed, {len(failed)} failed, "
               f"{len(skipped)} skipped, {len(manual)} manual")
         if args.json:
-            Path(args.json).write_text(json.dumps(
-                {"root": str(root), "gates": results, "manual": manual},
-                indent=2) + "\n")
+            problem = write_json_report(args.json, report_text)
+            if problem:
+                print(f"release-gate: {problem}", file=sys.stderr)
+                return 2
     return 1 if failed else 0
 
 

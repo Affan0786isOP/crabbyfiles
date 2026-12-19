@@ -1,0 +1,531 @@
+//! Workspace restore *planning* (Leap-10).
+//!
+//! `persistence.rs` saves and parses the session file (tabs,
+//! profiles, cwds, split, font, theme) and `repair_cwds` fixes
+//! dead directories after the fact. What was missing is the
+//! decision layer between "parsed" and "spawned": restoring is
+//! the moment a terminal forks N shells at once, in directories
+//! that may no longer exist, from a file that may have been
+//! synced from another machine. Doing that blindly is how a
+//! stale session file becomes a fork bomb or a wall of error
+//! tabs.
+//!
+//! [`plan_restore`] turns a [`SessionState`] plus caller-known
+//! facts (which directories exist, which profiles are installed,
+//! how many shells to start immediately) into an ordered,
+//! inspectable plan:
+//!
+//! - **Phased spawning**: the active tab (and split) first,
+//!   the rest either immediate or *deferred* (lazy restore —
+//!   spawn on first activation), with a hard immediate cap.
+//! - **Per-tab verdicts**: spawn in saved cwd, spawn in fallback
+//!   (cwd gone), or skip (profile missing, duplicate), each
+//!   with a reason. Nothing is silently dropped.
+//! - **Resource estimate**: shells to spawn now vs later and a
+//!   memory estimate, so the UI can warn before committing.
+//! - **Diff** ([`diff_sessions`]): what restoring would change
+//!   versus the current window, for a confirm-before-restore UI.
+//!
+//! Pure: existence/install facts are injected predicates-as-data
+//! (sets), no filesystem is touched, no shell is spawned, and
+//! summaries carry counts only — cwds and titles are the user's
+//! paths and program output, not log material.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use crate::persistence::{ChromeTheme, SessionState, TabState, MAX_TABS};
+use crate::profiles::ProfileKind;
+
+/// Default shells spawned immediately; the rest defer.
+pub const DEFAULT_IMMEDIATE_CAP: usize = 8;
+/// Estimated resident memory per fresh shell+scrollback, for
+/// the pre-restore warning. Deliberately rough, labelled so.
+pub const EST_BYTES_PER_SHELL: u64 = 24 * 1024 * 1024;
+/// Stagger between immediate spawns, ms, so N shells do not
+/// stampede the disk reading rc files simultaneously.
+pub const SPAWN_STAGGER_MS: u64 = 50;
+
+/// Caller-known facts about the machine restoring onto.
+#[derive(Clone, Debug, Default)]
+pub struct RestoreFacts {
+    /// Directories known to exist (exact paths from the file).
+    pub existing_dirs: BTreeSet<PathBuf>,
+    /// Fallback directory for tabs whose cwd is gone.
+    pub fallback_dir: PathBuf,
+    /// Profiles installed on this machine.
+    pub installed_profiles: Vec<ProfileKind>,
+    /// Max shells to spawn in the immediate phase.
+    pub immediate_cap: usize,
+    /// Defer non-active tabs until first activation.
+    pub lazy: bool,
+}
+
+impl RestoreFacts {
+    pub fn new(fallback_dir: PathBuf) -> Self {
+        RestoreFacts {
+            existing_dirs: BTreeSet::new(),
+            fallback_dir,
+            installed_profiles: vec![ProfileKind::Bash, ProfileKind::PowerShell],
+            immediate_cap: DEFAULT_IMMEDIATE_CAP,
+            lazy: true,
+        }
+    }
+}
+
+/// What happens to one saved tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabAction {
+    /// Spawn now in the saved directory.
+    SpawnNow { cwd: PathBuf },
+    /// Spawn now in the fallback (saved cwd is gone).
+    SpawnNowFallback { cwd: PathBuf },
+    /// Create the tab shell-less; spawn on first activation.
+    Defer { cwd: PathBuf, fallback: bool },
+    /// Do not restore this tab; reason is user-presentable.
+    Skip { reason: String },
+}
+
+impl TabAction {
+    pub fn spawns_now(&self) -> bool {
+        matches!(
+            self,
+            TabAction::SpawnNow { .. } | TabAction::SpawnNowFallback { .. }
+        )
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            TabAction::SpawnNow { .. } => "spawn",
+            TabAction::SpawnNowFallback { .. } => "spawn-fallback",
+            TabAction::Defer { .. } => "defer",
+            TabAction::Skip { .. } => "skip",
+        }
+    }
+}
+
+/// One planned tab, in spawn order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedTab {
+    /// Index in the saved session (stable identity for the UI).
+    pub saved_index: usize,
+    pub profile: ProfileKind,
+    pub action: TabAction,
+    /// Custom (user-renamed) title is preserved verbatim;
+    /// OSC titles restore as a mere initial label.
+    pub custom_title: bool,
+    pub is_active: bool,
+    /// Delay before spawning, for the immediate phase.
+    pub stagger_ms: u64,
+}
+
+/// One ordered restore step. Theme/font apply before any spawn
+/// so shells never render at the wrong size then reflow.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RestoreStep {
+    ApplyTheme(ChromeTheme),
+    ApplyFontSize(f32),
+    SpawnTab(usize), // saved_index
+    CreateDeferredTab(usize),
+    RestoreSplit {
+        secondary_saved_profile: ProfileKind,
+    },
+    ActivateTab(usize),
+}
+
+/// The full plan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestorePlan {
+    /// Tabs in spawn order (active first, then saved order).
+    pub tabs: Vec<PlannedTab>,
+    pub steps: Vec<RestoreStep>,
+    pub spawn_now: usize,
+    pub deferred: usize,
+    pub skipped: usize,
+    pub fallback_cwds: usize,
+    pub est_memory_bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Plan a restore. Never fails on odd input: out-of-range
+/// active indexes clamp, excess tabs defer/skip with reasons,
+/// missing profiles skip. The one hard refusal is a session
+/// with no tabs at all — there is nothing to plan.
+pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<RestorePlan, String> {
+    if state.tabs.is_empty() {
+        return Err("saved session has no tabs".into());
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    let total = state.tabs.len();
+    let usable = total.min(MAX_TABS);
+    if total > MAX_TABS {
+        warnings.push(format!(
+            "saved session has {total} tabs; only first {MAX_TABS} considered"
+        ));
+    }
+    let active = state.active.min(usable - 1);
+    if state.active != active {
+        warnings.push(format!(
+            "saved active tab {} out of range; clamped to {active}",
+            state.active
+        ));
+    }
+    let immediate_cap = facts.immediate_cap.max(1);
+
+    // Spawn order: active first (the user is looking at it),
+    // then the rest in saved order.
+    let mut order: Vec<usize> = vec![active];
+    order.extend((0..usable).filter(|i| *i != active));
+
+    let mut tabs: Vec<PlannedTab> = Vec::new();
+    let mut seen: Vec<(ProfileKind, PathBuf)> = Vec::new();
+    let mut spawn_now = 0usize;
+    for &index in &order {
+        let tab = &state.tabs[index];
+        let action = decide(tab, facts, &mut seen, &mut warnings, index);
+        let action = match action {
+            // Phase assignment: active always spawns now;
+            // others spawn now only within cap and when not lazy.
+            TabAction::SpawnNow { cwd } | TabAction::SpawnNowFallback { cwd }
+                if index != active && (facts.lazy || spawn_now >= immediate_cap) =>
+            {
+                let fallback = !facts.existing_dirs.contains(&tab.cwd);
+                TabAction::Defer { cwd, fallback }
+            }
+            other => other,
+        };
+        if action.spawns_now() {
+            spawn_now += 1;
+        }
+        tabs.push(PlannedTab {
+            saved_index: index,
+            profile: tab.profile,
+            stagger_ms: if action.spawns_now() {
+                (spawn_now.saturating_sub(1) as u64) * SPAWN_STAGGER_MS
+            } else {
+                0
+            },
+            action,
+            custom_title: tab.custom_title,
+            is_active: index == active,
+        });
+    }
+    // Tabs past MAX_TABS are reported as skipped, not vanished.
+    for index in usable..total {
+        tabs.push(PlannedTab {
+            saved_index: index,
+            profile: state.tabs[index].profile,
+            action: TabAction::Skip {
+                reason: format!("beyond {MAX_TABS}-tab restore cap"),
+            },
+            custom_title: state.tabs[index].custom_title,
+            is_active: false,
+            stagger_ms: 0,
+        });
+    }
+
+    let deferred = tabs
+        .iter()
+        .filter(|t| matches!(t.action, TabAction::Defer { .. }))
+        .count();
+    let skipped = tabs
+        .iter()
+        .filter(|t| matches!(t.action, TabAction::Skip { .. }))
+        .count();
+    let fallback_cwds = tabs
+        .iter()
+        .filter(|t| {
+            matches!(t.action, TabAction::SpawnNowFallback { .. })
+                || matches!(t.action, TabAction::Defer { fallback: true, .. })
+        })
+        .count();
+    if fallback_cwds > 0 {
+        warnings.push(format!(
+            "{fallback_cwds} tab(s) restore into the fallback directory (saved cwd gone)"
+        ));
+    }
+    if deferred > 0 && !facts.lazy {
+        warnings.push(format!(
+            "{deferred} tab(s) deferred past the {immediate_cap}-shell immediate cap"
+        ));
+    }
+
+    let mut steps = vec![
+        RestoreStep::ApplyTheme(state.theme),
+        RestoreStep::ApplyFontSize(crate::persistence::clamp_font_size(state.font_size)),
+    ];
+    for tab in &tabs {
+        match tab.action {
+            TabAction::SpawnNow { .. } | TabAction::SpawnNowFallback { .. } => {
+                steps.push(RestoreStep::SpawnTab(tab.saved_index));
+            }
+            TabAction::Defer { .. } => steps.push(RestoreStep::CreateDeferredTab(tab.saved_index)),
+            TabAction::Skip { .. } => {}
+        }
+    }
+    if let Some(split) = &state.split {
+        if facts.installed_profiles.contains(&split.secondary.profile) {
+            steps.push(RestoreStep::RestoreSplit {
+                secondary_saved_profile: split.secondary.profile,
+            });
+        } else {
+            warnings.push("split pane skipped: its profile is not installed".into());
+        }
+    }
+    steps.push(RestoreStep::ActivateTab(active));
+
+    let shells_total = spawn_now + deferred;
+    Ok(RestorePlan {
+        tabs,
+        steps,
+        spawn_now,
+        deferred,
+        skipped,
+        fallback_cwds,
+        est_memory_bytes: shells_total as u64 * EST_BYTES_PER_SHELL,
+        warnings,
+    })
+}
+
+fn decide(
+    tab: &TabState,
+    facts: &RestoreFacts,
+    seen: &mut Vec<(ProfileKind, PathBuf)>,
+    warnings: &mut Vec<String>,
+    index: usize,
+) -> TabAction {
+    if !facts.installed_profiles.contains(&tab.profile) {
+        return TabAction::Skip {
+            reason: format!("profile {} is not installed", tab.profile.label()),
+        };
+    }
+    if seen
+        .iter()
+        .any(|(p, cwd)| *p == tab.profile && *cwd == tab.cwd)
+    {
+        warnings.push(format!(
+            "tab {index} duplicates an earlier tab (same profile and directory); kept, \
+             duplicates are often intentional"
+        ));
+    }
+    seen.push((tab.profile, tab.cwd.clone()));
+    if facts.existing_dirs.contains(&tab.cwd) {
+        TabAction::SpawnNow {
+            cwd: tab.cwd.clone(),
+        }
+    } else {
+        TabAction::SpawnNowFallback {
+            cwd: facts.fallback_dir.clone(),
+        }
+    }
+}
+
+/// What restoring `saved` would change versus `current`, for a
+/// confirm dialog. Counts only; titles/cwds stay out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionDiff {
+    pub tabs_added: usize,
+    pub tabs_removed: usize,
+    pub tabs_kept: usize,
+    pub theme_changes: bool,
+    pub font_changes: bool,
+    pub split_changes: bool,
+    pub active_changes: bool,
+}
+
+pub fn diff_sessions(current: &SessionState, saved: &SessionState) -> SessionDiff {
+    // Multiset comparison on (profile, cwd): duplicates count.
+    let mut pool: Vec<(ProfileKind, &PathBuf)> =
+        current.tabs.iter().map(|t| (t.profile, &t.cwd)).collect();
+    let mut kept = 0usize;
+    for tab in &saved.tabs {
+        if let Some(pos) = pool
+            .iter()
+            .position(|(p, cwd)| *p == tab.profile && *cwd == &tab.cwd)
+        {
+            pool.remove(pos);
+            kept += 1;
+        }
+    }
+    SessionDiff {
+        tabs_kept: kept,
+        tabs_added: saved.tabs.len() - kept,
+        tabs_removed: current.tabs.len() - kept,
+        theme_changes: current.theme != saved.theme,
+        font_changes: (current.font_size - saved.font_size).abs() > f32::EPSILON,
+        split_changes: current.split.is_some() != saved.split.is_some(),
+        active_changes: current.active != saved.active,
+    }
+}
+
+/// Is a restore worth prompting about? Identical sessions and
+/// single-tab defaults restore silently; anything that spawns
+/// several shells or discards current tabs prompts.
+pub fn needs_confirmation(diff: &SessionDiff, plan: &RestorePlan) -> bool {
+    diff.tabs_removed > 0 || plan.spawn_now > 4 || plan.skipped > 0 || plan.fallback_cwds > 0
+}
+
+/// Content-light summary (counts only).
+pub fn summary(plan: &RestorePlan) -> String {
+    let mut out = format!(
+        "restore plan: {} spawn now, {} deferred, {} skipped, {} fallback cwd(s), \
+         ~{} MiB estimated",
+        plan.spawn_now,
+        plan.deferred,
+        plan.skipped,
+        plan.fallback_cwds,
+        plan.est_memory_bytes / (1024 * 1024)
+    );
+    for warning in &plan.warnings {
+        out.push_str("; warning: ");
+        out.push_str(warning);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persistence::SplitState;
+
+    fn tab(profile: ProfileKind, cwd: &str) -> TabState {
+        TabState {
+            profile,
+            cwd: PathBuf::from(cwd),
+            title: String::new(),
+            custom_title: false,
+        }
+    }
+
+    fn facts(dirs: &[&str]) -> RestoreFacts {
+        let mut facts = RestoreFacts::new(PathBuf::from("/home/user"));
+        facts.existing_dirs = dirs.iter().map(PathBuf::from).collect();
+        facts
+    }
+
+    #[test]
+    fn active_first_and_lazy_deferral() {
+        let state = SessionState::new(
+            vec![
+                tab(ProfileKind::Bash, "/a"),
+                tab(ProfileKind::Bash, "/b"),
+                tab(ProfileKind::Bash, "/c"),
+            ],
+            2,
+        );
+        let plan = plan_restore(&state, &facts(&["/a", "/b", "/c"])).expect("plan");
+        assert_eq!(plan.tabs[0].saved_index, 2, "active spawns first");
+        assert_eq!(plan.spawn_now, 1);
+        assert_eq!(plan.deferred, 2);
+        assert!(matches!(
+            plan.steps.last(),
+            Some(RestoreStep::ActivateTab(2))
+        ));
+        assert!(matches!(plan.steps[0], RestoreStep::ApplyTheme(_)));
+    }
+
+    #[test]
+    fn missing_cwd_falls_back_with_warning() {
+        let state = SessionState::new(vec![tab(ProfileKind::Bash, "/gone")], 0);
+        let plan = plan_restore(&state, &facts(&[])).expect("plan");
+        assert!(matches!(
+            plan.tabs[0].action,
+            TabAction::SpawnNowFallback { .. }
+        ));
+        assert_eq!(plan.fallback_cwds, 1);
+        assert!(plan.warnings.iter().any(|w| w.contains("fallback")));
+    }
+
+    #[test]
+    fn missing_profile_skips_not_vanishes() {
+        let state = SessionState::new(
+            vec![
+                tab(ProfileKind::PowerShell, "/a"),
+                tab(ProfileKind::Bash, "/a"),
+            ],
+            1,
+        );
+        let mut facts = facts(&["/a"]);
+        facts.installed_profiles = vec![ProfileKind::Bash];
+        let plan = plan_restore(&state, &facts).expect("plan");
+        assert_eq!(plan.skipped, 1);
+        assert_eq!(plan.tabs.len(), 2);
+    }
+
+    #[test]
+    fn immediate_cap_and_stagger() {
+        let tabs: Vec<TabState> = (0..10)
+            .map(|i| tab(ProfileKind::Bash, &format!("/d{i}")))
+            .collect();
+        let dirs: Vec<String> = (0..10).map(|i| format!("/d{i}")).collect();
+        let mut facts = facts(&dirs.iter().map(String::as_str).collect::<Vec<_>>());
+        facts.lazy = false;
+        facts.immediate_cap = 3;
+        let plan = plan_restore(&SessionState::new(tabs, 0), &facts).expect("plan");
+        assert_eq!(plan.spawn_now, 3);
+        assert_eq!(plan.deferred, 7);
+        assert_eq!(plan.tabs[2].stagger_ms, 2 * SPAWN_STAGGER_MS);
+        assert!(plan.warnings.iter().any(|w| w.contains("immediate cap")));
+    }
+
+    #[test]
+    fn active_clamped_and_empty_refused() {
+        let state = SessionState::new(vec![tab(ProfileKind::Bash, "/a")], 99);
+        let plan = plan_restore(&state, &facts(&["/a"])).expect("plan");
+        assert!(plan.warnings.iter().any(|w| w.contains("clamped")));
+        assert!(plan_restore(&SessionState::new(vec![], 0), &facts(&[])).is_err());
+    }
+
+    #[test]
+    fn split_step_and_profile_gate() {
+        let mut state = SessionState::new(vec![tab(ProfileKind::Bash, "/a")], 0);
+        state.split = Some(SplitState {
+            layout: crate::panes::SplitLayout::new(crate::panes::SplitOrientation::SideBySide),
+            secondary: tab(ProfileKind::PowerShell, "/a"),
+        });
+        let mut facts = facts(&["/a"]);
+        facts.installed_profiles = vec![ProfileKind::Bash];
+        let plan = plan_restore(&state, &facts).expect("plan");
+        assert!(!plan
+            .steps
+            .iter()
+            .any(|s| matches!(s, RestoreStep::RestoreSplit { .. })));
+        assert!(plan.warnings.iter().any(|w| w.contains("split")));
+    }
+
+    #[test]
+    fn diff_counts_multiset() {
+        let current = SessionState::new(
+            vec![tab(ProfileKind::Bash, "/a"), tab(ProfileKind::Bash, "/a")],
+            0,
+        );
+        let saved = SessionState::new(
+            vec![tab(ProfileKind::Bash, "/a"), tab(ProfileKind::Bash, "/b")],
+            1,
+        );
+        let diff = diff_sessions(&current, &saved);
+        assert_eq!(diff.tabs_kept, 1);
+        assert_eq!(diff.tabs_added, 1);
+        assert_eq!(diff.tabs_removed, 1);
+        assert!(diff.active_changes);
+    }
+
+    #[test]
+    fn confirmation_policy() {
+        let state = SessionState::new(vec![tab(ProfileKind::Bash, "/a")], 0);
+        let plan = plan_restore(&state, &facts(&["/a"])).expect("plan");
+        let same = diff_sessions(&state, &state);
+        assert!(!needs_confirmation(&same, &plan));
+        let mut removing = same.clone();
+        removing.tabs_removed = 1;
+        assert!(needs_confirmation(&removing, &plan));
+    }
+
+    #[test]
+    fn summary_is_counts_only() {
+        let state = SessionState::new(vec![tab(ProfileKind::Bash, "/secret/path")], 0);
+        let plan = plan_restore(&state, &facts(&["/secret/path"])).expect("plan");
+        let text = summary(&plan);
+        assert!(!text.contains("secret"));
+        assert!(text.contains("spawn now"));
+    }
+}

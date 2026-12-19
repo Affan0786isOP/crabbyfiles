@@ -15,6 +15,11 @@
 #   dist/crabbyfiles-linux-<arch>.zip
 # Unsigned: there is no Linux code-signing step; integrity is
 # the release SHA256SUMS.txt.
+# Env: CRABBY_ALLOW_STUB_BINARIES=1 (dry-run/tests ONLY) skips
+# the ELF magic/e_machine arch gate below; without it a binary
+# that is not a 64-bit little-endian ELF for the named arch
+# refuses, so a stub or wrong-arch binary cannot ship under
+# this arch label.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -24,13 +29,18 @@ BIN="" ARCH=""
 for arg in "$@"; do
     case "$arg" in
         --help|-h) [ "$#" -eq 1 ] || { echo "error: --help takes no other arguments" >&2; exit 2; }
-            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+            sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         --*) echo "error: unknown option $arg (see --help)" >&2; exit 2 ;;
         *) if [ -z "$BIN" ]; then BIN=$arg
            elif [ -z "$ARCH" ]; then ARCH=$arg
            else echo "error: unexpected argument $arg" >&2; exit 2; fi ;;
     esac
 done
+case "${CRABBY_ALLOW_STUB_BINARIES:-0}" in
+    0|1) ;;
+    *) echo "error: CRABBY_ALLOW_STUB_BINARIES must be unset, 0, or 1" >&2; exit 2 ;;
+esac
+ALLOW_STUB="${CRABBY_ALLOW_STUB_BINARIES:-0}"
 BIN=${BIN:-"$ROOT/target/release/crabbyfiles"}
 ARCH=${ARCH:-$(uname -m)}
 case "$ARCH" in
@@ -116,9 +126,45 @@ for doc in "$ROOT/LICENSE" "$ROOT/README.md"; do
         echo "error: missing or not a regular file: $doc" >&2; exit 1; }
 done
 
+# ELF arch gate: magic, ELFCLASS64, little-endian, and
+# e_machine matching the arch label (x86_64=62, aarch64=183).
+# Bounded 20-byte header read. Skipped only under the stub
+# escape documented in the header.
+check_elf_arch() { # path arch
+    _path=$1
+    case "$2" in x86_64) _want=62 ;; aarch64) _want=183 ;; *) return 1 ;; esac
+    _hdr=$(od -An -v -tu1 -N 20 "$_path" 2>/dev/null) || return 1
+    # shellcheck disable=SC2086
+    set -- $_hdr
+    [ "$#" -ge 20 ] || return 1
+    [ "$1" = 127 ] && [ "$2" = 69 ] && [ "$3" = 76 ] && [ "$4" = 70 ] || return 1
+    [ "$5" = 2 ] && [ "$6" = 1 ] || return 1
+    eval "_m1=\${19} _m2=\${20}"
+    [ "$_m1" = "$_want" ] && [ "$_m2" = 0 ]
+}
+if [ "$ALLOW_STUB" = 1 ]; then
+    echo "warning: CRABBY_ALLOW_STUB_BINARIES=1: ELF arch check skipped; this zip is NOT a release" >&2
+elif ! check_elf_arch "$BIN" "$ARCH"; then
+    echo "error: refusing to package: $BIN is not a 64-bit little-endian ELF binary for $ARCH (stub or wrong-arch binary?)" >&2
+    exit 1
+fi
+
 command -v zip >/dev/null 2>&1 || { echo "zip not found in PATH" >&2; exit 1; }
 
+# Stage cleanup on failure (see windows package-zip.sh): armed
+# only after our own rm -rf, so preflight refusals leave a
+# pre-existing stage dir untouched.
+STAGE_CREATED=0
+cleanup_stage() {
+    _rc=$?
+    if [ "$STAGE_CREATED" = 1 ]; then rm -rf "$STAGE"; fi
+    exit "$_rc"
+}
+trap cleanup_stage EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 rm -rf "$STAGE"
+STAGE_CREATED=1
 mkdir -p "$STAGE"
 cp "$BIN" "$STAGE/crabbyfiles"
 chmod 755 "$STAGE/crabbyfiles"
@@ -132,6 +178,7 @@ rm -f "$ZIP"
 # stored in the entry permissions and restored by unzip.
 (cd "$STAGE" && zip -qrX "$ZIP" crabbyfiles LICENSE README.md)
 rm -rf "$STAGE"
+STAGE_CREATED=0
 
 echo "Wrote $ZIP"
 if command -v sha256sum >/dev/null 2>&1; then
