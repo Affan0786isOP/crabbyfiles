@@ -63,6 +63,9 @@ use crate::leap15::{
     multi_search, normalization_report, width_report, word_segment_report, AcOptions, AcReport,
     NormalizationReport, WidthReport, WordSegReport,
 };
+use crate::leap16::{
+    code_metrics, find_clones, parse_gitignore, CloneOptions, CloneReport, CodeMetrics, IgnoreAudit,
+};
 use crate::links::{audit_links, link_summary, LinkReport};
 use crate::macros::{expand_macro, MacroLibrary, PlaybackPlan};
 use crate::merge3::{merge3, MergeOptions, MergeOutcome};
@@ -1050,6 +1053,27 @@ impl AgentApi {
             info(
                 "multi_search_tab",
                 "Aho-Corasick multi-pattern search in a tab: total and per-pattern counts (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "code_metrics_tab",
+                "Code metrics for a tab: functions, cyclomatic complexity, nesting, maintainability (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "clone_report_tab",
+                "Duplicated-block (clone) report for a tab: groups, occurrences, duplication percent (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "gitignore_audit_tab",
+                "Audit paths against a tab parsed as .gitignore: ignored/allowed counts with deciding rules (body grant; audited counts only, never the paths)",
                 p.can_read_body,
                 false,
                 body_reason.clone(),
@@ -3302,6 +3326,82 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Code metrics for a tab (Leap-16). Body grant; audit
+    /// counts only, never the text or function names.
+    pub fn code_metrics_tab(&mut self, tab: usize, now: i64) -> Result<CodeMetrics, String> {
+        self.body_gate("code_metrics_tab", tab, now)?;
+        self.doc_or_err("code_metrics_tab", tab, now)?;
+        let report = code_metrics(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "code_metrics_tab",
+            format!("code metrics tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Duplicated-block report for a tab (Leap-16). Body
+    /// grant; audit counts only, never block previews.
+    pub fn clone_report_tab(&mut self, tab: usize, now: i64) -> Result<CloneReport, String> {
+        self.body_gate("clone_report_tab", tab, now)?;
+        self.doc_or_err("clone_report_tab", tab, now)?;
+        let report = find_clones(&self.editor.tabs[tab].text, CloneOptions::default());
+        self.log(
+            now,
+            "clone_report_tab",
+            format!("clones tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Audit `paths` against a tab parsed as `.gitignore`
+    /// (Leap-16). A trailing `/` on a path marks it a
+    /// directory. Body grant; audit counts only, never the
+    /// paths or patterns.
+    pub fn gitignore_audit_tab(
+        &mut self,
+        tab: usize,
+        paths: &[&str],
+        now: i64,
+    ) -> Result<IgnoreAudit, String> {
+        self.body_gate("gitignore_audit_tab", tab, now)?;
+        self.doc_or_err("gitignore_audit_tab", tab, now)?;
+        if paths.is_empty() || paths.len() > crate::leap16::MAX_IGNORE_AUDIT_PATHS {
+            self.log(
+                now,
+                "gitignore_audit_tab",
+                format!("gitignore audit on tab {tab}: invalid path list"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "path list must hold 1..={} paths",
+                crate::leap16::MAX_IGNORE_AUDIT_PATHS
+            ));
+        }
+        let set = parse_gitignore(&self.editor.tabs[tab].text);
+        let pairs: Vec<(&str, bool)> = paths
+            .iter()
+            .map(|p| match p.strip_suffix('/') {
+                Some(dir) if !dir.is_empty() => (dir, true),
+                _ => (*p, false),
+            })
+            .collect();
+        let report = set.audit(&pairs);
+        self.log(
+            now,
+            "gitignore_audit_tab",
+            format!("gitignore tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -4413,7 +4513,7 @@ mod leap9_agent_tests {
         }
         // 46 catalog entries before Leap-9, +3 = 49, +4 in
         // Leap-10 = 53, +4 in Leap-11 = 57.
-        assert_eq!(names.len(), 70);
+        assert_eq!(names.len(), 73);
     }
 
     #[test]
@@ -4493,7 +4593,7 @@ mod leap10_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 70);
+        assert_eq!(names.len(), 73);
     }
 }
 
@@ -4547,7 +4647,7 @@ mod leap11_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 70);
+        assert_eq!(names.len(), 73);
     }
 }
 
@@ -4594,7 +4694,7 @@ mod leap12_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 70);
+        assert_eq!(names.len(), 73);
     }
 }
 
@@ -4636,7 +4736,7 @@ mod leap13_agent_tests {
         for name in ["syntax_tree_tab", "regex_search_tab", "semantic_tokens_tab"] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 70);
+        assert_eq!(names.len(), 73);
     }
 }
 
@@ -4716,5 +4816,51 @@ mod leap15_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod leap16_agent_tests {
+    use super::*;
+
+    #[test]
+    fn leap16_verbs_gated_and_audited_without_text() {
+        let now = 1_700_007_000;
+        let block = "let a1 = f1();\nlet a2 = f2();\nlet a3 = f3();\nlet a4 = f4();\nlet a5 = f5();\nlet a6 = f6();\n";
+        let text = format!("fn secretword() {{\n{block}}}\nfn other() {{\n{block}}}\n*.log\n");
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.clone());
+        let mut api = AgentApi::new(e, AgentPermissions::default());
+        assert!(api.code_metrics_tab(0, now).is_err());
+        assert!(api.clone_report_tab(0, now).is_err());
+        assert!(api.gitignore_audit_tab(0, &["a.log"], now).is_err());
+
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text);
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(e, perms);
+        let metrics = api.code_metrics_tab(0, now).unwrap();
+        assert_eq!(metrics.functions.len(), 2);
+        let clones = api.clone_report_tab(0, now).unwrap();
+        assert_eq!(clones.groups.len(), 1);
+        let audit = api
+            .gitignore_audit_tab(0, &["secretword.log", "main.rs", "build/"], now)
+            .unwrap();
+        assert_eq!(audit.total, 3);
+        assert_eq!(audit.ignored, 1);
+        assert!(api.gitignore_audit_tab(0, &[], now).is_err());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretword")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "code_metrics_tab",
+            "clone_report_tab",
+            "gitignore_audit_tab",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        assert_eq!(names.len(), 73);
     }
 }

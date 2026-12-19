@@ -1519,6 +1519,66 @@ impl AgentApi {
         Ok(text)
     }
 
+    /// Leap-16 planner (read-gated, audited): track Win32
+    /// Input Mode (DECSET 9001) toggles and key-event
+    /// records in supplied bytes. Counts only; typed units
+    /// never surface.
+    pub fn check_win32_input(&mut self, payload: &[u8], now: i64) -> Result<String, String> {
+        self.planner_gate("check_win32_input", now)?;
+        let mut mode = crate::leap16::win32_input::Win32Mode::new();
+        let events = mode.feed(payload);
+        let text = format!(
+            "{}; {} event(s) decoded",
+            crate::leap16::win32_input::summary(&mode),
+            events.len()
+        );
+        self.log(now, "check_win32_input", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-16 planner (read-gated, audited): parse an
+    /// OSC 66 text-sizing payload and plan its cell span.
+    /// Counts/shape only; the sized text never surfaces.
+    pub fn plan_text_sizing(&mut self, payload: &str, now: i64) -> Result<String, String> {
+        self.planner_gate("plan_text_sizing", now)?;
+        let mut tally = crate::leap16::text_sizing::SizingTally::new();
+        let sized = tally
+            .feed(payload)
+            .ok_or_else(|| "refused: invalid OSC 66 payload".to_string())?;
+        let base = sized.text.chars().count().min(4096) as u32;
+        let span = crate::leap16::text_sizing::plan_span(&sized.sizing, base)
+            .ok_or_else(|| "refused: span out of range".to_string())?;
+        let text = format!(
+            "{}; span {}x{} capped={}",
+            crate::leap16::text_sizing::summary(&tally),
+            span.cols,
+            span.rows,
+            span.capped
+        );
+        self.log(now, "plan_text_sizing", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-16 planner (read-gated, audited): run bytes
+    /// through in-band-resize / colour-scheme mode tracking
+    /// and decode any resize report they carry. Counts only.
+    pub fn check_resize_notify(&mut self, payload: &[u8], now: i64) -> Result<String, String> {
+        self.planner_gate("check_resize_notify", now)?;
+        let mut modes = crate::leap16::resize_notify::NotifyModes::new();
+        let _ = modes.feed(payload);
+        let coalescer = crate::leap16::resize_notify::ResizeCoalescer::new(
+            crate::leap16::resize_notify::DEFAULT_MIN_INTERVAL_MS,
+        );
+        let report = crate::leap16::resize_notify::decode_resize(payload);
+        let text = format!(
+            "{}; resize-report={}",
+            crate::leap16::resize_notify::summary(&modes, &coalescer),
+            report.is_some()
+        );
+        self.log(now, "check_resize_notify", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1591,7 +1651,10 @@ impl AgentApi {
             info("check_copy_mode", "Drive keyboard copy mode over supplied lines, counts only (planner)", p.can_read, false, read_reason.clone()),
             info("plan_hint_labels", "Label quick-select targets with prefix-free hints, counts only (planner)", p.can_read, false, read_reason.clone()),
             info("audit_vt_fuzz", "Run seeded VT parser fuzz-hardening audit, counts only (planner)", p.can_read, false, read_reason.clone()),
-            info("check_cursor_status", "Run DECSCUSR/DECRQSS/status-line state over bytes, counts only (planner)", p.can_read, false, read_reason),
+            info("check_cursor_status", "Run DECSCUSR/DECRQSS/status-line state over bytes, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_win32_input", "Track Win32 Input Mode (9001) records over bytes, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("plan_text_sizing", "Parse OSC 66 text-sizing payload and plan span, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_resize_notify", "Track in-band resize / colour-scheme modes over bytes, counts only (planner)", p.can_read, false, read_reason),
             // requires_confirmation is only meaningful on an
             // allowed verb; a denied verb reports false.
             info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
@@ -2783,6 +2846,44 @@ mod tests {
             "plan_hint_labels",
             "audit_vt_fuzz",
             "check_cursor_status",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap16_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_900;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let win32 = api
+            .check_win32_input(b"\x1b[?9001h\x1b[65;30;115;1;0;1_", now)
+            .unwrap();
+        assert!(win32.contains("win32-input:"), "{win32}");
+        assert!(win32.contains("enabled=true"), "{win32}");
+        let sizing = api.plan_text_sizing("66;s=2;secret-title", now).unwrap();
+        assert!(sizing.contains("text-sizing:"), "{sizing}");
+        assert!(!sizing.contains("secret"), "{sizing}");
+        assert!(api.plan_text_sizing("66;s=99;nope", now).is_err());
+        let resize = api.check_resize_notify(b"\x1b[?2048;2031h", now).unwrap();
+        assert!(resize.contains("inband=true"), "{resize}");
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("secret"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.check_win32_input(b"x", now).is_err());
+        assert!(denied.plan_text_sizing("66;;x", now).is_err());
+        assert!(denied.check_resize_notify(b"x", now).is_err());
+        let actions = api.actions();
+        for name in [
+            "check_win32_input",
+            "plan_text_sizing",
+            "check_resize_notify",
         ] {
             assert!(
                 actions.iter().any(|a| a.name == name && a.allowed),
