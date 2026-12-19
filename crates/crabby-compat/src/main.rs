@@ -66,6 +66,7 @@ use crabby_compat::vm::{
     ClipboardPolicy, FirmwareSpec, GuestOs, HostCaps, LookingGlassVm, SeamlessVmSpec, SharedFolder,
     SharedFolderBackend, VmState,
 };
+use crabby_compat::vm_vfio::{all_ready, render_status, request_from_spec, status_for_spec};
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, load_image_registry_file, parse_image_size,
     parse_qemu_snapshot_list, plan_clone_image, plan_create_image, plan_resize_image,
@@ -386,7 +387,7 @@ fn apply_profile_store_flag(
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]  [--profile-store FILE]  (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)\n  crabby-compat prefix delete <dir> [--confirm NAME] [--registry FILE]  (plan only without --confirm NAME, where NAME is the directory's own name; --registry removes the matching entry after deletion)\n  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry-run plan)\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat vfio prepare <pci-addr>... --state FILE [--primary ADDR] [--sysfs-root DIR] [--execute]  (record original drivers, then bind to vfio-pci; dry run unless --execute)\n  crabby-compat vfio restore --state FILE [--sysfs-root DIR] [--execute]  (rebind recorded original drivers; dry run unless --execute)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE] [--ticket PW|--ticket-file FILE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...] [--profile-store FILE]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH --tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry run unless --execute; TPM execute spawns guarded swtpm first)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>] [--store FILE] [--execute]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp plan set-password spice|vnc --password-file FILE [--keep-connected]  (ticket read from file, printed redacted; dry run)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N] [--max-sessions N] [--accept-timeout-secs N] [--file-inbox DIR] [--send-file PATH]... [--file-max-mib N] [--focus-window ID]... [--close-window ID]... [--status-file PATH]  (bind a 0600 Unix socket, serve up to --max-sessions guest-agent sessions, default 1, waiting up to --accept-timeout-secs, default --timeout-secs, for each connection; guest end is the crabby-guest-agent binary; --file-inbox receives guest files, each --send-file is offered to the guest until stored; each --focus-window/--close-window queues one window-control request, decimal non-zero ID, same action+ID twice refused, 64 total, sent once only when window control was negotiated and the window is known open)\n  crabby-compat guest-agent status <status-file>  (strictly parse a serve --status-file snapshot; counts/state only, last-reported not proof of life)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (set-password spice|vnc needs --password-file FILE [--keep-connected]; ticket never in argv or printed)  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat,file,window-control] [--window ID:TITLE] [--focus ID] [--focus-clear] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--send-file PATH] [--file-inbox DIR] [--file-max-mib N] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist; --send-file offers one file to the host, --file-inbox receives host files)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat prefix drive list <prefix-dir>  (read-only dosdevices mappings)\n  crabby-compat prefix drive add <prefix-dir> <letter> <abs-target-dir> [--execute]  (dry run unless --execute; existing entry never replaced)\n  crabby-compat prefix drive remove <prefix-dir> <letter> [--execute]  (dry run unless --execute; unlinks only the symlink, target untouched)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm control <registry.txt> <name> status|pause|resume|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete [tag] [--execute] [--timeout-secs N]  (managed QMP lifecycle via the saved spec socket; dry run unless --execute)\n  crabby-compat vm guest <registry.txt> <name> plan|status [--status-file PATH]|serve [--execute] [guest-agent serve flags...]  (managed guest-agent channel via the saved spec socket + clipboard policy; plan/status read-only, status --status-file adds last-reported serve counts, serve dry run unless --execute)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N|--no-spice] [--execute]  (write client.ini + tmpfiles conf into explicit dirs; dry run unless --execute, differing files refused)\n  crabby-compat profile list <store.txt>  (read-only; never creates the file)\n  crabby-compat profile resolve <store.txt> <program>  (effective settings + provenance; read-only)\n  crabby-compat profile add-template <store.txt> <template-id> [--id ID] [--name NAME]  (copy a template into the store)\n  crabby-compat profile remove <store.txt> <id>  (remove from store only)\n  crabby-compat looking-glass client --client-dir DIR [--client PATH] [--width N] [--height N] [--shm PATH] [--spice-port N|--no-spice] [--timeout-secs N] [--execute]  (spawn the host client; dry run unless --execute, shm/config/binary preflighted)\n  crabby-compat tpm plan|serve --socket PATH --state-dir DIR [--swtpm PATH] [--timeout-secs N] [--execute]  (guarded swtpm supervisor; serve holds the TPM socket for --timeout-secs, dry run unless --execute, state dir kept)\n  crabby-compat classify <exit-code|none> <stderr text...>"    );
+        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]  [--profile-store FILE]  (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)\n  crabby-compat prefix delete <dir> [--confirm NAME] [--registry FILE]  (plan only without --confirm NAME, where NAME is the directory's own name; --registry removes the matching entry after deletion)\n  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry-run plan)\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat vfio prepare <pci-addr>... --state FILE [--primary ADDR] [--sysfs-root DIR] [--execute]  (record original drivers, then bind to vfio-pci; dry run unless --execute)\n  crabby-compat vfio restore --state FILE [--sysfs-root DIR] [--execute]  (rebind recorded original drivers; dry run unless --execute)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE] [--ticket PW|--ticket-file FILE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...] [--profile-store FILE]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH --tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry run unless --execute; TPM execute spawns guarded swtpm first)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>] [--store FILE] [--execute]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp plan set-password spice|vnc --password-file FILE [--keep-connected]  (ticket read from file, printed redacted; dry run)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N] [--max-sessions N] [--accept-timeout-secs N] [--file-inbox DIR] [--send-file PATH]... [--file-max-mib N] [--focus-window ID]... [--close-window ID]... [--status-file PATH]  (bind a 0600 Unix socket, serve up to --max-sessions guest-agent sessions, default 1, waiting up to --accept-timeout-secs, default --timeout-secs, for each connection; guest end is the crabby-guest-agent binary; --file-inbox receives guest files, each --send-file is offered to the guest until stored; each --focus-window/--close-window queues one window-control request, decimal non-zero ID, same action+ID twice refused, 64 total, sent once only when window control was negotiated and the window is known open)\n  crabby-compat guest-agent status <status-file>  (strictly parse a serve --status-file snapshot; counts/state only, last-reported not proof of life)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (set-password spice|vnc needs --password-file FILE [--keep-connected]; ticket never in argv or printed)  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat,file,window-control] [--window ID:TITLE] [--focus ID] [--focus-clear] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--send-file PATH] [--file-inbox DIR] [--file-max-mib N] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist; --send-file offers one file to the host, --file-inbox receives host files)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat prefix drive list <prefix-dir>  (read-only dosdevices mappings)\n  crabby-compat prefix drive add <prefix-dir> <letter> <abs-target-dir> [--execute]  (dry run unless --execute; existing entry never replaced)\n  crabby-compat prefix drive remove <prefix-dir> <letter> [--execute]  (dry run unless --execute; unlinks only the symlink, target untouched)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm control <registry.txt> <name> status|pause|resume|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete [tag] [--execute] [--timeout-secs N]  (managed QMP lifecycle via the saved spec socket; dry run unless --execute)\n  crabby-compat vm guest <registry.txt> <name> plan|status [--status-file PATH]|serve [--execute] [guest-agent serve flags...]  (managed guest-agent channel via the saved spec socket + clipboard policy; plan/status read-only, status --status-file adds last-reported serve counts, serve dry run unless --execute)\n  crabby-compat vm vfio <registry.txt> <name> plan|status|prepare|restore [--sysfs-root DIR] [--state FILE] [--romfile ADDR=FILE]... [--execute]  (managed VFIO passthrough via the saved spec devices; plan/status read-only, prepare/restore need --state and dry run unless --execute)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N|--no-spice] [--execute]  (write client.ini + tmpfiles conf into explicit dirs; dry run unless --execute, differing files refused)\n  crabby-compat profile list <store.txt>  (read-only; never creates the file)\n  crabby-compat profile resolve <store.txt> <program>  (effective settings + provenance; read-only)\n  crabby-compat profile add-template <store.txt> <template-id> [--id ID] [--name NAME]  (copy a template into the store)\n  crabby-compat profile remove <store.txt> <id>  (remove from store only)\n  crabby-compat looking-glass client --client-dir DIR [--client PATH] [--width N] [--height N] [--shm PATH] [--spice-port N|--no-spice] [--timeout-secs N] [--execute]  (spawn the host client; dry run unless --execute, shm/config/binary preflighted)\n  crabby-compat tpm plan|serve --socket PATH --state-dir DIR [--swtpm PATH] [--timeout-secs N] [--execute]  (guarded swtpm supervisor; serve holds the TPM socket for --timeout-secs, dry run unless --execute, state dir kept)\n  crabby-compat classify <exit-code|none> <stderr text...>"    );
     ExitCode::from(2)
 }
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
@@ -2170,6 +2171,365 @@ fn vm_guest_cli(args: &[String]) -> ExitCode {
     }
 }
 
+/// `vm vfio <registry.txt> <name> plan|status|prepare|restore
+/// [flags]` — managed VFIO passthrough for a registered VM,
+/// the counterpart of `vm control`/`vm guest` for the saved
+/// spec's `vfio-device`/`vfio-primary` lines: resolve the
+/// recorded devices instead of making the operator retype
+/// them for raw `vfio plan|prepare|restore`. `plan` is the
+/// raw dry-run plan plus the equivalent raw command line,
+/// `status` reports per-device readiness from a sysfs
+/// snapshot (exit 0 only when every device is bound to
+/// `vfio-pci`), and `prepare`/`restore` mirror the raw
+/// execution and `--state` handling exactly (original drivers
+/// recorded before prepare touches sysfs, rollback attempted
+/// on prepare failure, state removed after a clean restore),
+/// dry-run unless `--execute`. A spec with no VFIO devices is
+/// refused with the re-register remedy for every action, and
+/// a managed restore refuses a state record naming devices
+/// outside the spec, so it can never rebind a foreign device.
+/// All argument validation happens before the registry is
+/// read, so a malformed invocation never opens it.
+fn vm_vfio_cli(args: &[String], path_dirs: &[PathBuf]) -> ExitCode {
+    let (Some(registry_file), Some(name), Some(action)) = (args.get(2), args.get(3), args.get(4))
+    else {
+        return usage();
+    };
+    if registry_file.starts_with("--") || name.starts_with("--") {
+        return usage();
+    }
+    if !matches!(action.as_str(), "plan" | "status" | "prepare" | "restore") {
+        return usage();
+    }
+    let mut sysfs_root = PathBuf::from("/sys");
+    let mut sysfs_root_seen = false;
+    let mut state_file: Option<PathBuf> = None;
+    let mut execute = false;
+    let mut romfiles: Vec<(PciAddress, PathBuf)> = Vec::new();
+    let rest = &args[5..];
+    let mut i = 0;
+    while i < rest.len() {
+        // A flag value may not be empty or swallow the next
+        // flag, matching the other subcommands.
+        let value = rest
+            .get(i + 1)
+            .filter(|v| !v.is_empty() && !v.starts_with("--"));
+        match rest[i].as_str() {
+            "--sysfs-root" => {
+                let Some(v) = value.filter(|_| !sysfs_root_seen) else {
+                    return usage();
+                };
+                sysfs_root_seen = true;
+                sysfs_root = PathBuf::from(v);
+                i += 2;
+            }
+            "--state" => {
+                let Some(v) = value.filter(|_| state_file.is_none()) else {
+                    return usage();
+                };
+                state_file = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--romfile" => {
+                let Some((addr, file)) = value.and_then(|v| v.split_once('=')) else {
+                    return usage();
+                };
+                let Ok(addr) = PciAddress::parse(addr) else {
+                    return usage();
+                };
+                if file.is_empty() || romfiles.iter().any(|(a, _)| *a == addr) {
+                    return usage();
+                }
+                romfiles.push((addr, PathBuf::from(file)));
+                i += 2;
+            }
+            "--execute" => {
+                if execute {
+                    return usage();
+                }
+                execute = true;
+                i += 1;
+            }
+            flag if flag.starts_with("--") => {
+                eprintln!("unknown flag {flag}");
+                return usage();
+            }
+            _ => return usage(),
+        }
+    }
+    // Flag/action compatibility, still before the registry:
+    // plan/status are read-only, prepare/restore need the
+    // original-driver record, and romfiles only shape a plan.
+    match action.as_str() {
+        "plan" if execute || state_file.is_some() => return usage(),
+        "status" if execute || state_file.is_some() || !romfiles.is_empty() => return usage(),
+        "prepare" | "restore" if state_file.is_none() => {
+            eprintln!("vm vfio {action} requires --state FILE (original-driver record)");
+            return usage();
+        }
+        "restore" if !romfiles.is_empty() => return usage(),
+        _ => {}
+    }
+    let file = PathBuf::from(registry_file);
+    let (registry, skipped, _) = match load_vm_registry_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+    }
+    let Some(spec) = registry.get(name) else {
+        eprintln!("refused: no VM named {name:?} in {}", file.display());
+        return ExitCode::from(1);
+    };
+    let mut request = match request_from_spec(spec) {
+        Ok(request) => request,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    for (addr, rom) in romfiles {
+        if !request.devices.contains(&addr) {
+            eprintln!(
+                "refused: romfile given for {addr}, which is not a VFIO device of VM {name:?}"
+            );
+            return ExitCode::from(1);
+        }
+        request.romfiles.insert(addr, rom);
+    }
+    // The sysfs root spelled back into equivalent/hint
+    // command lines only when the operator overrode it.
+    let sysfs_flag = if sysfs_root_seen {
+        format!(" --sysfs-root {}", sysfs_root.display())
+    } else {
+        String::new()
+    };
+    match action.as_str() {
+        "plan" => {
+            println!("vm: {} ({})", spec.name, spec.guest.label());
+            for addr in &request.devices {
+                println!(
+                    "vfio-device: {addr}{}",
+                    if request.primary_gpu == Some(*addr) {
+                        " (primary GPU, x-vga=on)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            let mut raw = String::from("crabby-compat vfio plan");
+            for addr in &request.devices {
+                raw.push_str(&format!(" {addr}"));
+            }
+            if let Some(primary) = request.primary_gpu {
+                raw.push_str(&format!(" --primary {primary}"));
+            }
+            for (addr, rom) in &request.romfiles {
+                raw.push_str(&format!(" --romfile {addr}={}", rom.display()));
+            }
+            raw.push_str(&sysfs_flag);
+            println!("equivalent raw command: {raw}");
+            let groups = probe_iommu_groups(&sysfs_root);
+            match plan_passthrough(&request, &groups) {
+                Ok(plan) => {
+                    for device in &plan.devices {
+                        println!("device: {}", device.describe());
+                    }
+                    println!("qemu args: {}", plan.qemu_args.join(" "));
+                    for step in &plan.prepare_steps {
+                        println!("prepare: {}", step.describe());
+                    }
+                    for step in &plan.restore_steps {
+                        println!("restore: {}", step.describe());
+                    }
+                    for w in &plan.warnings {
+                        println!("warning: {w}");
+                    }
+                    println!(
+                        "note: prepare must run before vm-run --registry (vm vfio {} {} prepare --state FILE --execute{sysfs_flag}); QEMU cannot claim a device still bound to its host driver",
+                        file.display(),
+                        name
+                    );
+                    println!("dry run: nothing was unbound, written, or executed");
+                    ExitCode::SUCCESS
+                }
+                Err(errors) => {
+                    for e in &errors {
+                        eprintln!("refused: {e}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "status" => match status_for_spec(spec, &sysfs_root) {
+            Ok(statuses) => {
+                print!("{}", render_status(name, &statuses));
+                if all_ready(&statuses) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("refused: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "prepare" => {
+            let state = state_file.expect("prepare --state validated above");
+            println!("vm: {} ({})", spec.name, spec.guest.label());
+            let groups = probe_iommu_groups(&sysfs_root);
+            match plan_passthrough(&request, &groups) {
+                Ok(plan) => {
+                    for step in &plan.prepare_steps {
+                        println!("prepare: {}", step.describe());
+                    }
+                    for w in &plan.warnings {
+                        println!("warning: {w}");
+                    }
+                    if !execute {
+                        println!(
+                            "dry run: would record {} device(s) in {} and execute the steps above; nothing was unbound, written, or executed",
+                            plan.recorded_drivers.len(),
+                            state.display()
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    if plan.recorded_drivers.is_empty() {
+                        println!("nothing to prepare: every device is already on vfio-pci");
+                        return ExitCode::SUCCESS;
+                    }
+                    // Record originals before touching sysfs;
+                    // an existing record is never clobbered.
+                    if let Err(e) = save_prepared_state(&state, &plan.recorded_drivers) {
+                        eprintln!("refused: cannot write state {}: {e}", state.display());
+                        return ExitCode::from(1);
+                    }
+                    match execute_vfio_steps(&plan.prepare_steps, &sysfs_root, path_dirs) {
+                        Ok(report) => {
+                            for done in &report.completed {
+                                println!("done: {done}");
+                            }
+                            println!(
+                                "prepared; restore with: crabby-compat vm vfio {} {} restore --state {} --execute{sysfs_flag}",
+                                file.display(),
+                                name,
+                                state.display()
+                            );
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "prepare failed after {} completed step(s): {}",
+                                err.completed.len(),
+                                err.message
+                            );
+                            for done in &err.completed {
+                                eprintln!("completed before failure: {done}");
+                            }
+                            // Best-effort rollback to the
+                            // recorded original drivers; the
+                            // state file stays either way so
+                            // restore can be retried.
+                            match execute_vfio_steps(&plan.restore_steps, &sysfs_root, path_dirs) {
+                                Ok(_) => eprintln!(
+                                    "rollback to original drivers completed; state kept at {}",
+                                    state.display()
+                                ),
+                                Err(rb) => eprintln!(
+                                    "rollback also failed: {}; state kept at {} for manual restore",
+                                    rb.message,
+                                    state.display()
+                                ),
+                            }
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+                Err(errors) => {
+                    for e in &errors {
+                        eprintln!("refused: {e}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "restore" => {
+            let state = state_file.expect("restore --state validated above");
+            println!("vm: {} ({})", spec.name, spec.guest.label());
+            match load_prepared_state(&state) {
+                Ok(recorded) => {
+                    // Managed restore only ever rebinds this
+                    // VM's recorded devices; a state record
+                    // naming anything else is foreign and
+                    // refused whole, before any step runs.
+                    let foreign: Vec<String> = recorded
+                        .iter()
+                        .map(|(addr, _)| addr)
+                        .filter(|addr| !request.devices.contains(addr))
+                        .map(|addr| addr.to_string())
+                        .collect();
+                    if !foreign.is_empty() {
+                        eprintln!(
+                            "refused: state {} records device(s) {} that are not VFIO devices of VM {name:?}; managed restore will not rebind foreign devices (use raw vfio restore --state {} if that record is really yours)",
+                            state.display(),
+                            foreign.join(", "),
+                            state.display()
+                        );
+                        return ExitCode::from(1);
+                    }
+                    let steps = restore_steps_for(&recorded);
+                    for step in &steps {
+                        println!("restore: {}", step.describe());
+                    }
+                    if !execute {
+                        println!("dry run: nothing was unbound, written, or executed");
+                        return ExitCode::SUCCESS;
+                    }
+                    match execute_vfio_steps(&steps, &sysfs_root, path_dirs) {
+                        Ok(report) => {
+                            for done in &report.completed {
+                                println!("done: {done}");
+                            }
+                            match std::fs::remove_file(&state) {
+                                Ok(()) => {
+                                    println!("restored; state {} removed", state.display())
+                                }
+                                Err(e) => println!(
+                                    "restored; could not remove state {}: {e}",
+                                    state.display()
+                                ),
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "restore failed after {} completed step(s): {}",
+                                err.completed.len(),
+                                err.message
+                            );
+                            for done in &err.completed {
+                                eprintln!("completed before failure: {done}");
+                            }
+                            eprintln!("state kept at {} for retry", state.display());
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => usage(),
+    }
+}
+
 fn vm_registry_cli(args: &[String]) -> ExitCode {
     let (Some(sub), Some(file)) = (args.get(2).map(String::as_str), args.get(3)) else {
         return usage();
@@ -2814,6 +3174,9 @@ fn main() -> ExitCode {
         Some("vm") if args.get(1).map(String::as_str) == Some("registry") => vm_registry_cli(&args),
         Some("vm") if args.get(1).map(String::as_str) == Some("control") => vm_control_cli(&args),
         Some("vm") if args.get(1).map(String::as_str) == Some("guest") => vm_guest_cli(&args),
+        Some("vm") if args.get(1).map(String::as_str) == Some("vfio") => {
+            vm_vfio_cli(&args, &roots.path_dirs)
+        }
         Some("vm-plan") => {
             let Some((
                 guest,
