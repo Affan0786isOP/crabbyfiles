@@ -616,14 +616,22 @@ fn qcow2_ranges_overlap(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
 /// - Bitmap directory entries, bitmap tables, and bitmap
 ///   data clusters are walked: dirty-tracking type/flags/
 ///   granularity sanity, unique names, exact table coverage
-///   of the virtual size, table-entry flag/offset rules, and
-///   bitmap data owned by exactly one entry, aliasing no
-///   metadata or guest data. A LUKS encryption header must
-///   carry a sane LUKS1 struct (magic/version, cipher/mode/
-///   hash tokens, payload offset and key size, non-zero
-///   master-key digest/iterations, UUID) with at least one
-///   enabled key slot whose AF material fits before the
-///   payload offset without overlapping another slot's.
+///   of the virtual size, table-entry flag/offset rules,
+///   bitmap data owned by exactly one entry aliasing no
+///   metadata or guest data, and zero tail bits past the
+///   virtual size in a partial last data cluster (an
+///   all-ones flag there is likewise refused). Snapshot
+///   extra data is walked: vm_state_size_large/disk_size
+///   must be whole fields with nothing unknown past them,
+///   agree with the u32 vm_state_size, and fit disk plus VM
+///   state inside the snapshot L1; snapshot ids and names
+///   are unique. A LUKS encryption header must carry a sane
+///   LUKS1 struct (magic/version, QEMU-openable cipher/mode/
+///   hash and mode-fitting key size, payload offset,
+///   non-zero master-key digest/salt/iterations, canonical
+///   UUID) with at least one enabled key slot (non-zero
+///   salt) whose AF material fits before the payload offset
+///   without overlapping another slot's.
 /// - Unless lazy refcounts are in effect, every referenced
 ///   cluster's stored refcount is at least its computed
 ///   reference count (metadata, L2 tables weighted by L1
@@ -647,11 +655,12 @@ fn qcow2_ranges_overlap(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
 ///
 /// Honest limits: this is still not `qemu-img check` (absent
 /// here; fixture evidence only). Guest data and compressed
-/// payloads are not read or decompressed. Bitmap data
-/// contents, LUKS key material/digest correctness (no
-/// passphrase is tried), and snapshot extra data (including
-/// VM-state size, though VM-state clusters reachable from a
-/// snapshot L1 are audited as data) are not walked, so a
+/// payloads are not read or decompressed. Bitmap dirty-bit
+/// accuracy for guest bytes, LUKS key material/digest
+/// correctness (no passphrase is tried, so the master key
+/// and its PBKDF2 digest cannot be recomputed), and VM-state
+/// contents (its size is walked and its clusters reachable
+/// from a snapshot L1 are audited as data) are not proven, so a
 /// stored refcount above the computed
 /// count -- a leak, or a reference from an unwalked
 /// structure -- is not refused, and neither is a clear copied
@@ -756,7 +765,8 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     // refcounted like the tables above. Bitmap directory
     // entries and bitmap tables are walked here; LUKS header
     // contents are walked after the metadata-overlap check.
-    let mut bitmap_data: Vec<(u64, bool)> = Vec::new();
+    // (offset, copied, bits naming guest bytes in this cluster)
+    let mut bitmap_data: Vec<(u64, bool, u64)> = Vec::new();
     if let Some(dir) = &header.bitmap_directory {
         match range_in_file(dir.offset, dir.size) {
             Some(r) => ranges.push(r),
@@ -839,8 +849,11 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                     return false;
                 }
                 budget -= table_size as u64;
-                let scanned =
-                    scan_entries(file, table_offset, table_size as u64, &mut |_, entry| {
+                let scanned = scan_entries(
+                    file,
+                    table_offset,
+                    table_size as u64,
+                    &mut |index, entry| {
                         // Bit 0 all-zeroes, bit 1 all-ones, bits
                         // 2..8 and 56..62 reserved, bit 63 copied;
                         // bits 9..55 are the cluster offset.
@@ -849,6 +862,19 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                         }
                         let offset = entry & QCOW2_ENTRY_OFFSET_MASK;
                         let copied = entry & (1u64 << 63) != 0;
+                        // Bits in this entry naming guest bytes:
+                        // the last entry may be partial, and bits
+                        // past the virtual size must be zero in
+                        // the data cluster (walked below), so an
+                        // all-ones flag there is forged.
+                        let guest_start = index as u128 * coverage;
+                        let valid_bits = if guest_start >= header.virtual_size_bytes as u128 {
+                            0
+                        } else {
+                            ((header.virtual_size_bytes as u128 - guest_start)
+                                .div_ceil(granularity as u128))
+                            .min(cluster as u128 * 8) as u64
+                        };
                         match entry & 0b11 {
                             0 => {
                                 if offset < cluster
@@ -858,13 +884,15 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                                 {
                                     return false;
                                 }
-                                bitmap_data.push((offset, copied));
+                                bitmap_data.push((offset, copied, valid_bits));
                                 true
                             }
-                            1 | 2 => offset == 0 && !copied,
+                            1 => offset == 0 && !copied,
+                            2 => offset == 0 && !copied && valid_bits == cluster * 8,
                             _ => false,
                         }
-                    });
+                    },
+                );
                 if !scanned {
                     return false;
                 }
@@ -901,6 +929,8 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     // part plus extra data, unique id, and name, padded to 8.
     if header.internal_snapshots > 0 {
         let mut cursor = header.snapshots_offset;
+        let mut snap_ids: Vec<Vec<u8>> = Vec::new();
+        let mut snap_names: Vec<Vec<u8>> = Vec::new();
         for _ in 0..header.internal_snapshots {
             let mut fixed = [0u8; 40];
             if !read_at(file, cursor, &mut fixed) {
@@ -911,6 +941,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             let id_size = u16::from_be_bytes([fixed[12], fixed[13]]) as u64;
             let name_size = u16::from_be_bytes([fixed[14], fixed[15]]) as u64;
             let date_nsec = be_u32(&fixed, 20).unwrap();
+            let vm_state_size = be_u32(&fixed, 32).unwrap();
             let extra_size = be_u32(&fixed, 36).unwrap() as u64;
             // A real snapshot always carries a unique id and a
             // name; an all-zero entry is table padding being
@@ -934,20 +965,63 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                 return false;
             }
             budget -= entry_len / 8 + 1;
-            // Unique id and name: no NUL/control bytes.
-            let text_start = cursor + 40 + extra_size;
-            let text_len = id_size + name_size;
-            let mut done = 0u64;
-            let mut buf = [0u8; 4096];
-            while done < text_len {
-                let take = (text_len - done).min(buf.len() as u64) as usize;
-                if !read_at(file, text_start + done, &mut buf[..take])
-                    || buf[..take].iter().any(|&c| c < 0x20 || c == 0x7f)
-                {
+            // Extra data walk: the defined fields are
+            // vm_state_size_large (8 bytes, present from
+            // extra_size 8) and disk_size (next 8, from 16).
+            // A partial field is truncated, and extra data
+            // past disk_size is a field this reader does not
+            // understand -- refused, never ignored, like an
+            // unknown bitmap type. The u32 vm_state_size must
+            // agree with the large field (a 0/u32::MAX sentinel
+            // only when the state exceeds u32), and the
+            // snapshot L1 must cover disk_size (the current
+            // virtual size when the field is absent, which is
+            // how a reader interprets old snapshots) plus the
+            // VM state stored past it.
+            if !matches!(extra_size, 0 | 8 | 16) {
+                return false;
+            }
+            let mut extra = [0u8; 16];
+            if extra_size > 0 && !read_at(file, cursor + 40, &mut extra[..extra_size as usize]) {
+                return false;
+            }
+            let vm_state_bytes = if extra_size >= 8 {
+                let large = be_u64(&extra, 0).unwrap();
+                let agrees = if large <= u32::MAX as u64 {
+                    vm_state_size as u64 == large
+                } else {
+                    vm_state_size == 0 || vm_state_size == u32::MAX
+                };
+                if !agrees {
                     return false;
                 }
-                done += take as u64;
+                large
+            } else {
+                vm_state_size as u64
+            };
+            let disk_bytes = if extra_size >= 16 {
+                be_u64(&extra, 8).unwrap()
+            } else {
+                header.virtual_size_bytes
+            };
+            let coverage_per_l1 = (cluster / 8) as u128 * cluster as u128;
+            if snap_l1_size as u128 * coverage_per_l1 < disk_bytes as u128 + vm_state_bytes as u128
+            {
+                return false;
             }
+            // Unique id and name: no NUL/control bytes, and no
+            // duplicates across entries (checked after the
+            // walk). Text length is bounded by the u16 sizes
+            // and charged to the budget above.
+            let text_start = cursor + 40 + extra_size;
+            let text_len = (id_size + name_size) as usize;
+            let mut text = vec![0u8; text_len];
+            if !read_at(file, text_start, &mut text) || text.iter().any(|&c| c < 0x20 || c == 0x7f)
+            {
+                return false;
+            }
+            snap_ids.push(text[..id_size as usize].to_vec());
+            snap_names.push(text[id_size as usize..].to_vec());
             match (snap_l1_offset, snap_l1_size) {
                 (0, 0) => {}
                 (offset, size)
@@ -969,6 +1043,12 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         match range_in_file(header.snapshots_offset, cursor - header.snapshots_offset) {
             Some(range) => ranges.push(range),
             None => return false,
+        }
+        snap_ids.sort_unstable();
+        snap_names.sort_unstable();
+        if snap_ids.windows(2).any(|w| w[0] == w[1]) || snap_names.windows(2).any(|w| w[0] == w[1])
+        {
+            return false;
         }
     }
 
@@ -1030,17 +1110,45 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         {
             return false;
         }
-        // NUL-terminated, zero-padded printable tokens.
-        let token = |field: &[u8]| -> bool {
+        // NUL-terminated, zero-padded printable tokens, and
+        // only the cipher/mode/hash combinations QEMU's LUKS
+        // driver can open: a serpent/ecb/md5 header may be
+        // LUKS1-shaped, but verifying it as an openable
+        // encrypted image would be false-ready. The UUID must
+        // be canonical 8-4-4-4-12 hex.
+        fn token<'a>(field: &'a [u8]) -> Option<&'a [u8]> {
             match field.iter().position(|&c| c == 0) {
-                Some(0) | None => false,
-                Some(n) => {
-                    field[..n].iter().all(|&c| (0x21..=0x7e).contains(&c))
-                        && field[n..].iter().all(|&c| c == 0)
+                Some(0) | None => None,
+                Some(n)
+                    if field[..n].iter().all(|&c| (0x21..=0x7e).contains(&c))
+                        && field[n..].iter().all(|&c| c == 0) =>
+                {
+                    Some(&field[..n])
                 }
+                _ => None,
             }
+        }
+        let (Some(cipher), Some(mode), Some(hash), Some(uuid)) = (
+            token(&h[8..40]),
+            token(&h[40..72]),
+            token(&h[72..104]),
+            token(&h[168..208]),
+        ) else {
+            return false;
         };
-        if !token(&h[8..40]) || !token(&h[40..72]) || !token(&h[72..104]) || !token(&h[168..208]) {
+        let uuid_ok = uuid.len() == 36
+            && uuid.iter().enumerate().all(|(i, &c)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    c == b'-'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
+            });
+        if cipher != b"aes"
+            || !matches!(mode, b"xts-plain64" | b"cbc-plain" | b"cbc-essiv:sha256")
+            || !matches!(hash, b"sha1" | b"sha256" | b"sha512" | b"ripemd160")
+            || !uuid_ok
+        {
             return false;
         }
         let payload_sectors = be_u32(&h, 104).unwrap() as u64;
@@ -1049,11 +1157,23 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         // Payload (key material end) sits past the header
         // struct, inside the written header length, which is
         // the payload offset rounded up to whole clusters.
+        // Key size must fit the mode: XTS carries two keys
+        // (32/64 bytes total), CBC one AES key (16/24/32).
+        // Digest and its salt are both written by a real
+        // formatter; either all-zero is forged. (Digest
+        // correctness itself needs the master key, which
+        // needs a passphrase: not provable offline.)
+        let key_ok = if mode == b"xts-plain64" {
+            matches!(key_bytes, 32 | 64)
+        } else {
+            matches!(key_bytes, 16 | 24 | 32)
+        };
         if payload_sectors < 2
             || payload_bytes > enc.length
             || enc.length >= payload_bytes + cluster
-            || !matches!(key_bytes, 16 | 24 | 32 | 48 | 64)
+            || !key_ok
             || h[112..132].iter().all(|&c| c == 0)
+            || h[132..164].iter().all(|&c| c == 0)
             || be_u32(&h, 164).unwrap() == 0
         {
             return false;
@@ -1073,7 +1193,11 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                     let iterations = be_u32(&h, slot + 4).unwrap();
                     let material_sectors = be_u32(&h, slot + 40).unwrap() as u64;
                     let stripes = be_u32(&h, slot + 44).unwrap() as u64;
-                    if iterations == 0 || stripes == 0 || material_sectors < 2 {
+                    if iterations == 0
+                        || stripes == 0
+                        || material_sectors < 2
+                        || h[slot + 8..slot + 40].iter().all(|&c| c == 0)
+                    {
                         return false;
                     }
                     let start = material_sectors * 512;
@@ -1187,9 +1311,39 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     if bitmap_data.windows(2).any(|w| w[0].0 == w[1].0)
         || bitmap_data
             .iter()
-            .any(|&(o, _)| qcow2_ranges_overlap(&metadata_ranges, o, o + cluster))
+            .any(|&(o, _, _)| qcow2_ranges_overlap(&metadata_ranges, o, o + cluster))
     {
         return false;
+    }
+    // Bitmap data contents, tail only: bits past the virtual
+    // size in a partial last cluster must be zero (bit order
+    // is LSB-first within each byte). Dirty-bit accuracy for
+    // guest bytes cannot be proven offline. Charged to the
+    // audit budget per cluster read.
+    let partial: Vec<(u64, u64)> = bitmap_data
+        .iter()
+        .filter(|&&(_, _, valid)| valid < cluster * 8)
+        .map(|&(offset, _, valid)| (offset, valid))
+        .collect();
+    if partial.len() as u64 > budget / (cluster / 8) {
+        return false;
+    }
+    budget -= partial.len() as u64 * (cluster / 8);
+    if !partial.is_empty() {
+        let mut buf = vec![0u8; cluster as usize];
+        for (offset, valid_bits) in partial {
+            if !read_at(file, offset, &mut buf) {
+                return false;
+            }
+            let first_tail_byte = (valid_bits / 8) as usize;
+            let rem = (valid_bits % 8) as u32;
+            let partial_byte_bad =
+                rem != 0 && buf[first_tail_byte] & !((1u16 << rem) - 1) as u8 != 0;
+            let tail_start = first_tail_byte + usize::from(rem != 0);
+            if partial_byte_bad || buf[tail_start..].iter().any(|&c| c != 0) {
+                return false;
+            }
+        }
     }
 
     // Computed references per host cluster, with multiplicity:
@@ -1203,7 +1357,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     if refs.len() + bitmap_data.len() > MAX_QCOW2_AUDIT_REFERENCES {
         return false;
     }
-    for &(offset, copied) in &bitmap_data {
+    for &(offset, copied, _) in &bitmap_data {
         refs.push(offset / cluster);
         if copied {
             copied_clusters.push(offset / cluster);
@@ -1363,7 +1517,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     // Bitmap data clusters alias no guest data either
     // (both lists sorted: binary search + linear sweep).
     let mut span_idx = 0usize;
-    for &(offset, _) in &bitmap_data {
+    for &(offset, _, _) in &bitmap_data {
         if standard_clusters.binary_search(&(offset / cluster)).is_ok() {
             return false;
         }
@@ -3342,7 +3496,7 @@ mod tests {
             b[e + 12..e + 14].copy_from_slice(&2u16.to_be_bytes()); // id size
             b[e + 14..e + 16].copy_from_slice(&4u16.to_be_bytes()); // name size
             b[e + 40..e + 42].copy_from_slice(format!("s{s}").as_bytes());
-            b[e + 42..e + 46].copy_from_slice(b"snap");
+            b[e + 42..e + 46].copy_from_slice(format!("sn{:02}", s).as_bytes());
         }
         if let Some(backing) = backing {
             b[8..16].copy_from_slice(&512u64.to_be_bytes());
@@ -4417,7 +4571,7 @@ mod proof3_qcow2_tests {
             b[e + 12..e + 14].copy_from_slice(&2u16.to_be_bytes()); // id size
             b[e + 14..e + 16].copy_from_slice(&4u16.to_be_bytes()); // name size
             b[e + 40..e + 42].copy_from_slice(format!("s{i}").as_bytes());
-            b[e + 42..e + 46].copy_from_slice(b"snap");
+            b[e + 42..e + 46].copy_from_slice(format!("sn{i:02}").as_bytes());
         }
         (
             b,
@@ -5759,5 +5913,220 @@ mod proof3_qcow2_tests {
             mutate(&mut b);
             assert_refused(&b, why);
         }
+    }
+
+    // ---- proof round 6: snapshot extra data, bitmap data
+    // contents, LUKS token/salt/UUID walk ----
+
+    /// Rewrite the single snapshot entry with the given extra
+    /// data and vm_state_size field, id/name shifted past it.
+    fn snapshot_extra_image(extra: &[u8], vm_state_size: u32) -> (Vec<u8>, Layout) {
+        let spec = Spec {
+            snapshots: 1,
+            ..Spec::default()
+        };
+        let (mut b, lay) = build(&spec);
+        let e = lay.snap_off as usize;
+        b[e..e + 128].fill(0);
+        put64(&mut b, e, lay.snap_l1_off);
+        put32(&mut b, e + 8, lay.l1_size);
+        put16(&mut b, e + 12, 2); // id size
+        put16(&mut b, e + 14, 4); // name size
+        put32(&mut b, e + 32, vm_state_size);
+        put32(&mut b, e + 36, extra.len() as u32);
+        b[e + 40..e + 40 + extra.len()].copy_from_slice(extra);
+        b[e + 40 + extra.len()..e + 42 + extra.len()].copy_from_slice(b"s0");
+        b[e + 42 + extra.len()..e + 46 + extra.len()].copy_from_slice(b"sn00");
+        (b, lay)
+    }
+    fn extra16(vm_state_large: u64, disk_size: u64) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&vm_state_large.to_be_bytes());
+        v.extend_from_slice(&disk_size.to_be_bytes());
+        v
+    }
+
+    #[test]
+    fn valid_snapshot_extra_data_verifies() {
+        let gib = 1u64 << 30;
+        // No extra data, no VM state (the pre-extra format).
+        let (b, _) = snapshot_extra_image(&[], 0);
+        assert!(inspect_bytes(&b).format_verified, "extra 0");
+        // vm_state_size_large only, agreeing with the u32 field;
+        // disk size unknown, so the current virtual size plus
+        // VM state must fit the snapshot L1 (128 entries cover
+        // exactly 64 GiB here, so keep the state at zero and
+        // shrink via disk_size below for the non-zero case).
+        let (b, _) = snapshot_extra_image(&0u64.to_be_bytes(), 0);
+        assert!(inspect_bytes(&b).format_verified, "extra 8");
+        // Full extra: 32 GiB disk + 1 GiB VM state fits.
+        let (b, _) = snapshot_extra_image(&extra16(gib, 32 * gib), gib as u32);
+        assert!(inspect_bytes(&b).format_verified, "extra 16 with vm state");
+        // Large VM state past u32: u32 field is a sentinel
+        // (0 or u32::MAX), the large field is authoritative.
+        for sentinel in [0, u32::MAX] {
+            let (b, _) = snapshot_extra_image(&extra16(5 * gib, 32 * gib), sentinel);
+            assert!(inspect_bytes(&b).format_verified, "sentinel {sentinel}");
+        }
+    }
+
+    #[test]
+    fn hostile_snapshot_extra_data_refused() {
+        let gib = 1u64 << 30;
+        let cases: Vec<(&str, Vec<u8>, u32)> = vec![
+            ("partial vm_state_size_large", vec![0u8; 4], 0),
+            ("partial disk_size", vec![0u8; 12], 0),
+            ("unknown extra data past disk_size", vec![0u8; 24], 0),
+            (
+                "vm_state_size disagrees with large",
+                extra16(gib, 32 * gib),
+                12345,
+            ),
+            (
+                "vm_state_size disagrees past u32",
+                extra16(5 * gib, 32 * gib),
+                7,
+            ),
+            (
+                "disk_size past snapshot L1 coverage",
+                extra16(0, 128 * gib),
+                0,
+            ),
+            (
+                "disk plus vm state past L1 coverage",
+                extra16(1, 64 * gib),
+                1,
+            ),
+            // Old format: vm_state_size alone, current virtual
+            // size already fills the snapshot L1 exactly.
+            ("vm state with no extra data past coverage", vec![], 1),
+            (
+                "vm state large only past coverage",
+                (1u64).to_be_bytes().to_vec(),
+                1,
+            ),
+        ];
+        for (why, extra, vm) in cases {
+            let (b, _) = snapshot_extra_image(&extra, vm);
+            assert_refused(&b, why);
+        }
+        // Duplicate snapshot id / name across entries.
+        let (base, lay) = build(&Spec::default());
+        let e2 = lay.snap_off as usize + 48;
+        let mut b = base.clone();
+        b[e2 + 40..e2 + 42].copy_from_slice(b"s0");
+        assert_refused(&b, "duplicate snapshot id");
+        let mut b = base;
+        b[e2 + 42..e2 + 46].copy_from_slice(b"sn00");
+        assert_refused(&b, "duplicate snapshot name");
+    }
+
+    #[test]
+    fn bitmap_data_contents_tail_bits_walked() {
+        // Virtual size 8 granularity units short of the table's
+        // exact coverage: the last bitmap data byte covers only
+        // guest bytes past the end of the disk and must be zero.
+        let spec = Spec {
+            virtual_bytes: (64 << 30) - 8 * 65_536,
+            data_clusters: 3,
+            ..Spec::default()
+        };
+        let (mut b, lay) = build(&spec);
+        let c = lay.cluster;
+        let dir = lay.data_off as usize;
+        put32(&mut b, dir, 2);
+        put64(&mut b, dir + 8, lay.data_off + c);
+        put64(&mut b, dir + 16, 65_536);
+        put16(&mut b, dir + 24, 3);
+        put32(&mut b, dir + 28, 2);
+        b[dir + 32..dir + 35].copy_from_slice(b"bm0");
+        let table = (lay.data_off + c) as usize;
+        put64(&mut b, table, 1); // entry 0 all-zeroes
+        put64(&mut b, table + 8, COPIED | (lay.data_off + 2 * c));
+        put64(&mut b, 88, 1);
+        let data = bitmaps_ext_data(1, 0, 40, lay.data_off);
+        let next = put_ext(&mut b, 104, 0x2385_2875, &data);
+        put_ext(&mut b, next, 0, &[]);
+        let data_cluster = (lay.data_off + 2 * c) as usize;
+        // A valid dirty bit verifies.
+        let mut ok = b.clone();
+        ok[data_cluster] = 1;
+        assert!(inspect_bytes(&ok).format_verified, "valid dirty bit");
+        // A set bit past the end of the disk does not.
+        let mut bad = b.clone();
+        bad[data_cluster + c as usize - 1] = 0xFF;
+        assert_refused(&bad, "bitmap bit past virtual size");
+        // All-ones flag on the partial last entry claims those
+        // same past-the-end bits are dirty.
+        let mut bad = b;
+        put64(&mut bad, table + 8, 2);
+        assert_refused(&bad, "all-ones partial last bitmap entry");
+    }
+
+    #[test]
+    fn hostile_luks_tokens_salts_uuid_refused() {
+        let (base, lay) = luks_image();
+        let h = lay.data_off as usize;
+        let set_token = |b: &mut Vec<u8>, off: usize, len: usize, tok: &[u8]| {
+            b[h + off..h + off + len].fill(0);
+            b[h + off..h + off + tok.len()].copy_from_slice(tok);
+        };
+        let cases: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>)> = vec![
+            (
+                "cipher QEMU cannot open",
+                Box::new(move |b| set_token(b, 8, 32, b"serpent")),
+            ),
+            (
+                "mode QEMU cannot open",
+                Box::new(move |b| set_token(b, 40, 32, b"ecb")),
+            ),
+            (
+                "xts without plain64",
+                Box::new(move |b| set_token(b, 40, 32, b"xts-plain")),
+            ),
+            (
+                "essiv hash not sha256",
+                Box::new(move |b| set_token(b, 40, 32, b"cbc-essiv:sha1")),
+            ),
+            (
+                "hash QEMU cannot open",
+                Box::new(move |b| set_token(b, 72, 32, b"md5")),
+            ),
+            (
+                "xts key too short",
+                Box::new(move |b| put32(b, h + 108, 16)),
+            ),
+            ("xts key 48", Box::new(move |b| put32(b, h + 108, 48))),
+            (
+                "zero mk_digest_salt",
+                Box::new(move |b| b[h + 132..h + 164].fill(0)),
+            ),
+            (
+                "zero key slot salt",
+                Box::new(move |b| b[h + 216..h + 248].fill(0)),
+            ),
+            ("uuid not hex", Box::new(move |b| b[h + 168] = b'g')),
+            ("uuid short", Box::new(move |b| b[h + 200] = 0)),
+            ("uuid dash misplaced", Box::new(move |b| b[h + 176] = b'0')),
+        ];
+        for (why, mutate) in cases {
+            let mut b = base.clone();
+            mutate(&mut b);
+            assert_refused(&b, why);
+        }
+        // Valid QEMU-openable variants still verify.
+        for (mode, key) in [
+            ("cbc-plain", 32u32),
+            ("cbc-essiv:sha256", 16),
+            ("xts-plain64", 64),
+        ] {
+            let mut b = base.clone();
+            set_token(&mut b, 40, 32, mode.as_bytes());
+            put32(&mut b, h + 108, key);
+            assert!(inspect_bytes(&b).format_verified, "{mode}/{key}");
+        }
+        let mut b = base;
+        set_token(&mut b, 72, 32, b"sha512");
+        assert!(inspect_bytes(&b).format_verified, "sha512");
     }
 }

@@ -51,9 +51,10 @@ pub fn parse_rsdp(bytes: &[u8]) -> Result<Rsdp, AcpiError> {
         return Err(AcpiError::BadChecksum);
     }
     let revision = bytes[15];
-    // Revision 1 is undefined (0 = ACPI 1.0, 2+ = ACPI 2.0+):
-    // treating it as 1.0 would silently ignore a present XSDT.
-    if revision == 1 {
+    // Revision 1 is undefined (0 = ACPI 1.0, 2 = ACPI 2.0+;
+    // no later RSDP revision is defined): treating an unknown
+    // revision as 2.0 would parse a layout we do not know.
+    if revision == 1 || revision > 2 {
         return Err(AcpiError::BadLength);
     }
     let rsdt_addr = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
@@ -69,7 +70,9 @@ pub fn parse_rsdp(bytes: &[u8]) -> Result<Rsdp, AcpiError> {
             return Err(AcpiError::TooShort);
         }
         let length = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
-        if length < 36 || length > bytes.len() {
+        // Revision-2 RSDP is exactly 36 bytes, reserved
+        // bytes 33..36 zero; a longer claim is another layout.
+        if length != 36 || length > bytes.len() || bytes[33..36].iter().any(|&b| b != 0) {
             return Err(AcpiError::BadLength);
         }
         if !checksum_ok(&bytes[0..length]) {
@@ -236,8 +239,9 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
     }
     let len = header.length as usize;
     // A trailing partial entry is a malformed table, not an
-    // entry to silently ignore.
-    if len < 44 || (len - 44) % 16 != 0 {
+    // entry to silently ignore. The 8 reserved bytes after
+    // the header must be zero.
+    if len < 44 || (len - 44) % 16 != 0 || bytes[36..44].iter().any(|&b| b != 0) {
         return Err(AcpiError::BadLength);
     }
     let entries = (len - 44) / 16;
@@ -250,8 +254,12 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
             end_bus: bytes[off + 11],
         }
     };
-    let basic_ok = |e: &McfgEntry| {
-        e.end_bus >= e.start_bus
+    let basic_ok = |i: usize, e: &McfgEntry| {
+        // Per-entry reserved dword must be zero.
+        bytes[44 + i * 16 + 12..44 + i * 16 + 16]
+            .iter()
+            .all(|&b| b == 0)
+            && e.end_bus >= e.start_bus
             && e.base != 0
             && e.base.is_multiple_of(1 << 20)
             // Window must not wrap the address space.
@@ -277,7 +285,8 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
     let mut valid = 0usize;
     for i in 0..entries {
         let entry = entry_at(i);
-        if !basic_ok(&entry) || (0..i).any(|j| valid_flags[j] && overlaps(&entry, &entry_at(j))) {
+        if !basic_ok(i, &entry) || (0..i).any(|j| valid_flags[j] && overlaps(&entry, &entry_at(j)))
+        {
             continue; // bogus entry: skip, do not trust the window
         }
         valid_flags[i] = true;
@@ -583,6 +592,12 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
     } else {
         Some(firmware_ctrl)
     };
+    // Preferred PM profile values past 7 are reserved, as
+    // are byte 111 and (when present) bytes 129..132 between
+    // the reset value and X_FACS.
+    if bytes[45] > 7 || bytes[111] != 0 || (len >= 132 && bytes[129..132].iter().any(|&b| b != 0)) {
+        return Err(AcpiError::BadLength);
+    }
     let flags = u32_at(112);
     // X_ register blocks start at 148, 12 bytes each:
     // PM1a_EVT 148, PM1b_EVT 160, PM1a_CNT 172, PM1b_CNT 184,
@@ -596,11 +611,12 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
     // would alias the other). PM1 event blocks split into
     // status/enable halves, so their length is even, at
     // least 4; GPE blocks likewise split in halves.
-    let legacy_blocks: [(u32, u8); 7] = [
+    let legacy_blocks: [(u32, u8); 8] = [
         (u32_at(56), pm1_event_len),
         (u32_at(60), pm1_event_len),
         (u32_at(64), pm1_control_len),
         (u32_at(68), pm1_control_len),
+        (u32_at(72), bytes[90]), // PM2_CNT: was unwalked
         (u32_at(76), pm_timer_len),
         (u32_at(80), bytes[92]),
         (u32_at(84), bytes[93]),
@@ -615,7 +631,8 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
         let len_ok = match i {
             0 | 1 => (4..=8).contains(&block_len) && block_len % 2 == 0,
             2 | 3 => (2..=8).contains(&block_len),
-            4 => (3..=4).contains(&block_len),
+            4 => (1..=8).contains(&block_len),
+            5 => (3..=4).contains(&block_len),
             _ => block_len >= 2 && block_len % 2 == 0,
         };
         if !len_ok || port as u64 + block_len as u64 > 0x1_0000 {
@@ -663,23 +680,73 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
         .or_else(|| io_block_gas(u32_at(64), pm1_control_len.saturating_mul(8)));
     let pm_tmr = gas_at(bytes, 208, len, pm_timer_len)?
         .or_else(|| io_block_gas(u32_at(76), pm_timer_len.saturating_mul(8)));
+    // The remaining X_ register blocks (PM1b_EVT 160,
+    // PM1b_CNT 184, PM2_CNT 196, GPE0 220, GPE1 232) and the
+    // sleep control/status GASes (244/256) were unwalked: a
+    // present-but-bogus encoding was ignored while the table
+    // still parsed as describing those registers. Walk them
+    // with the same present-but-bogus rule as gas_at. GPE
+    // blocks may exceed 8 bytes, so width is only pinned
+    // when the declared length fits a GAS bit width.
+    let x_block =
+        |off: usize, block_len: u8, legacy_port: u32| -> Result<Option<(u8, u64, u8)>, AcpiError> {
+            if off + 12 > len || bytes[off..off + 12].iter().all(|&b| b == 0) {
+                return Ok((legacy_port != 0).then_some((1, legacy_port as u64, block_len)));
+            }
+            let raw = &bytes[off..off + 12];
+            let address = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+            let end = address.checked_add(block_len as u64);
+            if raw[0] > 1
+                || raw[2] != 0
+                || raw[3] > 4
+                || address == 0
+                || block_len == 0
+                || (block_len <= 8 && raw[1] != block_len * 8)
+                || end.is_none()
+                || (raw[0] == 1 && end.is_some_and(|e| e > 0x1_0000))
+            {
+                return Err(AcpiError::BadLength);
+            }
+            Ok(Some((raw[0], address, block_len)))
+        };
+    let mut resolved: [Option<(u8, u64, u8)>; 8] = [None; 8];
+    resolved[0] = pm1a_evt.map(|g| (g.address_space, g.address, pm1_event_len));
+    resolved[1] = x_block(160, pm1_event_len, u32_at(60))?;
+    resolved[2] = pm1a_cnt.map(|g| (g.address_space, g.address, pm1_control_len));
+    resolved[3] = x_block(184, pm1_control_len, u32_at(68))?;
+    resolved[4] = x_block(196, bytes[90], u32_at(72))?;
+    resolved[5] = pm_tmr.map(|g| (g.address_space, g.address, pm_timer_len));
+    resolved[6] = x_block(220, bytes[92], u32_at(80))?;
+    resolved[7] = x_block(232, bytes[93], u32_at(84))?;
+    // Sleep control/status registers are byte registers.
+    for off in [244usize, 256] {
+        if off + 12 <= len && bytes[off..off + 12].iter().any(|&b| b != 0) {
+            let raw = &bytes[off..off + 12];
+            let address = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+            if raw[0] > 1
+                || raw[1] != 8
+                || raw[2] != 0
+                || raw[3] > 1
+                || address == 0
+                || address.checked_add(1).is_none()
+                || (raw[0] == 1 && address > 0xFFFF)
+            {
+                return Err(AcpiError::BadLength);
+            }
+        }
+    }
     // Resolved blocks in the same address space must not
     // overlap, whichever form (legacy or X_) described them.
-    let resolved = [
-        (pm1a_evt, pm1_event_len),
-        (pm1a_cnt, pm1_control_len),
-        (pm_tmr, pm_timer_len),
-    ];
-    for (i, &(a, a_len)) in resolved.iter().enumerate() {
-        for &(b, b_len) in &resolved[..i] {
-            if let (Some(a), Some(b)) = (a, b) {
-                if a.address_space == b.address_space
-                    && b.address
-                        .checked_add(b_len as u64)
-                        .is_some_and(|b_end| a.address < b_end)
-                    && a.address
-                        .checked_add(a_len as u64)
-                        .is_some_and(|a_end| b.address < a_end)
+    for (i, a) in resolved.iter().enumerate() {
+        for b in &resolved[..i] {
+            if let (Some((a_space, a_addr, a_len)), Some((b_space, b_addr, b_len))) = (a, b) {
+                if a_space == b_space
+                    && b_addr
+                        .checked_add(*b_len as u64)
+                        .is_some_and(|b_end| *a_addr < b_end)
+                    && a_addr
+                        .checked_add(*a_len as u64)
+                        .is_some_and(|a_end| *b_addr < a_end)
                 {
                     return Err(AcpiError::BadLength);
                 }
@@ -757,7 +824,9 @@ pub fn parse_hpet(bytes: &[u8]) -> Result<Hpet, AcpiError> {
     if &header.signature != b"HPET" {
         return Err(AcpiError::BadSignature);
     }
-    if (header.length as usize) < 56 {
+    // The HPET table is exactly 56 bytes; page protection
+    // (byte 55) is 0 or 1, other values reserved.
+    if header.length as usize != 56 || bytes[55] > 1 {
         return Err(AcpiError::BadLength);
     }
     let block_id = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
@@ -1775,5 +1844,196 @@ mod proof3_xsdt_tests {
         assert_eq!(xsdt_entry(&b, 0), None);
         let header = parse_sdt(&b).unwrap();
         assert_eq!(xsdt_entry_count(&header), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof6_unwalked_fields_tests {
+    use super::*;
+
+    fn fix(b: &mut [u8]) {
+        b[9] = 0;
+        let s: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+    }
+    fn sdt(sig: &[u8; 4], len: usize) -> [u8; 276] {
+        let mut b = [0u8; 276];
+        b[0..4].copy_from_slice(sig);
+        b[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        b[8] = 6;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b
+    }
+    fn fadt() -> [u8; 276] {
+        let mut b = sdt(b"FACP", 276);
+        b[36..40].copy_from_slice(&0xF_1000u32.to_le_bytes());
+        b[40..44].copy_from_slice(&0xF_2000u32.to_le_bytes());
+        b[45] = 1;
+        b[46..48].copy_from_slice(&9u16.to_le_bytes());
+        b[48..52].copy_from_slice(&0xB2u32.to_le_bytes());
+        b[56..60].copy_from_slice(&0x400u32.to_le_bytes()); // PM1a_EVT
+        b[64..68].copy_from_slice(&0x404u32.to_le_bytes()); // PM1a_CNT
+        b[76..80].copy_from_slice(&0x408u32.to_le_bytes()); // PM_TMR
+        b[88] = 4;
+        b[89] = 2;
+        b[91] = 4;
+        b[92] = 4; // GPE0_LEN
+        fix(&mut b);
+        b
+    }
+    fn gas(b: &mut [u8], off: usize, space: u8, width: u8, addr: u64) {
+        b[off] = space;
+        b[off + 1] = width;
+        b[off + 3] = 1;
+        b[off + 4..off + 12].copy_from_slice(&addr.to_le_bytes());
+    }
+
+    #[test]
+    fn rsdp_reserved_revision_and_length_walked() {
+        let mut b = [0u8; 40];
+        b[0..8].copy_from_slice(b"RSD PTR ");
+        b[9..15].copy_from_slice(b"CRABBY");
+        b[15] = 2;
+        b[16..20].copy_from_slice(&0xF_0000u32.to_le_bytes());
+        b[20..24].copy_from_slice(&36u32.to_le_bytes());
+        b[24..32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        let fix_rsdp = |b: &mut [u8; 40], len: usize| {
+            b[8] = 0;
+            b[32] = 0;
+            let s: u8 = b[0..20].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+            b[8] = 0u8.wrapping_sub(s);
+            let s: u8 = b[..len].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+            b[32] = 0u8.wrapping_sub(s);
+        };
+        fix_rsdp(&mut b, 36);
+        assert!(parse_rsdp(&b[..36]).is_ok());
+        // Reserved bytes 33..36 must be zero.
+        let mut bad = b;
+        bad[34] = 1;
+        fix_rsdp(&mut bad, 36);
+        assert!(parse_rsdp(&bad[..36]).is_err(), "reserved nonzero");
+        // Revision past the defined 2 is an unknown layout.
+        let mut bad = b;
+        bad[15] = 3;
+        fix_rsdp(&mut bad, 36);
+        assert!(parse_rsdp(&bad[..36]).is_err(), "revision 3");
+        // Length is exactly 36 for revision 2.
+        let mut bad = b;
+        bad[20..24].copy_from_slice(&40u32.to_le_bytes());
+        fix_rsdp(&mut bad, 40);
+        assert!(parse_rsdp(&bad[..40]).is_err(), "length 40");
+    }
+
+    #[test]
+    fn mcfg_reserved_fields_walked() {
+        let mut b = sdt(b"MCFG", 60);
+        b[44..52].copy_from_slice(&0xB000_0000u64.to_le_bytes());
+        b[55] = 15;
+        fix(&mut b[..60]);
+        let mut out = [McfgEntry {
+            base: 0,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 0,
+        }; 2];
+        assert_eq!(parse_mcfg(&b, &mut out).unwrap().0, 1);
+        // Reserved bytes after the SDT header.
+        let mut bad = b.clone();
+        bad[40] = 1;
+        fix(&mut bad[..60]);
+        assert!(parse_mcfg(&bad, &mut out).is_err(), "header reserved");
+        // Per-entry reserved dword: entry is bogus, skipped.
+        let mut bad = b;
+        bad[56] = 1;
+        fix(&mut bad[..60]);
+        assert_eq!(parse_mcfg(&bad, &mut out).unwrap().0, 0, "entry reserved");
+    }
+
+    #[test]
+    fn fadt_unwalked_blocks_walked() {
+        assert!(parse_fadt(&fadt()).is_ok());
+        // Preferred PM profile past the defined values.
+        let mut bad = fadt();
+        bad[45] = 8;
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "pm profile 8");
+        // Reserved bytes: 111, and 129..132 after reset value.
+        for off in [111usize, 130] {
+            let mut bad = fadt();
+            bad[off] = 1;
+            fix(&mut bad);
+            assert!(parse_fadt(&bad).is_err(), "reserved at {off}");
+        }
+        // PM2_CNT legacy block overlapping PM1a_EVT, and past
+        // the I/O port space.
+        let mut bad = fadt();
+        bad[72..76].copy_from_slice(&0x400u32.to_le_bytes());
+        bad[90] = 1;
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "PM2 overlaps PM1a");
+        let mut bad = fadt();
+        bad[72..76].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        bad[90] = 1;
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "PM2 past port space");
+        // A sane PM2 block verifies.
+        let mut ok = fadt();
+        ok[72..76].copy_from_slice(&0x410u32.to_le_bytes());
+        ok[90] = 1;
+        fix(&mut ok);
+        assert!(parse_fadt(&ok).is_ok(), "sane PM2");
+        // Present-but-bogus X_ blocks beyond the three resolved
+        // ones: X_PM1b_EVT (160), X_PM2_CNT (196), X_GPE0 (220),
+        // X_GPE1 (232). Wrong address space must not be ignored.
+        for off in [160usize, 196, 220, 232] {
+            let mut bad = fadt();
+            gas(&mut bad, off, 2, 32, 0x420);
+            fix(&mut bad);
+            assert!(parse_fadt(&bad).is_err(), "bogus X_ GAS at {off}");
+        }
+        // Sane X_GPE0 in I/O space verifies; the same block
+        // aliasing PM1a_EVT does not.
+        let mut ok = fadt();
+        gas(&mut ok, 220, 1, 32, 0x420);
+        fix(&mut ok);
+        assert!(parse_fadt(&ok).is_ok(), "sane X_GPE0");
+        let mut bad = fadt();
+        gas(&mut bad, 220, 1, 32, 0x400);
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "X_GPE0 aliases PM1a_EVT");
+        // Sleep control/status GASes (244/256) present-but-bogus.
+        for off in [244usize, 256] {
+            let mut bad = fadt();
+            gas(&mut bad, off, 2, 8, 0x430);
+            fix(&mut bad);
+            assert!(parse_fadt(&bad).is_err(), "bogus sleep GAS at {off}");
+        }
+        let mut ok = fadt();
+        gas(&mut ok, 244, 1, 8, 0x430);
+        gas(&mut ok, 256, 1, 8, 0x431);
+        fix(&mut ok);
+        assert!(parse_fadt(&ok).is_ok(), "sane sleep GASes");
+    }
+
+    #[test]
+    fn hpet_reserved_fields_walked() {
+        let mut b = sdt(b"HPET", 56);
+        let block_id: u32 = 1 | (2 << 8) | (1 << 13) | (0x8086 << 16);
+        b[36..40].copy_from_slice(&block_id.to_le_bytes());
+        b[41] = 64;
+        b[44..52].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
+        b[53..55].copy_from_slice(&0x80u16.to_le_bytes());
+        fix(&mut b[..56]);
+        assert!(parse_hpet(&b[..56]).is_ok());
+        // Page protection is 0 or 1; other values are reserved.
+        let mut bad = b.clone();
+        bad[55] = 2;
+        fix(&mut bad[..56]);
+        assert!(parse_hpet(&bad[..56]).is_err(), "page_protection 2");
+        // The HPET table is exactly 56 bytes.
+        let mut bad = sdt(b"HPET", 64);
+        bad[36..56].copy_from_slice(&b[36..56]);
+        fix(&mut bad[..64]);
+        assert!(parse_hpet(&bad[..64]).is_err(), "length 64");
     }
 }
