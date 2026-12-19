@@ -92,6 +92,9 @@ fn format_name(format: ExportFormat) -> &'static str {
         ExportFormat::Gif => "gif",
         ExportFormat::Tga => "tga",
         ExportFormat::Pcx => "pcx",
+        ExportFormat::Farbfeld => "ff",
+        ExportFormat::Pam => "pam",
+        ExportFormat::Tiff => "tiff",
     }
 }
 
@@ -105,6 +108,9 @@ fn parse_format(v: &str) -> Option<ExportFormat> {
         "gif" => Some(ExportFormat::Gif),
         "tga" => Some(ExportFormat::Tga),
         "pcx" => Some(ExportFormat::Pcx),
+        "ff" | "farbfeld" => Some(ExportFormat::Farbfeld),
+        "pam" => Some(ExportFormat::Pam),
+        "tiff" | "tif" => Some(ExportFormat::Tiff),
         _ => None,
     }
 }
