@@ -85,9 +85,19 @@
 //! with rounded reporting and haversine path maths, a
 //! keys-only dotenv lint that refuses secret-shaped values,
 //! and a report-only SQL snippet inventory/lint that counts
-//! literals without quoting them. Sensitive entries are
-//! excluded from every Leap-15/16/17 subsystem before any
-//! scanning, with no withheld count reported.
+//! literals without quoting them, and Leap-18 depth:
+//! unified-diff inventory/lint (line content never
+//! reported), HTTP message inventory/lint (header values
+//! never stored, credential headers refuse the input),
+//! JSON schema inference with cross-entry merging (string
+//! values contribute only length/format shape), file-path
+//! inventory with home-user masking, and CSS inventory
+//! with selector specificity (values contribute only
+//! shape counts). Sensitive entries are excluded from
+//! every Leap-15/16/17/18 subsystem before any scanning,
+//! with no withheld count reported; Leap-18 history scans
+//! additionally charge sensitivity-scan and parse work
+//! against byte budgets.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -128,6 +138,7 @@ pub mod langdetect;
 pub mod leap15;
 pub mod leap16;
 pub mod leap17;
+pub mod leap18;
 pub mod lineage;
 pub mod markdown;
 pub mod metrics;
@@ -444,4 +455,20 @@ pub use leap17::{
     SqlStatementKind, MAX_ENV_LINES, MAX_GEO_POINTS, MAX_HISTOGRAM_BUCKETS, MAX_LEAP17_ENTRIES,
     MAX_LEAP17_LISTED, MAX_LEAP17_SCAN_BYTES, MAX_LEAP17_TOKENS, MAX_SERIES_MAGNITUDE,
     MAX_SERIES_NUMBERS, MAX_SQL_STATEMENTS, MAX_SQL_TOKENS,
+};
+
+pub use leap18::{
+    css_census_history, css_report_entry, css_report_text, css_summary_lines, http_census_history,
+    http_report_entry, http_report_text, http_summary_lines, json_schema_census_history,
+    json_schema_entry, json_schema_summary_lines, json_schema_text, patch_census_history,
+    patch_report_entry, patch_report_text, patch_summary_lines, path_census_history,
+    path_report_entry, path_report_text, path_summary_lines, CssCensus, CssFindingKind, CssHit,
+    CssReport, CssSelectorInfo, HttpBodyShape, HttpCensus, HttpFindingKind, HttpHit,
+    HttpMessageKind, HttpReport, JsonPathInfo, JsonSchemaCensus, JsonSchemaHit, JsonSchemaReport,
+    JsonStringFormat, JsonType, PatchCensus, PatchFile, PatchFileKind, PatchFindingKind, PatchHit,
+    PatchReport, PathCensus, PathHit, PathInfo, PathKind, PathReport, MAX_CSS_DECLARATIONS,
+    MAX_CSS_RULES, MAX_CSS_SELECTORS, MAX_HTTP_HEADERS, MAX_JSON_DEPTH, MAX_JSON_NODES,
+    MAX_JSON_PATHS, MAX_LEAP18_ENTRIES, MAX_LEAP18_EXAMINED, MAX_LEAP18_LINES, MAX_LEAP18_LISTED,
+    MAX_LEAP18_PARSE_BYTES, MAX_LEAP18_SCAN_BYTES, MAX_LEAP18_SENSITIVITY_SCAN_BYTES,
+    MAX_PATCH_FILES, MAX_PATHS,
 };
