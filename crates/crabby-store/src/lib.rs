@@ -115,7 +115,17 @@ pub use entitlement::{
     EntitlementState, UpdateAccessBatch, UpdateAccessDecision, UpdateAccessInput, UpdateAccessPlan,
     MAX_AUDIT_ENTRIES, MAX_CHANNEL_OFFERS, MAX_ENTITLEMENT_BATCH,
 };
+pub mod download_queue;
 pub mod library;
+pub use download_queue::{
+    load_queue, queue_path, save_queue, DownloadQueue, IntegrityState, QueueEntry, QueueState,
+    MAX_QUEUE_ENTRIES,
+};
+pub mod reviews;
+pub use reviews::{
+    load_reviews, reviews_path, save_reviews, RatingSummary, Review, ReviewState, Reviews,
+    MAX_REVIEWS,
+};
 pub mod wishlist;
 pub use wishlist::{
     load_wishlist, save_wishlist, valid_collection, wishlist_path, Wishlist, DEFAULT_COLLECTION,

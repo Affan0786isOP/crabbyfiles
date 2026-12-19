@@ -525,6 +525,159 @@ impl AgentApi {
         Ok((wished, summary))
     }
 
+    /// Ratings / reviews (Leap-33): local-only reviews
+    /// with moderation states, persisted in the store
+    /// home. Read is sensitive (user-written text); submit
+    /// and moderate are control + confirmation. Nothing
+    /// is transmitted or published — no server exists.
+    pub fn reviews_list(&mut self, app_id: &str, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "reviews_list",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("reviews_list", now)?;
+        let reviews = crate::reviews::load_reviews(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let filter = if app_id.is_empty() {
+            None
+        } else {
+            Some(app_id)
+        };
+        let lines = reviews.lines(filter, 50);
+        self.log(
+            now,
+            "reviews_list",
+            reviews.summary(),
+            true,
+            "read-only; nothing published",
+        );
+        Ok(lines)
+    }
+
+    pub fn review_submit(
+        &mut self,
+        app_id: &str,
+        author: &str,
+        stars: u8,
+        title: &str,
+        body: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("review_submit", confirmed, now)?;
+        if self.catalog.get(app_id).is_none() {
+            return Err(format!("refused: {app_id:?} is not in the catalog"));
+        }
+        let (home, _) = self.library_state("review_submit", now)?;
+        let mut reviews = crate::reviews::load_reviews(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let review = reviews.submit(app_id, author, stars, title, body, now.max(0) as u64)?;
+        crate::reviews::save_reviews(&home, &reviews)
+            .map_err(|e| format!("could not save reviews: {e}"))?;
+        let summary = format!(
+            "submitted pending review {} (local only; not published)",
+            review.id
+        );
+        self.log(
+            now,
+            "review_submit",
+            summary.clone(),
+            true,
+            "moderate to rejected to withdraw",
+        );
+        Ok(summary)
+    }
+
+    pub fn review_moderate(
+        &mut self,
+        review_id: &str,
+        state: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("review_moderate", confirmed, now)?;
+        let next = crate::reviews::ReviewState::parse(state)?;
+        let (home, _) = self.library_state("review_moderate", now)?;
+        let mut reviews = crate::reviews::load_reviews(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let review = reviews.moderate(review_id, next)?;
+        crate::reviews::save_reviews(&home, &reviews)
+            .map_err(|e| format!("could not save reviews: {e}"))?;
+        let summary = format!("review {} now {}", review.id, review.state.token());
+        self.log(
+            now,
+            "review_moderate",
+            summary.clone(),
+            true,
+            "moderate again where the state machine allows",
+        );
+        Ok(summary)
+    }
+
+    /// Download queue (Leap-33): persisted queue state
+    /// with pause/resume/retry and integrity states.
+    /// State only — bytes move through the verified
+    /// download path, Ready needs hash-ok.
+    pub fn download_queue_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "download_queue_list",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("download_queue_list", now)?;
+        let queue = crate::download_queue::load_queue(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = queue.lines(50);
+        self.log(
+            now,
+            "download_queue_list",
+            queue.summary(),
+            true,
+            "read-only; nothing downloaded",
+        );
+        Ok(lines)
+    }
+
+    pub fn download_queue_apply(
+        &mut self,
+        action: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("download_queue_apply", confirmed, now)?;
+        let (home, _) = self.library_state("download_queue_apply", now)?;
+        let mut queue = crate::download_queue::load_queue(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let entry = queue.apply(action, now.max(0) as u64)?;
+        crate::download_queue::save_queue(&home, &queue)
+            .map_err(|e| format!("could not save download queue: {e}"))?;
+        let summary = format!("queue: {}", entry.label());
+        self.log(
+            now,
+            "download_queue_apply",
+            summary.clone(),
+            true,
+            "cancel or resume to change state",
+        );
+        Ok(summary)
+    }
+
     /// Re-read persisted installed state into the in-memory
     /// state machine after an on-disk verb: disk is the truth
     /// once the journaled executor has run. Transient states
@@ -2008,6 +2161,49 @@ impl AgentApi {
             mk(
                 "wishlist_toggle",
                 "Wish/unwish a catalog app in a named collection, persisted locally; downloads and installs nothing (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "reviews_list",
+                "Local ratings/reviews with moderation states; read-only, publishes nothing (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "review_submit",
+                "Submit a local review (lands pending; nothing transmitted or published; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "review_moderate",
+                "Move a local review through moderation states (pending/approved/flagged/rejected; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "download_queue_list",
+                "Persisted download-queue state with integrity states; read-only, downloads nothing (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "download_queue_apply",
+                "Apply one download-queue action (enqueue/start/pause/resume/cancel/progress/fail/verify); state only, installs nothing (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

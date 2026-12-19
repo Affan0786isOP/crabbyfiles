@@ -230,6 +230,16 @@ pub enum OfficeAction {
         target_sheet: usize,
         anchor: String,
     },
+    /// Leap-33 chart analytics (read): trendline / error
+    /// bars / data labels over a one- or two-column range
+    /// from a chart spec (`trend:linear forecast:3
+    /// error:percent:5 labels:value`). Mutates nothing;
+    /// no editable chart part is written anywhere.
+    SheetChart {
+        sheet: usize,
+        range: String,
+        spec: String,
+    },
 }
 
 impl OfficeAction {
@@ -289,6 +299,7 @@ impl OfficeAction {
             Self::SheetDvApply { .. } => "sheets.dv_apply",
             Self::SheetDvClear { .. } => "sheets.dv_clear",
             Self::SheetPivotMaterialise { .. } => "sheets.pivot_materialise",
+            Self::SheetChart { .. } => "sheets.chart",
         }
     }
 }
@@ -679,6 +690,34 @@ impl OfficeAgent {
                     "pivot materialised on {target_name}!{} ({written_rows} rows x {written_cols} cols): {}; values are materialised, rebuild after source edits (not a live pivotTable)",
                     anchor_addr.name(),
                     table.summary()
+                ))
+            }
+            OfficeAction::SheetChart { sheet, range, spec } => {
+                bounded(range)?;
+                bounded(spec)?;
+                let sh = models
+                    .sheets
+                    .get(*sheet)
+                    .ok_or_else(|| format!("no sheet {sheet}"))?;
+                let (lo, hi) = parse_agent_range(range, false)?;
+                let cells = u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1);
+                if cells > 100_000 {
+                    return Err(format!(
+                        "chart range covers {cells} cells, over the 100000-cell agent limit"
+                    ));
+                }
+                let (title, labels, values) = crate::chart::series_from_sheet(sh, lo, hi)?;
+                let parsed = crate::chart::ChartSpec::parse(spec)?;
+                let report = crate::chart::analyse_chart(&labels, &values, parsed)?;
+                Ok(format!(
+                    "chart analytics{}: {}\n{}",
+                    if title.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({title})")
+                    },
+                    report.summary(),
+                    report.lines(50).join("\n")
                 ))
             }
             OfficeAction::LintPlan => {

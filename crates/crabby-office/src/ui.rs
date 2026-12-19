@@ -10,6 +10,7 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
+use crate::chart::{analyse_chart, series_from_sheet, ChartReport, ChartSpec};
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
@@ -165,7 +166,32 @@ pub struct OfficeApp {
     /// rule list while up, plus the two-step delete arm.
     /// Modal; deleting one rule is one undo step.
     pub rules_panel: Option<(usize, bool)>,
+    /// Sheets chart analytics (Leap-33): title, category
+    /// labels, values, preset index and the computed
+    /// report while the modal is up. Read-only; cycling
+    /// the trendline recomputes from the same series and
+    /// never edits the sheet.
+    pub chart_panel: Option<ChartPanel>,
 }
+
+/// State behind the chart-analytics modal.
+#[derive(Clone, Debug)]
+pub struct ChartPanel {
+    pub title: String,
+    pub labels: Vec<String>,
+    pub values: Vec<f64>,
+    pub preset: usize,
+    pub report: ChartReport,
+}
+
+/// Trendline presets the modal cycles through.
+pub const CHART_PRESETS: &[&str] = &[
+    "trend:linear forecast:2 error:percent:5 labels:value",
+    "trend:poly2 error:stdev:1 labels:value",
+    "trend:moving:3 error:stderr labels:share",
+    "trend:exp forecast:2 error:percent:10 labels:value-category",
+    "trend:log error:fixed:1 labels:category",
+];
 
 impl OfficeApp {
     pub fn new(kind: ThemeKind, mode: AppMode, demo: bool) -> Self {
@@ -224,6 +250,7 @@ impl OfficeApp {
             info_panel: None,
             print_panel: None,
             rules_panel: None,
+            chart_panel: None,
         }
     }
 
@@ -611,6 +638,8 @@ impl OfficeApp {
     pub fn escape(&mut self) {
         if self.pending_confirm.take().is_some() {
             self.status = self.locale.t("cancelled.edits").into();
+        } else if self.chart_panel.take().is_some() {
+            self.status = "Chart analytics closed. Sheet unchanged.".into();
         } else if self.rules_panel.take().is_some() {
             self.status = self.locale.t("rules.closed").into();
         } else if self.dv_picker.take().is_some() {
@@ -1258,6 +1287,124 @@ impl OfficeApp {
             self.rules_panel = Some((highlight, false));
             self.status = self.locale.t("rules.empty").into();
         }
+    }
+
+    /// Data > Chart (Leap-33): trendline / error bars /
+    /// data labels over the selected range (labels +
+    /// values, or one numeric column; a single-cell
+    /// selection uses its column's numeric block under the
+    /// header). Read-only modal; the sheet never changes.
+    pub fn begin_chart(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("chart.sheets_only").into();
+            return;
+        }
+        let sel = self.sheet.selected;
+        let (lo, hi) = match self.sheet_anchor {
+            Some(anchor) => (
+                CellAddr::new(anchor.col.min(sel.col), anchor.row.min(sel.row)),
+                CellAddr::new(anchor.col.max(sel.col), anchor.row.max(sel.row)),
+            ),
+            None => {
+                // Column block: from the header row (row 0
+                // when it holds text) down while numeric.
+                let col = sel.col;
+                let mut last = sel.row;
+                while matches!(
+                    self.sheet.value(CellAddr::new(col, last + 1)),
+                    CellValue::Number(_)
+                ) {
+                    last += 1;
+                }
+                let first = if sel.row > 0
+                    && matches!(
+                        self.sheet.value(CellAddr::new(col, sel.row - 1)),
+                        CellValue::Number(_)
+                    ) {
+                    let mut f = sel.row;
+                    while f > 0
+                        && matches!(
+                            self.sheet.value(CellAddr::new(col, f - 1)),
+                            CellValue::Number(_)
+                        )
+                    {
+                        f -= 1;
+                    }
+                    f
+                } else {
+                    sel.row
+                };
+                // Include a text header directly above and
+                // the label column to the left when present.
+                let header = first > 0
+                    && matches!(
+                        self.sheet.value(CellAddr::new(col, first - 1)),
+                        CellValue::Text(_)
+                    );
+                let top = if header { first - 1 } else { first };
+                let left = if col > 0
+                    && (first..=last).all(|r| {
+                        !matches!(
+                            self.sheet.value(CellAddr::new(col - 1, r)),
+                            CellValue::Empty
+                        )
+                    }) {
+                    col - 1
+                } else {
+                    col
+                };
+                (CellAddr::new(left, top), CellAddr::new(col, last))
+            }
+        };
+        match series_from_sheet(&self.sheet, lo, hi) {
+            Ok((title, labels, values)) if values.len() >= 2 => {
+                let spec = ChartSpec::parse(CHART_PRESETS[0]).expect("preset parses");
+                match analyse_chart(&labels, &values, spec) {
+                    Ok(report) => {
+                        self.status =
+                            format!("Chart analytics: {} (Esc closes).", report.summary());
+                        self.chart_panel = Some(ChartPanel {
+                            title: if title.is_empty() {
+                                format!("{}:{}", lo.name(), hi.name())
+                            } else {
+                                title
+                            },
+                            labels,
+                            values,
+                            preset: 0,
+                            report,
+                        });
+                    }
+                    Err(e) => self.status = format!("Chart analytics refused: {e}"),
+                }
+            }
+            Ok(_) => self.status = self.locale.t("chart.none").into(),
+            Err(e) => self.status = format!("Chart analytics refused: {e}"),
+        }
+    }
+
+    /// Cycle the modal's trendline preset, recomputing
+    /// from the same series. A preset the series refuses
+    /// (e.g. exp over non-positive values) is named and
+    /// the current report stays.
+    pub fn cycle_chart(&mut self) {
+        let Some(panel) = self.chart_panel.clone() else {
+            return;
+        };
+        for step in 1..=CHART_PRESETS.len() {
+            let preset = (panel.preset + step) % CHART_PRESETS.len();
+            let spec = ChartSpec::parse(CHART_PRESETS[preset]).expect("preset parses");
+            if let Ok(report) = analyse_chart(&panel.labels, &panel.values, spec) {
+                self.status = format!("Chart analytics: {}", report.summary());
+                self.chart_panel = Some(ChartPanel {
+                    preset,
+                    report,
+                    ..panel
+                });
+                return;
+            }
+        }
+        self.status = "No other trendline preset fits this series.".into();
     }
 
     /// Writer Insert > Contents: insert a generated table of
@@ -2031,6 +2178,9 @@ impl OfficeApp {
         if self.info_panel.is_some() && !matches!(id, "act:info-close") {
             return;
         }
+        if self.chart_panel.is_some() && !matches!(id, "act:chart-close" | "act:chart-cycle") {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -2248,6 +2398,9 @@ impl OfficeApp {
                 | "stats"
                 | "timing"
                 | "info-close"
+                | "chart"
+                | "chart-close"
+                | "chart-cycle"
         ) {
             self.dirty = true;
         }
@@ -2542,6 +2695,9 @@ impl OfficeApp {
             (AppMode::Sheets, "pivot") => self.begin_pivot(),
             (AppMode::Sheets, "dv-pick") => self.begin_dv_picker(),
             (AppMode::Sheets, "rules") => self.begin_rules(),
+            (AppMode::Sheets, "chart") => self.begin_chart(),
+            (_, "chart-close") => self.escape(),
+            (_, "chart-cycle") => self.cycle_chart(),
             (_, "rules-close") => self.escape(),
             (_, "rules-delete") => self.delete_selected_rule(),
             (_, "dv-pick-close") => self.escape(),
@@ -2754,6 +2910,7 @@ impl OfficeApp {
             || self.dv_picker.is_some()
             || self.info_panel.is_some()
             || self.rules_panel.is_some()
+            || self.chart_panel.is_some()
         {
             return;
         }
@@ -2843,6 +3000,7 @@ impl OfficeApp {
             || self.dv_picker.is_some()
             || self.info_panel.is_some()
             || self.rules_panel.is_some()
+            || self.chart_panel.is_some()
         {
             return;
         }
@@ -3372,6 +3530,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:pivot", "Pivot", "pivot"),
                     b("act:clear-validate", "Clear valid.", "clear-validate"),
                     b("act:rules", "Rules", "conditional"),
+                    b("act:chart", "Chart", "chart"),
                     b("act:freeze", "Freeze", "freeze"),
                     b("act:insert-row", "Insert row", "row"),
                     b("act:merge", "Merge", "merge"),
@@ -3978,6 +4137,31 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                     if i == 2 { CRAB } else { ink },
                 );
             }
+        }
+        "chart" => {
+            // Axes with bars and a rising trendline.
+            p.line(
+                Point::new(cx - 9.0, cy + 9.0),
+                Point::new(cx + 10.0, cy + 9.0),
+                1.8,
+                ink,
+            );
+            p.line(
+                Point::new(cx - 9.0, cy + 9.0),
+                Point::new(cx - 9.0, cy - 9.0),
+                1.8,
+                ink,
+            );
+            for (i, hgt) in [6.0f32, 10.0, 14.0].iter().enumerate() {
+                let x = cx - 5.0 + i as f32 * 6.0;
+                p.fill_rect(Rect::new(x, cy + 9.0 - hgt, 4.0, *hgt), ink.with_alpha(140));
+            }
+            p.line(
+                Point::new(cx - 6.0, cy + 2.0),
+                Point::new(cx + 9.0, cy - 8.0),
+                2.0,
+                ink,
+            );
         }
         "timing" => {
             // Clock face with hands.
@@ -7395,6 +7579,226 @@ fn draw_info_overlay(
     draw_overlay_buttons(app, text, p, card, pal, &[("act:info-close", "Close")]);
 }
 
+/// Chart analytics modal (Leap-33): bars with data labels,
+/// the fitted trendline and error caps drawn from the
+/// shared `chart::analyse_chart` report. Opaque card in
+/// Glass; cycle recomputes, close leaves the sheet alone.
+fn draw_chart_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some(panel) = app.chart_panel.clone() else {
+        return;
+    };
+    let report = &panel.report;
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 760.0f32.min(w - 48.0);
+    let card_h = 560.0f32.min(h - 100.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    let title = app.locale.tf("chart.title", &[&panel.title]);
+    chrome::heading(
+        text,
+        p,
+        &text.fit(&title, 17.0, inner_w),
+        x,
+        card.y() + 36.0,
+        pal,
+    );
+    text.draw(
+        p,
+        &text.fit(app.locale.t("chart.note"), 12.0, inner_w),
+        x,
+        card.y() + 60.0,
+        12.0,
+        pal.muted,
+    );
+    text.draw(
+        p,
+        &text.fit(&report.summary(), 13.0, inner_w),
+        x,
+        card.y() + 84.0,
+        13.0,
+        pal.ink,
+    );
+
+    // Plot area: bars + error caps + trendline + forecast.
+    let plot = Rect::new(x + 8.0, card.y() + 104.0, inner_w - 16.0, card_h - 250.0);
+    let n = report.points.len();
+    let slots = n + report.forecast.len();
+    let mut lo_v = 0.0f64;
+    let mut hi_v = 0.0f64;
+    for point in &report.points {
+        lo_v = lo_v.min(point.value - point.error_minus);
+        hi_v = hi_v.max(point.value + point.error_plus);
+        if let Some(f) = point.fitted {
+            lo_v = lo_v.min(f);
+            hi_v = hi_v.max(f);
+        }
+    }
+    for (_, y) in &report.forecast {
+        lo_v = lo_v.min(*y);
+        hi_v = hi_v.max(*y);
+    }
+    if hi_v - lo_v < 1e-9 {
+        hi_v = lo_v + 1.0;
+    }
+    let pad = (hi_v - lo_v) * 0.08;
+    lo_v -= pad;
+    hi_v += pad;
+    let y_of =
+        |v: f64| -> f32 { plot.bottom() - ((v - lo_v) / (hi_v - lo_v)) as f32 * plot.height() };
+    let slot_w = plot.width() / slots.max(1) as f32;
+    let bar_w = (slot_w * 0.58).min(64.0);
+    // Axes + zero line.
+    p.line(
+        Point::new(plot.x(), plot.bottom()),
+        Point::new(plot.right(), plot.bottom()),
+        1.4,
+        pal.border_strong,
+    );
+    p.line(
+        Point::new(plot.x(), plot.y()),
+        Point::new(plot.x(), plot.bottom()),
+        1.4,
+        pal.border_strong,
+    );
+    if lo_v < 0.0 && hi_v > 0.0 {
+        p.line(
+            Point::new(plot.x(), y_of(0.0)),
+            Point::new(plot.right(), y_of(0.0)),
+            1.0,
+            pal.border,
+        );
+    }
+    let mut trend_points: Vec<Point> = Vec::new();
+    for (i, point) in report.points.iter().enumerate() {
+        let cx = plot.x() + slot_w * (i as f32 + 0.5);
+        let top = y_of(point.value.max(0.0));
+        let bottom = y_of(point.value.min(0.0));
+        p.rounded_rect(
+            Rect::new(cx - bar_w / 2.0, top, bar_w, (bottom - top).max(2.0)),
+            3.0,
+            pal.accent.with_alpha(170),
+        );
+        // Error cap: vertical line with end ticks.
+        if point.error_plus > 0.0 || point.error_minus > 0.0 {
+            let cap_top = y_of(point.value + point.error_plus);
+            let cap_bottom = y_of(point.value - point.error_minus);
+            p.line(
+                Point::new(cx, cap_top),
+                Point::new(cx, cap_bottom),
+                1.8,
+                pal.danger,
+            );
+            p.line(
+                Point::new(cx - 6.0, cap_top),
+                Point::new(cx + 6.0, cap_top),
+                1.8,
+                pal.danger,
+            );
+            p.line(
+                Point::new(cx - 6.0, cap_bottom),
+                Point::new(cx + 6.0, cap_bottom),
+                1.8,
+                pal.danger,
+            );
+        }
+        if let Some(fitted) = point.fitted {
+            trend_points.push(Point::new(cx, y_of(fitted)));
+        }
+        if !point.data_label.is_empty() {
+            text.draw_center(
+                p,
+                &text.fit(&point.data_label, 11.0, slot_w + 24.0),
+                cx,
+                (top - 8.0).max(plot.y() + 10.0),
+                11.0,
+                pal.ink,
+                false,
+            );
+        }
+        text.draw_center(
+            p,
+            &text.fit(&point.label, 11.0, slot_w + 16.0),
+            cx,
+            plot.bottom() + 18.0,
+            11.0,
+            pal.muted,
+            false,
+        );
+    }
+    for (j, (_, y)) in report.forecast.iter().enumerate() {
+        let cx = plot.x() + slot_w * ((n + j) as f32 + 0.5);
+        trend_points.push(Point::new(cx, y_of(*y)));
+        p.circle(Point::new(cx, y_of(*y)), 4.0, CRAB);
+        text.draw_center(
+            p,
+            &crate::chart::fmt_num(*y),
+            cx,
+            (y_of(*y) - 10.0).max(plot.y() + 10.0),
+            11.0,
+            pal.ink,
+            false,
+        );
+        text.draw_center(
+            p,
+            "forecast",
+            cx,
+            plot.bottom() + 18.0,
+            11.0,
+            pal.muted,
+            false,
+        );
+    }
+    for pair in trend_points.windows(2) {
+        p.line(pair[0], pair[1], 2.4, CRAB);
+    }
+    for point in &trend_points {
+        p.circle(*point, 3.0, CRAB);
+    }
+
+    let lines = report.lines(4);
+    let mut ly = plot.bottom() + 44.0;
+    for line in lines.iter().take(4) {
+        if ly > card.bottom() - 66.0 {
+            break;
+        }
+        text.draw(p, &text.fit(line, 12.0, inner_w), x, ly, 12.0, pal.ink);
+        ly += 19.0;
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "chart-summary",
+        HitMeta::button(format!("{title}: {}", report.lines(50).join("; ")))
+            .role(ui::Role::Label)
+            .disabled(true),
+    );
+    let cycle = app.locale.t("chart.cycle").to_string();
+    draw_overlay_buttons(
+        app,
+        text,
+        p,
+        card,
+        pal,
+        &[("act:chart-cycle", &cycle), ("act:chart-close", "Close")],
+    );
+}
+
 fn draw_print_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -7591,6 +7995,7 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_dv_picker_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_rules_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_info_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_chart_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -7631,6 +8036,30 @@ mod tests {
         app.activate("app:slides");
         app.activate("slide:0");
         assert_eq!(app.deck.current, 0);
+    }
+
+    #[test]
+    fn leap33_chart_panel_cycles_and_sheet_unchanged() {
+        let mut app = OfficeApp::new(ThemeKind::Glass, AppMode::Sheets, true);
+        for (i, (m, v)) in [("Jan", "120"), ("Feb", "165"), ("Mar", "240")]
+            .iter()
+            .enumerate()
+        {
+            app.sheet.set(CellAddr::new(0, 20 + i as u32), *m);
+            app.sheet.set(CellAddr::new(1, 20 + i as u32), *v);
+        }
+        app.sheet.selected = CellAddr::new(1, 22);
+        app.sheet_anchor = Some(CellAddr::new(0, 20));
+        let dirty_before = app.dirty;
+        app.activate("act:chart");
+        let panel = app.chart_panel.clone().expect("chart panel");
+        assert_eq!(panel.report.points.len(), 3);
+        assert_eq!(panel.report.forecast.len(), 2);
+        app.activate("act:chart-cycle");
+        assert!(app.chart_panel.is_some());
+        assert_eq!(app.dirty, dirty_before);
+        app.escape();
+        assert!(app.chart_panel.is_none());
     }
 
     #[test]

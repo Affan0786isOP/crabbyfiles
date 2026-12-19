@@ -7,6 +7,57 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-33 (2026-12-19)
+- **Office chart analytics**: trendlines (linear, log,
+  exponential, power, quadratic, moving average), forecast
+  both directions, error bars (fixed/percent/std-dev/
+  std-err) and data labels over a sheet range from one
+  shared model (`src/chart.rs`); Sheets Data > Chart modal
+  with drawn bars/trendline/error caps and preset cycling
+  en/es/fr/de, CLI `--chart <file.csv|.crabsheet> --range
+  A1:B7 --spec 'trend:linear forecast:2 error:percent:5
+  labels:value'`, bus `office.sheets_chart` (sensitive
+  read). Analytics only: no editable chart part is written
+  to .xlsx/.ods/.pptx; bounds refuse, never clamp.
+- **Backup verification schedule + integrity history**:
+  per-job schedule (daily/weekly/monthly/off/
+  every:<days>d[:tier][@HH:MM+<mins>m], manifest vs
+  full-hash tiers labelled honestly) with due/overdue
+  assessment and an append-only integrity record history
+  (strict atomic 0600 `verify-schedule.txt`,
+  symlink/corrupt/oversized refused, full history refuses
+  rather than dropping evidence). GUI Verify... dialog
+  with schedule cycling and two-step verify-and-record
+  en/es/fr/de, CLI `--verify-schedule/--verify-set/
+  --verify-record/--verify-tier/--verify-snapshot`, bus
+  `backup.verification_schedule` (sensitive read) +
+  `backup.set_verification_schedule` +
+  `backup.record_verification` (confirmation-gated).
+  Assessment only: no background daemon verifies anything;
+  history is unsigned local evidence.
+- **Store ratings/reviews + moderation**: local-only
+  reviews (pending/approved/flagged/rejected with legal
+  transitions only, one active review per author per app,
+  approved-only aggregates; strict atomic 0600
+  `reviews.txt`). Detail > Reviews dialog en/es/fr/de,
+  CLI `--reviews/--review-submit/--review-moderate`, bus
+  `store.reviews_list` (sensitive read) +
+  `store.review_submit` + `store.review_moderate`
+  (confirmation-gated). Nothing is published, transmitted
+  or synced; no account/server backend.
+- **Store download queue**: persisted queue state
+  (queued/active/paused/verifying/ready/failed/cancelled,
+  size/hash integrity states, pause/resume/retry, priority
+  + concurrency bounds, ETA; strict atomic 0600
+  `download-queue.txt`, forged Ready without hash-ok
+  refused). Detail > Download queue dialog en/es/fr/de,
+  CLI `--download-queue/--download-queue-apply`, bus
+  `store.download_queue_list` (sensitive read) +
+  `store.download_queue_apply` (confirmation-gated).
+  State only: bytes still move through the
+  verified-manifest download path; install is separate.
+  Agent catalog 778 -> 787 measured; gallery 2211 -> 2223.
+
 ### Backup + Office + Store Leap-32 (2026-12-19)
 - **Store batch install/uninstall GUI + bus**: Batch dialog
   (Updates/Library) with mode toggle, pick list, whole-batch

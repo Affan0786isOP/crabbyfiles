@@ -157,6 +157,28 @@ expected_fingerprint binding refuses a changed plan) —
 the last facade verb without a bus row. The daemon tick
 itself still assesses on the UTC template; a stated-zone
 daemon tick remains open.
+Leap-33 adds a verification schedule + integrity report
+history (`src/verify_schedule.rs`): per-job schedule
+(daily/weekly/monthly/off/every:<days>d[:tier]
+[@HH:MM+<mins>m]; manifest tier only proves the manifest
+parses and is labelled as never re-hashing file bytes,
+full-hash re-hashes every file) with due/overdue
+assessment and append-only integrity records (strict
+atomic 0600 `verify-schedule.txt` in the job directory,
+symlink/corrupt/oversized refused, a full 256-record
+history refuses rather than dropping evidence, no paths
+or secrets stored). GUI Verify... dialog (schedule
+cycling, two-step verify-latest-and-record, demo fixture
+refuses and persists nothing, en/es/fr/de), CLI
+`--verify-schedule/--verify-set/--verify-record/
+--verify-tier/--verify-snapshot`, bus
+`backup.verification_schedule` (sensitive read) +
+`backup.set_verification_schedule` +
+`backup.record_verification` (confirmation-gated,
+approver plan names job/schedule/snapshot/tier).
+Assessment only: no background daemon verifies anything
+on the schedule, and the history is unsigned local
+evidence, not a signed attestation.
 
 Honest limits / not yet:
 

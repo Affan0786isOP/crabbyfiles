@@ -71,6 +71,12 @@ struct Args {
     /// Helvetica, repeated table headers, cached fields).
     export_pdf: Option<(String, String)>,
     paper: Option<String>,
+    /// `--chart <file.csv|.crabsheet> --range A1:B7
+    /// [--spec "trend:linear forecast:2 ..."]`: chart
+    /// analytics report, writes nothing.
+    chart: Option<String>,
+    chart_range: Option<String>,
+    chart_spec: Option<String>,
     help: bool,
     version: bool,
 }
@@ -95,6 +101,9 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         print_preview: None,
         export_pdf: None,
         paper: None,
+        chart: None,
+        chart_range: None,
+        chart_spec: None,
         help: false,
         version: false,
     };
@@ -143,6 +152,9 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
                 a.export_pdf = Some((input, output));
             }
             "--paper" => a.paper = Some(value("--paper", inline, &mut it)?),
+            "--chart" => a.chart = Some(value("--chart", inline, &mut it)?),
+            "--range" => a.chart_range = Some(value("--range", inline, &mut it)?),
+            "--spec" => a.chart_spec = Some(value("--spec", inline, &mut it)?),
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
             }
@@ -165,6 +177,9 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
     // ignored on the way into the window; refuse instead.
     if a.print_preview.is_none() && a.export_pdf.is_none() && a.paper.is_some() {
         return Err("--paper needs --print-preview or --export-pdf".into());
+    }
+    if a.chart.is_none() && (a.chart_range.is_some() || a.chart_spec.is_some()) {
+        return Err("--range/--spec need --chart".into());
     }
     if a.lint.is_none() && (a.lint_policy.is_some() || a.lint_limit.is_some()) {
         return Err("--lint-policy/--lint-limit need --lint <file>".into());
@@ -221,6 +236,14 @@ Usage: crabby-office [--app writer|sheets|slides]
                   embedded fonts, WinAnsi replacements
                   counted in the preview). Not print-fidelity
                   layout; see GAPS.md
+  --chart <file>  Chart analytics over a .csv/.crabsheet
+                  range: trendline, error bars, data
+                  labels, forecast. --range A1:B7 (labels
+                  + values, or one numeric column) and
+                  --spec 'trend:linear forecast:2
+                  error:percent:5 labels:value' select the
+                  analytics. Writes nothing; no editable
+                  chart part is produced
   --help          This text
   --version       Print version and exit
 
@@ -454,6 +477,87 @@ fn run_print_model(args: &Args) -> i32 {
     }
 }
 
+/// Leap-33: headless `--chart` over the shared chart
+/// analytics model. Exit 0 report, 2 refused/unreadable.
+fn run_chart(args: &Args) -> i32 {
+    let Some(path) = &args.chart else { return 2 };
+    let text = match read_lint_text(path, 16 * 1024 * 1024) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("crabby-office: {e}");
+            return 2;
+        }
+    };
+    let sheet = if text.starts_with("CRABSHEET 1") {
+        match Sheet::from_own_format(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("crabby-office: cannot chart {path}: {e}");
+                return 2;
+            }
+        }
+    } else if path.ends_with(".csv") {
+        Sheet::from_csv(path, &text)
+    } else {
+        eprintln!("crabby-office: --chart takes .csv or .crabsheet (import other formats in the window first)");
+        return 2;
+    };
+    let range = args.chart_range.as_deref().unwrap_or("");
+    let (lo, hi) = match range.split_once(':') {
+        Some((a, b)) => match (
+            crabby_office::sheet::CellAddr::parse(a.trim()),
+            crabby_office::sheet::CellAddr::parse(b.trim()),
+        ) {
+            (Some(lo), Some(hi)) => (
+                crabby_office::sheet::CellAddr::new(lo.col.min(hi.col), lo.row.min(hi.row)),
+                crabby_office::sheet::CellAddr::new(lo.col.max(hi.col), lo.row.max(hi.row)),
+            ),
+            _ => {
+                eprintln!("crabby-office: bad --range {range:?} (needs A1:B7 form)");
+                return 2;
+            }
+        },
+        None => {
+            eprintln!("crabby-office: --chart needs --range A1:B7");
+            return 2;
+        }
+    };
+    let spec =
+        match crabby_office::chart::ChartSpec::parse(args.chart_spec.as_deref().unwrap_or("")) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("crabby-office: bad --spec: {e}");
+                return 2;
+            }
+        };
+    match crabby_office::chart::series_from_sheet(&sheet, lo, hi).and_then(
+        |(title, labels, values)| {
+            crabby_office::chart::analyse_chart(&labels, &values, spec)
+                .map(|report| (title, report))
+        },
+    ) {
+        Ok((title, report)) => {
+            println!(
+                "chart analytics{}: {}",
+                if title.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", term_safe(&title))
+                },
+                report.summary()
+            );
+            for line in report.lines(512) {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: chart refused {path}: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -473,6 +577,9 @@ fn main() {
     }
     if args.lint.is_some() {
         std::process::exit(run_lint(&args));
+    }
+    if args.chart.is_some() {
+        std::process::exit(run_chart(&args));
     }
     if args.print_preview.is_some() || args.export_pdf.is_some() {
         std::process::exit(run_print_model(&args));
@@ -756,6 +863,35 @@ fn main() {
             "rows:Region cols:Quarter values:sum:Sales".into(),
         ));
         app.confirm_pivot();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("chart") {
+        // Screenshot QA (Leap-33): monthly series with
+        // labels, chart analytics modal up (linear
+        // trendline + forecast + error caps + data labels).
+        app.mode = AppMode::Sheets;
+        app.ribbon_tab = 4;
+        let at = crabby_office::sheet::CellAddr::new;
+        app.sheet.set(at(0, 20), "Month");
+        app.sheet.set(at(1, 20), "Downloads");
+        for (i, (month, value)) in [
+            ("Jan", "120"),
+            ("Feb", "180"),
+            ("Mar", "165"),
+            ("Apr", "240"),
+            ("May", "310"),
+            ("Jun", "295"),
+            ("Jul", "380"),
+            ("Aug", "430"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            app.sheet.set(at(0, 21 + i as u32), *month);
+            app.sheet.set(at(1, 21 + i as u32), *value);
+        }
+        app.sheet.selected = at(1, 28);
+        app.sheet_anchor = Some(at(0, 20));
+        app.begin_chart();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

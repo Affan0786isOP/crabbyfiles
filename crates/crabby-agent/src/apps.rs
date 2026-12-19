@@ -4608,6 +4608,16 @@ impl SemanticApp for OfficeApp {
                 true,
                 schema(&[("sheet", "integer", true), ("range", "string", false)]),
             ),
+            desc_sensitive(
+                "office",
+                "sheets_chart",
+                "Chart analytics read over a sheet rectangle (trendline linear|log|exp|power|poly2|moving:<n>, forecast:<n>, error:fixed|percent|stdev|stderr, labels:value|category|share; summary + bounded points; mutates nothing, writes no editable chart part) (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("range", "string", true),
+                    ("spec", "string", true),
+                ]),
+            ),
             desc(
                 "office",
                 "slides_set_notes",
@@ -4740,6 +4750,11 @@ impl SemanticApp for OfficeApp {
             "sheets_dv_clear" => A::SheetDvClear {
                 sheet: idx("sheet")?,
                 range: opt_str(args, "range").unwrap_or("").to_string(),
+            },
+            "sheets_chart" => A::SheetChart {
+                sheet: idx("sheet")?,
+                range: arg_str(args, "range")?.to_string(),
+                spec: arg_str(args, "spec")?.to_string(),
             },
             "slides_set_notes" => A::SlideSetNotes {
                 slide: idx("slide")?,
@@ -5647,11 +5662,25 @@ mod catalog_pin_tests {
             "store.recover_uninstalls_on_disk",
             "store.wishlist_list",
             "store.wishlist_toggle",
+            // Leap-33 BOS (778 measured on chief/bos-next17
+            // base 87698291 + 9 = 787): office chart
+            // analytics x1, backup verification
+            // schedule/history x3, store reviews x3 +
+            // download queue x2.
+            "office.sheets_chart",
+            "backup.verification_schedule",
+            "backup.set_verification_schedule",
+            "backup.record_verification",
+            "store.reviews_list",
+            "store.review_submit",
+            "store.review_moderate",
+            "store.download_queue_list",
+            "store.download_queue_apply",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 778; // Leap-32: 767 measured on chief/bos-next16 base 4b77e9c1 + 11 BOS verbs (office x1, backup x2, store batch x6 + wishlist x2); Leap-31: 755 measured on chief/bos-next15 base dadfb984 + 12 BOS verbs (office x6, backup x4, store x2); Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 787; // Leap-33: 778 measured on chief/bos-next17 base 87698291 + 9 BOS verbs (office chart x1, backup verification schedule/history x3, store reviews x3 + download queue x2); Leap-32: 767 measured on chief/bos-next16 base 4b77e9c1 + 11 BOS verbs (office x1, backup x2, store batch x6 + wishlist x2); Leap-31: 755 measured on chief/bos-next15 base dadfb984 + 12 BOS verbs (office x6, backup x4, store x2); Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
 }

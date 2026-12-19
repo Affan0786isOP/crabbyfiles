@@ -667,6 +667,21 @@ external dependencies, no telemetry):
   materialised values, not a live pivotTable part
   (XLSX/ODS pivotTable parts remain owed).
 
+- **Leap-33 chart analytics** (`src/chart.rs`):
+  trendlines (linear/log/exp/power/poly2/moving-average),
+  forecast, error bars (fixed/percent/std-dev/std-err)
+  and data labels over a sheet range from one shared
+  model behind the Sheets Data > Chart modal (drawn
+  bars/trendline/error caps, preset cycling, en/es/fr/de,
+  sheet never edited), CLI `--chart <file.csv|.crabsheet>
+  --range A1:B7 --spec '...'`, and bus
+  `office.sheets_chart` (sensitive read). Bounds refuse,
+  never clamp; non-numeric/empty value cells refuse with
+  the cell named. Analytics only: no editable chart part
+  is written to .xlsx/.ods/.pptx and no chart object is
+  stored in the sheet model; Excel/LibreOffice chart
+  interop remains owed.
+
 What does **not** exist — no compatibility is claimed:
 
 - **No fidelity claim**: import stays read-only (the

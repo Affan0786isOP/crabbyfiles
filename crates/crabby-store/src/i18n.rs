@@ -708,6 +708,18 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     ("wishlist_collection", "Collection: {name}", "Colección: {name}", "Collection : {name}", "Sammlung: {name}"),
     ("wishlist_status", "Wishlist open. Local only; Esc closes.", "Deseos abierto. Solo local; Esc cierra.", "Souhaits ouvert. Local uniquement ; Échap ferme.", "Wunschliste offen. Nur lokal; Esc schließt."),
     ("wishlist_empty", "No wished apps yet.", "Aún no hay apps deseadas.", "Aucune appli souhaitée.", "Noch keine Wunsch-Apps."),
+    ("reviews_open", "Reviews...", "Reseñas...", "Avis...", "Bewertungen..."),
+    ("reviews_title", "Ratings / reviews", "Calificaciones / reseñas", "Notes / avis", "Bewertungen / Rezensionen"),
+    ("reviews_note", "Local only: no store server, account or sync, and nothing is published. Submitted reviews start pending; only approved reviews count toward the average.", "Solo local: sin servidor, cuenta ni sincronización; nada se publica. Las reseñas empiezan pendientes; solo las aprobadas cuentan en el promedio.", "Local uniquement : aucun serveur, compte ni synchronisation, rien n'est publié. Les avis commencent en attente ; seuls les approuvés comptent dans la moyenne.", "Nur lokal: kein Server, Konto oder Sync, nichts wird veröffentlicht. Rezensionen starten ausstehend; nur genehmigte zählen zum Durchschnitt."),
+    ("reviews_status", "Reviews open. Local only; Esc closes.", "Reseñas abierto. Solo local; Esc cierra.", "Avis ouvert. Local uniquement ; Échap ferme.", "Bewertungen offen. Nur lokal; Esc schließt."),
+    ("reviews_submit", "Submit 5-star review", "Enviar reseña de 5 estrellas", "Envoyer un avis 5 étoiles", "5-Sterne-Rezension senden"),
+    ("reviews_approve", "Approve first pending", "Aprobar la primera pendiente", "Approuver le premier en attente", "Erste ausstehende genehmigen"),
+    ("queue_open", "Download queue...", "Cola de descargas...", "File de téléchargements...", "Download-Warteschlange..."),
+    ("queue_title", "Download queue", "Cola de descargas", "File de téléchargements", "Download-Warteschlange"),
+    ("queue_note", "Queue state only: bytes move through the verified-manifest download path. Ready means size and SHA-256 were verified; install is separate.", "Solo estado de cola: los bytes van por la ruta de descarga verificada. Listo significa tamaño y SHA-256 verificados; instalar es aparte.", "État de file uniquement : les octets passent par le téléchargement vérifié. Prêt signifie taille et SHA-256 vérifiés ; l'installation est séparée.", "Nur Warteschlangen-Status: Bytes laufen über den verifizierten Download-Pfad. Bereit heißt Größe und SHA-256 geprüft; Installation ist getrennt."),
+    ("queue_status", "Download queue open. Pause, resume and retry are state changes; Esc closes.", "Cola abierta. Pausar, reanudar y reintentar cambian el estado; Esc cierra.", "File ouverte. Pause, reprise et nouvel essai changent l'état ; Échap ferme.", "Warteschlange offen. Pause, Fortsetzen und Wiederholen ändern den Status; Esc schließt."),
+    ("queue_enqueue", "Enqueue selected app", "Encolar app seleccionada", "Mettre l'appli en file", "Gewählte App einreihen"),
+    ("queue_pause_resume", "Pause / resume first", "Pausar / reanudar la primera", "Pause / reprise du premier", "Erste pausieren / fortsetzen"),
     ("artifact_open_status", "Artifact picker open. Verify first; nothing installs until you confirm.", "Selector abierto. Verifica primero; nada se instala hasta confirmar.", "Sélecteur ouvert. Vérifiez d'abord ; rien ne s'installe avant confirmation.", "Artefakt-Auswahl offen. Zuerst prüfen; nichts installiert sich vor Bestätigung."),
 ];
 

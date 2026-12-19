@@ -237,6 +237,20 @@ struct App {
     wishlist_blocked: Option<String>,
     wishlist_collection: String,
     wishlist_demo: bool,
+    /// Ratings/reviews dialog (Leap-33): local-only
+    /// reviews with moderation states, persisted in the
+    /// store home; nothing is published.
+    reviews_dialog: bool,
+    reviews: Reviews,
+    reviews_blocked: Option<String>,
+    reviews_demo: bool,
+    /// Download-queue dialog (Leap-33): persisted queue
+    /// state with pause/resume/retry + integrity states.
+    /// State only; bytes move via the verified path.
+    queue_dialog: bool,
+    queue: DownloadQueue,
+    queue_blocked: Option<String>,
+    queue_demo: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -476,6 +490,14 @@ impl App {
             Ok(w) => (w.unwrap_or_default(), None),
             Err(e) => (Wishlist::default(), Some(e)),
         };
+        let (reviews, reviews_blocked) = match load_reviews(&home) {
+            Ok(r) => (r.unwrap_or_default(), None),
+            Err(e) => (Reviews::default(), Some(e)),
+        };
+        let (queue, queue_blocked) = match load_queue(&home) {
+            Ok(q) => (q.unwrap_or_default(), None),
+            Err(e) => (DownloadQueue::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -535,6 +557,14 @@ impl App {
             wishlist_blocked,
             wishlist_collection: DEFAULT_COLLECTION.to_string(),
             wishlist_demo: false,
+            reviews_dialog: false,
+            reviews,
+            reviews_blocked,
+            reviews_demo: false,
+            queue_dialog: false,
+            queue,
+            queue_blocked,
+            queue_demo: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -1008,6 +1038,82 @@ impl App {
             );
             return;
         }
+        if self.reviews_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "reviews-dialog",
+                HitMeta::button(self.t("reviews_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "reviews-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("reviews_title"),
+                    self.reviews_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "reviews-submit",
+                HitMeta::button(self.t("reviews_submit")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "reviews-approve",
+                HitMeta::button(self.t("reviews_approve")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "reviews-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.queue_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "queue-dialog",
+                HitMeta::button(self.t("queue_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "queue-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("queue_title"),
+                    self.queue_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "queue-enqueue",
+                HitMeta::button(self.t("queue_enqueue")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "queue-pause-resume",
+                HitMeta::button(self.t("queue_pause_resume")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "queue-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1346,7 +1452,7 @@ impl App {
                 }
                 if let Some(entry) = self.catalog.get(&self.selected).cloned() {
                     let state = self.store.state(&entry.id);
-                    let header = Rect::new(cx, top_h() + 58.0, cw, 150.0);
+                    let header = Rect::new(cx, top_h() + 58.0, cw, 196.0);
                     self.hits.push_semantic(
                         header,
                         "detail-summary",
@@ -1386,6 +1492,20 @@ impl App {
                             "wishlist-open",
                             HitMeta::button(format!("{} {}", self.t("wishlist_open"), entry.name))
                                 .access_key('w'),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_reviews {
+                        self.hits.push_semantic(
+                            btn,
+                            "reviews-open",
+                            HitMeta::button(format!("{} {}", self.t("reviews_open"), entry.name)),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_queue {
+                        self.hits.push_semantic(
+                            btn,
+                            "queue-open",
+                            HitMeta::button(self.t("queue_open")),
                         );
                     }
                     if let Some(btn) = lay.detail_artifact {
@@ -1714,6 +1834,20 @@ impl App {
                 let app_id = id["wishlist-toggle:".len()..].to_string();
                 self.wishlist_toggle_gui(&app_id);
             }
+            "reviews-open" => self.open_reviews_dialog(),
+            "reviews-close" => {
+                self.reviews_dialog = false;
+                self.pending_focus = Some("reviews-open".into());
+            }
+            "reviews-submit" => self.reviews_submit_gui(),
+            "reviews-approve" => self.reviews_approve_gui(),
+            "queue-open" => self.open_queue_dialog(),
+            "queue-close" => {
+                self.queue_dialog = false;
+                self.pending_focus = Some("queue-open".into());
+            }
+            "queue-enqueue" => self.queue_enqueue_gui(),
+            "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
                 self.batch_dialog = false;
@@ -1812,6 +1946,10 @@ impl App {
             Key::Escape => {
                 if self.artifact_dialog {
                     self.activate("artifact-close");
+                } else if self.reviews_dialog {
+                    self.activate("reviews-close");
+                } else if self.queue_dialog {
+                    self.activate("queue-close");
                 } else if self.wishlist_dialog {
                     self.activate("wishlist-close");
                 } else if self.batch_dialog {
@@ -2657,6 +2795,253 @@ impl App {
         self.open_wishlist_dialog();
         self.status =
             "Demo wishlist preview (in-memory only): toggles are disabled and nothing persists"
+                .into();
+    }
+
+    fn open_reviews_dialog(&mut self) {
+        self.reviews_dialog = true;
+        self.status = self.t("reviews_status").to_string();
+        self.pending_focus = Some("reviews-submit".into());
+    }
+
+    fn reviews_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("reviews_note").to_string()];
+        if let Some(blocked) = &self.reviews_blocked {
+            lines.push(format!(
+                "Reviews file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.reviews.lines(Some(&self.selected), 6));
+        lines
+    }
+
+    fn reviews_submit_gui(&mut self) {
+        if self.reviews_demo {
+            self.status =
+                "Demo reviews preview (in-memory only): submitting is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.reviews_blocked {
+            self.status = format!("Reviews file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let app_id = self.selected.clone();
+        match self.reviews.submit(
+            &app_id,
+            "You",
+            5,
+            "Works well",
+            "Submitted from the local store; pending moderation, not published.",
+            now,
+        ) {
+            Ok(review) => match save_reviews(&self.home.clone(), &self.reviews) {
+                Ok(_) => {
+                    self.status = format!(
+                        "Review {} submitted pending (local only; not published)",
+                        review.id
+                    );
+                }
+                Err(e) => {
+                    self.reviews.entries.retain(|r| r.id != review.id);
+                    self.status = format!("Could not save reviews: {e}");
+                }
+            },
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn reviews_approve_gui(&mut self) {
+        if self.reviews_demo {
+            self.status =
+                "Demo reviews preview (in-memory only): moderation is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.reviews_blocked {
+            self.status = format!("Reviews file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(id) = self
+            .reviews
+            .entries
+            .iter()
+            .find(|r| r.state == ReviewState::Pending)
+            .map(|r| r.id.clone())
+        else {
+            self.status = "No pending review to approve.".into();
+            return;
+        };
+        match self.reviews.moderate(&id, ReviewState::Approved) {
+            Ok(review) => match save_reviews(&self.home.clone(), &self.reviews) {
+                Ok(_) => {
+                    self.status = format!("Review {} approved (local only)", review.id);
+                }
+                Err(e) => {
+                    let _ = self.reviews.moderate(&id, ReviewState::Flagged);
+                    self.status = format!("Could not save reviews: {e}");
+                }
+            },
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn seed_reviews_demo(&mut self) {
+        self.persisted = false;
+        self.reviews_demo = true;
+        self.reviews = Reviews::default();
+        let app = self.selected.clone();
+        let _ = self.reviews.submit(
+            &app,
+            "Ada",
+            5,
+            "Fast and calm",
+            "Works offline, no telemetry.",
+            1_700_000_000,
+        );
+        let _ = self.reviews.submit(
+            &app,
+            "Bo",
+            4,
+            "Solid",
+            "Good defaults; wants more themes.",
+            1_700_100_000,
+        );
+        if let Some(first) = self.reviews.entries.first().map(|r| r.id.clone()) {
+            let _ = self.reviews.moderate(&first, ReviewState::Approved);
+            let _ = self.reviews.mark_helpful(&first);
+        }
+        self.view = View::Detail;
+        self.open_reviews_dialog();
+        self.status =
+            "Demo reviews preview (in-memory only): moderation is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_queue_dialog(&mut self) {
+        self.queue_dialog = true;
+        self.status = self.t("queue_status").to_string();
+        self.pending_focus = Some("queue-enqueue".into());
+    }
+
+    fn queue_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("queue_note").to_string()];
+        if let Some(blocked) = &self.queue_blocked {
+            lines.push(format!(
+                "Download-queue file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.queue.lines(8));
+        lines
+    }
+
+    fn queue_apply_gui(&mut self, action: &str) {
+        if self.queue_demo {
+            self.status =
+                "Demo download-queue preview (in-memory only): changes are disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.queue_blocked {
+            self.status = format!("Download-queue file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let before = self.queue.clone();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        match self.queue.apply(action, now) {
+            Ok(entry) => match save_queue(&self.home.clone(), &self.queue) {
+                Ok(_) => self.status = format!("Queue: {}", entry.label()),
+                Err(e) => {
+                    self.queue = before;
+                    self.status = format!("Could not save download queue: {e}");
+                }
+            },
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn queue_enqueue_gui(&mut self) {
+        let version = self
+            .catalog
+            .get(&self.selected)
+            .map(|e| e.version_label())
+            .unwrap_or_else(|| "0.2.0".into());
+        let version = version.trim_start_matches('v').to_string();
+        let action = format!("enqueue:{}:{}:4200000", self.selected, version);
+        self.queue_apply_gui(&action);
+    }
+
+    fn queue_pause_resume_gui(&mut self) {
+        let Some(entry) = self
+            .queue
+            .entries
+            .iter()
+            .find(|e| !e.state.is_terminal())
+            .cloned()
+        else {
+            self.status = "Download queue has no active entry to pause or resume.".into();
+            return;
+        };
+        let action = match entry.state {
+            QueueState::Active => format!("pause:{}", entry.app_id),
+            QueueState::Paused | QueueState::Failed => format!("resume:{}", entry.app_id),
+            QueueState::Queued => format!("start:{}", entry.app_id),
+            other => {
+                self.status = format!(
+                    "{} is {}; nothing to pause or resume.",
+                    entry.app_id,
+                    other.token()
+                );
+                return;
+            }
+        };
+        self.queue_apply_gui(&action);
+    }
+
+    fn seed_queue_demo(&mut self) {
+        self.persisted = false;
+        self.queue_demo = true;
+        self.queue = DownloadQueue::default();
+        let _ = self.queue.enqueue(
+            "com.crabbyfiles.notes",
+            "0.2.0",
+            4_200_000,
+            10,
+            3,
+            1_700_000_000,
+        );
+        let _ = self.queue.enqueue(
+            "com.crabbyfiles.mail",
+            "0.2.0",
+            6_800_000,
+            0,
+            3,
+            1_700_000_100,
+        );
+        let _ = self.queue.enqueue(
+            "com.crabbyfiles.office",
+            "0.2.0",
+            12_400_000,
+            0,
+            3,
+            1_700_000_200,
+        );
+        let _ = self.queue.start("com.crabbyfiles.notes", 2);
+        let _ = self.queue.progress("com.crabbyfiles.notes", 2_600_000);
+        let _ = self.queue.start("com.crabbyfiles.mail", 2);
+        let _ = self.queue.progress("com.crabbyfiles.mail", 900_000);
+        let _ = self.queue.pause("com.crabbyfiles.mail");
+        self.view = View::Detail;
+        self.open_queue_dialog();
+        self.status =
+            "Demo download-queue preview (in-memory only): changes are disabled and nothing persists"
                 .into();
     }
 
@@ -4662,6 +5047,8 @@ struct Layout {
     detail_uninstall: Option<Rect>,
     detail_artifact: Option<Rect>,
     detail_wishlist: Option<Rect>,
+    detail_reviews: Option<Rect>,
+    detail_queue: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -4711,6 +5098,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_uninstall = None;
     let mut detail_artifact = None;
     let mut detail_wishlist = None;
+    let mut detail_reviews = None;
+    let mut detail_queue = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -4730,6 +5119,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_uninstall = Some(Rect::new(cx + 308.0, top_h() + 158.0, 128.0, 38.0));
         detail_artifact = Some(Rect::new(cx + 448.0, top_h() + 158.0, 176.0, 38.0));
         detail_wishlist = Some(Rect::new(cx + 640.0, top_h() + 158.0, 150.0, 38.0));
+        detail_reviews = Some(Rect::new(cx + 128.0, top_h() + 204.0, 150.0, 38.0));
+        detail_queue = Some(Rect::new(cx + 290.0, top_h() + 204.0, 190.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -4805,6 +5196,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_uninstall,
         detail_artifact,
         detail_wishlist,
+        detail_reviews,
+        detail_queue,
         check_updates,
         updates_btn,
         channel_btn,
@@ -5087,6 +5480,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.wishlist_dialog {
         draw_wishlist_dialog(app, text, &mut p, w, h);
+    }
+    if app.reviews_dialog {
+        draw_reviews_dialog(app, text, &mut p, w, h);
+    }
+    if app.queue_dialog {
+        draw_queue_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -5407,6 +5806,19 @@ fn draw_library_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     draw_button(p, text, app, close, app.t("host_close"), false);
 }
 
+fn lines_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(760.0);
+    let dh = 470.0f32.min(h - 60.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn lines_button_rects(d: Rect) -> [Rect; 3] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 210.0, 36.0),
+        Rect::new(d.x() + 246.0, y, 200.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
 fn batch_dialog_rect(_app: &App, w: f32, h: f32) -> Rect {
     let dw = (w - 160.0).min(760.0);
     let dh = 580.0f32.min(h - 60.0);
@@ -5429,6 +5841,108 @@ fn batch_button_rects(d: Rect) -> [Rect; 4] {
         Rect::new(d.right() - 134.0, y, 110.0, 36.0),
     ]
 }
+
+fn draw_lines_dialog(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    title_key: &'static str,
+    note_key: &'static str,
+    lines: &[String],
+    buttons: [(&str, bool); 3],
+) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = lines_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t(title_key),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 72.0;
+    for wrapped in text.wrap(app.t(note_key), 12.5, d.width() - 48.0, 3) {
+        text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text_muted);
+        ly += 19.0;
+    }
+    ly += 10.0;
+    for line in lines.iter().skip(1) {
+        if ly > d.bottom() - 76.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 12.5, d.width() - 48.0, 2) {
+            if ly > d.bottom() - 76.0 {
+                break;
+            }
+            text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text);
+            ly += 19.0;
+        }
+    }
+    let rects = lines_button_rects(d);
+    draw_button(p, text, app, rects[0], buttons[0].0, buttons[0].1);
+    draw_button(p, text, app, rects[1], buttons[1].0, buttons[1].1);
+    draw_button(p, text, app, rects[2], buttons[2].0, buttons[2].1);
+}
+
+fn draw_reviews_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "reviews_title",
+        "reviews_note",
+        &app.reviews_lines(),
+        [
+            (app.t("reviews_submit"), false),
+            (app.t("reviews_approve"), false),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_queue_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "queue_title",
+        "queue_note",
+        &app.queue_lines(),
+        [
+            (app.t("queue_enqueue"), false),
+            (app.t("queue_pause_resume"), false),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
 fn draw_wishlist_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = &app.theme;
     let pal = app.a11y.palette(theme.kind);
@@ -6355,7 +6869,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         draw_button(p, text, app, back, &format!("< {}", app.t("back")), false);
     }
     // header card (opaque even in Glass)
-    let header = Rect::new(cx, top_h() + 58.0, cw, 150.0);
+    let header = Rect::new(cx, top_h() + 58.0, cw, 196.0);
     p.rounded_rect(header, 12.0, theme.dialog_card());
     p.border(header, 12.0, 1.0, theme.border);
     let tile = Rect::new(cx + 24.0, header.origin.y + 24.0, 80.0, 80.0);
@@ -6407,6 +6921,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     }
     if let Some(btn) = lay.detail_wishlist {
         draw_button(p, text, app, btn, app.t("wishlist_open"), false);
+    }
+    if let Some(btn) = lay.detail_reviews {
+        draw_button(p, text, app, btn, app.t("reviews_open"), false);
+    }
+    if let Some(btn) = lay.detail_queue {
+        draw_button(p, text, app, btn, app.t("queue_open"), false);
     }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
@@ -6630,7 +7150,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -6641,6 +7161,23 @@ Usage:
                read-only, transmits nothing)
   crabby-store --wishlist-toggle <app-id> [--collection <name>]
                [--home <dir>]  (wish/unwish locally)
+  crabby-store --reviews [--app-id <id>] [--home <dir>]
+               (Leap-33 local ratings/reviews + moderation
+               states; read-only, nothing published)
+  crabby-store --review-submit <app-id> --author <name>
+               --stars <1-5> --title <text> --body <text>
+               [--home <dir>]  (lands pending, local only)
+  crabby-store --review-moderate <review-id>
+               --state pending|approved|flagged|rejected
+               [--home <dir>]
+  crabby-store --download-queue [--home <dir>]
+               (Leap-33 download-queue state; read-only)
+  crabby-store --download-queue-apply <action> [--home <dir>]
+               (enqueue:<app>:<version>:<bytes>, start[:<app>],
+               pause/resume/retry/cancel:<app>,
+               progress:<app>:<bytes>, fail:<app>:<reason>,
+               verify-ok/verify-bad:<app>; state only, bytes
+               move via the verified-manifest path)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -7997,6 +8534,73 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+
+        if has("--reviews") || has("--review-submit") || has("--review-moderate") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut reviews = load_reviews(&home)?.unwrap_or_default();
+            if let Some(app_id) = arg_value(args, "--review-submit") {
+                if builtin_catalog().get(app_id).is_none() {
+                    return Err(format!("{app_id:?} is not in the catalog"));
+                }
+                let author =
+                    arg_value(args, "--author").ok_or("--review-submit needs --author <name>")?;
+                let stars: u8 = arg_value(args, "--stars")
+                    .ok_or("--review-submit needs --stars <1-5>")?
+                    .parse()
+                    .map_err(|_| "--stars must be 1-5")?;
+                let title =
+                    arg_value(args, "--title").ok_or("--review-submit needs --title <text>")?;
+                let body =
+                    arg_value(args, "--body").ok_or("--review-submit needs --body <text>")?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let review = reviews.submit(app_id, author, stars, title, body, now)?;
+                save_reviews(&home, &reviews)?;
+                println!(
+                    "review {} submitted pending (local only; not published)",
+                    review.id
+                );
+            }
+            if let Some(review_id) = arg_value(args, "--review-moderate") {
+                let state = ReviewState::parse(
+                    arg_value(args, "--state").ok_or("--review-moderate needs --state <state>")?,
+                )?;
+                let review = reviews.moderate(review_id, state)?;
+                save_reviews(&home, &reviews)?;
+                println!(
+                    "review {} now {} (local only)",
+                    review.id,
+                    review.state.token()
+                );
+            }
+            for line in reviews.lines(arg_value(args, "--app-id"), 512) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--download-queue") || has("--download-queue-apply") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut queue = load_queue(&home)?.unwrap_or_default();
+            if let Some(action) = arg_value(args, "--download-queue-apply") {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let entry = queue.apply(action, now)?;
+                save_queue(&home, &queue)?;
+                println!("queue: {}", entry.label());
+            }
+            for line in queue.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -8552,6 +9156,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--history",
         "--wishlist",
         "--wishlist-toggle",
+        "--reviews",
+        "--review-submit",
+        "--review-moderate",
+        "--download-queue",
+        "--download-queue-apply",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -8631,6 +9240,8 @@ fn main() {
                     Some("library-detail") => View::Library,
                     Some("batch") => View::Library,
                     Some("wishlist") => View::Detail,
+                    Some("reviews") => View::Detail,
+                    Some("queue") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -8789,6 +9400,16 @@ fn main() {
         // Labeled demo fixture with the wishlist dialog up;
         // toggles refuse, nothing persists.
         app.seed_wishlist_demo();
+    }
+    if args.iter().any(|a| a == "reviews") {
+        // Labeled demo fixture with the reviews dialog up;
+        // submit/approve refuse, nothing persists.
+        app.seed_reviews_demo();
+    }
+    if args.iter().any(|a| a == "queue") {
+        // Labeled demo fixture with the download-queue
+        // dialog up; changes refuse, nothing persists.
+        app.seed_queue_demo();
     }
     if args.iter().any(|a| a == "batch") {
         // Labeled demo fixture with the batch dialog up and
@@ -10508,6 +11129,56 @@ mod gui_wiring_tests {
                 .map(String::as_str),
             Some("Work")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap33_reviews_and_queue_dialogs_demo_refusal_and_persistence() {
+        let (mut app, dir) = a11y_app("leap33-reviews-queue");
+        app.seed_reviews_demo();
+        assert!(app.reviews_dialog);
+        assert_eq!(app.reviews.entries.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"reviews-dialog"), "{ids:?}");
+        assert!(ids.contains(&"reviews-submit"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        app.activate("reviews-submit");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!reviews_path(&dir).exists());
+        app.activate("reviews-approve");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        app.activate("reviews-close");
+        assert!(!app.reviews_dialog);
+        // Real submit + approve persist.
+        app.reviews_demo = false;
+        app.reviews = Reviews::default();
+        app.reviews_submit_gui();
+        assert!(app.status.contains("pending"), "{}", app.status);
+        app.reviews_approve_gui();
+        assert!(app.status.contains("approved"), "{}", app.status);
+        let loaded = load_reviews(&dir).unwrap().unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].state, ReviewState::Approved);
+
+        app.seed_queue_demo();
+        assert!(app.queue_dialog);
+        assert_eq!(app.queue.entries.len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"queue-dialog"), "{ids:?}");
+        assert!(ids.contains(&"queue-enqueue"), "{ids:?}");
+        app.activate("queue-enqueue");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!queue_path(&dir).exists());
+        app.activate("queue-close");
+        assert!(!app.queue_dialog);
+        app.queue_demo = false;
+        app.queue = DownloadQueue::default();
+        app.queue_enqueue_gui();
+        assert!(app.status.contains("queued"), "{}", app.status);
+        let loaded = load_queue(&dir).unwrap().unwrap();
+        assert_eq!(loaded.entries.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

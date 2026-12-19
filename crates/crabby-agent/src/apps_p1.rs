@@ -421,6 +421,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // local schedule rows are job/path metadata.
                 | "verify_signatures" | "rotation_plan" | "service_plan"
                 | "local_next_runs" | "local_due"
+                // Leap-33: verification schedule/history
+                // names job + snapshot ids and health.
+                | "verification_schedule"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -432,6 +435,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "library_audit"
                 // Leap-32: wishlist names user-picked apps.
                 | "wishlist_list"
+                // Leap-33: reviews carry user-written
+                // text; queue names apps/download state.
+                | "reviews_list" | "download_queue_list"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10316,6 +10322,26 @@ impl SemanticApp for BackupApp {
                         ("expected_fingerprint", "string", false),
                     ],
                 ),
+                // Leap-33 verification schedule + integrity
+                // history (assessment only; recording runs a
+                // real verification and appends evidence).
+                verb(
+                    "verification_schedule",
+                    false,
+                    &[("job_id", "string", true)],
+                ),
+                destructive(
+                    "set_verification_schedule",
+                    &[("job_id", "string", true), ("schedule", "string", true)],
+                ),
+                destructive(
+                    "record_verification",
+                    &[
+                        ("job_id", "string", true),
+                        ("snapshot_id", "string", false),
+                        ("tier", "string", false),
+                    ],
+                ),
                 verb(
                     "orchestration_plan",
                     false,
@@ -10663,6 +10689,17 @@ impl SemanticApp for BackupApp {
                     Err(e) => format!("Run one orchestrated backup tick (will refuse: {e})"),
                 }
             }
+            "set_verification_schedule" => format!(
+                "Set verification schedule of backup job {} to {:?} (persisted in the job directory; assessment only, nothing verifies itself in the background)",
+                arg_str(args, "job_id").unwrap_or("?"),
+                arg_str(args, "schedule").unwrap_or("?")
+            ),
+            "record_verification" => format!(
+                "Run {} verification of snapshot {} of backup job {} and append the result to its integrity history (full-hash re-hashes every file; manifest tier only proves the manifest parses; history is unsigned local evidence)",
+                opt_str(args, "tier").unwrap_or("full-hash"),
+                opt_str(args, "snapshot_id").filter(|s| !s.is_empty()).unwrap_or("latest"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
             other => format!("backup.{other}"),
         })
     }
@@ -12164,6 +12201,53 @@ impl SemanticApp for BackupApp {
                     "snapshots are additive; retention/GC are separate plan-first verbs",
                 )
             }
+            "verification_schedule" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .verification_schedule(&job_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("assessment only; no background daemon verifies anything"),
+                    ),
+                ]))
+            }
+            "set_verification_schedule" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let schedule = arg_str(args, "schedule")?.to_string();
+                let summary = self
+                    .api
+                    .set_verification_schedule(&job_id, &schedule, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("schedule", Json::s(&schedule)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "set the schedule again to change it; history is kept",
+                )
+            }
+            "record_verification" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let snapshot_id = opt_str(args, "snapshot_id").unwrap_or("").to_string();
+                let tier = opt_str(args, "tier").unwrap_or("").to_string();
+                let summary = self
+                    .api
+                    .record_verification(&job_id, &snapshot_id, &tier, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "the appended integrity record is evidence and is not removed by undo",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -13290,6 +13374,26 @@ impl SemanticApp for StoreApp {
                     "wishlist_toggle",
                     &[("app_id", "string", true), ("collection", "string", false)],
                 ),
+                // Leap-33 local reviews/moderation + download
+                // queue state (nothing published; queue moves
+                // no bytes).
+                verb("reviews_list", false, &[("app_id", "string", false)]),
+                destructive(
+                    "review_submit",
+                    &[
+                        ("app_id", "string", true),
+                        ("author", "string", true),
+                        ("stars", "integer", true),
+                        ("title", "string", true),
+                        ("body", "string", true),
+                    ],
+                ),
+                destructive(
+                    "review_moderate",
+                    &[("review_id", "string", true), ("state", "string", true)],
+                ),
+                verb("download_queue_list", false, &[]),
+                destructive("download_queue_apply", &[("action", "string", true)]),
                 // Leap-32 batch bus registration: the six
                 // facade batch verbs. Artifacts are
                 // app_id=/absolute/path file references,
@@ -13413,6 +13517,22 @@ impl SemanticApp for StoreApp {
                     "Wish/unwish {app_id} in collection {collection:?} in the local store wishlist (persisted in the store home; downloads, installs and transmits nothing)"
                 )
             }
+            "review_submit" => format!(
+                "Submit a {}-star local review of {} by {:?} titled {:?} (lands pending in the store home; published, transmitted and synced nowhere)",
+                opt_u64(args, "stars").map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+                arg_str(args, "app_id").unwrap_or("?"),
+                arg_str(args, "author").unwrap_or("?"),
+                arg_str(args, "title").unwrap_or("?")
+            ),
+            "review_moderate" => format!(
+                "Moderate local review {} to state {:?} (legal transitions only; local store home only, nothing published)",
+                arg_str(args, "review_id").unwrap_or("?"),
+                arg_str(args, "state").unwrap_or("?")
+            ),
+            "download_queue_apply" => format!(
+                "Apply download-queue action {:?} to the persisted queue state (state only: downloads, installs and executes nothing; bytes move via the verified-manifest path)",
+                arg_str(args, "action").unwrap_or("?")
+            ),
             "install_batch" | "install_batch_on_disk" => {
                 let requested = batch_requested_arg(args).unwrap_or_default();
                 let artifacts = batch_artifacts_arg(args).unwrap_or_default();
@@ -14664,6 +14784,82 @@ impl SemanticApp for StoreApp {
                         ("summary", Json::s(&summary)),
                     ]),
                     "toggle again to undo; nothing downloaded or installed",
+                )
+            }
+            "reviews_list" => {
+                let app_id = opt_str(args, "app_id").unwrap_or("").to_string();
+                let lines = self.api.reviews_list(&app_id, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&app_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local only; no server, account, publication or sync"),
+                    ),
+                ]))
+            }
+            "review_submit" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let author = arg_str(args, "author")?.to_string();
+                let stars_raw = opt_u64(args, "stars").ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing integer argument \"stars\"".into(),
+                })?;
+                let stars = u8::try_from(stars_raw).map_err(|_| BusError::InvalidInput {
+                    reason: "stars must be 1-5".into(),
+                })?;
+                let title = arg_str(args, "title")?.to_string();
+                let body = arg_str(args, "body")?.to_string();
+                let summary = self
+                    .api
+                    .review_submit(&app_id, &author, stars, &title, &body, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "moderate the review to rejected to withdraw it; nothing was published",
+                )
+            }
+            "review_moderate" => {
+                let review_id = arg_str(args, "review_id")?.to_string();
+                let state = arg_str(args, "state")?.to_string();
+                let summary = self
+                    .api
+                    .review_moderate(&review_id, &state, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("review_id", Json::s(&review_id)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "moderate again through a legal transition to change it",
+                )
+            }
+            "download_queue_list" => {
+                let lines = self.api.download_queue_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s(
+                            "queue state only; bytes move via the verified-manifest download path",
+                        ),
+                    ),
+                ]))
+            }
+            "download_queue_apply" => {
+                let action = arg_str(args, "action")?.to_string();
+                let summary = self
+                    .api
+                    .download_queue_apply(&action, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("action", Json::s(&action)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "apply the inverse queue action to undo; nothing was downloaded or installed",
                 )
             }
             "reclaim_library" => {

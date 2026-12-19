@@ -2623,6 +2623,27 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             mk(
+                "verification_schedule",
+                "Verification schedule + integrity history: due state, bounded recent records; runs nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "set_verification_schedule",
+                "Set the per-job verification schedule (assessment only; nothing verifies itself)",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "record_verification",
+                "Run a real verification of a snapshot and append the result to the integrity history",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
                 self.permissions.can_read,
@@ -2938,6 +2959,87 @@ impl AgentApi {
                 },
             ),
         ]
+    }
+
+    /// Verification schedule + integrity history (Leap-33):
+    /// schedule label, due assessment and bounded recent
+    /// records for one job. Read-only; runs no verification.
+    pub fn verification_schedule(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("verification_schedule", now)?;
+        let job = self.job(job_id)?.clone();
+        let history = crate::load_verify_history(&job.job_dir())
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = history.lines(now.max(0) as u64, 20);
+        self.log(
+            now,
+            "verification_schedule",
+            format!("{job_id}: {}", history.assess(now.max(0) as u64).summary()),
+            true,
+            "no state changed",
+        );
+        Ok(lines)
+    }
+
+    /// Set the verification schedule (control +
+    /// confirmation). Assessment only: nothing verifies
+    /// itself in the background.
+    pub fn set_verification_schedule(
+        &mut self,
+        job_id: &str,
+        schedule: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("set_verification_schedule", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let parsed = crate::VerifySchedule::parse(schedule)?;
+        let assessment = crate::set_verification_schedule(&job, parsed, now.max(0) as u64)?;
+        let summary = format!("{job_id}: {}; {}", parsed.label(), assessment.summary());
+        self.log(
+            now,
+            "set_verification_schedule",
+            summary.clone(),
+            true,
+            "set the schedule again to change it; records kept",
+        );
+        Ok(summary)
+    }
+
+    /// Run a real verification (latest snapshot when
+    /// `snapshot_id` is empty) and record the result in
+    /// the integrity history (control + confirmation).
+    /// Full-hash re-hashes; manifest tier is labelled.
+    pub fn record_verification(
+        &mut self,
+        job_id: &str,
+        snapshot_id: &str,
+        tier: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("record_verification", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let tier = if tier.is_empty() {
+            crate::VerifyTier::FullHash
+        } else {
+            crate::VerifyTier::parse(tier)?
+        };
+        let (record, assessment) =
+            crate::run_and_record_verification(&job, snapshot_id, tier, now.max(0) as u64)?;
+        let summary = format!(
+            "{job_id}: recorded {}; {}",
+            record.label(),
+            assessment.summary()
+        );
+        self.log(
+            now,
+            "record_verification",
+            summary.clone(),
+            record.healthy,
+            "record kept as evidence; re-verify to supersede",
+        );
+        Ok(summary)
     }
 
     fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {

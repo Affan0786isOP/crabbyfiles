@@ -262,6 +262,7 @@ pub use signing::{
 pub mod shared_store;
 pub mod timeline;
 pub mod verify_plan;
+pub mod verify_schedule;
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
     CatchUpPolicy, DueAssessment, DueState, GfsDecision, GfsPolicy,
@@ -290,6 +291,11 @@ pub use verify_plan::{
     VerifyEntry, VerifyEntryKind, VerifyFinding, VerifyGate, VerifyPolicy, MAX_CHAIN_DEPTH,
     MAX_FINDINGS_PER_POINT, MAX_SAMPLE_PATHS_LISTED, MAX_VERIFY_ENTRIES, MAX_VERIFY_POINTS,
     MAX_VERIFY_POLICY_TEXT_BYTES,
+};
+pub use verify_schedule::{
+    load_verify_history, run_and_record_verification, save_verify_history,
+    set_verification_schedule, verify_schedule_path, IntegrityRecord, VerifyAssessment,
+    VerifyDueState, VerifyHistory, VerifySchedule, VerifyTier, MAX_VERIFY_RECORDS,
 };
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -5506,6 +5512,19 @@ pub struct Args {
     /// due assessment with its schedule read as local
     /// wall-clock in the stated zone (Leap-32). Runs nothing.
     pub tz_due: Option<String>,
+    /// `--verify-schedule <job-id>`: print the job's
+    /// verification schedule + integrity history (Leap-33);
+    /// with `--verify-set <schedule>` set it first.
+    /// Read-only without `--verify-set`.
+    pub verify_schedule: Option<String>,
+    pub verify_set: Option<String>,
+    /// `--verify-record <job-id>`: run a real verification
+    /// (latest snapshot unless `--verify-snapshot`) and
+    /// append the result to the integrity history.
+    pub verify_record: Option<String>,
+    pub verify_snapshot: Option<String>,
+    /// `--verify-tier <manifest|full-hash>` (default full-hash).
+    pub verify_tier: Option<String>,
     /// `--skip-missed`: overdue jobs wait for next occurrence.
     pub skip_missed: bool,
     /// `--jobs <path>`: jobs file for the GUI / `--once`
@@ -6118,7 +6137,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             }
             "--shared-retire" => a.shared_retire = true,
             "--service-plan" | "--service-exe" | "--service-jobs" | "--tz-next" | "--tz"
-            | "--tz-due" => {
+            | "--tz-due" | "--verify-schedule" | "--verify-set" | "--verify-record"
+            | "--verify-snapshot" | "--verify-tier" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6129,6 +6149,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--service-jobs" => a.service_jobs = Some(v),
                     "--tz-next" => a.tz_next = Some(v),
                     "--tz-due" => a.tz_due = Some(v),
+                    "--verify-schedule" => a.verify_schedule = Some(v),
+                    "--verify-set" => a.verify_set = Some(v),
+                    "--verify-record" => a.verify_record = Some(v),
+                    "--verify-snapshot" => a.verify_snapshot = Some(v),
+                    "--verify-tier" => a.verify_tier = Some(v),
                     _ => a.tz = Some(v),
                 }
             }
@@ -6254,6 +6279,21 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if let Some(zone) = &a.tz {
         crate::service::TimeZone::parse(zone)?;
     }
+    if a.verify_schedule.is_some() && a.verify_record.is_some() {
+        return invalid("--verify-schedule and --verify-record cannot be combined");
+    }
+    if a.verify_set.is_some() && a.verify_schedule.is_none() {
+        return invalid("--verify-set needs --verify-schedule <job-id>");
+    }
+    if (a.verify_snapshot.is_some() || a.verify_tier.is_some()) && a.verify_record.is_none() {
+        return invalid("--verify-snapshot/--verify-tier need --verify-record <job-id>");
+    }
+    if let Some(schedule) = &a.verify_set {
+        crate::verify_schedule::VerifySchedule::parse(schedule).map_err(BackupError::Invalid)?;
+    }
+    if let Some(tier) = &a.verify_tier {
+        crate::verify_schedule::VerifyTier::parse(tier).map_err(BackupError::Invalid)?;
+    }
     let shared_cmds = [
         a.shared_store_plan.is_some(),
         a.shared_store_execute.is_some(),
@@ -6302,7 +6342,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline picks the state)
+                   bundle|rotate|timeline|verify-schedule picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -6363,6 +6403,22 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    read as local wall-clock in the stated
                    zone, from real history. Runs nothing;
                    the daemon tick itself stays UTC
+  --verify-schedule <job-id> [--jobs <path>]
+                   [--verify-set <daily|weekly|monthly|off|
+                   every:<days>d[:tier][@HH:MM+<mins>m]>]
+                   Print the job's verification schedule, due
+                   state and integrity report history;
+                   --verify-set sets the schedule first.
+                   Assessment only: nothing verifies itself
+                   in the background
+  --verify-record <job-id> [--jobs <path>]
+                   [--verify-snapshot <id>]
+                   [--verify-tier manifest|full-hash]
+                   Run a real verification (full-hash
+                   re-hashes every file; manifest tier only
+                   proves the manifest parses and says so)
+                   and append the result to the job's
+                   integrity history. Exit 1 when unhealthy
   --jobs <path>    Jobs file for the window / --once
                    (default: $CRABBY_BACKUP_JOBS or
                    ~/.config/crabby/backup-jobs.txt)

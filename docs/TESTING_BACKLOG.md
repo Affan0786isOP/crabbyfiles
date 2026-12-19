@@ -2340,6 +2340,54 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-33 chart/verify/reviews/queue (2026-12-19, chief/bos-next18)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 272 lib + 21 bin passed;
+      crabby-office 234 lib + 3 bin passed; crabby-store
+      203 lib + 33 bin passed; crabby-agent catalog pin
+      787 measured (778 base + 9 Leap-33 verbs).
+      Light/Dark/Glass renders visually read:
+      office-chart-analytics, backup-verify-schedule,
+      store-reviews, store-download-queue trios (chart QA
+      seed selection, schedule-button truncation and
+      store dialog sizing fixed and recaptured); gallery
+      recount exact: header == refs == disk == TOC ==
+      2223 (Backup 75, Office 84, Store 66).
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      9 Leap-33 BOS verbs are present on both sides.
+      CLI smoke: office --chart + bad-spec refusal;
+      backup add/run job, --verify-set weekly,
+      --verify-record full-hash + manifest, unknown-job
+      refusal, verify-schedule.txt 0600; store
+      review submit/list/moderate + bad-stars refusal,
+      reviews.txt 0600; queue enqueue/start/progress/
+      pause/resume/verify-ok + verify-bad/retry +
+      illegal-progress refusal, download-queue.txt 0600
+- [ ] Office chart analytics: editable chart parts in
+      XLSX/ODS/PPTX, real Excel/LibreOffice interop of
+      trendlines/error bars/data labels, live-host bus
+      grant for office.sheets_chart; real pointer/screen
+      reader/high-DPI, native-speaker review of es/fr/de
+- [ ] Backup verification schedule/history: a real
+      scheduling host/daemon that runs due verifications,
+      signed attestation of history, real backup targets/
+      restores on Windows/macOS/Linux; live-host bus
+      grant/confirmation for set/record verbs; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Store reviews + download queue: production Store
+      server/signing, review publication/moderation
+      backend and account identity if ever built, queue
+      fetcher wiring to the verified-manifest download
+      path with real artifacts; live-host bus
+      grant/confirmation for submit/moderate/apply; real
+      pointer/screen reader/high-DPI, native review
+
 ## Backup + Office + Store Leap-32 batch/wishlist/local-due/pivot (2026-12-19, chief/bos-next17)
 - [x] Offline evidence (2026-12-19, cargo --offline -j2,
       debuginfo=0): crabby-backup 270 lib + 20 bin passed;

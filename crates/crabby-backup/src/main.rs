@@ -17,7 +17,7 @@
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
 //!     restore-empty|verified|restored|restore-conflict|
 //!     jobs-error|editor-new|editor-edit|editor-error|
-//!     backup-progress|bundle|rotate|timeline|shared|orchestration|service picks the rendered state,
+//!     backup-progress|bundle|rotate|timeline|shared|orchestration|service|verify-schedule picks the rendered state,
 //!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
@@ -549,6 +549,14 @@ struct App {
     /// cycle, generated files/steps shown, nothing written
     /// or installed from here.
     service_dialog: bool,
+    /// Verification schedule dialog (Leap-33): schedule
+    /// cycle + two-step verify-latest-and-record over the
+    /// selected job's persisted integrity history. Demo
+    /// jobs show a labelled in-memory preview and refuse.
+    verify_dialog: bool,
+    verify_demo: bool,
+    verify_pending_record: bool,
+    verify_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -653,6 +661,10 @@ impl App {
             orch_pending_run: None,
             orch_note: String::new(),
             service_dialog: false,
+            verify_dialog: false,
+            verify_demo: false,
+            verify_pending_record: false,
+            verify_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1438,6 +1450,62 @@ impl App {
             }
             return;
         }
+        if self.verify_dialog {
+            let d = service_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "verify-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.verify_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "verify-summary",
+                HitMeta::button(self.verify_lines().join("; "))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            let rects = verify_button_rects(d);
+            for (rect, id, label) in [
+                (
+                    rects[0],
+                    "verify-cycle",
+                    tr(
+                        &self.locale,
+                        "verify.cycle",
+                        &[("schedule", &self.verify_schedule_label())],
+                    ),
+                ),
+                (
+                    rects[1],
+                    "verify-record",
+                    tr(
+                        &self.locale,
+                        if self.verify_pending_record {
+                            "verify.record_confirm"
+                        } else {
+                            "verify.record"
+                        },
+                        &[],
+                    ),
+                ),
+                (
+                    rects[2],
+                    "verify-close",
+                    tr(&self.locale, "action.close", &[]),
+                ),
+            ] {
+                let meta = HitMeta::button(label);
+                let meta = if id == "verify-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
         if self.service_dialog {
             let d = service_dialog_rect(w, h);
             self.hits.push_semantic(
@@ -1816,6 +1884,11 @@ impl App {
             HitMeta::button(tr(&self.locale, "action.orchestration", &[])).access_key('o'),
         );
         self.hits.push_semantic(
+            l.verify_sched_btn,
+            "verify-open",
+            HitMeta::button(tr(&self.locale, "action.verify_schedule", &[])),
+        );
+        self.hits.push_semantic(
             l.service_btn,
             "service-open",
             HitMeta::button(tr(&self.locale, "action.service", &[])).access_key('p'),
@@ -2034,6 +2107,14 @@ impl App {
                 self.orch_simulate = !self.orch_simulate;
             }
             "orch-run" => self.orch_run_action(),
+            "verify-open" => self.open_verify(),
+            "verify-close" => {
+                self.verify_dialog = false;
+                self.verify_pending_record = false;
+                self.pending_focus = Some("verify-open".into());
+            }
+            "verify-cycle" => self.verify_cycle_action(),
+            "verify-record" => self.verify_record_action(),
             "service-open" => self.open_service(),
             "service-close" => {
                 self.service_dialog = false;
@@ -2267,6 +2348,23 @@ impl App {
             match key {
                 Key::Escape => {
                     self.activate("orch-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.verify_dialog {
+            match key {
+                Key::Escape => {
+                    self.activate("verify-close");
                     return true;
                 }
                 Key::Tab => {
@@ -3320,6 +3418,157 @@ impl App {
         }
         lines
     }
+
+    fn open_verify(&mut self) {
+        self.verify_dialog = true;
+        self.verify_pending_record = false;
+        self.verify_demo = !self.real;
+        self.verify_note = if self.verify_demo {
+            tr(&self.locale, "status.verify_demo", &[])
+        } else {
+            String::new()
+        };
+        self.status = tr(&self.locale, "status.verify_open", &[]);
+        self.pending_focus = Some("verify-cycle".into());
+    }
+
+    /// Demo fixture history (labelled, in-memory only):
+    /// weekly full-hash schedule with two records, so the
+    /// dialog can be screenshot/QA'd. Nothing persists.
+    fn verify_demo_history(&self) -> VerifyHistory {
+        let mut history = VerifyHistory::default();
+        let _ = history.set_schedule(VerifySchedule::default());
+        let now = now_unix();
+        let _ = history.record(IntegrityRecord {
+            at_unix: now.saturating_sub(6 * 86_400),
+            snapshot_id: "demo-snapshot-1".into(),
+            tier: VerifyTier::FullHash,
+            healthy: true,
+            checked_files: 128,
+            failures: 0,
+        });
+        let _ = history.record(IntegrityRecord {
+            at_unix: now.saturating_sub(86_400),
+            snapshot_id: "demo-snapshot-2".into(),
+            tier: VerifyTier::FullHash,
+            healthy: true,
+            checked_files: 131,
+            failures: 0,
+        });
+        history
+    }
+
+    fn verify_history(&self) -> std::result::Result<VerifyHistory, String> {
+        if self.verify_demo {
+            return Ok(self.verify_demo_history());
+        }
+        let job = self.selected_job();
+        load_verify_history(&job.job_dir())
+            .map(|h| h.unwrap_or_default())
+            .map_err(|e| format!("verify-schedule file refused ({e}); not overwriting it"))
+    }
+
+    fn verify_schedule_label(&self) -> String {
+        match self.verify_history() {
+            Ok(history) => match history.schedule {
+                Some(s) if s.enabled => {
+                    format!("every {}d {}", s.interval_days, s.tier.token())
+                }
+                Some(_) => "off".into(),
+                None => "none set".into(),
+            },
+            Err(e) => e,
+        }
+    }
+
+    fn verify_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "verify.note", &[])];
+        if self.verify_demo {
+            lines.push(tr(&self.locale, "status.verify_demo", &[]));
+        }
+        match self.verify_history() {
+            Ok(history) => lines.extend(history.lines(now_unix(), 8)),
+            Err(e) => lines.push(e),
+        }
+        if !self.verify_note.is_empty() && !self.verify_demo {
+            lines.push(self.verify_note.clone());
+        }
+        lines
+    }
+
+    fn verify_cycle_action(&mut self) {
+        if self.verify_demo {
+            self.status = tr(&self.locale, "status.verify_demo", &[]);
+            return;
+        }
+        let job = self.selected_job();
+        let current = match load_verify_history(&job.job_dir()) {
+            Ok(h) => h.unwrap_or_default().schedule,
+            Err(e) => {
+                self.verify_note =
+                    format!("verify-schedule file refused ({e}); not overwriting it");
+                self.status = self.verify_note.clone();
+                return;
+            }
+        };
+        let presets = ["daily", "weekly", "monthly", "off"];
+        let next = match current {
+            None => "weekly",
+            Some(s) if !s.enabled => "daily",
+            Some(s) if s.interval_days == 1 => "weekly",
+            Some(s) if s.interval_days == 7 => "monthly",
+            Some(s) if s.interval_days == 30 => "off",
+            Some(_) => "weekly",
+        };
+        let _ = presets;
+        match VerifySchedule::parse(next)
+            .and_then(|schedule| set_verification_schedule(&job, schedule, now_unix()))
+        {
+            Ok(assessment) => {
+                self.verify_pending_record = false;
+                self.verify_note = format!(
+                    "{}: {}",
+                    VerifySchedule::parse(next)
+                        .map(|s| s.label())
+                        .unwrap_or_default(),
+                    assessment.summary()
+                );
+                self.status = self.verify_note.clone();
+            }
+            Err(e) => {
+                self.verify_note = e;
+                self.status = self.verify_note.clone();
+            }
+        }
+    }
+
+    fn verify_record_action(&mut self) {
+        if self.verify_demo {
+            self.status = tr(&self.locale, "status.verify_demo", &[]);
+            return;
+        }
+        if !self.verify_pending_record {
+            self.verify_pending_record = true;
+            self.verify_note =
+                "Review the schedule and history, then confirm: the latest snapshot is re-hashed and the result appended to the integrity history."
+                    .into();
+            self.status = self.verify_note.clone();
+            return;
+        }
+        self.verify_pending_record = false;
+        let job = self.selected_job();
+        match run_and_record_verification(&job, "", VerifyTier::FullHash, now_unix()) {
+            Ok((record, assessment)) => {
+                self.verify_note = format!("Recorded {}; {}", record.label(), assessment.summary());
+                self.status = self.verify_note.clone();
+            }
+            Err(e) => {
+                self.verify_note = format!("Verification refused: {e}");
+                self.status = self.verify_note.clone();
+            }
+        }
+    }
+
     fn open_service(&mut self) {
         self.service_dialog = true;
         self.status = tr(&self.locale, "status.service_open", &[]);
@@ -3968,6 +4217,7 @@ struct Layout {
     shared_btn: Rect,
     orch_btn: Rect,
     service_btn: Rect,
+    verify_sched_btn: Rect,
     new_job_btn: Rect,
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
@@ -4000,17 +4250,18 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
         health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
         bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
-        // Second button row, nine actions (Leap-31 added
-        // Service plan): widths fit 340..1156 at 1180 wide.
-        new_job_btn: Rect::new(340.0, 448.0, 76.0, 36.0),
-        edit_job_btn: Rect::new(424.0, 448.0, 72.0, 36.0),
-        toggle_job_btn: Rect::new(504.0, 448.0, 80.0, 36.0),
-        repair_btn: Rect::new(592.0, 448.0, 84.0, 36.0),
-        timeline_btn: Rect::new(684.0, 448.0, 76.0, 36.0),
-        shared_btn: Rect::new(768.0, 448.0, 84.0, 36.0),
-        rotate_btn: Rect::new(860.0, 448.0, 76.0, 36.0),
-        orch_btn: Rect::new(944.0, 448.0, 116.0, 36.0),
-        service_btn: Rect::new(1068.0, 448.0, 88.0, 36.0),
+        // Second button row, ten actions (Leap-33 added
+        // Verify schedule): widths fit 340..1156 at 1180.
+        new_job_btn: Rect::new(340.0, 448.0, 64.0, 36.0),
+        edit_job_btn: Rect::new(412.0, 448.0, 64.0, 36.0),
+        toggle_job_btn: Rect::new(484.0, 448.0, 72.0, 36.0),
+        repair_btn: Rect::new(564.0, 448.0, 76.0, 36.0),
+        timeline_btn: Rect::new(648.0, 448.0, 68.0, 36.0),
+        shared_btn: Rect::new(724.0, 448.0, 76.0, 36.0),
+        rotate_btn: Rect::new(808.0, 448.0, 68.0, 36.0),
+        orch_btn: Rect::new(884.0, 448.0, 96.0, 36.0),
+        service_btn: Rect::new(988.0, 448.0, 76.0, 36.0),
+        verify_sched_btn: Rect::new(1072.0, 448.0, 84.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -4452,6 +4703,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app,
         text,
         &mut p,
+        l.verify_sched_btn,
+        &tr(&app.locale, "action.verify_schedule", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
         l.service_btn,
         &tr(&app.locale, "action.service", &[]),
         false,
@@ -4599,6 +4858,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.service_dialog {
         draw_service_dialog(app, text, &mut p, w, h);
+    }
+    if app.verify_dialog {
+        draw_verify_dialog(app, text, &mut p, w, h);
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
@@ -5298,6 +5560,96 @@ fn draw_orch_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             *rect,
             &text.fit(&labels[i], 13.5, rect.width() - 12.0),
             i == 3 && app.orch_pending_run.is_some(),
+        );
+    }
+}
+
+fn verify_button_rects(d: Rect) -> [Rect; 3] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 300.0, 36.0),
+        Rect::new(d.x() + 336.0, y, 240.0, 36.0),
+        Rect::new(d.right() - 104.0, y, 80.0, 36.0),
+    ]
+}
+
+fn draw_verify_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = service_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme, Glass included.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.verify_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    draw_wrapped_note(
+        text,
+        p,
+        &tr(&app.locale, "verify.note", &[]),
+        d.x() + 24.0,
+        d.y() + 72.0,
+        d.width() - 48.0,
+        12.0,
+        pal.muted,
+        3,
+    );
+    for (i, line) in app.verify_lines().iter().skip(1).take(12).enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, d.width() - 48.0),
+            d.x() + 24.0,
+            d.y() + 150.0 + i as f32 * 24.0,
+            13.0,
+            pal.text,
+        );
+    }
+    let rects = verify_button_rects(d);
+    let labels = [
+        tr(
+            &app.locale,
+            "verify.cycle",
+            &[("schedule", &app.verify_schedule_label())],
+        ),
+        tr(
+            &app.locale,
+            if app.verify_pending_record {
+                "verify.record_confirm"
+            } else {
+                "verify.record"
+            },
+            &[],
+        ),
+        tr(&app.locale, "action.close", &[]),
+    ];
+    for (i, rect) in rects.iter().enumerate() {
+        button(
+            app,
+            text,
+            p,
+            *rect,
+            &text.fit(&labels[i], 13.5, rect.width() - 12.0),
+            i == 1 && app.verify_pending_record,
         );
     }
 }
@@ -6295,6 +6647,7 @@ enum RenderState {
     Shared,
     Orchestration,
     Service,
+    VerifySchedule,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -6317,6 +6670,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "shared" => Some(RenderState::Shared),
         "orchestration" => Some(RenderState::Orchestration),
         "service" => Some(RenderState::Service),
+        "verify-schedule" => Some(RenderState::VerifySchedule),
         _ => None,
     }
 }
@@ -6501,6 +6855,13 @@ fn apply_render_state(app: &mut App, state: RenderState) {
             // line is visible in the shot.
             app.open_service();
             app.service_zone_idx = 1;
+        }
+        RenderState::VerifySchedule => {
+            // Demo mode shows the labelled in-memory
+            // preview; real mode shows the selected job's
+            // persisted schedule/history. Nothing records
+            // for a screenshot.
+            app.open_verify();
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -7759,6 +8120,95 @@ fn main() {
         }
         return;
     }
+
+    if args.verify_schedule.is_some() || args.verify_record.is_some() {
+        // Leap-33: verification schedule + integrity
+        // history over the jobs file.
+        let Some(jobs_file) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file (pass --jobs <path>)");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(jobs_file) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!(
+                    "crabby-backup: cannot load jobs file {}: {e}",
+                    jobs_file.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let job_id = args
+            .verify_schedule
+            .as_deref()
+            .or(args.verify_record.as_deref())
+            .unwrap_or_default();
+        let Some(job) = jobs.iter().find(|j| j.id == job_id) else {
+            eprintln!(
+                "crabby-backup: no backup job with id {job_id:?} in {}",
+                jobs_file.display()
+            );
+            std::process::exit(2);
+        };
+        let now = now_unix();
+        if let Some(schedule_text) = &args.verify_set {
+            let schedule = match VerifySchedule::parse(schedule_text) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(e) = set_verification_schedule(job, schedule, now) {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+            println!("{}: {}", job.id, schedule.label());
+        }
+        if args.verify_schedule.is_some() {
+            match load_verify_history(&job.job_dir()) {
+                Ok(history) => {
+                    for line in history.unwrap_or_default().lines(now, 256) {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        let tier = match args.verify_tier.as_deref() {
+            None => VerifyTier::FullHash,
+            Some(text) => match VerifyTier::parse(text) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            },
+        };
+        match run_and_record_verification(
+            job,
+            args.verify_snapshot.as_deref().unwrap_or_default(),
+            tier,
+            now,
+        ) {
+            Ok((record, assessment)) => {
+                println!("{}: recorded {}", job.id, record.label());
+                println!("{}", assessment.summary());
+                if !record.healthy {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let Some(jobs_path) = &args.orchestration_plan {
         // Leap-22: print the wave plan for jobs due now;
         // runs nothing, writes nothing.
@@ -8972,5 +9422,43 @@ mod gui_wiring_tests {
         assert!(app.handle_key(Key::Escape, Modifiers::NONE));
         assert!(!app.service_dialog);
         assert_eq!(parse_render_state("service"), Some(RenderState::Service));
+    }
+
+    #[test]
+    fn leap33_verify_schedule_dialog_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "verify-open"));
+        app.activate("verify-open");
+        assert!(app.verify_dialog);
+        assert!(app.verify_demo);
+        let lines = app.verify_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("demo-snapshot")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"verify-dialog"), "{ids:?}");
+        assert!(ids.contains(&"verify-cycle"), "{ids:?}");
+        assert!(!ids.contains(&"service-open"), "modal: {ids:?}");
+        app.activate("verify-cycle");
+        assert!(
+            app.status.contains("demo") || app.status.contains("Demo"),
+            "{}",
+            app.status
+        );
+        app.activate("verify-record");
+        assert!(
+            app.status.contains("demo") || app.status.contains("Demo"),
+            "{}",
+            app.status
+        );
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.verify_dialog);
+        assert_eq!(
+            parse_render_state("verify-schedule"),
+            Some(RenderState::VerifySchedule)
+        );
     }
 }

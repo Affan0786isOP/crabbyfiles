@@ -283,6 +283,15 @@ pub const KEYS: &[&str] = &[
     "service.due_line",
     "a11y.service_dialog",
     "status.service_open",
+    "action.verify_schedule",
+    "dialog.verify_title",
+    "verify.note",
+    "verify.cycle",
+    "verify.record",
+    "verify.record_confirm",
+    "a11y.verify_dialog",
+    "status.verify_open",
+    "status.verify_demo",
 ];
 
 fn catalog(language: &str, key: &str) -> Option<&'static str> {
@@ -653,6 +662,15 @@ const EN: &[(&str, &str)] = &[
     ("service.due_line", "Local due in {zone}: {summary} (assessment only; daemon tick stays UTC)"),
     ("a11y.service_dialog", "OS service plan dialog"),
     ("status.service_open", "Service plan open. Plan only; nothing written or installed. Esc closes."),
+    ("action.verify_schedule", "Verify..."),
+    ("dialog.verify_title", "Verification schedule / integrity history"),
+    ("verify.note", "Assessment only: nothing verifies itself in the background. Recording runs the real re-hash of the latest snapshot and appends unsigned local evidence."),
+    ("verify.cycle", "Schedule: {schedule}"),
+    ("verify.record", "Verify latest + record..."),
+    ("verify.record_confirm", "Confirm verify + record"),
+    ("a11y.verify_dialog", "Verification schedule dialog"),
+    ("status.verify_open", "Verification schedule open. Esc closes."),
+    ("status.verify_demo", "Demo verification preview (in-memory only): recording is disabled and nothing persists"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -938,6 +956,15 @@ const ES: &[(&str, &str)] = &[
     ("service.due_line", "Vencimiento local en {zone}: {summary} (solo evaluación; el ciclo sigue en UTC)"),
     ("a11y.service_dialog", "Diálogo del plan de servicio"),
     ("status.service_open", "Plan de servicio abierto. Solo un plan; nada escrito ni instalado. Esc cierra."),
+    ("action.verify_schedule", "Verificar..."),
+    ("dialog.verify_title", "Verificación programada / historial de integridad"),
+    ("verify.note", "Solo evaluación: nada se verifica en segundo plano. Registrar ejecuta la reverificación real de la última instantánea y añade evidencia local sin firmar."),
+    ("verify.cycle", "Programa: {schedule}"),
+    ("verify.record", "Verificar última + registrar..."),
+    ("verify.record_confirm", "Confirmar verificar + registrar"),
+    ("a11y.verify_dialog", "Diálogo de verificación programada"),
+    ("status.verify_open", "Verificación programada abierta. Esc cierra."),
+    ("status.verify_demo", "Vista demo (solo memoria): registrar está desactivado y nada persiste"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -1223,6 +1250,15 @@ const DE: &[(&str, &str)] = &[
     ("service.due_line", "Lokale Fälligkeit in {zone}: {summary} (nur Bewertung; Takt bleibt UTC)"),
     ("a11y.service_dialog", "Dialog zum OS-Dienstplan"),
     ("status.service_open", "Dienstplan offen. Nur ein Plan; nichts geschrieben oder installiert. Esc schließt."),
+    ("action.verify_schedule", "Prüfen..."),
+    ("dialog.verify_title", "Prüfplan / Integritätsverlauf"),
+    ("verify.note", "Nur Bewertung: nichts prüft sich im Hintergrund. Aufzeichnen führt die echte Neu-Hash-Prüfung der neuesten Momentaufnahme aus und hängt unsignierte lokale Evidenz an."),
+    ("verify.cycle", "Plan: {schedule}"),
+    ("verify.record", "Neueste prüfen + aufzeichnen..."),
+    ("verify.record_confirm", "Prüfen + Aufzeichnen bestätigen"),
+    ("a11y.verify_dialog", "Prüfplan-Dialog"),
+    ("status.verify_open", "Prüfplan offen. Esc schließt."),
+    ("status.verify_demo", "Demo-Vorschau (nur Speicher): Aufzeichnen ist deaktiviert, nichts wird gespeichert"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1508,6 +1544,15 @@ const FR: &[(&str, &str)] = &[
     ("service.due_line", "Échéance locale en {zone} : {summary} (évaluation seule ; le cycle reste en UTC)"),
     ("a11y.service_dialog", "Dialogue du plan de service"),
     ("status.service_open", "Plan de service ouvert. Plan uniquement ; rien d'écrit ni d'installé. Échap ferme."),
+    ("action.verify_schedule", "Vérifier..."),
+    ("dialog.verify_title", "Vérification planifiée / historique d'intégrité"),
+    ("verify.note", "Évaluation uniquement : rien ne se vérifie en arrière-plan. Enregistrer relance le vrai re-hachage du dernier instantané et ajoute une preuve locale non signée."),
+    ("verify.cycle", "Plan : {schedule}"),
+    ("verify.record", "Vérifier le dernier + enregistrer..."),
+    ("verify.record_confirm", "Confirmer vérification + enregistrement"),
+    ("a11y.verify_dialog", "Dialogue de vérification planifiée"),
+    ("status.verify_open", "Vérification planifiée ouverte. Échap ferme."),
+    ("status.verify_demo", "Aperçu démo (mémoire uniquement) : enregistrement désactivé, rien ne persiste"),
 ];
 
 #[cfg(test)]

@@ -8,6 +8,42 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-33, chief/bos-next18)
+
+- Office: chart analytics (trendlines linear/log/exp/
+  power/poly2/moving-average, forecast, error bars,
+  data labels) from one shared model behind Sheets
+  Data > Chart modal (drawn bars/trendline/error caps,
+  preset cycling, en/es/fr/de), CLI `--chart/--range/
+  --spec`, bus `office.sheets_chart` sensitive read.
+  Analytics only; no editable chart part exported.
+- Backup: verification schedule + integrity report
+  history (manifest vs full-hash tiers, due/overdue
+  assessment, append-only records, strict atomic 0600
+  persistence) behind GUI Verify... dialog, CLI
+  `--verify-schedule/--verify-set/--verify-record`,
+  bus `backup.verification_schedule` sensitive read +
+  set/record confirmation-gated. Assessment only, no
+  background daemon; unsigned local evidence.
+- Store: ratings/reviews + moderation states
+  (pending/approved/flagged/rejected, legal transitions,
+  approved-only aggregates, strict atomic 0600) behind
+  Detail > Reviews dialog, CLI
+  `--reviews/--review-submit/--review-moderate`, bus
+  `store.reviews_list` sensitive read + submit/moderate
+  confirmation-gated. Local only, nothing published.
+- Store: download queue pause/resume/retry + integrity
+  states (persisted queue state, priority/concurrency
+  bounds, ETA, forged-Ready refusal) behind Detail >
+  Download queue dialog, CLI
+  `--download-queue/--download-queue-apply`, bus
+  `store.download_queue_list` sensitive read + apply
+  confirmation-gated. State only; bytes move via the
+  verified-manifest path. Catalog 778 -> 787 measured.
+  Still open: production server/signing, real-host
+  proof, editable chart parts, verification daemon,
+  review publication backend, queue fetcher wiring.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-32, chief/bos-next17)
 
 - Store: batch install/uninstall GUI dialog (Updates +

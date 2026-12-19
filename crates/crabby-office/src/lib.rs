@@ -37,6 +37,7 @@
 //! Honest limits live in `GAPS.md` in this crate.
 
 pub mod agent;
+pub mod chart;
 pub mod compare;
 pub mod export;
 pub mod history;
@@ -53,6 +54,10 @@ pub mod ui;
 pub mod writer;
 
 pub use agent::{Capability, OfficeAction, OfficeAgent, OfficeModels};
+pub use chart::{
+    analyse_chart, series_from_sheet, ChartPoint, ChartReport, ChartSpec, ErrorKind, LabelKind,
+    TrendKind, MAX_CHART_POINTS, MAX_FORECAST, MAX_LABEL_CHARS,
+};
 pub use compare::{
     compare_documents, plan_merge, ChangeKind, CompareReport, CompareRow, MergePlan, MergePolicy,
     MergeRow, MergeRowKind, WordSpan, MAX_COMPARE_BLOCKS, MAX_COMPARE_CHARS,

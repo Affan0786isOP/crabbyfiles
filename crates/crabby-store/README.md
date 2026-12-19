@@ -575,6 +575,41 @@ plan names app + collection; both refuse without a host
 store home). Wishing downloads, installs and transmits
 nothing; there is no account, sharing or sync backend.
 
+Leap-33 adds ratings/reviews + moderation and a download
+queue, both local-only. Reviews (`src/reviews.rs`):
+pending/approved/flagged/rejected states with legal
+transitions only, one active review per author per app,
+approved-only star aggregates, strict atomic 0600
+`reviews.txt` in the store home (symlink/corrupt/
+oversized refused); Detail > Reviews dialog (submit a
+local 5-star review landing pending, approve first
+pending; demo fixture refuses and persists nothing;
+en/es/fr/de), CLI `--reviews [--app-id <id>]`,
+`--review-submit <app-id> --author/--stars/--title/
+--body`, `--review-moderate <review-id> --state <state>`;
+bus `store.reviews_list` (sensitive read, user-written
+text) + `store.review_submit` + `store.review_moderate`
+(confirmation-gated). Nothing is published, transmitted
+or synced; there is no account or moderation backend.
+Download queue (`src/download_queue.rs`): persisted
+queue state (queued/active/paused/verifying/ready/
+failed/cancelled, size/hash integrity states,
+pause/resume/retry, priority + concurrency bounds, ETA;
+strict atomic 0600 `download-queue.txt`, a forged Ready
+without hash-ok refuses on load); Detail > Download
+queue dialog (enqueue selected app, pause/resume;
+demo fixture refuses and persists nothing; en/es/fr/de),
+CLI `--download-queue` and
+`--download-queue-apply <action>` (shared action
+spelling), bus `store.download_queue_list` (sensitive
+read) + `store.download_queue_apply`
+(confirmation-gated). State only: the queue downloads,
+installs and executes nothing; bytes still move through
+the verified-manifest download path and install stays a
+separate step. Still owed: production server/signing,
+review publication backend, queue fetcher wiring and
+real Windows/macOS proof.
+
 ## Tests
 
 ```sh
