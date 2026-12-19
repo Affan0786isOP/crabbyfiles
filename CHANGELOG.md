@@ -7,6 +7,42 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Sandbox resume execution (2026-12-18)
+- **Interrupted journaled sandbox runs can resume**: new
+  `execute_sandbox_resume` and helper
+  `--execute-sandbox ... --journal <path> --resume`
+  (strict rc2 args: `--resume` requires `--execute-sandbox`
+  and `--journal`, no repeats, refused with
+  `--validate`/`--execute`; the `journal` event carries
+  `resume=true`). Resume runs only on a `Resume` verdict
+  identity-bound to the presented manifest (sealed digest,
+  device/serial, job sequence); missing, unreadable,
+  identity-mismatched and not-started/completed/
+  manual-intervention journals refuse
+  (`journal-missing`/`journal-unreadable`/
+  `journal-identity-mismatch`/`journal-not-resumable`)
+  with the journal untouched. `Done` jobs are skipped —
+  the GPT is not rewritten when `partition` is already
+  done — the partial target tree is accepted only under
+  `--resume`, and the journal transitions back to running,
+  saving per job start/done/failure to `Completed`.
+  Sandbox form only; real execution stays gate-refused,
+  and journal placement plus QEMU power-loss and
+  real-hardware recovery proof remain owed (gates 3/5).
+
+### Family-gate auto-publish (2026-12-18)
+- **Session loop publishes the family-gate seam**:
+  `crabby-shell session-services --family-child NAME` now
+  auto-publishes `applets/family-gate.txt` whenever the
+  verdict changes, so crabby-login/crabby-lock (via
+  `CRABBY_FAMILY_GATE_FILE`) see bedtime/screen-time/category
+  blocks without a manual `family-gate --publish`. Publishing
+  happens even under `--dry-run` (dry-run only stops the idle
+  actuators); `--no-family-gate-publish` (strict rc2 args)
+  opts out, and the loop summary reports
+  `family_gate_publishes`/`family_gate_errors`. Fixture/model
+  evidence only; live greeter/session enforcement still owed.
+
 ### Journal-wired sandbox execution (2026-12-18)
 - **Recovery journal written during sandbox runs**: the
   #639 journal/classifier had no writer. New
