@@ -19,13 +19,17 @@ use crate::brush_engine::BrushPreset;
 use crate::canvas::{encode_bmp, Canvas, Histogram, History};
 use crate::cmyk::{self, InkCoverage};
 use crate::color_mgmt::{self, GamutReport};
+use crate::frequency::{self, SpectrumReport};
 use crate::imaging::{self, FillMetric, ImageStats, WandReport};
 use crate::png::encode_png_rgba;
 use crate::pro_tools::{
     self, DitherMethod, DitherPreview, MeasureUnit, Measurement, PathStats, SeamScore,
 };
+use crate::procedural::{self, FieldStats, PatternKind, PatternSpec};
 use crate::segment::{self, ComponentMap, Connectivity};
 use crate::studio::{self, ArrowHeads, SymmetryMode, TrimMode};
+use crate::surface_maps::{self, HeightSource, SurfaceReport};
+use crate::warp_mesh::MeshWarp;
 
 /// Audit trail bound: refusal spam must not grow memory
 /// without limit. Oldest entries drop first; see
@@ -494,6 +498,83 @@ impl AgentApi {
             .ok_or_else(|| "canvas dimensions do not match its pixel buffer".into())
     }
 
+    /// Frequency-domain summary of the canvas (read-only;
+    /// Leap-10): band energies, spectral entropy and the
+    /// dominant periodic-pattern period, if any.
+    pub fn spectrum_report(&self) -> Result<SpectrumReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        frequency::spectrum_report(&self.canvas)
+            .ok_or_else(|| "canvas dimensions do not match its pixel buffer".into())
+    }
+
+    /// Implied-surface summary (read-only; Leap-10): height,
+    /// slope and occlusion statistics of the canvas treated
+    /// as a relief. `strength` is the normal strength.
+    pub fn surface_report(&self, strength: f32) -> Result<SurfaceReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        surface_maps::surface_report(&self.canvas, HeightSource::Luma, strength)
+            .ok_or_else(|| "canvas dimensions do not match its pixel buffer".into())
+    }
+
+    /// Statistics of a procedural pattern field at canvas
+    /// size (read-only; Leap-10), without rendering it.
+    /// `pattern` is a `PatternKind` name ("clouds", "marble",
+    /// "wood", "checker", "bricks", "cells", "cracks",
+    /// "ridged", "warped").
+    pub fn pattern_stats(
+        &self,
+        pattern: &str,
+        seed: u64,
+        scale: f32,
+    ) -> Result<FieldStats, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if pattern.len() > 16 {
+            return Err("pattern name is too long".into());
+        }
+        let kind = PatternKind::from_name(pattern)
+            .ok_or_else(|| format!("unknown pattern {:?}", sanitize(pattern, 16)))?;
+        let mut spec = PatternSpec::new(kind, seed);
+        spec.scale = scale;
+        // Preview at a bounded size: statistics, not pixels.
+        let width = self.canvas.width.min(256);
+        let height = self.canvas.height.min(256);
+        let field = procedural::pattern_field(&spec, width, height)
+            .ok_or_else(|| String::from("canvas size cannot be pattern-planned"))?;
+        procedural::field_stats(&field).ok_or_else(|| "pattern field has no finite samples".into())
+    }
+
+    /// Mesh-warp summary for caller-supplied displacements
+    /// (read-only; Leap-10): `(energy, max displacement,
+    /// folded cell count)` against the canvas size.
+    pub fn mesh_report(
+        &self,
+        cols: usize,
+        rows: usize,
+        displacements: Vec<(f32, f32)>,
+    ) -> Result<(f32, f32, usize), String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        let mesh = MeshWarp::from_displacements(cols, rows, displacements)
+            .ok_or_else(|| String::from("displacement count does not match the mesh grid"))?;
+        Ok((
+            mesh.energy(),
+            mesh.max_displacement(),
+            mesh.folded_cells(self.canvas.width, self.canvas.height)
+                .len(),
+        ))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -628,6 +709,34 @@ impl AgentApi {
             ActionInfo {
                 name: "gamut_report",
                 description: "Out-of-gamut pixel count at a total-ink limit (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "spectrum_report",
+                description: "Frequency band energies and dominant period (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "surface_report",
+                description: "Height/slope/occlusion relief summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "pattern_stats",
+                description: "Procedural pattern field statistics (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "mesh_report",
+                description: "Mesh-warp energy and fold count (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -2118,5 +2227,50 @@ mod tests {
         assert!(denied.otsu_threshold().is_err());
         assert!(denied.components(128, false, false).is_err());
         assert!(denied.ink_coverage(1.0, 3.0).is_err());
+    }
+
+    #[test]
+    fn leap10_read_verbs_gated_and_listed() {
+        let mut canvas = Canvas::new(64, 64, 0xff80_8080);
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let v = if x % 8 < 4 { 40u32 } else { 215 };
+                canvas.pixels[y * 64 + x] = 0xff00_0000 | (v << 16) | (v << 8) | v;
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let spectrum = api.spectrum_report().unwrap();
+        assert!(spectrum.dc_fraction < 1.0);
+        let surface = api.surface_report(2.0).unwrap();
+        assert_eq!((surface.width, surface.height), (64, 64));
+        let stats = api.pattern_stats("marble", 7, 4.0).unwrap();
+        assert!(stats.std_dev > 0.0);
+        assert!(api.pattern_stats("nope", 7, 4.0).is_err());
+        let (energy, max_disp, folds) = api.mesh_report(3, 3, vec![(0.0, 0.0); 9]).unwrap();
+        assert_eq!((energy, max_disp, folds), (0.0, 0.0, 0));
+        assert!(api.mesh_report(3, 3, vec![(0.0, 0.0); 8]).is_err());
+        for name in [
+            "spectrum_report",
+            "surface_report",
+            "pattern_stats",
+            "mesh_report",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let denied = AgentApi::new(
+            Canvas::new(8, 8, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.spectrum_report().is_err());
+        assert!(denied.surface_report(1.0).is_err());
+        assert!(denied.pattern_stats("clouds", 1, 4.0).is_err());
+        assert!(denied.mesh_report(2, 2, vec![(0.0, 0.0); 4]).is_err());
     }
 }

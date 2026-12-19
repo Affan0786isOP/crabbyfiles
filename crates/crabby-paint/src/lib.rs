@@ -107,6 +107,21 @@
 //! splitting, fill/stroke, convex clip, raster booleans,
 //! `vector_path`). All library/agent-API only; GUI wiring
 //! is owed integration.
+//!
+//! Leap-10 depth: procedural generation (seeded value/
+//! gradient noise, fBm/ridged/domain-warped fields, Worley
+//! cells, marble/wood/checker/brick patterns, tileable
+//! lattices, `procedural`), mesh/liquify warp (Catmull-Rom
+//! control grid with fold detection and text interchange,
+//! liquify brushes, swirl/pinch/wave/spherize/displacement
+//! maps, `warp_mesh`), surface maps (height extraction,
+//! tangent-space normal maps, Blinn-Phong relighting,
+//! horizon ambient occlusion, curvature, `surface_maps`),
+//! and frequency-domain tools (radix-2 FFT, log-magnitude
+//! spectrum view, Butterworth band filters, spectral-peak
+//! detection and notch filtering for periodic noise,
+//! `frequency`). All library/agent-API only; GUI wiring is
+//! owed integration.
 
 pub mod access;
 pub mod agent;
@@ -121,11 +136,13 @@ pub mod document;
 pub mod effects;
 pub mod filters;
 pub mod font_picker;
+pub mod frequency;
 pub mod imaging;
 pub mod morphology;
 pub mod paint_ops;
 pub mod palette;
 pub mod pro_tools;
+pub mod procedural;
 pub mod project;
 pub mod pyramid;
 pub mod seam_carve;
@@ -133,9 +150,11 @@ pub mod segment;
 pub mod selection_mask;
 pub mod strings;
 pub mod studio;
+pub mod surface_maps;
 pub mod svg;
 pub mod text_tool;
 pub mod vector_path;
+pub mod warp_mesh;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasHealth, CanvasInfo};
@@ -283,4 +302,25 @@ pub use color_mgmt::{
 pub use vector_path::{
     boolean_mask, clip_polygon_convex, fill_path, stroke_path, BoolOp, FillRule, NodeKind,
     PathNode, VectorPath, MAX_BOOLEAN_PIXELS, MAX_FLATTENED_POINTS, MAX_PATH_COORD, MAX_PATH_NODES,
+};
+
+pub use frequency::{
+    detect_spectral_peaks, fft_1d, frequency_filter, next_pow2, notch_filter, spectrum_canvas,
+    spectrum_of_canvas, spectrum_of_field, spectrum_report, BandKind, BandSpec, SpectralPeak,
+    Spectrum, SpectrumReport, MAX_FFT_PIXELS, MAX_FFT_SIDE, MAX_SPECTRAL_PEAKS,
+};
+pub use procedural::{
+    domain_warped_fbm, fbm, field_stats, gradient_noise, normalize_field, pattern_field,
+    pattern_value, render_pattern, ridged_fbm, threshold_field, value_noise, worley, FbmSpec,
+    FieldStats, NoiseKind, PatternKind, PatternSpec, WorleySample, MAX_OCTAVES, MAX_PROCEDURAL_DIM,
+    MAX_PROCEDURAL_PIXELS, MAX_TILE_PERIOD,
+};
+pub use surface_maps::{
+    ambient_occlusion, canvas_normal_map, curvature_field, curvature_map, decode_normal,
+    encode_normal, height_field, height_to_canvas, normal_at, normal_field, normal_map, relight,
+    surface_report, HeightSource, LightSpec, SurfaceReport, MAX_AO_RADIUS, MAX_SURFACE_PIXELS,
+};
+pub use warp_mesh::{
+    displacement_map, liquify, pinch_bulge, spherize, swirl, wave, LiquifyBrush, MeshWarp,
+    MAX_DISPLACEMENT, MAX_MESH_POINTS, MAX_MESH_TEXT_BYTES, MAX_WARP_PIXELS,
 };
