@@ -73,15 +73,18 @@ use crate::paste::{
     PasteTarget, SequenceSeparator,
 };
 use crate::query::{search_history, QueryReport};
+use crate::ranksearch::{bm25_search, Bm25Report};
 use crate::schedule::{schedule_report, SchedulePolicy, ScheduleReport};
 use crate::share::{
     expand_template, negotiate_format, plan_import_conflicts, redact_entry, ImportCandidate,
     ImportConflictPolicy, ImportPlan, NegotiatedPayload, RedactionPolicy, RedactionReport,
     TargetCaps,
 };
+use crate::smartpaste::{run_pipeline, PipelineReport, SmartStep};
 use crate::storage::{
     plan_quota, plan_storage, ChunkConfig, EvictionPolicy, QuotaPlan, StoragePlan, TierPolicy,
 };
+use crate::tables::{table_report, TableReport};
 use crate::transcribe::{transcribe_entry, TranscribeMode, Transcription};
 use crate::transform::{parse_pipeline, preview_pipeline, PipelinePreview};
 use crate::vault::{redaction_plan_for_entry, RedactionPlan};
@@ -2442,6 +2445,104 @@ impl AgentApi {
             );
             e
         })
+    }
+
+    /// Leap-14 table/list census of one entry; counts
+    /// only, sensitive entries refused (re-detected).
+    pub fn table_report(&mut self, id: u64, now: i64) -> Result<TableReport, String> {
+        let entry = self.leap12_entry("table_report", id, now)?;
+        if entry.is_sensitive() {
+            self.log(
+                now,
+                "table_report",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            return Err("sensitive entries are refused".into());
+        }
+        table_report(&entry.text).map_err(|e| {
+            self.log(
+                now,
+                "table_report",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-14 BM25 ranked search; sensitive entries are
+    /// never indexed, hit or counted. Hits carry ids,
+    /// scores and query-term contributions only.
+    pub fn bm25_search(
+        &mut self,
+        query: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<Bm25Report, String> {
+        self.read_gate("bm25_search", now)?;
+        bm25_search(&self.history, query, limit).map_err(|e| {
+            self.log(
+                now,
+                "bm25_search",
+                "bad query".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-14 smart-paste pipeline dry-run over one
+    /// entry: per-step change counts only, the transformed
+    /// text is not returned. Sensitive entries refused.
+    pub fn smart_pipeline(
+        &mut self,
+        id: u64,
+        step_tokens: &[&str],
+        now: i64,
+    ) -> Result<PipelineReport, String> {
+        let entry = self.leap12_entry("smart_pipeline", id, now)?;
+        if entry.is_sensitive() {
+            self.log(
+                now,
+                "smart_pipeline",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            return Err("sensitive entries are refused".into());
+        }
+        let mut steps = Vec::new();
+        for token in step_tokens {
+            match SmartStep::from_token(token) {
+                Some(step) => steps.push(step),
+                None => {
+                    self.log(
+                        now,
+                        "smart_pipeline",
+                        "bad step".into(),
+                        false,
+                        "no state changed",
+                    );
+                    return Err("unknown smart-paste step".into());
+                }
+            }
+        }
+        run_pipeline(&entry.text, &steps)
+            .map(|(_, report)| report)
+            .map_err(|e| {
+                self.log(
+                    now,
+                    "smart_pipeline",
+                    format!("entry {id}: refused"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
