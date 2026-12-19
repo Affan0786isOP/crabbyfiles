@@ -1,5 +1,25 @@
 # Settings backends (Linux + Windows/macOS apply layer)
 
+Current counts (2026-12-19, regenerated from code): 36 registry
+extension modules render under 16 core categories; 17 host-executor
+modules apply confirmed writes to the host (input, accessibility,
+time_language, multitasking, privacy_security, search, storage,
+apps, accounts, devices, display, gaming, notifications,
+personalization, power, sound, system_update); 16 Control Panel
+applet modules have guarded file backends
+(advanced, scheduler, optimize, troubleshooting, storage_spaces,
+policy, config_editor, color, fonts, charmap, remote, power_plans,
+phone_modem, family, explorer_options, speech) and graphics_diag
+is report-only ("not probed" rows, never zero counts). The 59 core
+pages classify as 1 Live / 49 Mixed / 3 Stored / 5 Sibling /
+1 Locked; `audit_catalog()` fails any Stored page whose module has
+a host or applet backend. `crabby-shell settings applet-plan
+<module>` reports read-only plan/status from backend state with
+absent inventory as explicit "not probed" and spawns nothing.
+Sections below are dated where they describe a slice landing;
+undated slice tables describe the state as of 2026-12-18 or
+earlier and are historical where this header disagrees.
+
 Code: `crates/crabby-shell/src/settings_backends.rs` (Linux) and
 `settings_backends_platform.rs` (Windows/macOS + unified `*_for`
 entry points), wired from `settings.rs` (rows, `apply`,
@@ -118,8 +138,13 @@ returned `Effect::None` there; only the agent path applied it).
 ## Known gaps / next integration step
 
 - Display resolution/orientation apply via the direct xrandr path
-  (`apply_display_mode`/`dynamic_backend_status`), not yet through
-  `plan_display_mode`'s advertised-mode validation. Default apps
+  (`apply_display_mode`/`dynamic_backend_status`), now gated by
+  `display_mode_advertised`: when the monitor advertises a mode
+  list, an unadvertised stored resolution stays stored and never
+  reaches xrandr (honest in-row suffix); an empty mode list means
+  the probe learned nothing and the validated resolution is still
+  attempted. Routing the apply through `plan_display_mode`'s
+  runner/read-back chain remains future work. Default apps
   write `mimeapps.list` directly (real, per-user); `xdg-mime
   default` is not additionally invoked.
 - No UPower D-Bus, BlueZ, or NetworkManager D-Bus client yet;
@@ -151,9 +176,13 @@ reasons.
 Time & Language, Gaming, Accessibility, Privacy, Update), each
 with an honest backend status: Live, Mixed, Stored, Sibling
 (devmgr/services/security/firewall/recovery programs), or Locked
-(diagnostics/telemetry). `crabby-shell settings pages` lists them
-and self-audits coverage; Settings search surfaces page hits
-above row hits.
+(diagnostics/telemetry) — as of 2026-12-19: 1 Live, 44 Mixed,
+8 Stored, 5 Sibling, 1 Locked, with an audit invariant that a
+Stored page whose module has a host/applet backend fails the
+audit. `crabby-shell settings pages` lists them and self-audits
+coverage; Settings search surfaces page hits above row hits, and
+clicking a sibling page asks for confirmation, then launches the
+sibling program.
 
 Extension rows that duplicate a core setting
 (`settings_registry::core_dispatch_target`: exact native-id match

@@ -69,6 +69,7 @@ use crate::insights::{
     ancestor_chain, evaluate_health, subtree_summary, AlertThresholds, HealthReport, SubtreeSummary,
 };
 use crate::inspector::{inspect_process, ProcessInspection};
+use crate::report::{build_process_report, ProcessReport, ReportOptions};
 use crate::resource::{sample_resources, CounterSource, ResourceSnapshot, ResourceTracker};
 use crate::startup::{scan_startup, StartupScan};
 use crate::{
@@ -1040,6 +1041,81 @@ impl AgentApi {
             .collect())
     }
 
+    /// Shareable diagnostic report for one pid: sampler row,
+    /// ancestor chain, subtree totals, deep inspection, and
+    /// health findings naming it. Read-only under `can_read`.
+    /// By default the report is redacted (exe/cwd/fd targets
+    /// and cmdline omitted); `include_paths` is a sensitive
+    /// read needing `can_read_cmdline`, audited either way,
+    /// and refused (not silently downgraded) without it, so a
+    /// caller never mistakes a redacted report for a full one
+    /// or vice versa.
+    pub fn process_report(
+        &mut self,
+        pid: u32,
+        include_paths: bool,
+        now: i64,
+    ) -> Result<ProcessReport, String> {
+        self.read_gate()?;
+        if include_paths && !self.permissions.can_read_cmdline {
+            self.log(
+                now,
+                "process_report",
+                format!("refused unredacted report of pid {pid}: no cmdline permission"),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "permission denied: unredacted process report needs the cmdline grant".into(),
+            );
+        }
+        let Some(row) = self.rows.iter().find(|r| r.proc.pid == pid) else {
+            if include_paths {
+                self.log(
+                    now,
+                    "process_report",
+                    format!("no process {pid}"),
+                    false,
+                    "no state changed",
+                );
+            }
+            return Err(format!("no process with pid {pid} in the latest snapshot"));
+        };
+        let name = crate::bounded::truncate_chars(&row.proc.name, crate::bounded::MAX_NAME_CHARS);
+        let inspection = (self.inspector)(pid);
+        let health = evaluate_health(
+            &self.rows,
+            &self.snapshot,
+            self.tracker.cpu_pct,
+            AlertThresholds::default(),
+        );
+        let report = build_process_report(
+            &self.rows,
+            pid,
+            Some(&inspection),
+            &health.findings,
+            ReportOptions {
+                include_paths,
+                ..ReportOptions::default()
+            },
+        )
+        .ok_or_else(|| format!("no process with pid {pid} in the latest snapshot"))?;
+        if include_paths {
+            self.log(
+                now,
+                "process_report",
+                format!(
+                    "unredacted report of pid {pid} {name:?} ({} chars, {} findings)",
+                    report.text.chars().count(),
+                    report.findings
+                ),
+                true,
+                "read-only",
+            );
+        }
+        Ok(report)
+    }
+
     /// Read one process's full command line. Sensitive: needs
     /// `can_read_cmdline`, audited either way, and the audit
     /// detail never contains the command line.
@@ -1196,6 +1272,13 @@ impl AgentApi {
             info(
                 "process_inspector",
                 "Deep inspection of one pid: threads, memory composition (PSS/USS), signal masks, affinity, limits, fd counts; exe/cwd/fd targets need the cmdline grant and are audited",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "process_report",
+                "Shareable diagnostic report for one pid (ancestors, subtree, inspection, health findings); redacted by default, unredacted paths/cmdline need the cmdline grant and are audited",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -2053,6 +2136,42 @@ mod tests {
             .audit()
             .iter()
             .all(|e| !e.detail.contains("secret-token")));
+    }
+
+    #[test]
+    fn process_report_redacted_by_default_unredacted_gated_and_audited() {
+        let now = 1_700_000_100;
+        let mut api = AgentApi::new(snapshot(), AgentPermissions::default());
+        let report = api.process_report(4242, false, now).unwrap();
+        assert!(report.redacted);
+        assert!(report.text.contains("crabbyfiles (pid 4242)"));
+        assert!(!report.text.contains("secret-token-xyz"));
+        assert!(!report.text.contains("command line:"));
+        assert!(api.audit().is_empty(), "redacted report is an ordinary read");
+        // Unredacted without the cmdline grant: refused, audited.
+        assert!(api.process_report(4242, true, now).is_err());
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].ok);
+        assert!(api.process_report(31337, false, now).is_err());
+
+        let perms = AgentPermissions {
+            can_read_cmdline: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms);
+        let report = api.process_report(4242, true, now).unwrap();
+        assert!(!report.redacted);
+        assert!(report.text.contains("command line: crabbyfiles --token"));
+        // Credential-shaped values stay masked even unredacted,
+        // and the audit detail never carries the cmdline.
+        assert!(!report.text.contains("secret-token-xyz"));
+        assert_eq!(api.audit().len(), 1);
+        assert!(api.audit()[0].ok);
+        assert!(!api.audit()[0].detail.contains("secret-token"));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "process_report" && a.allowed));
     }
 
     #[test]

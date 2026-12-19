@@ -188,6 +188,14 @@ pub struct Adjustments {
     /// -1..=1 white point: brightens/dims only the brightest
     /// tones (cubic falloff, narrower than `highlights`).
     pub whites: f32,
+    /// Hue rotation in degrees, -180..=180 (0 neutral). Applied
+    /// as a luma-preserving rotation in YIQ space.
+    pub hue_degrees: f32,
+    /// 0..=1 blend toward Rec.601 luma (1 = full monochrome,
+    /// independent of the saturation slider).
+    pub grayscale: f32,
+    /// 0..=1 blend toward the classic sepia matrix.
+    pub sepia: f32,
 }
 
 impl Default for Adjustments {
@@ -204,6 +212,9 @@ impl Default for Adjustments {
             vignette: 0.0,
             blacks: 0.0,
             whites: 0.0,
+            hue_degrees: 0.0,
+            grayscale: 0.0,
+            sepia: 0.0,
         }
     }
 }
@@ -222,6 +233,9 @@ impl Adjustments {
             vignette: clamp_finite(self.vignette, 0.0, 1.0, 0.0),
             blacks: clamp_finite(self.blacks, -1.0, 1.0, 0.0),
             whites: clamp_finite(self.whites, -1.0, 1.0, 0.0),
+            hue_degrees: clamp_finite(self.hue_degrees, -180.0, 180.0, 0.0),
+            grayscale: clamp_finite(self.grayscale, 0.0, 1.0, 0.0),
+            sepia: clamp_finite(self.sepia, 0.0, 1.0, 0.0),
         }
     }
 
@@ -230,7 +244,7 @@ impl Adjustments {
     }
 
     /// Slider rows for the editor UI: (label, value, min, max).
-    pub fn sliders(&self) -> [(&'static str, f32, f32, f32); 11] {
+    pub fn sliders(&self) -> [(&'static str, f32, f32, f32); 14] {
         [
             ("Exposure", self.exposure_ev, -3.0, 3.0),
             ("Brightness", self.brightness, -1.0, 1.0),
@@ -243,6 +257,9 @@ impl Adjustments {
             ("Vignette", self.vignette, 0.0, 1.0),
             ("Blacks", self.blacks, -1.0, 1.0),
             ("Whites", self.whites, -1.0, 1.0),
+            ("Hue", self.hue_degrees, -180.0, 180.0),
+            ("Grayscale", self.grayscale, 0.0, 1.0),
+            ("Sepia", self.sepia, 0.0, 1.0),
         ]
     }
 
@@ -259,6 +276,9 @@ impl Adjustments {
             8 => self.vignette = value,
             9 => self.blacks = value,
             10 => self.whites = value,
+            11 => self.hue_degrees = value,
+            12 => self.grayscale = value,
+            13 => self.sepia = value,
             _ => {}
         }
         *self = self.clamped();
@@ -345,7 +365,8 @@ impl EditStack {
         format!(
             "crabby-edit 1\ncrop {:.5} {:.5} {:.5} {:.5}\nturns {}\nflip {} {}\nstraighten {:.3}\n\
              exposure {:.4}\nbrightness {:.4}\ncontrast {:.4}\nhighlights {:.4}\nshadows {:.4}\n\
-             saturation {:.4}\ntemperature {:.4}\ntint {:.4}\nvignette {:.4}\nblacks {:.4}\nwhites {:.4}\n",
+             saturation {:.4}\ntemperature {:.4}\ntint {:.4}\nvignette {:.4}\nblacks {:.4}\nwhites {:.4}\n\
+             hue {:.3}\ngrayscale {:.4}\nsepia {:.4}\n",
             s.crop.x,
             s.crop.y,
             s.crop.w,
@@ -365,6 +386,9 @@ impl EditStack {
             s.adj.vignette,
             s.adj.blacks,
             s.adj.whites,
+            s.adj.hue_degrees,
+            s.adj.grayscale,
+            s.adj.sepia,
         )
     }
 
@@ -453,6 +477,9 @@ impl EditStack {
                 "vignette" => stack.adj.vignette = nums(1)?[0],
                 "blacks" => stack.adj.blacks = nums(1)?[0],
                 "whites" => stack.adj.whites = nums(1)?[0],
+                "hue" => stack.adj.hue_degrees = nums(1)?[0],
+                "grayscale" => stack.adj.grayscale = nums(1)?[0],
+                "sepia" => stack.adj.sepia = nums(1)?[0],
                 _ => return None,
             }
         }
@@ -717,6 +744,51 @@ fn apply_adjustments(src: &Image, adj: &Adjustments) -> Image {
             for c in rgb.iter_mut() {
                 *c = luma + (*c - luma) * (1.0 + adj.saturation);
             }
+            // Hue rotation (luma-preserving YIQ rotation).
+            if adj.hue_degrees != 0.0 {
+                let angle = -adj.hue_degrees.to_radians(); // +120deg: red -> green
+                let (cos, sin) = (angle.cos(), angle.sin());
+                let m = [
+                    [
+                        0.299 + 0.701 * cos + 0.168 * sin,
+                        0.587 - 0.587 * cos + 0.330 * sin,
+                        0.114 - 0.114 * cos - 0.500 * sin,
+                    ],
+                    [
+                        0.299 - 0.299 * cos - 0.328 * sin,
+                        0.587 + 0.413 * cos + 0.035 * sin,
+                        0.114 - 0.114 * cos + 0.292 * sin,
+                    ],
+                    [
+                        0.299 - 0.300 * cos + 1.250 * sin,
+                        0.587 - 0.588 * cos - 1.050 * sin,
+                        0.114 + 0.886 * cos - 0.203 * sin,
+                    ],
+                ];
+                rgb = [
+                    m[0][0] * rgb[0] + m[0][1] * rgb[1] + m[0][2] * rgb[2],
+                    m[1][0] * rgb[0] + m[1][1] * rgb[1] + m[1][2] * rgb[2],
+                    m[2][0] * rgb[0] + m[2][1] * rgb[1] + m[2][2] * rgb[2],
+                ];
+            }
+            // Grayscale blend toward luma, then sepia blend
+            // (sepia after grayscale tones the monochrome).
+            if adj.grayscale > 0.0 {
+                let luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                for c in rgb.iter_mut() {
+                    *c += (luma - *c) * adj.grayscale;
+                }
+            }
+            if adj.sepia > 0.0 {
+                let sepia = [
+                    0.393 * rgb[0] + 0.769 * rgb[1] + 0.189 * rgb[2],
+                    0.349 * rgb[0] + 0.686 * rgb[1] + 0.168 * rgb[2],
+                    0.272 * rgb[0] + 0.534 * rgb[1] + 0.131 * rgb[2],
+                ];
+                for i in 0..3 {
+                    rgb[i] += (sepia[i] - rgb[i]) * adj.sepia;
+                }
+            }
             // Vignette: radial falloff past 55% of the half-diagonal.
             if adj.vignette > 0.0 {
                 let d = (((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt()) / max_dist;
@@ -908,6 +980,7 @@ pub enum ExportFormat {
     Qoi,
     Gif,
     Tga,
+    Pcx,
 }
 
 impl ExportFormat {
@@ -920,7 +993,8 @@ impl ExportFormat {
             ExportFormat::Bmp => ExportFormat::Qoi,
             ExportFormat::Qoi => ExportFormat::Gif,
             ExportFormat::Gif => ExportFormat::Tga,
-            ExportFormat::Tga => ExportFormat::Png,
+            ExportFormat::Tga => ExportFormat::Pcx,
+            ExportFormat::Pcx => ExportFormat::Png,
         }
     }
 }
@@ -935,6 +1009,7 @@ impl ExportFormat {
             ExportFormat::Qoi => "qoi",
             ExportFormat::Gif => "gif",
             ExportFormat::Tga => "tga",
+            ExportFormat::Pcx => "pcx",
         }
     }
 
@@ -965,6 +1040,8 @@ impl ExportFormat {
             // transparent); TGA RLE is lossless with alpha.
             ExportFormat::Gif => crate::formats::encode_gif(img),
             ExportFormat::Tga => crate::formats::encode_tga(img),
+            // PCX is 24-bit planar, alpha flattened on white.
+            ExportFormat::Pcx => crate::formats::encode_pcx(img),
         }
     }
 }
@@ -1331,7 +1408,10 @@ mod tests {
         assert_eq!(ExportFormat::Bmp.next(), ExportFormat::Qoi);
         assert_eq!(ExportFormat::Qoi.next(), ExportFormat::Gif);
         assert_eq!(ExportFormat::Gif.next(), ExportFormat::Tga);
-        assert_eq!(ExportFormat::Tga.next(), ExportFormat::Png);
+        assert_eq!(ExportFormat::Tga.next(), ExportFormat::Pcx);
+        assert_eq!(ExportFormat::Pcx.next(), ExportFormat::Png);
+        let pcx = ExportFormat::Pcx.encode(&src);
+        assert_eq!(crate::formats::decode_pcx(&pcx).unwrap().pixels, src.pixels);
         let qoi = ExportFormat::Qoi.encode(&src);
         assert_eq!(crate::formats::decode_qoi(&qoi).unwrap().pixels, src.pixels);
         let gif = ExportFormat::Gif.encode(&src);
@@ -1460,10 +1540,51 @@ mod tests {
         let back = EditStack::from_sidecar(&stack.to_sidecar()).unwrap();
         assert_eq!(back.adj.blacks, -1.0);
         assert_eq!(back.adj.whites, 1.0);
-        assert_eq!(stack.adj.sliders().len(), 11);
+        assert_eq!(stack.adj.sliders().len(), 14);
         assert_eq!(stack.adj.sliders()[9].0, "Blacks");
         // Old sidecars without the keys still parse neutral.
         let old = EditStack::from_sidecar("crabby-edit 1\nbrightness 0.1000\n").unwrap();
         assert_eq!(old.adj.blacks, 0.0);
+    }
+    #[test]
+    fn hue_grayscale_sepia_and_sidecar() {
+        let red = img(1, 1, 0xffff_0000);
+        let mut stack = EditStack::default();
+        // +120 degrees rotates red toward green.
+        stack.adj.hue_degrees = 120.0;
+        let rotated = stack.render(&red).pixels[0];
+        assert!(
+            ((rotated >> 8) & 0xff) > 0x80,
+            "green channel rises: {rotated:#x}"
+        );
+        assert!(((rotated >> 16) & 0xff) < 0x80, "red channel falls");
+        // Grayscale 1.0 is exact monochrome; sepia warms it.
+        stack.adj = Adjustments {
+            grayscale: 1.0,
+            ..Adjustments::default()
+        };
+        let gray = stack.render(&img(1, 1, 0xff40_80_c0)).pixels[0];
+        assert_eq!((gray >> 16) & 0xff, (gray >> 8) & 0xff);
+        assert_eq!((gray >> 8) & 0xff, gray & 0xff);
+        stack.adj.sepia = 1.0;
+        let sepia = stack.render(&img(1, 1, 0xff80_8080)).pixels[0];
+        assert!(((sepia >> 16) & 0xff) > (sepia & 0xff), "sepia is warm");
+        // Sidecar round-trips; old sidecars parse neutral.
+        stack.adj.hue_degrees = -45.0;
+        let back = EditStack::from_sidecar(&stack.to_sidecar()).unwrap();
+        assert_eq!(back.adj.hue_degrees, -45.0);
+        assert_eq!(back.adj.grayscale, 1.0);
+        assert_eq!(back.adj.sepia, 1.0);
+        let old = EditStack::from_sidecar("crabby-edit 1\nbrightness 0.1000\n").unwrap();
+        assert_eq!(old.adj.hue_degrees, 0.0);
+        // Slider indices 11..13 drive the new fields.
+        let mut adj = Adjustments::default();
+        adj.set_slider(11, 90.0);
+        adj.set_slider(12, 0.5);
+        adj.set_slider(13, 0.25);
+        assert_eq!(
+            (adj.hue_degrees, adj.grayscale, adj.sepia),
+            (90.0, 0.5, 0.25)
+        );
     }
 }

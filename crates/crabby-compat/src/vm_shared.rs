@@ -32,6 +32,7 @@
 //! virtiofs) has been verified; that needs a Linux host with
 //! QEMU + virtiofsd and a booted guest.
 
+use crate::exec::shell_escape_posix;
 use crate::vm::{virtiofs_socket_path, SeamlessVmSpec, SharedFolder, SharedFolderBackend};
 use std::path::PathBuf;
 
@@ -60,6 +61,11 @@ pub enum FolderState {
     /// Something sits at the virtiofs socket path but it is a
     /// symlink or not a socket; refused instead of trusted.
     SocketRefused,
+    /// Refused before probing: an invalid mount tag, or the
+    /// host path could not be stat'ed for a reason other than
+    /// absence (`ENOTDIR` through a file component, `EACCES`,
+    /// ...) — never masked as merely missing.
+    HostRefused,
 }
 
 impl FolderState {
@@ -72,6 +78,7 @@ impl FolderState {
             Self::HostSymlinkRefused => "host-symlink-refused",
             Self::SocketAbsent => "socket-absent",
             Self::SocketRefused => "socket-refused",
+            Self::HostRefused => "host-refused",
         }
     }
 }
@@ -90,14 +97,85 @@ pub struct FolderStatus {
     pub state: FolderState,
 }
 
+/// Mount-tag shape this surface trusts: `[A-Za-z0-9._-]+`,
+/// never leading with `.` or `-` (no `.`/`..` traversal, no
+/// option-looking tag), at most 64 chars. The tag becomes a
+/// socket filename and a guest mount argument, so anything
+/// else is refused before either is derived from it.
+fn valid_shared_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 64
+        && !tag.starts_with(['.', '-'])
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Escape a stored tag/path for rendered output: control
+/// characters (including ESC), DEL, and bidi overrides
+/// (U+202A..U+202E, U+2066..U+2069, U+200E/U+200F) become
+/// `\u{...}` so they cannot inject terminal escapes, extra
+/// lines, or visually reordered text. Backslash doubles so
+/// escapes stay unambiguous.
+fn render_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\\' {
+            out.push_str("\\\\");
+        } else if c.is_control()
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{feff}')
+        {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Host-side probe shared by both backends. Returns the refusal
 /// state, or `None` when the host path is a plain directory.
 /// Never follows symlinks: a symlinked host path is refused even
-/// when its target is a perfectly good directory, because the
-/// share would expose the target, not the spelled path.
+/// when its target is perfectly good directory, because the
+/// share would expose the target, not the spelled path. The
+/// same holds for a symlinked *parent* component. A stat error
+/// other than not-found (`ENOTDIR`, `EACCES`, ...) is
+/// [`FolderState::HostRefused`], never masked as missing.
 fn host_problem(folder: &SharedFolder) -> Option<FolderState> {
+    if !valid_shared_tag(&folder.tag) {
+        return Some(FolderState::HostRefused);
+    }
+    // Symlinked parent components: the share would expose the
+    // link target's subtree. macOS canonical /tmp, /var, /etc
+    // links to /private/* are exempt, matching the socket
+    // guards elsewhere in the crate.
+    if let Some(parent) = folder.host_path.parent() {
+        for component in parent.ancestors() {
+            if component.as_os_str().is_empty() {
+                continue;
+            }
+            match std::fs::symlink_metadata(component) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let canonical_ok = matches!(component.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && component.file_name().is_some_and(|name| {
+                            std::fs::canonicalize(component)
+                                .map(|c| c == std::path::Path::new("/private").join(name))
+                                .unwrap_or(false)
+                        });
+                    if !canonical_ok {
+                        return Some(FolderState::HostSymlinkRefused);
+                    }
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    return Some(FolderState::HostRefused);
+                }
+                _ => {}
+            }
+        }
+    }
     match std::fs::symlink_metadata(&folder.host_path) {
-        Err(_) => Some(FolderState::HostMissing),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(FolderState::HostMissing),
+        Err(_) => Some(FolderState::HostRefused),
         Ok(meta) if meta.file_type().is_symlink() => Some(FolderState::HostSymlinkRefused),
         Ok(meta) if !meta.is_dir() => Some(FolderState::HostNotDirectory),
         Ok(_) => None,
@@ -108,7 +186,8 @@ fn host_problem(folder: &SharedFolder) -> Option<FolderState> {
 /// already known good. Metadata only; never connects.
 fn socket_state(socket: &PathBuf) -> FolderState {
     match std::fs::symlink_metadata(socket) {
-        Err(_) => FolderState::SocketAbsent,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FolderState::SocketAbsent,
+        Err(_) => FolderState::SocketRefused,
         Ok(meta) if meta.file_type().is_symlink() => FolderState::SocketRefused,
         Ok(meta) => {
             #[cfg(unix)]
@@ -142,8 +221,12 @@ pub fn folder_statuses(spec: &VmSpec) -> Vec<FolderStatus> {
         .iter()
         .map(|folder| {
             let socket = match folder.backend {
-                SharedFolderBackend::Virtiofs => Some(virtiofs_socket_path(&folder.tag)),
-                SharedFolderBackend::NineP => None,
+                // Never derive a socket path from an invalid tag:
+                // `../x` would escape the socket directory.
+                SharedFolderBackend::Virtiofs if valid_shared_tag(&folder.tag) => {
+                    Some(virtiofs_socket_path(&folder.tag))
+                }
+                _ => None,
             };
             let state = match host_problem(folder) {
                 Some(problem) => problem,
@@ -191,7 +274,9 @@ fn daemon_argv(folder: &SharedFolder) -> Vec<String> {
 pub fn daemon_argvs(spec: &VmSpec) -> Vec<Vec<String>> {
     spec.shared_folders
         .iter()
-        .filter(|folder| folder.backend == SharedFolderBackend::Virtiofs)
+        .filter(|folder| {
+            folder.backend == SharedFolderBackend::Virtiofs && valid_shared_tag(&folder.tag)
+        })
         .map(daemon_argv)
         .collect()
 }
@@ -207,12 +292,16 @@ fn access_label(read_only: bool) -> &'static str {
 /// Guest-side mount hint for one folder. `<mountpoint>` is left
 /// for the operator: Crabby does not choose guest paths.
 fn mount_hint(folder: &SharedFolder) -> String {
+    // Shell-escape the tag (then render-escape the result) so a
+    // stored tag with `;`/`$(...)`/ESC cannot inject into the
+    // printed guest command or the terminal.
+    let tag = render_escape(&shell_escape_posix(&folder.tag));
     match folder.backend {
         SharedFolderBackend::NineP => {
-            format!("mount -t 9p -o trans=virtio {} <mountpoint>", folder.tag)
+            format!("mount -t 9p -o trans=virtio {tag} <mountpoint>")
         }
         SharedFolderBackend::Virtiofs => {
-            format!("mount -t virtiofs {} <mountpoint>", folder.tag)
+            format!("mount -t virtiofs {tag} <mountpoint>")
         }
     }
 }
@@ -230,19 +319,31 @@ pub fn render_plan(spec: &VmSpec) -> String {
     for folder in &spec.shared_folders {
         out.push_str(&format!(
             "{} {} {} host={}\n",
-            folder.tag,
+            render_escape(&folder.tag),
             folder.backend.label(),
             access_label(folder.read_only),
-            folder.host_path.display()
+            render_escape(&folder.host_path.display().to_string())
         ));
         match folder.backend {
             SharedFolderBackend::NineP => {
                 out.push_str("  daemon: none (QEMU serves 9p built-in, no daemon)\n");
             }
+            SharedFolderBackend::Virtiofs if !valid_shared_tag(&folder.tag) => {
+                out.push_str("  daemon: refused (invalid shared-folder tag)\n");
+            }
             SharedFolderBackend::Virtiofs => {
                 let socket = virtiofs_socket_path(&folder.tag);
-                out.push_str(&format!("  socket: {}\n", socket.display()));
-                out.push_str(&format!("  daemon: {}\n", daemon_argv(folder).join(" ")));
+                out.push_str(&format!(
+                    "  socket: {}\n",
+                    render_escape(&socket.display().to_string())
+                ));
+                // Printed command: shell-escape every argv word.
+                let daemon = daemon_argv(folder)
+                    .iter()
+                    .map(|arg| render_escape(&shell_escape_posix(arg)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push_str(&format!("  daemon: {daemon}\n"));
             }
         }
         out.push_str(&format!("  guest mount: {}\n", mount_hint(folder)));
@@ -264,14 +365,17 @@ pub fn render_status(statuses: &[FolderStatus]) -> String {
     for status in statuses {
         out.push_str(&format!(
             "{} {} {} {} host={}",
-            status.tag,
+            render_escape(&status.tag),
             status.backend.label(),
             status.state.label(),
             access_label(status.read_only),
-            status.host_path.display()
+            render_escape(&status.host_path.display().to_string())
         ));
         if let Some(socket) = &status.socket {
-            out.push_str(&format!(" socket={}", socket.display()));
+            out.push_str(&format!(
+                " socket={}",
+                render_escape(&socket.display().to_string())
+            ));
         }
         out.push('\n');
     }
@@ -680,5 +784,88 @@ mod tests {
             status("b", FolderState::SocketAbsent),
         ]));
         assert!(!all_ready(&[status("a", FolderState::HostMissing)]));
+    }
+
+    #[test]
+    fn invalid_tags_refused_and_never_derive_socket() {
+        let fx = Fixture::new("bad-tag");
+        let share = fx.dir.join("share");
+        std::fs::create_dir_all(&share).unwrap();
+        for tag in [
+            "../escape",
+            ".hidden",
+            "-option",
+            "a/b",
+            "a;$(id)",
+            "",
+            "..",
+            "a b",
+        ] {
+            let spec = spec_with(vec![folder(
+                share.clone(),
+                tag,
+                true,
+                SharedFolderBackend::Virtiofs,
+            )]);
+            let statuses = folder_statuses(&spec);
+            assert_eq!(statuses[0].state, FolderState::HostRefused, "tag {tag:?}");
+            assert_eq!(statuses[0].socket, None, "tag {tag:?}");
+            assert!(daemon_argvs(&spec).is_empty(), "tag {tag:?}");
+        }
+        assert!(valid_shared_tag("Docs_1.2-x"));
+        assert_eq!(FolderState::HostRefused.label(), "host-refused");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_parent_and_enotdir_not_masked_as_missing() {
+        let fx = Fixture::new("parent-link");
+        let real = fx.dir.join("real");
+        std::fs::create_dir_all(real.join("share")).unwrap();
+        let link = fx.dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let spec = spec_with(vec![folder(
+            link.join("share"),
+            "docs",
+            true,
+            SharedFolderBackend::NineP,
+        )]);
+        assert_eq!(
+            folder_statuses(&spec)[0].state,
+            FolderState::HostSymlinkRefused
+        );
+        // Host path through a regular file: ENOTDIR, not missing.
+        let file = fx.dir.join("afile");
+        std::fs::write(&file, b"x").unwrap();
+        let spec = spec_with(vec![folder(
+            file.join("share"),
+            "docs",
+            true,
+            SharedFolderBackend::NineP,
+        )]);
+        assert_eq!(folder_statuses(&spec)[0].state, FolderState::HostRefused);
+    }
+
+    #[test]
+    fn render_escapes_terminal_and_bidi_and_mount_hint_quotes() {
+        let mut st = status("bad\u{1b}[31m\u{202e}tag", FolderState::Ready);
+        st.host_path = PathBuf::from("/host/a\nb\u{202e}");
+        let rendered = render_status(&[st]);
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
+        assert!(rendered.contains("\\u{1b}"), "{rendered:?}");
+        assert!(rendered.contains("\\u{202e}"), "{rendered:?}");
+        // Only the structural newlines survive.
+        assert_eq!(rendered.lines().count(), 2, "{rendered:?}");
+
+        let spec = spec_with(vec![folder(
+            PathBuf::from("/host/docs"),
+            "x;$(id)`id`",
+            true,
+            SharedFolderBackend::NineP,
+        )]);
+        let plan = render_plan(&spec);
+        assert!(plan.contains("'x;$(id)`id`'"), "{plan}");
+        assert!(!plan.contains("trans=virtio x;"), "{plan}");
     }
 }

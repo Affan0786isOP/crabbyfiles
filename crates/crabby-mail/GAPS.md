@@ -73,9 +73,14 @@ Known gaps / not proven:
   sync-collection with full-listing fallback, batched
   multiget, conditional uploads/deletes, token advances
   only on a clean round) plus a `carddav_sync_preview`
-  agent verb and a tested sync UI model. Still owed: GUI
-  dialog painting that model, socket/TLS dialing in the
-  GUI, Digest auth, and real-server proof.
+  agent verb and a tested sync UI model. Since Chunk 3
+  (2026-12-18) the GUI dialog paints that model (sidebar
+  Contacts entry, server/username/session-only password,
+  deletes toggle, conflict/failure rows) and dials for real
+  on a worker thread (foundation TLS, plain loopback only,
+  discovery when unconfigured, address book/state/server
+  sidecars, password never persisted). Still owed: Digest
+  auth, OAuth, and real-server proof.
 - DSN/MDN (2026-12-18): RFC 3464 delivery-status + RFC 3798
   disposition parsing and a safe follow-up planner in
   `src/dsn.rs` (delayed is never final, permanent failures are

@@ -85,14 +85,17 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// plan that does not mean what the user picked.
 pub fn option_errors(state: &InstallerState) -> Vec<String> {
     let mut e = Vec::new();
-    if state.separate_home && state.mode != PartitionMode::EraseDisk {
+    if state.separate_home
+        && state.mode != PartitionMode::EraseDisk
+        && !(state.mode == PartitionMode::Manual && state.manual_home.is_some())
+    {
         e.push(
-            "separate /home is only honoured in erase-disk mode; \
-             turn it off or change the partition mode"
+            "separate /home is only honoured in erase-disk mode or by choosing a manual home partition; \
+             turn it off, choose one, or change the partition mode"
                 .into(),
         );
     }
-    if state.swap && state.mode == PartitionMode::Manual {
+    if state.swap && state.mode == PartitionMode::Manual && state.manual_swap.is_none() {
         e.push(
             "manual partitioning ignores the swap toggle; \
              choose a swap partition explicitly or turn swap off"

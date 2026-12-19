@@ -215,7 +215,8 @@ pub use excludes::{
 pub mod daemon;
 pub mod editor;
 pub use editor::{
-    create_job_in_file, cycle_schedule, execute_delete_job, parse_excludes_field,
+    create_job_in_file, cycle_schedule, execute_delete_job, orchestration_text,
+    parse_excludes_field, parse_orchestration_text,
     parse_retention_text, parse_schedule_text, parse_sources_field, plan_delete_job,
     retention_text, schedule_text, set_job_enabled_in_file, unique_job_id, update_job_in_file,
     DeleteJobPlan, JobDraft,

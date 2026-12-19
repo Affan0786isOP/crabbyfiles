@@ -174,13 +174,14 @@ pub use qmp_transport::{qmp_exec_unix, render_json, QmpOutcome, MAX_QMP_MESSAGES
 pub use spice::{plan_spice, SpiceDisplay, SpiceListen, SpicePlan, SpiceRequest};
 pub use swtpm::{detect_swtpm, parse_swtpm_argv, plan_swtpm, SwtpmSpec, SwtpmSupervisor};
 pub use textfmt::{
-    open_regular_file, open_store_file, read_bounded_text, read_head_bytes, MAX_TEXT_INPUT_BYTES,
+    esc_display, open_regular_file, open_store_file, read_bounded_text, read_head_bytes,
+    MAX_TEXT_INPUT_BYTES,
 };
 pub use vfio::{
     execute_vfio_steps, load_prepared_state, parse_prepared_state, plan_passthrough,
-    probe_iommu_groups, render_prepared_state, restore_steps_for, save_prepared_state, IommuGroup,
-    PassthroughPlan, PassthroughRequest, PciAddress, PciDevice, VfioExecError, VfioExecReport,
-    VfioStep,
+    probe_iommu_groups, probe_iommu_groups_checked, render_prepared_state, restore_steps_for,
+    restore_steps_for_checked, save_prepared_state, IommuGroup, PassthroughPlan,
+    PassthroughRequest, PciAddress, PciDevice, VfioExecError, VfioExecReport, VfioStep,
 };
 pub use virtio_serial::{
     plan_virtio_serial, VirtioSerialPlan, VirtioSerialRequest, GUEST_AGENT_PORT_NAME,
@@ -192,12 +193,12 @@ pub use vm::{
     HostOs, HypervisorAvailability, HypervisorCap, HypervisorKind, LookingGlassVm, SeamlessVmSpec,
     SharedFolder, SharedFolderBackend, SnapshotPolicy, VmPlan, VmState,
 };
-pub use vm_status::{probe_vm_status, SeamReport, SeamState, VmStatusReport};
+pub use vm_clone::{plan_vm_clone, render_vm_clone, VmClonePlan};
 pub use vm_resources::{
     assess_resources, parse_meminfo, probe_host_resources, render_resource_plan,
     render_resource_status, Fit, HostResources, KvmState, ResourceAssessment,
 };
-pub use vm_clone::{plan_vm_clone, render_vm_clone, VmClonePlan};
+pub use vm_status::{probe_vm_status, SeamReport, SeamState, VmStatusReport};
 pub use vmimage::{
     execute_image_plan, image_command_plan, inspect_image, load_image_registry_file,
     parse_image_size, parse_qcow2_header, parse_qemu_snapshot_list, plan_clone_image,

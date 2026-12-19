@@ -58,8 +58,8 @@ pub mod view;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AnalysisReport,
-    AuditEntry as AgentAuditEntry, EditOutcome, ExifReport, HealthReport, ImageSummary,
-    MetadataReport, StripOutcome, ViewState,
+    AuditEntry as AgentAuditEntry, EditOutcome, EmbedOutcome, ExifReport, HealthReport,
+    ImageSummary, MetadataReport, StripOutcome, ViewState,
 };
 pub use analysis::{
     analyze, duplicate_groups, hamming, similarity_label, ImageAnalysis, PaletteColor,
@@ -79,8 +79,9 @@ pub use filters::{
     resize_image, Filter, Resample,
 };
 pub use formats::{
-    decode_farbfeld, decode_ico, decode_pam, decode_pfm, decode_qoi, decode_tga, encode_gif,
-    encode_qoi, encode_tga, is_farbfeld, is_ico, is_pam, is_pfm, is_qoi, is_tga,
+    decode_farbfeld, decode_ico, decode_pam, decode_pcx, decode_pfm, decode_qoi, decode_tga,
+    encode_gif, encode_pcx, encode_qoi, encode_tga, is_farbfeld, is_ico, is_pam, is_pcx, is_pfm,
+    is_qoi, is_tga,
 };
 pub use gallery::{is_image_path, scan_gallery, scan_gallery_capped, Gallery, MAX_GALLERY};
 pub use jpeg_encode::{
@@ -88,8 +89,8 @@ pub use jpeg_encode::{
 };
 pub use library::{Album, AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
 pub use metadata::{
-    iptc_metadata, parse_iim, parse_xmp, strip_metadata, xmp_metadata, IptcMetadata, StripReport,
-    XmpMetadata,
+    build_xmp_packet, embed_xmp, iptc_metadata, parse_iim, parse_xmp, strip_metadata, xmp_metadata,
+    EmbedReport, IptcMetadata, StripReport, XmpMetadata,
 };
 pub use prefs::{default_prefs_path, ViewerPrefs};
 pub use recents::{default_recents_path, Recents, MAX_RECENTS};
@@ -164,6 +165,12 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
             formats::decode_farbfeld(data)
         } else {
             Err(format!("farbfeld has no page {}", page + 1))
+        }
+    } else if formats::is_pcx(data) {
+        if page == 0 {
+            formats::decode_pcx(data)
+        } else {
+            Err(format!("PCX has no page {}", page + 1))
         }
     } else if formats::is_qoi(data) {
         if page == 0 {

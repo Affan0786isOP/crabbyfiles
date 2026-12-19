@@ -1,4 +1,4 @@
-//! Playlist interchange: M3U / M3U8 and PLS import + export.
+//! Playlist interchange: M3U / M3U8, PLS and XSPF import + export.
 //!
 //! Playlists created in other players (VLC, foobar2000, Winamp,
 //! MusicBee, ...) arrive as `.m3u`/`.m3u8`/`.pls` text files;
@@ -34,6 +34,7 @@ pub const MAX_ENTRY_CHARS: usize = 4_096;
 pub enum PlaylistFormat {
     M3u,
     Pls,
+    Xspf,
 }
 
 impl PlaylistFormat {
@@ -44,6 +45,7 @@ impl PlaylistFormat {
             match ext.to_ascii_lowercase().as_str() {
                 "m3u" | "m3u8" => return Some(PlaylistFormat::M3u),
                 "pls" => return Some(PlaylistFormat::Pls),
+                "xspf" => return Some(PlaylistFormat::Xspf),
                 _ => {}
             }
         }
@@ -52,6 +54,10 @@ impl PlaylistFormat {
             Some(PlaylistFormat::M3u)
         } else if head.to_ascii_lowercase().starts_with("[playlist]") {
             Some(PlaylistFormat::Pls)
+        } else if head.to_ascii_lowercase().contains("<playlist")
+            && head.to_ascii_lowercase().contains("xspf.org")
+        {
+            Some(PlaylistFormat::Xspf)
         } else {
             None
         }
@@ -60,6 +66,7 @@ impl PlaylistFormat {
         match self {
             PlaylistFormat::M3u => "m3u8",
             PlaylistFormat::Pls => "pls",
+            PlaylistFormat::Xspf => "xspf",
         }
     }
 }
@@ -323,6 +330,7 @@ pub fn parse_playlist(text: &str, format: PlaylistFormat) -> ParsedPlaylist {
     match format {
         PlaylistFormat::M3u => parse_m3u(text),
         PlaylistFormat::Pls => parse_pls(text),
+        PlaylistFormat::Xspf => parse_xspf(text),
     }
 }
 
@@ -508,6 +516,230 @@ pub fn export_pls(
     report
 }
 
+
+/// XML entity decoding for XSPF text nodes (named + numeric).
+fn xml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let tail = &rest[idx..];
+        let Some(end) = tail.find(';').filter(|&e| e <= 12) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let ent = &tail[1..end];
+        let decoded = match ent {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => ent
+                .strip_prefix("#x")
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => out.push(c),
+            None => out.push_str(&tail[..=end]),
+        }
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Text of the first `<tag>...</tag>` inside `block`
+/// (namespace prefix on the tag tolerated), entity-decoded.
+fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
+    let lower = block.to_ascii_lowercase();
+    let mut search = 0usize;
+    loop {
+        let open = lower[search..].find('<')? + search;
+        let close_angle = lower[open..].find('>')? + open;
+        let raw = lower[open + 1..close_angle].trim();
+        let name = raw.rsplit(':').next().unwrap_or(raw);
+        let name = name.split_whitespace().next().unwrap_or(name);
+        if name == tag && !raw.starts_with('/') {
+            if raw.ends_with('/') {
+                return Some(String::new());
+            }
+            let end_tag = format!("</{tag}>");
+            // Closing tag may carry the same prefix; search the
+            // bare name after `</`.
+            let mut scan = close_angle + 1;
+            loop {
+                let c = lower[scan..].find("</")? + scan;
+                let gt = lower[c..].find('>')? + c;
+                let cname = lower[c + 2..gt].trim();
+                if cname.rsplit(':').next().unwrap_or(cname) == tag {
+                    return Some(xml_unescape(block[close_angle + 1..c].trim()));
+                }
+                scan = gt + 1;
+                let _ = &end_tag;
+            }
+        }
+        search = close_angle + 1;
+    }
+}
+
+/// Parse XSPF (XML Shareable Playlist Format): `<playlist>`
+/// title plus `<trackList><track>` location/title/creator/
+/// duration (milliseconds in the spec). Bounded like the
+/// other parsers; a track without a location is skipped and
+/// counted, remote locations are preserved, never fetched.
+pub fn parse_xspf(text: &str) -> ParsedPlaylist {
+    let mut parsed = ParsedPlaylist {
+        format: Some(PlaylistFormat::Xspf),
+        ..Default::default()
+    };
+    if text.len() > MAX_PLAYLIST_BYTES {
+        parsed.truncated = true;
+    }
+    let text = &text[..text.len().min(MAX_PLAYLIST_BYTES)];
+    // Playlist title is the first <title> before <trackList>.
+    let lower = text.to_ascii_lowercase();
+    let head_end = lower.find("<tracklist").unwrap_or(text.len());
+    parsed.name = xml_tag_text(&text[..head_end], "title")
+        .filter(|t| !t.trim().is_empty());
+    let mut scan = 0usize;
+    while let Some(rel) = lower[scan..].find("<track") {
+        let start = scan + rel;
+        // `<trackList>` itself is not a track.
+        let after = &lower[start + 6..];
+        if after.starts_with("list") {
+            scan = start + 6;
+            continue;
+        }
+        let Some(end_rel) = lower[start..].find("</track>") else {
+            parsed.skipped_lines += 1;
+            break;
+        };
+        let block = &text[start..start + end_rel];
+        scan = start + end_rel + 8;
+        if parsed.entries.len() >= MAX_PLAYLIST_ENTRIES {
+            parsed.truncated = true;
+            break;
+        }
+        let Some(location) = xml_tag_text(block, "location")
+            // file:// URIs are percent-decoded by local_path;
+            // relative/remote URIs decode here exactly once.
+            .map(|l| {
+                let l = l.trim();
+                if l.to_ascii_lowercase().starts_with("file://") {
+                    l.to_string()
+                } else {
+                    percent_decode(l)
+                }
+            })
+            .filter(|l| !l.is_empty() && l.chars().count() <= MAX_ENTRY_CHARS)
+        else {
+            parsed.skipped_lines += 1;
+            continue;
+        };
+        let title = match (xml_tag_text(block, "creator"), xml_tag_text(block, "title")) {
+            (Some(a), Some(t)) if !a.trim().is_empty() && !t.trim().is_empty() => {
+                Some(format!("{} - {}", a.trim(), t.trim()))
+            }
+            (_, Some(t)) if !t.trim().is_empty() => Some(t),
+            _ => None,
+        };
+        let duration_secs = xml_tag_text(block, "duration")
+            .and_then(|d| d.trim().parse::<f64>().ok())
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .map(|ms| ms / 1000.0);
+        parsed.entries.push(PlaylistEntry { location, title, duration_secs });
+    }
+    parsed
+}
+
+fn percent_encode_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        let c = b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | '~' | ':') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Serialize as XSPF 1.0. Locations are URIs: absolute paths
+/// become `file://` URIs, relative (portable) paths stay
+/// relative, both percent-encoded; duration is milliseconds.
+pub fn export_xspf(
+    playlist: &Playlist,
+    library: &Library,
+    relative_to: Option<&Path>,
+) -> ExportReport {
+    let mut report = ExportReport::default();
+    let mut body = String::new();
+    for id in &playlist.track_ids {
+        let Some(track) = library.get(*id) else {
+            report.skipped_dangling += 1;
+            continue;
+        };
+        let path = match relative_to {
+            Some(base) => relative_path(&track.path, base),
+            None => track.path.clone(),
+        };
+        let raw = path.display().to_string().replace('\\', "/");
+        let location = if path.is_absolute() {
+            format!("file://{}", percent_encode_path(&raw))
+        } else {
+            percent_encode_path(&raw)
+        };
+        body.push_str("    <track>\n");
+        body.push_str(&format!("      <location>{}</location>\n", xml_escape(&location)));
+        if !track.title.trim().is_empty() {
+            body.push_str(&format!("      <title>{}</title>\n", xml_escape(track.title.trim())));
+        }
+        if !track.artist.trim().is_empty() {
+            body.push_str(&format!(
+                "      <creator>{}</creator>\n",
+                xml_escape(track.artist.trim())
+            ));
+        }
+        if let Some(secs) = track.duration_secs.filter(|d| d.is_finite() && *d >= 0.0) {
+            body.push_str(&format!(
+                "      <duration>{}</duration>\n",
+                (secs * 1000.0).round() as i64
+            ));
+        }
+        body.push_str("    </track>\n");
+        report.written += 1;
+    }
+    let title = if playlist.name.trim().is_empty() {
+        String::new()
+    } else {
+        format!("  <title>{}</title>\n", xml_escape(playlist.name.trim()))
+    };
+    report.text = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n{title}  <trackList>\n{body}  </trackList>\n</playlist>\n"
+    );
+    report
+}
+
 fn sanitize_line(s: &str) -> String {
     s.chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
@@ -612,5 +844,37 @@ mod tests {
             Some(PlaylistFormat::Pls)
         );
         assert_eq!(PlaylistFormat::detect(Path::new("a.txt"), "hello"), None);
+    }
+
+    #[test]
+    fn xspf_round_trip_and_hostile() {
+        let (lib, ids) = library_with(&["/music/rock/a & b.mp3", "/music/pop/b.flac"]);
+        let mut playlist = Playlist::new("Mix <One>");
+        playlist.track_ids = vec![ids[0], 9999, ids[1]];
+        let out = export_xspf(&playlist, &lib, Some(Path::new("/music/lists")));
+        assert_eq!((out.written, out.skipped_dangling), (2, 1));
+        assert!(out.text.contains("Mix &lt;One&gt;"));
+        assert!(out.text.contains("../rock/a%20%26%20b.mp3"));
+        assert!(out.text.contains("<duration>61400</duration>"));
+        assert_eq!(
+            PlaylistFormat::detect(Path::new("x.xspf"), ""),
+            Some(PlaylistFormat::Xspf)
+        );
+        let parsed = parse_xspf(&out.text);
+        assert_eq!(parsed.name.as_deref(), Some("Mix <One>"));
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].duration_secs, Some(61.4));
+        let report = resolve_import(&parsed, Path::new("/music/lists"), &lib);
+        assert_eq!(report.track_ids, vec![ids[0], ids[1]]);
+
+        // Remote + location-less tracks: preserved / counted.
+        let parsed = parse_xspf(
+            "<playlist xmlns=\"http://xspf.org/ns/0/\"><trackList>\
+             <track><location>https://example.invalid/s.mp3</location><title>S</title></track>\
+             <track><title>No location</title></track></trackList></playlist>",
+        );
+        assert_eq!(parsed.entries.len(), 1);
+        assert!(parsed.entries[0].is_remote());
+        assert_eq!(parsed.skipped_lines, 1);
     }
 }

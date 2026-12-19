@@ -2298,3 +2298,60 @@ app, the testing still owed before the app can be called done.
 - [ ] Slow-server cancel latency: single transfer/listing/
       connect cancel lands only when the server answers or
       the core timeout fires, by design
+
+## Swoop agent fold-in (2026-12-18, chief chunk 5, catalog 691 -> 739)
+- [ ] GUI/gallery proof for the wired verbs' surfaces in
+      Light/Dark/Glass where a GUI surface exists (Notes
+      recurring reminder, Archive edit dialog, Media playlist
+      import/export, PDF split, Store portability preview,
+      Task Manager inspector/efficiency/affinity, Image
+      Viewer strip-copy, Explorer cleanup dialog): headless
+      renders owed, gallery recount after
+- [ ] Real-host proof: task_manager efficiency/affinity on
+      real Linux/Windows processes (taskset/NtSetInformation
+      paths), process inspector against real /proc + Windows
+      process handles, strip-copy on real JPEG/PNG/WebP
+      photos, CardDAV preview against a real server listing,
+      backup rotation plan against a real signed job +
+      CLI execute round-trip, store import preview against a
+      real persisted store home
+- [ ] Agent-host/MCP live proof of the 13 verbs through the
+      host confirmation flow (offline registry dispatch
+      covered; host prompt rendering owed)
+
+## Settings display advertised-mode gate (2026-12-18, chief chunk 5)
+- [ ] Real-display proof: advertised resolution applies via
+      xrandr on a real X11 session, unadvertised stored value
+      shows the stored/not-advertised suffix and leaves the
+      mode untouched, orientation-only apply keeps the
+      preferred mode (offline unit tests cover the gate)
+- [ ] Route GUI display apply through `plan_display_mode`
+      runner/read-back chain (gate landed; read-back
+      verification still owed)
+
+## Integrator landing chunks 1-5 + Remy Leap-13 (2026-12-19, catalog 739 -> 761)
+- [ ] Chunk 1/2/4 test suites were NOT completed before
+      landing (load/OOM): run Explorer trash/cleanup +
+      Task Manager report, Browser PSL/CHIPS/forms +
+      Viewer PCX/XMP/metadata, Archive TAR.BZ2 + PDF/Media/
+      Store/Backup/Office GUI-adjacent suites offline and
+      record results; chunk 3 (3 crates check + 3 targeted
+      tests) and chunk 5 (agent check, bus/host/ttev subsets,
+      catalog pin, release-facts) had partial proof, with
+      pre-existing failures distinguished (calculator typo,
+      live undo env, gated facade verbs set-equality)
+- [ ] Integrator union proof: files.cleanup_plan categories/
+      fingerprint/protected-root + kind-aware exclusion
+      targeted tests, office 6-verb bus dispatch,
+      write_metadata_copy bus call/undo, process_report
+      redaction through the bus (offline registry covered
+      only by catalog pin + check at landing)
+- [ ] GUI Light/Dark/Glass renders + gallery indexing for
+      new surfaces (trash batch/health, CardDAV/scheduling/
+      reminder dialogs, PDF merge/split, XSPF, Store
+      portability, Backup editor, Office TOC/stats/slides,
+      cleanup dialog); gallery stays 2,163 until rendered
+- [ ] Real-hardware proof: Windows/macOS trash + cleanup
+      scan on a large profile, process_report on real
+      Linux/Windows processes, XMP embed on real
+      JPEG/PNG/WebP photos, CardDAV against a real server
