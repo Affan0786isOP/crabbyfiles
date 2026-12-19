@@ -92,7 +92,21 @@ impl AddressSpace {
             vma_count: 0,
             brk_start: image.map_end,
             brk_current: image.map_end,
-            brk_max: image.map_end + BRK_MAX_GROWTH,
+            // Clamp: brk must never grow into the user stack or
+            // past the user-space ceiling (an image ending near
+            // either would otherwise overlap them), and must
+            // not overflow for a hand-built image.
+            brk_max: image
+                .map_end
+                .saturating_add(BRK_MAX_GROWTH)
+                .min(USER_VA_MAX)
+                .min(
+                    if image.map_end <= USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE {
+                        USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE
+                    } else {
+                        image.map_end
+                    },
+                ),
         };
         for seg in image.segments.iter().flatten() {
             space.push(Vma {
@@ -128,6 +142,12 @@ impl AddressSpace {
         if !(USER_VA_MIN..USER_VA_MAX).contains(&addr) {
             return false;
         }
+        // Range end must stay in user space even if a VMA was
+        // hand-built extending past the ceiling.
+        match addr.checked_add(len) {
+            Some(end) if end <= USER_VA_MAX => {}
+            _ => return false,
+        }
         self.vmas
             .iter()
             .flatten()
@@ -148,7 +168,10 @@ impl AddressSpace {
         }
         self.brk_current = requested;
         // Keep the Brk VMA in sync so pointer validation follows.
-        let page_end = requested.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let page_end = requested
+            .div_ceil(PAGE_SIZE)
+            .saturating_mul(PAGE_SIZE)
+            .min(USER_VA_MAX);
         let mut found = false;
         for v in self.vmas.iter_mut().flatten() {
             if v.kind == VmaKind::Brk {
@@ -263,8 +286,9 @@ impl UserContext {
             && (USER_VA_MIN..USER_VA_MAX).contains(&self.rip)
             && self.rsp >= USER_VA_MIN
             && self.rsp <= USER_VA_MAX
-            && self.rflags & RFLAGS_IF != 0
-            && self.rflags & RFLAGS_IOPL == 0
+            // Exactly the sanitized form: IF on, IOPL 0, VM/RF
+            // clear, reserved bit set.
+            && self.rflags == sanitize_user_rflags(self.rflags)
     }
 
     pub fn from_user(&self) -> bool {
@@ -470,5 +494,53 @@ mod tests {
         // sanitize forces IF on, IOPL off.
         let f = sanitize_user_rflags(0b11 << 12);
         assert!(f & RFLAGS_IF != 0 && f & RFLAGS_IOPL == 0);
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    use crate::elf;
+    fn image_at(map_end: u64) -> elf::ElfImage {
+        let mut segments = [None; elf::MAX_LOAD_SEGMENTS];
+        segments[0] = Some(elf::LoadSegment {
+            vaddr: map_end - 0x1000,
+            memsz: 0x1000,
+            file_offset: 0,
+            filesz: 0x1000,
+            flags: pf::R | pf::W,
+        });
+        elf::ElfImage {
+            entry: map_end - 0x1000,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 1,
+            map_start: map_end - 0x1000,
+            map_end,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 1,
+        }
+    }
+    #[test]
+    fn brk_cannot_grow_into_stack_or_past_user_max() {
+        // Image ends one page below the stack bottom.
+        let stack_bottom = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+        let mut space = AddressSpace::from_image(&image_at(stack_bottom));
+        assert_eq!(space.brk(stack_bottom + 0x1000), stack_bottom);
+        // Image at the very top of user space.
+        let mut space = AddressSpace::from_image(&image_at(USER_VA_MAX));
+        assert_eq!(space.brk(USER_VA_MAX + 0x1000), USER_VA_MAX);
+        assert!(!space.validate_range(USER_VA_MAX - 8, 16, pf::R));
+    }
+    #[test]
+    fn rflags_vm_rf_rejected_by_validate() {
+        let mut ctx = UserContext::for_entry(0x400078, USER_STACK_TOP - 64);
+        ctx.rflags |= 1 << 17; // VM
+        assert!(!ctx.validate());
+        let mut ctx = UserContext::for_entry(0x400078, USER_STACK_TOP - 64);
+        ctx.rflags &= !(1 << 1); // reserved bit clear
+        assert!(!ctx.validate());
     }
 }

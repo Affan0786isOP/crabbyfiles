@@ -877,7 +877,8 @@ pub fn translate_windows(req: WindowsRequest) -> Result<CommonRequest, KernelErr
                 (true, false, false) => AccessMode::Read,
                 (false, true, false) => AccessMode::Write,
                 (true, true, _) => AccessMode::ReadWrite,
-                (false, false, true) => AccessMode::Append,
+                (false, _, true) => AccessMode::Append,
+                (true, false, true) => AccessMode::ReadWrite,
                 // SYNCHRONIZE-only or empty access opens nothing
                 // this subset can honour.
                 _ => return Err(KernelError::InvalidArgument),
@@ -1101,6 +1102,13 @@ impl PersonalityKernel {
                 .ok_or(KernelError::NotFound)?;
             return Ok(KernelObjectId(id));
         }
+        // Preflight both tables: claiming the process slot and
+        // then failing to allocate its object would leave a
+        // half-registered binding that dispatch accepts.
+        if !self.processes.iter().any(|p| p.is_none()) || !self.objects.iter().any(|o| o.is_none())
+        {
+            return Err(KernelError::TableFull);
+        }
         let slot = self
             .processes
             .iter_mut()
@@ -1147,7 +1155,17 @@ impl PersonalityKernel {
         Ok(KernelObjectId(id))
     }
 
+    fn has_grant_slot(&self) -> bool {
+        self.grants.iter().any(|g| g.is_none() || !g.unwrap().live)
+    }
+    fn has_handle_slot(&self) -> bool {
+        self.handles.iter().any(|h| h.is_none())
+    }
+
     fn alloc_object(&mut self, mut obj: Object) -> Result<u64, KernelError> {
+        if self.next_object == u64::MAX {
+            return Err(KernelError::TableFull); // ids must not wrap/reuse
+        }
         let slot = self
             .objects
             .iter_mut()
@@ -1362,6 +1380,9 @@ impl PersonalityKernel {
         binding: ProcessBinding,
         object: u64,
     ) -> Result<ForeignHandle, KernelError> {
+        if self.next_handle == u32::MAX {
+            return Err(KernelError::TableFull);
+        }
         let slot = self
             .handles
             .iter_mut()
@@ -1393,7 +1414,7 @@ impl PersonalityKernel {
         mutating: bool,
     ) -> u64 {
         let seq = self.audit_next;
-        self.audit_next += 1;
+        self.audit_next = self.audit_next.saturating_add(1);
         let record = AuditRecord {
             seq,
             pid: binding.pid,
@@ -1533,7 +1554,13 @@ impl PersonalityKernel {
         sink: &mut dyn AuditSink,
     ) -> Result<DispatchOutcome, KernelError> {
         let desc = descriptor(request.kind());
-        let result = if self.is_registered(binding) {
+        let exited = self.objects.iter().flatten().any(|o| {
+            o.kind == ObjectKind::Process
+                && o.owner_pid == binding.pid
+                && o.owner == binding.personality
+                && o.exit_code.is_some()
+        });
+        let result = if self.is_registered(binding) && !exited {
             self.dispatch_inner(binding, token, request)
         } else {
             Err(KernelError::UnknownProcess)
@@ -1613,6 +1640,12 @@ impl PersonalityKernel {
                 }
                 if truncate && !access.rights().contains(Rights::WRITE) {
                     return Err(KernelError::AccessDenied);
+                }
+                // Preflight grant+handle so a TableFull failure
+                // cannot leave a created/truncated file behind
+                // with its undo token lost.
+                if !self.has_grant_slot() || !self.has_handle_slot() {
+                    return Err(KernelError::TableFull);
                 }
                 let existing = self
                     .objects
@@ -1700,7 +1733,7 @@ impl PersonalityKernel {
                             prev_size: prev,
                         },
                     );
-                    self.object_mut(object_id).unwrap().size = prev + len as u64;
+                    self.object_mut(object_id).unwrap().size = prev.saturating_add(len as u64);
                     let mut out = DispatchOutcome::value(len as i64);
                     out.undo = undo;
                     Ok(out)
@@ -1747,6 +1780,16 @@ impl PersonalityKernel {
                 self.check_visible(binding, img)?;
                 if img.kind != ObjectKind::File {
                     return Err(KernelError::WrongKind);
+                }
+                // Preflight every table spawn touches, so failure
+                // cannot leave a half-registered child behind.
+                if !self.processes.iter().any(|p| p.is_none())
+                    || !self.objects.iter().any(|o| o.is_none())
+                    || !self.has_grant_slot()
+                    || !self.has_handle_slot()
+                    || self.next_pid == u32::MAX
+                {
+                    return Err(KernelError::TableFull);
                 }
                 // Child inherits the parent's personality. There
                 // is no spawn-into-another-personality operation;
@@ -1845,18 +1888,18 @@ pub mod agent {
                 SemanticAction::WriteFile { name, len } => (2u64, *name, *len as u64),
                 SemanticAction::Launch { name } => (3u64, *name, 0),
             };
-            let mut words = [0u64; 10];
-            words[0] = tag;
-            words[1] = len;
-            words[2] = name.len() as u64;
-            for (i, chunk) in name.chunks(8).take(7).enumerate() {
+            // Hash every name byte: truncating at a fixed chunk
+            // count would let a confirmation for one long name
+            // authorize a different name sharing the prefix.
+            let mut h = mix(0xa6e7_7a6e_7a6e_7a6e, &[tag, len, name.len() as u64]);
+            for chunk in name.chunks(8) {
                 let mut w = 0u64;
                 for (j, &b) in chunk.iter().enumerate() {
                     w |= (b as u64) << (8 * j);
                 }
-                words[3 + i] = w;
+                h = mix(h, &[w]);
             }
-            mix(0xa6e7_7a6e_7a6e_7a6e, &words)
+            h
         }
     }
 
@@ -2671,5 +2714,107 @@ mod tests {
         assert_eq!(last.seq, f.kernel.audit_len() - 1);
         assert_eq!(last.op, "getpid");
         // AuditRecord has no name/path/content fields by type.
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::agent::*;
+    use super::*;
+    #[test]
+    fn host_confirmation_binds_full_long_name() {
+        // Names differing only after byte 56 must not share a digest.
+        let mut a = [b'a'; 64];
+        a[63] = b'x';
+        let mut b = [b'a'; 64];
+        b[63] = b'y';
+        let host = HostAuthority::new(7);
+        let conf = host.confirm(SemanticAction::WriteFile { name: &a, len: 1 });
+        let mut kernel = PersonalityKernel::new(9);
+        let binding = ProcessBinding::new(50, Personality::Native);
+        kernel.register_process(binding).unwrap();
+        let root = kernel
+            .register_object(ObjectKind::Directory, None, Personality::Native, true)
+            .unwrap();
+        let dir = kernel
+            .mint_capability(
+                binding,
+                root,
+                Rights::READ.union(Rights::WRITE).union(Rights::CREATE),
+            )
+            .unwrap();
+        let mut gw = AgentGateway::new(binding, 7);
+        gw.grant_directory(dir);
+        let mut sink = NullAuditSink;
+        // Confirmation was for `a`, action names `b`: must be denied.
+        assert!(gw
+            .execute(
+                &mut kernel,
+                SemanticAction::WriteFile { name: &b, len: 1 },
+                Some(conf),
+                &mut sink
+            )
+            .is_err());
+    }
+    #[test]
+    fn exited_process_cannot_dispatch() {
+        let mut kernel = PersonalityKernel::new(9);
+        let binding = ProcessBinding::new(10, Personality::Linux);
+        kernel.register_process(binding).unwrap();
+        let mut sink = NullAuditSink;
+        kernel
+            .dispatch(binding, None, CommonRequest::Exit { code: 0 }, &mut sink)
+            .unwrap();
+        assert!(kernel
+            .dispatch(binding, None, CommonRequest::GetPid, &mut sink)
+            .is_err());
+    }
+    #[test]
+    fn windows_write_plus_append_access_accepted() {
+        let path: [u16; 5] = [
+            b'f' as u16,
+            b'.' as u16,
+            b't' as u16,
+            b'x' as u16,
+            b't' as u16,
+        ];
+        let req = translate_windows(WindowsRequest::CreateFile {
+            path: &path,
+            desired_access: windows_access::GENERIC_WRITE | windows_access::FILE_APPEND_DATA,
+            disposition: windows_disposition::FILE_OPEN_IF,
+        })
+        .unwrap();
+        assert!(matches!(
+            req,
+            CommonRequest::Open {
+                access: AccessMode::Append,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn register_process_failure_leaves_no_binding() {
+        let mut kernel = PersonalityKernel::new(9);
+        // Fill object table with directories.
+        for _ in 0..MAX_OBJECTS {
+            kernel
+                .register_object(ObjectKind::Directory, None, Personality::Native, true)
+                .unwrap();
+        }
+        let binding = ProcessBinding::new(10, Personality::Linux);
+        assert!(kernel.register_process(binding).is_err());
+        let mut sink = NullAuditSink;
+        // Not half-registered: dispatch says unknown process, and a
+        // retry still fails cleanly rather than NotFound.
+        assert_eq!(
+            kernel
+                .dispatch(binding, None, CommonRequest::GetPid, &mut sink)
+                .err(),
+            Some(KernelError::UnknownProcess)
+        );
+        assert_eq!(
+            kernel.register_process(binding).err(),
+            Some(KernelError::TableFull)
+        );
     }
 }

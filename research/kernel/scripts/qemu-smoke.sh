@@ -23,54 +23,145 @@
 # qemu-system-x86_64, OVMF firmware (Debian/Ubuntu: apt install
 # qemu-system-x86 ovmf), python3 (monitor key injection).
 # Override firmware paths with OVMF_CODE / OVMF_VARS if your distro
-# puts them elsewhere.
+# puts them elsewhere. Takes no arguments. Exit 2 = a requirement
+# is missing (nothing was tested); exit 1 = built/booted but the
+# markers did not all appear; exit 0 = PASS.
+#
+# Deliberately not `set -e`: the verdict flow must survive a
+# nonzero injector/QEMU status to print the serial log and the
+# missing-marker list. Every step whose failure would corrupt the
+# verdict is checked explicitly instead.
 set -u
-cd "$(dirname "$0")/.."
+set -o pipefail
 
-export PATH="$HOME/.cargo/bin:$PATH"
-
-if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
-    echo "SKIP-FAIL: qemu-system-x86_64 not found (apt install qemu-system-x86 ovmf)" >&2
-    exit 2
-fi
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "SKIP-FAIL: python3 not found (needed for monitor sendkey)" >&2
+if [ "$#" -ne 0 ]; then
+    echo "usage: $0  (no arguments; OVMF_CODE/OVMF_VARS override firmware)" >&2
     exit 2
 fi
 
-OVMF_CODE="${OVMF_CODE:-}"
-for candidate in \
-    /usr/share/OVMF/OVMF_CODE_4M.fd \
-    /usr/share/OVMF/OVMF_CODE.fd \
-    /usr/share/qemu/OVMF.fd \
-    /usr/share/edk2/x64/OVMF_CODE.fd; do
-    if [ -z "$OVMF_CODE" ] && [ -f "$candidate" ]; then
-        OVMF_CODE="$candidate"
+# Resolve symlinks so invoking through a link still builds the
+# workspace next to the real script.
+SCRIPT_PATH="$0"
+if command -v readlink >/dev/null 2>&1; then
+    resolved="$(readlink -f "$0" 2>/dev/null || true)"
+    [ -n "$resolved" ] && SCRIPT_PATH="$resolved"
+fi
+cd "$(dirname "$SCRIPT_PATH")/.." || exit 2
+if [ ! -f Cargo.toml ] || [ ! -d crates/crabby-boot-uefi ]; then
+    echo "SKIP-FAIL: not in the research/kernel workspace" >&2
+    exit 2
+fi
+
+if [ -n "${HOME:-}" ]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+
+for tool in qemu-system-x86_64 python3 cargo; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "SKIP-FAIL: $tool not found (apt install qemu-system-x86 ovmf; cargo via rustup)" >&2
+        exit 2
     fi
 done
+
+# Split CODE/VARS pflash images only. A unified OVMF.fd (e.g.
+# /usr/share/qemu/OVMF.fd) is a -bios image: deriving VARS from it
+# by name substitution yields the same file, and booting it as
+# split pflash does not work, so it is not a candidate.
+OVMF_CODE="${OVMF_CODE:-}"
 if [ -z "$OVMF_CODE" ]; then
-    echo "SKIP-FAIL: OVMF firmware not found; set OVMF_CODE=/path/to/OVMF_CODE.fd" >&2
+    for candidate in \
+        /usr/share/OVMF/OVMF_CODE_4M.fd \
+        /usr/share/OVMF/OVMF_CODE.fd \
+        /usr/share/edk2/x64/OVMF_CODE.fd; do
+        if [ -f "$candidate" ]; then
+            OVMF_CODE="$candidate"
+            break
+        fi
+    done
+fi
+if [ -z "$OVMF_CODE" ] || [ ! -f "$OVMF_CODE" ] || [ ! -r "$OVMF_CODE" ]; then
+    echo "SKIP-FAIL: OVMF CODE firmware not found/readable; set OVMF_CODE=/path/to/OVMF_CODE.fd" >&2
+    exit 2
+fi
+OVMF_VARS_SRC="${OVMF_VARS:-}"
+if [ -z "$OVMF_VARS_SRC" ]; then
+    case "$(basename "$OVMF_CODE")" in
+        *CODE*) OVMF_VARS_SRC="$(dirname "$OVMF_CODE")/$(basename "$OVMF_CODE" | sed 's/CODE/VARS/')" ;;
+        *)
+            echo "SKIP-FAIL: cannot derive OVMF_VARS from $OVMF_CODE; set OVMF_VARS explicitly" >&2
+            exit 2
+            ;;
+    esac
+fi
+if [ ! -f "$OVMF_VARS_SRC" ] || [ ! -r "$OVMF_VARS_SRC" ]; then
+    echo "SKIP-FAIL: OVMF VARS firmware not found/readable: $OVMF_VARS_SRC" >&2
+    exit 2
+fi
+if [ "$OVMF_VARS_SRC" = "$OVMF_CODE" ]; then
+    echo "SKIP-FAIL: OVMF_CODE and OVMF_VARS are the same file; split images required" >&2
     exit 2
 fi
 
 echo "== building BOOTX64.EFI =="
 cargo build --release -p crabby-boot-uefi --target x86_64-unknown-uefi || exit 1
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+EFI="$TARGET_DIR/x86_64-unknown-uefi/release/crabby-boot-uefi.efi"
+if [ ! -f "$EFI" ]; then
+    echo "FAIL: built image not found at $EFI" >&2
+    exit 1
+fi
 
-ESP_DIR="$(mktemp -d)"
-IMG_DIR="$(mktemp -d)"
-LOG="$(mktemp)"
+ESP_DIR="$(mktemp -d)" || exit 1
+IMG_DIR="$(mktemp -d)" || { rm -rf "$ESP_DIR"; exit 1; }
+LOG="$(mktemp)" || { rm -rf "$ESP_DIR" "$IMG_DIR"; exit 1; }
 MON="$ESP_DIR/monitor.sock"
 QEMU_PID=""
-cleanup() {
+
+# Paths interpolated into QEMU -drive/-serial/-monitor options are
+# comma-separated option strings: a comma in any of them (via
+# TMPDIR or the firmware env overrides) would inject extra QEMU
+# options. Refuse rather than quote-and-hope.
+for p in "$ESP_DIR" "$IMG_DIR" "$LOG" "$OVMF_CODE"; do
+    case "$p" in
+        *,*)
+            echo "FAIL: path contains a comma, cannot pass safely to QEMU: $p" >&2
+            rm -rf "$ESP_DIR" "$IMG_DIR" "$LOG"
+            exit 1
+            ;;
+    esac
+done
+# Unix socket paths are capped (~107 bytes); a deep TMPDIR would
+# make sendkey silently never connect and burn the full timeout.
+if [ "${#MON}" -gt 100 ]; then
+    echo "FAIL: monitor socket path too long (${#MON} chars); set a shorter TMPDIR" >&2
+    rm -rf "$ESP_DIR" "$IMG_DIR" "$LOG"
+    exit 1
+fi
+
+stop_qemu() {
     if [ -n "$QEMU_PID" ]; then
         kill "$QEMU_PID" 2>/dev/null || true
+        # Bounded wait, then SIGKILL: a wedged QEMU must not hang
+        # the smoke test (or its cleanup trap) forever.
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$QEMU_PID" 2>/dev/null || break
+            sleep 0.5
+        done
+        kill -9 "$QEMU_PID" 2>/dev/null || true
         wait "$QEMU_PID" 2>/dev/null || true
+        QEMU_PID=""
     fi
+}
+cleanup() {
+    stop_qemu
+    # ESP_DIR/IMG_DIR/LOG are mktemp-created above and verified
+    # non-empty by construction; never rm -rf anything else.
     rm -rf "$ESP_DIR" "$IMG_DIR" "$LOG" "$LOG.debugcon"
 }
 trap cleanup EXIT
-mkdir -p "$ESP_DIR/EFI/BOOT"
-cp target/x86_64-unknown-uefi/release/crabby-boot-uefi.efi "$ESP_DIR/EFI/BOOT/BOOTX64.EFI" || exit 1
+
+mkdir -p "$ESP_DIR/EFI/BOOT" || exit 1
+cp "$EFI" "$ESP_DIR/EFI/BOOT/BOOTX64.EFI" || exit 1
 
 echo "== booting under QEMU/OVMF (serial log follows) =="
 # OVMF as pflash (split CODE/VARS; the 4M images do not load via
@@ -78,7 +169,6 @@ echo "== booting under QEMU/OVMF (serial log follows) =="
 # The fallback \EFI\BOOT\BOOTX64.EFI path is booted automatically.
 # The FAT drive is QEMU's virtual VFAT ESP. The monitor socket is
 # how the smoke test presses a key on the emulated PS/2 keyboard.
-OVMF_VARS_SRC="${OVMF_VARS:-$(dirname "$OVMF_CODE")/$(basename "$OVMF_CODE" | sed 's/CODE/VARS/')}"
 cp "$OVMF_VARS_SRC" "$ESP_DIR/OVMF_VARS.fd" || exit 1
 # Probe-target device images (contents never read by the kernel;
 # probe is register-level only). Kept outside the ESP so firmware
@@ -106,11 +196,11 @@ qemu-system-x86_64 \
 QEMU_PID=$!
 
 # Wait for IRQ-READY, then sendkey 'a' every 1.5 s until the kernel
-# reports CPU-IRQ-OK (or a FAIL marker / overall timeout).
-python3 - "$LOG" "$MON" <<'PYEOF'
-import socket, sys, time
+# reports CPU-IRQ-OK (or a FAIL marker / QEMU exit / timeout).
+python3 - "$LOG" "$MON" "$QEMU_PID" <<'PYEOF'
+import os, socket, sys, time
 
-log_path, mon_path = sys.argv[1], sys.argv[2]
+log_path, mon_path, qemu_pid = sys.argv[1], sys.argv[2], int(sys.argv[3])
 # Generous deadline: TCG on a loaded host can take over a minute
 # just to get through OVMF; the loop exits as soon as the marker
 # appears, so this only bounds genuine hangs.
@@ -125,12 +215,23 @@ def log_text():
     except OSError:
         return ""
 
+def qemu_alive():
+    try:
+        os.kill(qemu_pid, 0)
+    except OSError:
+        return False
+    return True
+
 while time.time() < deadline:
     text = log_text()
     if "CRABBY-KERNEL-CPU-IRQ-OK" in text:
         sys.exit(0)
     if "CRABBY-KERNEL-FAIL" in text or "CRABBY-KERNEL-EXCEPTION" in text \
             or "CRABBY-KERNEL-PANIC" in text:
+        sys.exit(1)
+    if not qemu_alive():
+        # QEMU died (bad firmware/device config): fail now with the
+        # log instead of burning the whole deadline.
         sys.exit(1)
     if "CRABBY-KERNEL-IRQ-READY" in text and time.time() - last_send >= 1.5:
         try:
@@ -148,9 +249,7 @@ sys.exit(1)
 PYEOF
 INJECT_STATUS=$?
 
-kill "$QEMU_PID" 2>/dev/null || true
-wait "$QEMU_PID" 2>/dev/null || true
-QEMU_PID=""
+stop_qemu
 cat "$LOG"
 
 MISSING=""
@@ -160,7 +259,7 @@ for marker in CRABBY-KERNEL-PCI-OK CRABBY-KERNEL-VIRTIO-PROBE-OK \
               CRABBY-KERNEL-ELF-OK CRABBY-KERNEL-SYSCALL-OK \
               CRABBY-KERNEL-PREEMPT-OK CRABBY-KERNEL-CPU-IRQ-OK \
               CRABBY-KERNEL-HELLO-OK; do
-    grep -q "$marker" "$LOG" || MISSING="$MISSING $marker"
+    grep -qF "$marker" "$LOG" || MISSING="$MISSING $marker"
 done
 if [ -z "$MISSING" ]; then
     echo "PASS: PCI enum + virtio/NVMe probe + heap + sched + userspace ELF/syscall/preempt + GDT/IDT/paging/stack + APIC timer + PS/2 IRQ verified"

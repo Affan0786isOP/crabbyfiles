@@ -315,6 +315,9 @@ mod uefi {
     static mut BOOT_LOG: RingLog<4096> = RingLog::new();
 
     fn con_out_print(st: *mut SystemTable, msg: &[u16]) {
+        if st.is_null() {
+            return;
+        }
         unsafe {
             let con_out = (*st).con_out;
             if !con_out.is_null() {
@@ -347,6 +350,13 @@ mod uefi {
     ) -> EfiStatus {
         Serial::init();
         let mut serial = Serial;
+        // Firmware guarantees a system table, but every field below
+        // is dereferenced through it; fail on serial (already up)
+        // rather than faulting on a null table.
+        if system_table.is_null() {
+            let _ = writeln!(serial, "FATAL: null system table");
+            return 0x8000_0000_0000_0005;
+        }
         let _ = writeln!(serial, "CRABBY-BOOT-STAGE1 serial up");
         let _ = writeln!(
             serial,
@@ -417,6 +427,7 @@ mod uefi {
         unsafe {
             let count = (*system_table).number_of_table_entries;
             let tables = (*system_table).configuration_table;
+            let count = if tables.is_null() { 0 } else { count };
             for i in 0..count {
                 let entry = &*tables.add(i);
                 if entry.guid == ACPI_20_GUID || entry.guid == ACPI_10_GUID {
@@ -544,10 +555,24 @@ mod uefi {
                     core::ptr::read_unaligned(desc.add(24) as *const u64),
                 )
             };
+            // Checked: a firmware descriptor with an absurd page
+            // count must not wrap len into a small plausible region
+            // (release builds have overflow checks off).
+            let len = match pages.checked_mul(4096) {
+                Some(len) if phys.checked_add(len).is_some() => len,
+                _ => {
+                    let _ = writeln!(
+                        serial,
+                        "FATAL: memory descriptor overflow phys={:#x} pages={:#x}",
+                        phys, pages
+                    );
+                    halt_forever();
+                }
+            };
             if region_count < regions.len() {
                 regions[region_count] = MemoryRegion {
                     start: phys,
-                    len: pages * 4096,
+                    len,
                     kind: MemoryKind::from_uefi_type(ty),
                 };
                 region_count += 1;
@@ -617,7 +642,20 @@ mod uefi {
         // identity, no W^X yet).
         use crabby_kernel_core::paging as pg;
         let fb_end = if boot_info.framebuffer_present != 0 {
-            boot_info.framebuffer.base + boot_info.framebuffer.size_bytes
+            // validate() bounds the geometry inside size_bytes, but
+            // base + size can still wrap; identity sizing must not
+            // silently under-map the framebuffer.
+            match boot_info
+                .framebuffer
+                .base
+                .checked_add(boot_info.framebuffer.size_bytes)
+            {
+                Some(end) => end,
+                None => {
+                    let _ = writeln!(serial, "FATAL: framebuffer range overflow");
+                    halt_forever();
+                }
+            }
         } else {
             0
         };

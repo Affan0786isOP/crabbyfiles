@@ -102,13 +102,13 @@ pub struct LoadSegment {
 
 impl LoadSegment {
     pub fn end(&self) -> u64 {
-        self.vaddr + self.memsz
+        self.vaddr.saturating_add(self.memsz)
     }
     pub fn page_start(&self) -> u64 {
         self.vaddr & !(PAGE_SIZE - 1)
     }
     pub fn page_end(&self) -> u64 {
-        self.end().div_ceil(PAGE_SIZE) * PAGE_SIZE
+        self.end().div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE)
     }
     pub fn readable(&self) -> bool {
         self.flags & pf::R != 0
@@ -358,7 +358,10 @@ pub struct PageInfo {
     pub va: u64,
     /// Union of PF_* flags of segments covering this page.
     pub flags: u32,
-    pub copies: [Option<PageCopy>; 4],
+    /// One slot per possible load segment: capping below
+    /// MAX_LOAD_SEGMENTS would silently drop file bytes when
+    /// many segments overlap one page.
+    pub copies: [Option<PageCopy>; MAX_LOAD_SEGMENTS],
     pub copy_count: usize,
 }
 
@@ -368,27 +371,28 @@ pub struct PageInfo {
 /// the shell zeroes every frame before copying, so nothing leaks
 /// from a previous occupant.
 pub fn page_info(image: &ElfImage, va: u64) -> Option<PageInfo> {
+    let page_end = va.checked_add(PAGE_SIZE)?;
     let mut info = PageInfo {
         va,
         flags: 0,
-        copies: [None; 4],
+        copies: [None; MAX_LOAD_SEGMENTS],
         copy_count: 0,
     };
     for seg in image.segments.iter().flatten() {
-        if va >= seg.page_end() || va + PAGE_SIZE <= seg.page_start() {
+        if va >= seg.page_end() || page_end <= seg.page_start() {
             continue;
         }
         info.flags |= seg.flags;
         // File-backed intersection of [seg.vaddr, seg.vaddr+filesz)
         // with this page.
         let file_start = seg.vaddr;
-        let file_end = seg.vaddr + seg.filesz;
+        let file_end = seg.vaddr.saturating_add(seg.filesz);
         let lo = file_start.max(va);
-        let hi = file_end.min(va + PAGE_SIZE);
+        let hi = file_end.min(page_end);
         if lo < hi && info.copy_count < info.copies.len() {
             info.copies[info.copy_count] = Some(PageCopy {
                 dst_off: (lo - va) as u16,
-                file_offset: seg.file_offset + (lo - seg.vaddr),
+                file_offset: seg.file_offset.saturating_add(lo - seg.vaddr),
                 len: (hi - lo) as u16,
             });
             info.copy_count += 1;
@@ -409,7 +413,10 @@ pub fn mapped_page_count(image: &ElfImage) -> u64 {
         if page_info(image, va).is_some() {
             n += 1;
         }
-        va += PAGE_SIZE;
+        match va.checked_add(PAGE_SIZE) {
+            Some(next) => va = next,
+            None => break,
+        }
     }
     n
 }
@@ -449,6 +456,12 @@ pub fn build_initial_stack(
 ) -> Result<u64, StackError> {
     if argv0.len() > 128 {
         return Err(StackError::ArgTooLong);
+    }
+    // The buffer maps below stack_top inside user space; a
+    // stack_top too small (or in kernel space) would underflow
+    // the RSP/argv pointer arithmetic below.
+    if stack_top > USER_VA_MAX || stack_top < USER_VA_MIN.saturating_add(buf.len() as u64) {
+        return Err(StackError::BufferTooSmall);
     }
     for b in buf.iter_mut() {
         *b = 0;
@@ -652,5 +665,66 @@ mod tests {
         // argv0 string bytes at the top.
         let s_off = buf.len() - (top - argv0) as usize;
         assert_eq!(&buf[s_off..s_off + 7], b"init-a\0");
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    #[test]
+    fn page_info_many_overlapping_segments_all_copied() {
+        // 8 segments file-overlapping one page: every copy must be
+        // in the plan, not silently capped.
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        for i in 0..8 {
+            segments[i] = Some(LoadSegment {
+                vaddr: 0x400000 + (i as u64) * 0x100,
+                memsz: 0x100,
+                file_offset: (i as u64) * 0x100,
+                filesz: 0x100,
+                flags: pf::R,
+            });
+        }
+        let img = ElfImage {
+            entry: 0x400000,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 8,
+            map_start: 0x400000,
+            map_end: 0x401000,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 8,
+        };
+        let info = page_info(&img, 0x400000).unwrap();
+        assert_eq!(info.copy_count, 8);
+        assert!(page_info(&img, u64::MAX - 100).is_none());
+    }
+    #[test]
+    fn initial_stack_tiny_stack_top_rejected() {
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        segments[0] = Some(LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x100,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        });
+        let img = ElfImage {
+            entry: 0x400000,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 1,
+            map_start: 0x400000,
+            map_end: 0x401000,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 1,
+        };
+        let mut buf = [0u8; 4096];
+        assert!(build_initial_stack(&mut buf, 0x1000, &img, b"init").is_err());
+        assert!(build_initial_stack(&mut buf, u64::MAX, &img, b"init").is_err());
     }
 }
