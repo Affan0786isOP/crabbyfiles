@@ -133,12 +133,35 @@ impl PlanReport {
     }
 }
 
+/// Shared device-node shape (same rule as the helper's
+/// `valid_disk_device`, restated locally so this module stays
+/// pure): `^/dev/[A-Za-z0-9._-]+$` — one plain node directly
+/// under `/dev`, no traversal (`/dev/../x`), no subdirectories
+/// (`/dev/disk/by-id/...` is a symlink farm, not the node the
+/// typed confirmation names), no whitespace/newlines/control
+/// characters, no leading/trailing dot. Anything else is not a
+/// device this plan may name, however it was spelled.
+pub fn valid_persistence_device(device: &str) -> bool {
+    let Some(base) = device.strip_prefix("/dev/") else {
+        return false;
+    };
+    !base.is_empty()
+        && device.len() <= 128
+        && base != "."
+        && base != ".."
+        && !base.starts_with('.')
+        && !base.ends_with('.')
+        && base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 impl PersistencePlan {
     /// Validate against the PERSISTENCE.md gates. Errors block;
     /// warnings must be shown but do not block.
     pub fn validate(&self, facts: TargetFacts) -> PlanReport {
         let mut r = PlanReport::default();
-        if !self.device.starts_with("/dev/") || self.device.len() <= 5 {
+        if !valid_persistence_device(&self.device) {
             r.errors
                 .push(format!("device {:?} is not a /dev node", self.device));
         }
@@ -740,6 +763,41 @@ mod tests {
             ),
             PersistenceStatus::Inconsistent(_)
         ));
+    }
+
+    #[test]
+    fn device_shape_rejects_traversal_newlines_and_non_devices() {
+        for good in ["/dev/sdb", "/dev/nvme0n1", "/dev/mmcblk0", "/dev/vda"] {
+            assert!(valid_persistence_device(good), "{good}");
+        }
+        for bad in [
+            "/dev/../etc/passwd",
+            "/dev/..",
+            "/dev/.",
+            "/dev/",
+            "/dev",
+            "sdb",
+            "/etc/sdb",
+            "/dev/sdb\n",
+            "/dev/sdb extra",
+            "/dev/disk/by-id/usb-stick",
+            "/dev/.hidden",
+            "/dev/sdb.",
+            "/dev/sdb/",
+            "/dev/sd b",
+            "/dev/sdb\0",
+            "",
+        ] {
+            assert!(!valid_persistence_device(bad), "{bad:?}");
+            // And the plan validator blocks on it even when the
+            // typed confirmation matches the bad spelling.
+            let plan = PersistencePlan {
+                device: bad.into(),
+                confirmed_device: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(!plan.validate(ok_facts()).is_ok(), "{bad:?}");
+        }
     }
 
     #[test]

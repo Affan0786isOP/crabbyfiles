@@ -353,21 +353,43 @@ impl ConfigEditorSettings {
         lines.join("\n")
     }
 
-    pub fn from_text(text: &str) -> ConfigEditorSettings {
+    /// Counted parse for the backend boundary: oversize is
+    /// an error (never silently defaults), an invalid
+    /// boolean is counted (never silently false), and tree
+    /// corruption adds to the count.
+    pub fn from_text_counted(text: &str) -> Result<(ConfigEditorSettings, usize), String> {
+        if text.len() > MAX_TEXT_BYTES + 4096 {
+            return Err(format!(
+                "config editor settings text is {} bytes (max {})",
+                text.len(),
+                MAX_TEXT_BYTES + 4096
+            ));
+        }
         let mut s = ConfigEditorSettings::default();
+        let mut skipped = 0usize;
         let mut rest = Vec::new();
         for line in text.lines() {
             match line.trim().split_once('=') {
-                Some(("config_editor.show_protected", v)) => {
-                    s.show_protected = v == "true";
-                }
+                Some(("config_editor.show_protected", v)) => match v.trim() {
+                    "true" => s.show_protected = true,
+                    "false" => s.show_protected = false,
+                    _ => skipped += 1,
+                },
                 _ => rest.push(line),
             }
         }
-        if let Ok((tree, _)) = ConfigTree::import(&rest.join("\n")) {
-            s.tree = tree;
-        }
-        s
+        let (tree, tree_skipped) =
+            ConfigTree::import(&rest.join("\n")).map_err(|e| e.to_string())?;
+        s.tree = tree;
+        skipped += tree_skipped;
+        Ok((s, skipped))
+    }
+
+    /// Lossy convenience parse; backend uses counted.
+    pub fn from_text(text: &str) -> ConfigEditorSettings {
+        Self::from_text_counted(text)
+            .map(|(s, _)| s)
+            .unwrap_or_default()
     }
 }
 
@@ -486,5 +508,22 @@ mod rows_tests {
     fn rows_keep_text_key() {
         let rows = ConfigEditorSettings::default().rows();
         assert!(rows.iter().any(|r| r.id == "config_editor.show_protected"));
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn counted_parse_garbage_bool_and_oversize() {
+        let (s, skipped) =
+            ConfigEditorSettings::from_text_counted("config_editor.show_protected=banana\n")
+                .unwrap();
+        assert_eq!(skipped, 1);
+        assert!(s.show_protected, "garbage keeps default, counted");
+        assert!(
+            ConfigEditorSettings::from_text_counted(&"x".repeat(MAX_TEXT_BYTES + 4097)).is_err()
+        );
     }
 }

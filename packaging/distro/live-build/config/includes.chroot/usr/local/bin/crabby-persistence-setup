@@ -7,7 +7,7 @@
 # This prototype wrapper only prints the plan and checks a
 # proposed persistence.conf. It REFUSES the destructive step:
 # creating/formatting the persistence partition stays disabled
-# until the QEMU two-boot and real-USB gates pass. There is no
+# until the QEMU three-boot and real-USB gates pass. There is no
 # flag that enables it.
 set -u
 usage() {
