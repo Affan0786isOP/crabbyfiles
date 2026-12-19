@@ -41,11 +41,14 @@ use crate::bundle::{
 };
 use crate::collections::{diff_entries, ranked_search, DiffLine, RankedHit};
 use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
+use crate::fingerprint::{dedupe_clusters, ClusterReport, DEFAULT_CLUSTER_THRESHOLD};
+use crate::forensics::{reconstruct_timeline, ForensicConfig, TimelineReport};
 use crate::insights::{
     conversion_report_for_entry, explain_match, explain_query, history_report, near_duplicates,
     retention_forecast, ConversionReport, HistoryReport, MatchExplanation, NearDuplicateReport,
     QueryExplanation, RetentionForecast, DEFAULT_SIMILARITY_THRESHOLD,
 };
+use crate::interchange::{parse_cf_html, CfHtml};
 use crate::metrics::{entry_metrics, TextMetrics};
 use crate::mime::{negotiate_mime, NegotiatedMime};
 use crate::model::RetentionPolicy;
@@ -58,6 +61,7 @@ use crate::share::{
     TargetCaps,
 };
 use crate::transform::{parse_pipeline, preview_pipeline, PipelinePreview};
+use crate::vault::{redaction_plan_for_entry, RedactionPlan};
 
 /// Bundle returned by `AgentApi::insights`: detailed report,
 /// near-duplicate groups and retention forecast, computed
@@ -519,6 +523,34 @@ impl AgentApi {
             ActionInfo {
                 name: "recipe_validate",
                 description: "Validate a transformation recipe pipeline without running it (read-only; no entry content involved)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "timeline_forensics",
+                description: "Timeline reconstruction: sessions, gaps, bursts, re-copy chains, anomalies (non-sensitive entries only; sensitive count withheld)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "dedupe_clusters",
+                description: "Fuzzy dedupe clusters via shingle/MinHash/LSH index (non-sensitive entries only; sensitive entries never fingerprinted)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "redaction_plan",
+                description: "Checksum-validated PII/credential span plan for one entry (read-only; sensitive entries refused, plan carries no values)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "cf_html_parse",
+                description: "Parse a CF_HTML payload: validated offsets and fragment (read-only; sensitive fragments withheld)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -1511,6 +1543,79 @@ impl AgentApi {
         Ok(validate_recipe(&Recipe::new(name, spec)))
     }
 
+    /// Leap-8 timeline forensics over the non-sensitive view
+    /// only (`withheld` reads 0; no sensitive timing leaks).
+    pub fn timeline_forensics(&self, now: i64) -> Result<TimelineReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let mut view = self.history.clone();
+        view.entries.retain(|e| !Self::effective_sensitive(e));
+        Ok(reconstruct_timeline(&view, ForensicConfig::default(), now))
+    }
+
+    /// Leap-8 fuzzy dedupe clusters over the non-sensitive
+    /// view; sensitive entries are never fingerprinted.
+    pub fn dedupe_clusters(&self) -> Result<ClusterReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let mut view = self.history.clone();
+        view.entries.retain(|e| !Self::effective_sensitive(e));
+        Ok(dedupe_clusters(&view, DEFAULT_CLUSTER_THRESHOLD))
+    }
+
+    /// Leap-8 redaction plan for one entry (kinds/spans only,
+    /// never values; sensitive entries refused and audited).
+    pub fn redaction_plan(&mut self, id: u64, now: i64) -> Result<RedactionPlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "redaction_plan",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "redaction_plan",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        redaction_plan_for_entry(&entry).map_err(|e| {
+            self.log(
+                now,
+                "redaction_plan",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-8 CF_HTML parsing of a caller payload; a
+    /// sensitive-looking fragment is withheld by the parser.
+    pub fn cf_html_parse(&self, payload: &str) -> Result<CfHtml, String> {
+        const MAX_CF_HTML_AGENT_BYTES: usize = 1024 * 1024;
+        if payload.len() > MAX_CF_HTML_AGENT_BYTES {
+            return Err(format!(
+                "payload is {} bytes; the limit is {MAX_CF_HTML_AGENT_BYTES}",
+                payload.len()
+            ));
+        }
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        parse_cf_html(payload)
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -2343,5 +2448,62 @@ mod tests {
         assert!(blind.classify_entry(plain, 100).is_err());
         assert!(blind.bundle_pack(&[plain], 100).is_err());
         assert!(blind.recipe_validate("tidy", "trim").is_err());
+    }
+    #[test]
+    fn leap8_verbs_are_read_gated_and_sensitive_safe() {
+        let mut api = AgentApi::new(demo_history(1_797_372_330), AgentPermissions::default());
+        let list = api.list("").unwrap();
+        let plain = list.iter().find(|e| !e.sensitive).unwrap().id;
+        let secret = list.iter().find(|e| e.sensitive).unwrap().id;
+
+        // Aggregates run over the non-sensitive view: the
+        // withheld count reads 0, never the true count, and
+        // no listing names the sensitive entry.
+        let timeline = api.timeline_forensics(1_797_372_330).unwrap();
+        assert_eq!(timeline.withheld, 0);
+        assert_eq!(timeline.analysed, list.len() - 1);
+        assert!(timeline
+            .sessions
+            .iter()
+            .all(|s| !s.entry_ids.contains(&secret)));
+        let clusters = api.dedupe_clusters().unwrap();
+        assert_eq!(clusters.withheld, 0);
+        assert!(clusters
+            .clusters
+            .iter()
+            .all(|c| !c.entry_ids.contains(&secret)));
+
+        assert!(api.redaction_plan(plain, 100).is_ok());
+        assert!(api.redaction_plan(secret, 100).is_err());
+        assert!(api.redaction_plan(999_999, 100).is_err());
+
+        let payload = crate::interchange::build_cf_html("<p>hi</p>", None).unwrap();
+        let parsed = api.cf_html_parse(&payload).unwrap();
+        assert_eq!(parsed.fragment.as_deref(), Some("<p>hi</p>"));
+
+        for name in [
+            "timeline_forensics",
+            "dedupe_clusters",
+            "redaction_plan",
+            "cf_html_parse",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+
+        // No read permission: every Leap-8 verb refused.
+        let mut blind = AgentApi::new(
+            demo_history(1_797_372_330),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind.timeline_forensics(100).is_err());
+        assert!(blind.dedupe_clusters().is_err());
+        assert!(blind.redaction_plan(plain, 100).is_err());
+        assert!(blind.cf_html_parse(&payload).is_err());
     }
 }
