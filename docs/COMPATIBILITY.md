@@ -4,7 +4,8 @@ Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> |
 open <program> [--execute] [--prefix DIR] [--profile-store FILE]
 [--timeout-secs N] |
-prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
+prefix inspect <dir> | prefix status <registry.txt> <id> |
+prefix plan-create <base> <name> [--proton]
 [--win32] | prefix create <base> <name> [--proton] [--win32]
 [--execute] | prefix plan-delete <dir> |
 prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
@@ -206,7 +207,23 @@ refuse to launch, and `assoc decide` stays decision-only.
   (`prefix registry list|add|remove|orphans <registry.txt>`:
   atomic 0600 save, symlink/non-file target refused, add inspects
   first and refuses missing/foreign directories, remove
-  unregisters only and leaves the directory untouched). Recorded
+  unregisters only and leaves the directory untouched). Managed
+  readiness is a separate read-only check (`prefix status
+  <registry.txt> <id>`, `prefix_status.rs`): the id is resolved
+  through the registry (an unknown id or an unreadable registry
+  refuses with exit 1; corrupt registry lines are counted and
+  warned about, as in the sibling registry commands), the
+  registered directory is re-inspected, and the report separates
+  drift *problems* — ways the directory no longer matches its
+  registered entry, such as a missing, foreign, or partial
+  prefix — from non-blocking *warnings* carried over from
+  inspection. Exit is 0 only when the prefix is ready (no
+  problems), 1 when it is not ready, and 2 for a malformed
+  invocation, which is refused before the registry is read.
+  Nothing is created, repaired, registered, or unregistered, and
+  readiness is inspection evidence only: no Wine/Proton is run,
+  so a ready prefix is structurally sound, not proven to launch
+  any particular program. Recorded
   prefix lifecycles persist the same way (`prefix lifecycle
   list|register|remove|reconcile|adopt <ledger.txt> [registry.txt]`:
   capped load, atomic 0600 save, symlink refused; reconcile is a
