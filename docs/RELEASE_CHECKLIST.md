@@ -15,7 +15,7 @@ unsigned/pre-release until the publish steps are done for real.
       `packaging/check-suite-catalog.py` green and now checks
       every crate manifest (`crabby-office` 0.1.3 slip fixed).
 - [x] Screenshots: gallery index recounted exact against disk
-      (2,139 PNGs on `main` at refresh; recount at publish),
+      (2,142 PNGs on `main` at refresh; recount at publish),
       (2,136 PNGs on `main` at refresh; recount at publish),
       sha256 audit = no exact duplicates, no blank frames;
       Light/Dark/Glass for explorer, suite apps (36 via
