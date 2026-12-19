@@ -3,13 +3,14 @@
 
 Run: python3 -m unittest tools.signing.test_generate_winget
  or: python3 tools/signing/test_generate_winget.py
-The installer fixture is a local file with MZ magic; its hash in the
+The installer fixture is a local minimal-PE file; its hash in the
 generated manifest must be the hash of those exact bytes.
 """
 
 import hashlib
 import importlib.util
 import os
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +21,17 @@ spec = importlib.util.spec_from_file_location(
 )
 gen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gen)
+
+def make_pe(size=8192):
+    """Minimal plausible PE: MZ, e_lfanew, PE sig, COFF, opt magic."""
+    data = bytearray(b"\x00" * size)
+    data[0:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3C, 128)
+    data[128:132] = b"PE\x00\x00"
+    struct.pack_into("<HHIIIHH", data, 132, 0x8664, 1, 0, 0, 0, 240, 0)
+    struct.pack_into("<H", data, 152, 0x20B)
+    return bytes(data)
+
 
 URL = (
     "https://github.com/crabbyfiles/crabbyfiles/releases/download/"
@@ -32,7 +44,7 @@ class WingetGeneratorTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.installer = self.root / "crabbyfiles-0.1.4-setup.exe"
-        self.installer.write_bytes(b"MZ" + b"fixture-installer-bytes" * 64)
+        self.installer.write_bytes(make_pe())
         self.digest = hashlib.sha256(self.installer.read_bytes()).hexdigest()
         self.out = self.root / "out"
 
@@ -72,7 +84,7 @@ class WingetGeneratorTests(unittest.TestCase):
             self.manifest_dir() / "RoshanKumarSingh.CrabbyFiles.installer.yaml"
         ).read_text()
         self.assertIn(f"InstallerSha256: {self.digest.upper()}", installer_yaml)
-        self.assertIn(f"InstallerUrl: {URL}", installer_yaml)
+        self.assertIn(f"InstallerUrl: '{URL}'", installer_yaml)
         self.assertIn("InstallerType: inno", installer_yaml)
         locale_yaml = (
             self.manifest_dir() / "RoshanKumarSingh.CrabbyFiles.locale.en-US.yaml"
@@ -81,7 +93,8 @@ class WingetGeneratorTests(unittest.TestCase):
         self.assertNotIn("zero dependency", locale_yaml)
         # Suite-honest description: Full default stated, shell layer
         # excluded, core-only switch and unsigned status disclosed.
-        self.assertIn("14 suite apps and 15 system tools", locale_yaml)
+        self.assertIn("15 suite apps and 15 system tools (30", locale_yaml)
+        self.assertNotIn("each\n  with its own Start Menu entry", locale_yaml)
         self.assertIn("Crabby Shell layer is", locale_yaml)
         self.assertIn("/TYPE=compact", locale_yaml)
         self.assertIn("unsigned", locale_yaml)
@@ -200,6 +213,78 @@ class WingetGeneratorTests(unittest.TestCase):
         )
         self.assertEqual(self.run_gen("--repo-root", str(repo)), 1)
         self.assertFalse(self.out.exists())
+
+    def test_url_injection_and_credential_leak_refused(self):
+        base = "https://github.com/x/crabbyfiles-0.1.4-setup.exe"
+        for bad in (
+            "https://user:pass@github.com/x/crabbyfiles-0.1.4-setup.exe",
+            "https://user@github.com/x/crabbyfiles-0.1.4-setup.exe",
+            base + "?token=secret",
+            base + "#frag",
+            base + " \nInstallerSha256: " + "0" * 64,
+            " https://github.com/x/crabbyfiles-0.1.4-setup.exe",
+            "https://github.com/x/../crabbyfiles-0.1.4-setup.exe",
+            "https://github.com//crabbyfiles-0.1.4-setup.exe",
+            "https://github.com/x/%63rabbyfiles-0.1.4-setup.exe",
+            "https://gith\u00fcb.com/x/crabbyfiles-0.1.4-setup.exe",
+            "https://github.com:99999/x/crabbyfiles-0.1.4-setup.exe",
+            "https://github.com\\@evil.example/x/crabbyfiles-0.1.4-setup.exe",
+            base + "'",
+        ):
+            self.assertEqual(self.run_gen(url=bad), 1, bad)
+        self.assertFalse(self.out.exists())
+
+    def test_version_trailing_dot_hyphen_refused(self):
+        for bad in ("0.1.4-", "0.1.4.", "0.1.4-rc.", "0.1.4-rc..1",
+                    "0.1.4--rc", " 0.1.4", "0.1.4 ", "v0.1.4"):
+            self.assertEqual(self.run_gen(version=bad), 1, bad)
+        self.assertFalse(self.out.exists())
+
+    def test_pe_sanity_beyond_mz_magic(self):
+        for blob in (b"MZ", b"MZ" + b"x" * 8192,
+                     make_pe()[:300]):
+            self.installer.write_bytes(blob)
+            self.assertEqual(self.run_gen(), 1, blob[:8])
+        # Corrupt the PE signature / machine in an otherwise
+        # right-sized file.
+        data = bytearray(make_pe()); data[128:132] = b"PX\x00\x00"
+        self.installer.write_bytes(bytes(data))
+        self.assertEqual(self.run_gen(), 1)
+        data = bytearray(make_pe())
+        struct.pack_into("<H", data, 132, 0x1234)
+        self.installer.write_bytes(bytes(data))
+        self.assertEqual(self.run_gen(), 1)
+        self.assertFalse(self.out.exists())
+
+    def test_sha256sums_strict_lines_and_duplicates(self):
+        sums = self.root / "SHA256SUMS.txt"
+        good = f"{self.digest}  crabbyfiles-0.1.4-setup.exe\n"
+        for text in (
+            good + f"{'0' * 64}  crabbyfiles-0.1.4-setup.exe\n",
+            good + good,
+            f"{self.digest}  crabbyfiles-0.1.4-setup.exe extra\n",
+            f"{self.digest} **crabbyfiles-0.1.4-setup.exe\n",
+            f"{self.digest}  sub/crabbyfiles-0.1.4-setup.exe\n",
+            f"{self.digest} crabbyfiles-0.1.4-setup.exe\n",
+            "not-a-hash  crabbyfiles-0.1.4-setup.exe\n",
+        ):
+            sums.write_text(text)
+            self.assertEqual(
+                self.run_gen("--sha256sums", str(sums)), 1, text)
+        # Binary-marker separator stays valid.
+        sums.write_text(
+            f"{self.digest} *crabbyfiles-0.1.4-setup.exe\n")
+        self.assertEqual(self.run_gen("--sha256sums", str(sums)), 0)
+
+    def test_hardlinked_manifest_not_written_through(self):
+        victim = self.root / "victim.yaml"
+        victim.write_text("VICTIM\n")
+        self.manifest_dir().mkdir(parents=True)
+        dest = self.manifest_dir() / "RoshanKumarSingh.CrabbyFiles.yaml"
+        os.link(victim, dest)
+        self.assertEqual(self.run_gen(), 0)
+        self.assertEqual(victim.read_text(), "VICTIM\n")
+        self.assertIn("PackageIdentifier", dest.read_text())
 
     def test_regeneration_over_regular_files_still_works(self):
         self.assertEqual(self.run_gen(), 0)
