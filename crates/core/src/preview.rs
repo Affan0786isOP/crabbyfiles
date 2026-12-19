@@ -1041,6 +1041,7 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
     if crate::archive::detect_format(data).is_some()
         || crate::cab::is_cab(data)
         || crate::lz4::is_lz4(data)
+        || crate::rpm::is_rpm(data)
     {
         return H::Archive;
     }
@@ -1065,7 +1066,7 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ppm" | "pgm" | "pnm" | "tif"
         | "tiff" | "avif" | "heic" | "ico" => return H::Image,
         "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "cab" | "lz4"
-        | "deb" | "cpio" | "ar" => return H::Archive,
+        | "deb" | "cpio" | "ar" | "rpm" => return H::Archive,
         "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" => return H::Office,
         _ => {}
     }

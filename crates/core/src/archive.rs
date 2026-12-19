@@ -2299,7 +2299,7 @@ pub enum ArchiveFormat {
 /// Detect the archive format from magic bytes (tar via ustar magic or a
 /// valid first-header checksum). Returns `None` for unrecognized data.
 ///
-/// Cabinet (`.cab`) and LZ4 (`.lz4`/`.tar.lz4`) are deliberately not
+/// Cabinet (`.cab`), LZ4 (`.lz4`/`.tar.lz4`), and RPM (`.rpm`) are deliberately not
 /// variants yet: [`ArchiveFormat`] is matched exhaustively by the
 /// Archive app, so adding variants is that lane's integration step.
 /// The list/read/extract facade below handles both by magic today;
@@ -2499,6 +2499,20 @@ pub fn list_archive_with_password(
     if crate::cab::is_cab(data) {
         return cab_entries(data);
     }
+    if crate::rpm::is_rpm(data) {
+        return Ok(crate::rpm::list_rpm(data)?
+            .into_iter()
+            .map(|e| ArchiveEntry {
+                name: e.name,
+                size: e.size,
+                is_dir: e.is_dir,
+                modified_unix: e.modified_unix,
+                mode: e.mode,
+                encrypted: false,
+                decryptable: false,
+            })
+            .collect());
+    }
     if crate::lz4::is_lz4(data) {
         return single_file_entries(&unwrap_lz4(data)?, None, None);
     }
@@ -2614,6 +2628,9 @@ pub fn read_archive_entry_with_password(
     if crate::lz4::is_lz4(data) {
         return read_single_file_entry(&unwrap_lz4(data)?, index);
     }
+    if crate::rpm::is_rpm(data) {
+        return crate::rpm::read_rpm_entry(data, index);
+    }
     match detect_format(data) {
         Some(ArchiveFormat::Zip) => {
             let entries = list_zip(data)?;
@@ -2666,8 +2683,20 @@ fn extract_container(
     progress: ExtractProgress<'_>,
 ) -> Result<ExtractionReport> {
     let entries = list_container(format, data)?;
+    extract_container_entries(&entries, data, dest, progress)
+}
+
+/// [`extract_container`] over already-listed entries whose
+/// extents address `data` (RPM payloads decode to cpio bytes
+/// first, then share this path).
+fn extract_container_entries(
+    entries: &[crate::containers::ContainerEntry],
+    data: &[u8],
+    dest: &Path,
+    progress: ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
     let mut budget = ExtractionBudget::default();
-    for entry in &entries {
+    for entry in entries {
         budget.check_entry(entry.size, None)?;
         if entry.is_link() || entry.detail.contains("lists only") {
             return Err(ArchiveError::UnsafePath(entry.name.clone()));
@@ -2687,7 +2716,7 @@ fn extract_container(
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
     let mut done: u64 = 0;
-    for entry in &entries {
+    for entry in entries {
         if entry.is_dir {
             let path = create_contained_dir(&dest, &entry.name)?;
             mtimes.dir(&path, entry.modified_unix);
@@ -2872,6 +2901,11 @@ pub fn extract_archive_with_password_progress_and_report(
     if crate::lz4::is_lz4(data) {
         let inner = unwrap_lz4(data)?;
         return extract_single_file(&inner, None, None, dest, progress);
+    }
+    if crate::rpm::is_rpm(data) {
+        let payload = crate::rpm::rpm_payload(data)?;
+        let entries = crate::containers::list_cpio(&payload)?;
+        return extract_container_entries(&entries, &payload, dest, progress);
     }
     match detect_format(data) {
         Some(ArchiveFormat::Zip) => {
@@ -3266,6 +3300,24 @@ mod tests {
             b"hello lz4 world\n".repeat(4)
         );
         assert!(read_archive_entry(&plain, 1).is_err());
+    }
+
+    #[test]
+    fn rpm_facade() {
+        let rpm = hex_fixture(include_str!("rpm_fixture_gzip.hex"));
+        let entries = list_archive(&rpm).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].name, "./usr/share/crabby-demo/hello.txt");
+        assert_eq!(
+            read_archive_entry(&rpm, 1).unwrap(),
+            b"hello from an rpm payload\n"
+        );
+        // The payload carries a symlink: extraction refuses the
+        // whole package before writing, like cpio/ISO links.
+        let dir = tempdir("rpm-facade");
+        assert!(extract_archive(&rpm, &dir).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

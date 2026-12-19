@@ -76,7 +76,7 @@ const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const ARCHIVE_SUFFIXES: &[&str] = &[
     ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz4", ".tgz", ".txz", ".tbz2", ".tzst",
     ".zip", ".tar", ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".lz4", ".cab", ".iso", ".deb",
-    ".cpio", ".ar",
+    ".cpio", ".ar", ".rpm",
 ];
 
 /// Does this file name look like an archive we can browse? (Magic
@@ -139,6 +139,9 @@ pub(crate) fn archive_format_label(data: &[u8]) -> Option<&'static str> {
     }
     if crabby_core::lz4::is_lz4(data) {
         return Some("LZ4");
+    }
+    if crabby_core::rpm::is_rpm(data) {
+        return Some("RPM");
     }
     detect_format(data).map(format_label)
 }

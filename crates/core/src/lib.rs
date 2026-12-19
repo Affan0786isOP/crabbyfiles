@@ -63,6 +63,9 @@
 //!   xxHash-32 header/block/content checksums, linked blocks)
 //! - [`cab`]: Microsoft Cabinet reader (stored/MSZIP folders,
 //!   Quantum/LZX and multi-cabinet files list and refuse by name)
+//! - [`rpm`]: RPM package reader (lead/signature/main headers,
+//!   header SHA-256/SHA-1 verified, cpio payload in any codec
+//!   this crate decodes; OpenPGP blobs reported, not verified)
 //! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writer (solid Copy/Deflate/LZMA)
 //! - [`rar`]: RAR5 + RAR4 reader (RAR5 stored + compressed and
 //!   RAR4 stored + unpack-version-29 compressed entries
@@ -181,6 +184,7 @@ pub mod properties;
 pub mod qr;
 pub mod rar;
 pub mod rename;
+pub mod rpm;
 pub mod saved_search;
 pub mod search;
 pub mod sevenzip;
