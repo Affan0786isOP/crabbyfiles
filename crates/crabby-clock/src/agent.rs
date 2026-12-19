@@ -1232,6 +1232,60 @@ impl AgentApi {
         Ok(crate::leap14::moon_state14(now_unix))
     }
 
+    /// Next elapse of a systemd OnCalendar expression at
+    /// the clock offset (Leap-15), read-gated.
+    pub fn oncalendar_next(
+        &self,
+        expression: &str,
+        after_unix: i64,
+    ) -> Result<Option<i64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap15::oncalendar_next15(
+            expression,
+            after_unix,
+            self.offset_min,
+        ))
+    }
+
+    /// Bahá'í date of a Gregorian date (Leap-15),
+    /// read-gated.
+    pub fn bahai_date(
+        &self,
+        date: CivilDate,
+    ) -> Result<Option<crate::leap15::BahaiDate15>, String> {
+        self.read_gate()?;
+        Ok(crate::leap15::bahai_from_gregorian15(date))
+    }
+
+    /// CLDR-plural relative-time phrase for a signed delta
+    /// in a named locale (Leap-15), read-gated.
+    pub fn relative_time(
+        &self,
+        delta_secs: i64,
+        locale_code: &str,
+    ) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        let Some(locale) = crate::leap15::PluralLocale15::from_code(locale_code) else {
+            return Ok(None);
+        };
+        Ok(crate::leap15::relative_time15(delta_secs, locale))
+    }
+
+    /// Parsed TLE summary (catalog, period, perigee/apogee)
+    /// for a two-line element set (Leap-15), read-gated.
+    pub fn tle_summary(
+        &self,
+        line1: &str,
+        line2: &str,
+    ) -> Result<Option<(u32, f64, f64, f64)>, String> {
+        self.read_gate()?;
+        let Some(tle) = crate::leap15::tle_parse15(line1, line2) else {
+            return Ok(None);
+        };
+        let (perigee, apogee) = tle.perigee_apogee_km();
+        Ok(Some((tle.catalog, tle.period_min(), perigee, apogee)))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -1532,6 +1586,19 @@ impl AgentApi {
             read(
                 "moon_state",
                 "Moon illumination, distance and elongation at an instant",
+            ),
+            read(
+                "oncalendar_next",
+                "Next elapse of a systemd OnCalendar expression at the clock offset",
+            ),
+            read("bahai_date", "Bahá'í date of a Gregorian date"),
+            read(
+                "relative_time",
+                "CLDR-plural relative-time phrase for a signed delta in a named locale",
+            ),
+            read(
+                "tle_summary",
+                "Satellite catalog, period and perigee/apogee from a TLE pair",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -2455,6 +2522,10 @@ mod tests {
                     "leap_second_info",
                     "iso_week_date",
                     "moon_state",
+                    "oncalendar_next",
+                    "bahai_date",
+                    "relative_time",
+                    "tle_summary",
                 ]
                 .contains(&a.name)
             {
@@ -3422,5 +3493,58 @@ mod leap3_tests {
             .iso_week_date(CivilDate::new(2026, 12, 18).unwrap())
             .is_err());
         assert!(denied.moon_state(DEMO_NOW).is_err());
+    }
+
+    #[test]
+    fn leap15_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let next = api.oncalendar_next("daily", DEMO_NOW).unwrap().unwrap();
+        assert!(next > DEMO_NOW);
+        assert_eq!(next % 86_400, 0);
+        let bahai = api
+            .bahai_date(CivilDate::new(2024, 3, 21).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!((bahai.year, bahai.month, bahai.day), (181, 1, 1));
+        assert_eq!(
+            api.relative_time(-300, "en").unwrap().unwrap(),
+            "5 minutes ago"
+        );
+        assert_eq!(api.relative_time(-300, "xx").unwrap(), None);
+        let (catalog, period, perigee, apogee) = api
+            .tle_summary(
+                "1 25544U 98067A   08264.51782528 -.00002182  00000-0 -11606-4 0  2927",
+                "2 25544  51.6416 247.4627 0006703  69.9862  25.2906 15.72125391563535",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(catalog, 25544);
+        assert!((period - 91.6).abs() < 0.2);
+        assert!(perigee < apogee);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "oncalendar_next",
+            "bahai_date",
+            "relative_time",
+            "tle_summary",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.oncalendar_next("daily", DEMO_NOW).is_err());
+        assert!(denied
+            .bahai_date(CivilDate::new(2024, 3, 21).unwrap())
+            .is_err());
+        assert!(denied.relative_time(-300, "en").is_err());
+        assert!(denied.tle_summary("a", "b").is_err());
     }
 }

@@ -123,6 +123,17 @@
 //! date-adjustment and day-count conventions, and
 //! time-series resampling/gap-filling/LTTB/as-of alignment.
 //!
+//! Leap-15 adds `leap15`: IEEE 1588 PTP discipline
+//! (end-to-end/peer-delay measurement, BMCA dataset
+//! comparison, PI servo simulation, holdover projection),
+//! timing metrology (MTIE, TDEV, phase-noise jitter,
+//! wander-mask compliance), satellite TLE parsing with
+//! Kepler propagation, look angles and pass prediction,
+//! systemd `OnCalendar` expressions, Bahá'í/Armenian/
+//! Egyptian/Fasli/Nanakshahi calendars with era years, and
+//! Go/systemd/verbose duration parsing with five formatting
+//! styles and CLDR-plural relative-time phrasing.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -137,6 +148,7 @@ pub mod leap11;
 pub mod leap12;
 pub mod leap13;
 pub mod leap14;
+pub mod leap15;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -398,4 +410,28 @@ pub use leap14::{
     MAX_RETROGRADE_SCAN_DAYS, MAX_SERIES_MEMBERS, MAX_SETTLE_DAYS, MAX_TS_POINTS,
     MAX_TZIF_ABBREV_CHARS, MAX_TZIF_WRITE_LEAPS, MAX_TZIF_WRITE_TRANSITIONS, MAX_TZIF_WRITE_TYPES,
     MAX_UNIX_MAGNITUDE, SAROS_DAYS14, TRITOS_DAYS,
+};
+
+pub use leap15::{
+    add_duration15, armenian_from_gregorian15, bahai_from_gregorian15, bmca_best, compare_bmca,
+    decompose_duration15, duration_ratio15, egyptian_from_gregorian15, era_years15,
+    fasli_from_gregorian15, format_duration15, gregorian_from_armenian15, gregorian_from_bahai15,
+    gregorian_from_egyptian15, gregorian_from_fasli15, gregorian_from_nanakshahi15, mtie_series15,
+    nanakshahi_from_gregorian15, oncalendar_next15, oncalendar_parse15, parse_go_duration15,
+    parse_systemd_timespan15, parse_verbose_duration15, phase_noise_jitter15, plural_category15,
+    ptp_accuracy_bound_ns, ptp_announce_timeout_secs, ptp_apply_correction, ptp_clock_class_label,
+    ptp_offset_delay, ptp_peer_delay, ptp_state_recommendation, relative_time15, round_duration15,
+    satellite_look_angles15, satellite_passes15, satellite_state15, satellite_sunlit15,
+    scale_duration15, simulate_ptp_servo, split_duration15, tdev_series15, tie_stats15,
+    timing_mask_check15, tle_checksum15, tle_parse15, BahaiDate15, BmcaDataset, DurationPart15,
+    DurationStyle15, DurationUnit15, EraYears15, FasliDate15, HoldoverModel, LookAngles15,
+    MaskCheck15, MaskPoint15, MtiePoint15, NanakshahiDate15, Observer15, OnCalendar15,
+    PdelayExchange, PdelayMeasurement, PhaseNoiseJitter15, PhaseNoisePoint15, PluralCategory15,
+    PluralLocale15, PtpExchange, PtpMeasurement, PtpPortState15, PtpServoConfig, PtpServoReport,
+    RoundMode15, SatellitePass15, SatelliteState15, TdevPoint15, TieStats15, Tle15,
+    WanderingDate15, ARMENIAN_MONTHS15, BAHAI_MONTHS15, EARTH_MU_KM3_S2, EARTH_RADIUS_KM15,
+    EGYPTIAN_MONTHS15, FASLI_MONTHS15, MAX_DURATION_CHARS, MAX_DURATION_NS15, MAX_HOLDOVER_SAMPLES,
+    MAX_MASK_POINTS, MAX_ONCALENDAR_CHARS, MAX_ONCALENDAR_NEXT, MAX_ONCALENDAR_YEARS, MAX_PASSES,
+    MAX_PASS_WINDOW_SECS, MAX_PHASE_NOISE_POINTS, MAX_PHASE_SAMPLES, MAX_PTP_LEG_NS, MAX_PTP_PEERS,
+    MAX_SERVO_STEPS, MAX_TAU_POINTS, MAX_TLE_CHARS, MAX_UNIX_MAGNITUDE15, NANAKSHAHI_MONTHS15,
 };
