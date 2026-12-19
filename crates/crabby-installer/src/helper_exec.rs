@@ -12,6 +12,11 @@
 //! fstab, locale, keyboard, locked user account,
 //! display-manager, GRUB, persistence) under the target root.
 //!
+//! [`execute_sandbox_journaled`] records progress in the
+//! recovery journal as it runs, and [`execute_sandbox_resume`]
+//! continues an interrupted journaled run from that journal
+//! (identity-bound, classifier-gated, `Done` jobs skipped).
+//!
 //! Honest limits: no filesystem is created inside partitions,
 //! no packages are unpacked (generated files from the manifest
 //! are materialised empty with their sealed mode unless a
@@ -27,7 +32,9 @@ use crate::helper::{
     valid_locale, valid_mount, valid_role, valid_timezone, valid_username, ParsedManifest,
     ParsedPartition, JOB_TABLE,
 };
-use crate::install_journal::{classify, verdict_summary, InstallJournal, RecoveryFacts};
+use crate::install_journal::{
+    classify, verdict_summary, InstallJournal, JobPhase, RecoveryFacts, RecoveryVerdict,
+};
 use crate::manifest::{sha256_hex, Refusal};
 use std::collections::BTreeSet;
 use std::io::{Seek, SeekFrom, Write};
@@ -520,6 +527,21 @@ fn write_target_file(
                 path.display()
             ));
         }
+        // Idempotent overwrite (resume re-runs a job whose
+        // files may already exist): a file a previous run
+        // left read-only (etc/machine-id is 0444) cannot be
+        // opened for truncation, so restore owner write
+        // first. 0600 is never wider than the modes this
+        // executor seals, and the exact mode is re-applied
+        // on the fd below before any new content is written.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if md.permissions().mode() & 0o200 == 0 {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("target {} mode: {e}", path.display()))?;
+            }
+        }
     }
     // Open with the final mode (unix) and O_NOFOLLOW, set the
     // exact mode on the fd, and only then write content, so
@@ -560,11 +582,18 @@ fn write_target_file(
 /// The one symlink the executor will ever create:
 /// `etc/localtime` -> `/usr/share/zoneinfo/<timezone>`, with
 /// the timezone re-validated here. An already-existing path
-/// refuses; it is never silently skipped or replaced.
+/// refuses; it is never silently skipped or replaced. The
+/// one exception is resume (`allow_existing_correct`): a
+/// re-run unpackfs job finds the symlink its interrupted
+/// first run already created, and an existing symlink to
+/// exactly the sealed target is the desired end state, so
+/// it is accepted as-is. Any other existing path — regular
+/// file, or symlink elsewhere — still refuses.
 fn write_symlink_entry(
     root: &Path,
     base: &str,
     timezone: &str,
+    allow_existing_correct: bool,
     written: &mut Vec<String>,
 ) -> Result<(), String> {
     if base != "etc/localtime" {
@@ -580,6 +609,16 @@ fn write_symlink_entry(
     create_target_dir(root, "etc")?;
     let link = root.join(base);
     if std::fs::symlink_metadata(&link).is_ok() {
+        #[cfg(unix)]
+        if allow_existing_correct
+            && std::fs::read_link(&link)
+                .is_ok_and(|target| target == Path::new(&format!("/usr/share/zoneinfo/{timezone}")))
+        {
+            if !written.iter().any(|w| w == base) {
+                written.push(base.to_string());
+            }
+            return Ok(());
+        }
         return Err(format!(
             "target {} already exists; refusing to replace it with a symlink",
             link.display()
@@ -927,7 +966,48 @@ pub fn execute_sandbox(
         machine_id_hex,
         None,
         &mut None,
+        None,
     )
+}
+
+/// A journal approved for resume by
+/// [`execute_sandbox_resume`]'s identity and classifier
+/// gates, handed to the shared executor: the loaded journal
+/// (not yet transitioned — [`InstallJournal::resume`] runs
+/// inside, after preflight, so a preflight refusal leaves
+/// the journal byte-identical) and the classifier's resume
+/// point.
+struct ResumeState {
+    journal: InstallJournal,
+    from_job: usize,
+}
+
+/// Mark a successfully executed journaled/resumed run
+/// `Completed` in the journal. A failure here is reported
+/// as such: the install finished, the journal still shows
+/// it in progress.
+fn finish_journaled(
+    outcome: SandboxOutcome,
+    journal: Option<InstallJournal>,
+    journal_path: &Path,
+) -> Result<SandboxOutcome, Vec<Refusal>> {
+    if let Some(mut journal) = journal {
+        journal
+            .complete()
+            .and_then(|()| journal.save(journal_path))
+            .map_err(|e| {
+                vec![refusal(
+                    "journal-write-failed",
+                    format!(
+                        "sandbox execution completed but the recovery journal {} \
+                         could not be marked completed ({e}); the journal still \
+                         shows the run in progress",
+                        journal_path.display()
+                    ),
+                )]
+            })?;
+    }
+    Ok(outcome)
 }
 
 /// [`execute_sandbox`] with the interrupted-install recovery
@@ -988,22 +1068,162 @@ pub fn execute_sandbox_journaled(
         machine_id_hex,
         Some(journal_path),
         &mut journal,
+        None,
     )?;
-    if let Some(mut journal) = journal {
-        journal
-            .complete()
-            .and_then(|()| journal.save(journal_path))
-            .map_err(|e| {
-                vec![refusal(
-                    "journal-write-failed",
-                    format!(
-                        "sandbox execution completed but the recovery journal {}                          could not be marked completed ({e}); the journal still                          shows the run in progress",
-                        journal_path.display()
-                    ),
-                )]
-            })?;
+    finish_journaled(outcome, journal, journal_path)
+}
+
+/// Resume an interrupted journaled sandbox install from its
+/// recovery journal. The journal must exist and load
+/// exactly, must be bound to this manifest (sealed digest,
+/// disk serial and job module sequence all equal), and the
+/// classifier must return
+/// [`RecoveryVerdict::Resume`] — anything else refuses
+/// before anything is written, with the journal left
+/// byte-identical. Execution then reuses the journaled
+/// executor: the same preflight, except the target root may
+/// hold the partial tree the interrupted run wrote; jobs
+/// the journal records `Done` are skipped entirely (no
+/// events, no journal transitions); the interrupted job
+/// re-runs from its start, overwriting its own partial
+/// output idempotently; and the deferred partition/GPT job
+/// runs last only if it is not already `Done` — a `Done`
+/// partition means the GPT was already written and is never
+/// rewritten. The journal is transitioned with
+/// [`InstallJournal::resume`] and saved after preflight and
+/// before any write, then at every job start/done/failure
+/// and at completion, exactly as a fresh journaled run.
+/// Sandbox form only; real execution stays gate-refused.
+pub fn execute_sandbox_resume(
+    manifest: &ParsedManifest,
+    image: &Path,
+    target_root: &Path,
+    machine_id_hex: &str,
+    journal_path: &Path,
+) -> Result<SandboxOutcome, Vec<Refusal>> {
+    // The journal must exist and load exactly; either way
+    // nothing is written and the journal is untouched.
+    match std::fs::symlink_metadata(journal_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(vec![refusal(
+                "journal-missing",
+                format!(
+                    "recovery journal {} does not exist; there is no interrupted \
+                     install to resume",
+                    journal_path.display()
+                ),
+            )]);
+        }
+        Err(e) => {
+            return Err(vec![refusal(
+                "journal-unreadable",
+                format!(
+                    "recovery journal {} cannot be inspected ({e}); refusing to resume",
+                    journal_path.display()
+                ),
+            )]);
+        }
     }
-    Ok(outcome)
+    let journal = InstallJournal::load(journal_path).map_err(|e| {
+        vec![refusal(
+            "journal-unreadable",
+            format!(
+                "recovery journal {} cannot be read exactly ({e}); refusing to \
+                 resume and leaving it untouched",
+                journal_path.display()
+            ),
+        )]
+    })?;
+    let facts = RecoveryFacts {
+        manifest_digest: Some(manifest.digest_hex.clone()),
+        disk_serial: if manifest.disk_serial.is_empty() {
+            None
+        } else {
+            Some(manifest.disk_serial.clone())
+        },
+        target_present: true,
+    };
+    let verdict = classify(&journal, &facts);
+    // Identity binding: this journal must record this exact
+    // manifest — digest, disk serial (empty == empty is the
+    // unprobed case) and the job module sequence. The
+    // classifier already covers digest and a sealed serial;
+    // the sequence and an unsealed-serial mismatch are
+    // checked here so a journal for a different plan can
+    // never steer this manifest's execution.
+    let journal_modules: Vec<&str> = journal.jobs.iter().map(|j| j.module.as_str()).collect();
+    let manifest_modules: Vec<&str> = manifest.jobs.iter().map(|j| j.module.as_str()).collect();
+    let identity_mismatch = if journal.manifest_digest != manifest.digest_hex {
+        Some("manifest digest")
+    } else if journal.disk_serial != manifest.disk_serial {
+        Some("disk serial")
+    } else if journal_modules != manifest_modules {
+        Some("job module sequence")
+    } else {
+        None
+    };
+    if let Some(field) = identity_mismatch {
+        // Include the classifier's summary where it speaks
+        // to the mismatch (digest / sealed serial); for a
+        // module-sequence mismatch the classifier has no
+        // view, so naming the field is the whole story.
+        let summary = if matches!(verdict, RecoveryVerdict::IdentityMismatch { .. }) {
+            format!(" ({})", verdict_summary(&verdict))
+        } else {
+            String::new()
+        };
+        return Err(vec![refusal(
+            "journal-identity-mismatch",
+            format!(
+                "recovery journal {} does not belong to this manifest: {field} \
+                 differs{summary}; refusing to resume, nothing written",
+                journal_path.display()
+            ),
+        )]);
+    }
+    let from_job = match verdict {
+        RecoveryVerdict::Resume { from_job } => from_job,
+        other => {
+            return Err(vec![refusal(
+                "journal-not-resumable",
+                format!(
+                    "recovery journal {} is not resumable: {}; refusing, nothing \
+                     written and the journal is untouched",
+                    journal_path.display(),
+                    verdict_summary(&other)
+                ),
+            )]);
+        }
+    };
+    // The classifier advises; the journal transition is the
+    // authority on whether the recorded state can actually
+    // continue (e.g. a Dispatched journal classifies as
+    // Resume{0} but never started a job, and inconsistent
+    // job order must not execute). Trial it on a clone so a
+    // refusal here still leaves the journal byte-identical.
+    if let Err(e) = journal.clone().resume() {
+        return Err(vec![refusal(
+            "journal-not-resumable",
+            format!(
+                "recovery journal {} is not resumable: {} ({e}); refusing, \
+                 nothing written and the journal is untouched",
+                journal_path.display(),
+                verdict_summary(&verdict)
+            ),
+        )]);
+    }
+    let mut journal_out: Option<InstallJournal> = None;
+    let outcome = execute_sandbox_inner(
+        manifest,
+        image,
+        target_root,
+        machine_id_hex,
+        Some(journal_path),
+        &mut journal_out,
+        Some(ResumeState { journal, from_job }),
+    )?;
+    finish_journaled(outcome, journal_out, journal_path)
 }
 
 fn execute_sandbox_inner(
@@ -1013,7 +1233,9 @@ fn execute_sandbox_inner(
     machine_id_hex: &str,
     journal_path: Option<&Path>,
     journal_out: &mut Option<InstallJournal>,
+    resume: Option<ResumeState>,
 ) -> Result<SandboxOutcome, Vec<Refusal>> {
+    let resuming = resume.is_some();
     let mut refusals = Vec::new();
     // LUKS cannot be faked: refuse before touching anything.
     if manifest.encrypt_root || manifest.jobs.iter().any(|j| j.module == "luks") {
@@ -1088,7 +1310,13 @@ fn execute_sandbox_inner(
         Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
             match std::fs::read_dir(target_root) {
                 Ok(mut entries) => {
-                    if entries.next().is_some() {
+                    // A fresh install refuses existing
+                    // content; a resume expects the partial
+                    // tree its interrupted run wrote, so a
+                    // non-empty plain directory is the normal
+                    // case there (symlinked parents above
+                    // still refuse in both modes).
+                    if !resuming && entries.next().is_some() {
                         refusals.push(refusal(
                             "target-not-empty",
                             format!(
@@ -1129,38 +1357,112 @@ fn execute_sandbox_inner(
         return Err(refusals);
     }
     // Preflight passed and nothing is written yet: create
-    // the recovery journal now, so a refusal above leaves
-    // no journal behind and every write below is journaled.
+    // the recovery journal now (fresh run), or transition
+    // the resumed journal back to Running and save it, so a
+    // refusal above leaves no journal behind / the resumed
+    // journal byte-identical, and every write below is
+    // journaled. A save failure here refuses the whole run
+    // before any write.
+    let mut resume_from: Option<usize> = None;
     if let Some(path) = journal_path {
-        let created = InstallJournal::from_parsed(manifest).and_then(|mut journal| {
-            journal.mark_validated()?;
-            journal.mark_dispatched()?;
-            journal.save(path)?;
-            Ok(journal)
-        });
-        match created {
-            Ok(journal) => *journal_out = Some(journal),
+        let prepared = match resume {
+            Some(state) => {
+                let mut journal = state.journal;
+                journal.resume().and_then(|from_job| {
+                    if from_job != state.from_job {
+                        return Err(format!(
+                            "journal-transition: journal-inconsistent: resume point \
+                             {from_job} does not match the classifier's {}",
+                            state.from_job
+                        ));
+                    }
+                    journal.save(path)?;
+                    Ok(journal)
+                })
+            }
+            None => InstallJournal::from_parsed(manifest).and_then(|mut journal| {
+                journal.mark_validated()?;
+                journal.mark_dispatched()?;
+                journal.save(path)?;
+                Ok(journal)
+            }),
+        };
+        match prepared {
+            Ok(journal) => {
+                if resuming {
+                    resume_from = journal.jobs.iter().position(|j| j.phase != JobPhase::Done);
+                }
+                *journal_out = Some(journal);
+            }
             Err(e) => {
                 return Err(vec![refusal(
                     "journal-write-failed",
                     format!(
-                        "recovery journal {} could not be created ({e});                          refusing to execute unjournaled, nothing written",
-                        path.display()
+                        "recovery journal {} could not be {} ({e}); refusing to \
+                         execute unjournaled, nothing written",
+                        path.display(),
+                        if resuming { "resumed" } else { "created" }
                     ),
                 )]);
             }
         }
     }
+    // Jobs the resumed journal already records Done: skipped
+    // entirely below (no events, no journal transitions).
+    // That covers every job before the resume point, plus —
+    // in the sandbox's deferred-partition shape, where the
+    // resume point is the still-Pending partition job —
+    // Done tree jobs after it.
+    let done_jobs: BTreeSet<usize> = if resuming {
+        journal_out
+            .as_ref()
+            .map(|journal| {
+                journal
+                    .jobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, job)| job.phase == JobPhase::Done)
+                    .map(|(index, _)| index)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+    let partition_done = manifest
+        .jobs
+        .iter()
+        .position(|j| j.module == "partition")
+        .is_some_and(|index| done_jobs.contains(&index));
 
     // Weights summed in u64: a hostile weight list cannot
-    // wrap the progress denominator.
+    // wrap the progress denominator. A resume starts from
+    // the Done jobs' weight so percent stays whole-install
+    // progress and still ends at 100.
     let total_weight: u64 = manifest
         .jobs
         .iter()
         .map(|j| u64::from(j.weight.max(1)))
         .sum();
-    let mut done_weight: u64 = 0;
+    let mut done_weight: u64 = manifest
+        .jobs
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| done_jobs.contains(index))
+        .map(|(_, j)| u64::from(j.weight.max(1)))
+        .sum();
     let mut events = Vec::new();
+    if let Some(from_job) = resume_from {
+        let module = manifest
+            .jobs
+            .get(from_job)
+            .map(|j| j.module.as_str())
+            .unwrap_or("-");
+        events.push(event_line(
+            "install_resumed",
+            &[("from_job", &from_job.to_string()), ("job", module)],
+        ));
+    }
     let mut written: Vec<String> = Vec::new();
     let mut gpt_started = false;
     let mut journal = journal_out.take();
@@ -1170,7 +1472,10 @@ fn execute_sandbox_inner(
      -> Result<(), String> {
         // Re-verify the target root immediately before the
         // first tree write (TOCTOU): plain directory, no
-        // symlinked parents, still empty.
+        // symlinked parents, and — fresh runs only — still
+        // empty. A resume re-verifies plain-directory and
+        // symlinked parents but not emptiness: the partial
+        // tree is expected content.
         refuse_symlinked_dir_components(target_root)?;
         std::fs::create_dir_all(target_root)
             .map_err(|e| format!("target root {}: {e}", target_root.display()))?;
@@ -1185,7 +1490,7 @@ fn execute_sandbox_inner(
         }
         match std::fs::read_dir(target_root) {
             Ok(mut entries) => {
-                if entries.next().is_some() {
+                if !resuming && entries.next().is_some() {
                     return Err(format!(
                         "target root {} is not empty; refusing to install over \
                          existing content",
@@ -1201,9 +1506,20 @@ fn execute_sandbox_inner(
         // succeeded: a tree failure leaves the image
         // untouched, and only a complete tree gets a
         // partition table. The partition job's events are
-        // emitted when it actually runs, at the end.
+        // emitted when it actually runs, at the end. On
+        // resume, jobs the journal records Done are skipped
+        // entirely — including a Done partition job, whose
+        // GPT is never rewritten — and a not-yet-Done
+        // partition job is deferred to last exactly as in a
+        // fresh run. Re-run jobs overwrite their own partial
+        // output idempotently (write_target_file truncates
+        // and re-applies the sealed mode; the etc/localtime
+        // symlink accepts its own correct prior creation).
         let mut deferred_partition = None;
         for (index, job) in manifest.jobs.iter().enumerate() {
+            if done_jobs.contains(&index) {
+                continue;
+            }
             if job.module == "partition" {
                 deferred_partition = Some((index, job));
                 continue;
@@ -1268,6 +1584,7 @@ fn execute_sandbox_inner(
                                     target_root,
                                     base,
                                     &manifest.timezone,
+                                    resuming,
                                     written,
                                 )?;
                             } else {
@@ -1548,6 +1865,24 @@ fn execute_sandbox_inner(
                 format!(
                     "{message}; the target tree was fully written and the GPT \
                      write may be partial"
+                )
+            } else if resuming {
+                // The journal records progress so far; the
+                // honest next step is fix-and-resume, not
+                // remove-and-retry. A partition job already
+                // Done means the GPT exists from the earlier
+                // run and was not rewritten here.
+                format!(
+                    "{message}; {} and a partial target tree may exist under \
+                     {} — the journal records progress so far; fix the cause \
+                     and resume again",
+                    if partition_done {
+                        "the GPT was already written by the earlier run and was \
+                         not rewritten"
+                    } else {
+                        "GPT was not written (image untouched)"
+                    },
+                    target_root.display()
                 )
             } else {
                 format!(
@@ -1844,21 +2179,38 @@ mod tests {
         std::fs::write(root.join("etc/localtime"), "keep").unwrap();
         let mut written = Vec::new();
         // Existing path: refuse, content untouched.
-        assert!(
-            write_symlink_entry(&root, "etc/localtime", "America/New_York", &mut written).is_err()
-        );
+        assert!(write_symlink_entry(
+            &root,
+            "etc/localtime",
+            "America/New_York",
+            false,
+            &mut written
+        )
+        .is_err());
         assert_eq!(
             std::fs::read_to_string(root.join("etc/localtime")).unwrap(),
             "keep"
         );
         // Any other symlink path, and a hostile timezone.
-        assert!(write_symlink_entry(&root, "etc/evil", "America/New_York", &mut written).is_err());
+        assert!(
+            write_symlink_entry(&root, "etc/evil", "America/New_York", false, &mut written)
+                .is_err()
+        );
         let root2 = dir.join("target2");
         std::fs::create_dir_all(&root2).unwrap();
-        assert!(write_symlink_entry(&root2, "etc/localtime", "../../etc", &mut written).is_err());
+        assert!(
+            write_symlink_entry(&root2, "etc/localtime", "../../etc", false, &mut written).is_err()
+        );
         assert!(!root2.join("etc/localtime").exists());
         // The legitimate form works exactly once.
-        write_symlink_entry(&root2, "etc/localtime", "America/New_York", &mut written).unwrap();
+        write_symlink_entry(
+            &root2,
+            "etc/localtime",
+            "America/New_York",
+            false,
+            &mut written,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_link(root2.join("etc/localtime")).unwrap(),
             PathBuf::from("/usr/share/zoneinfo/America/New_York")
@@ -2315,6 +2667,295 @@ mod tests {
             .find(|j| j.module == "partition")
             .unwrap();
         assert_eq!(partition.phase, JobPhase::Pending);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Interrupt a journaled run mid-unpackfs with the
+    /// over-long file entry fixture, then hand back the
+    /// manifest with that entry removed (the fixed cause;
+    /// the sealed digest field is unchanged, as in the other
+    /// struct-mutation fixtures in this module). Journal
+    /// state: partition Pending (GPT deferred to last),
+    /// mount Done, unpackfs Failed, phase Failed; partial
+    /// tree under root, image untouched.
+    fn interrupted(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, ParsedManifest) {
+        let mut manifest = parsed();
+        manifest
+            .files
+            .push(file_entry(&format!("etc/{}", "a".repeat(300)), "0644"));
+        let dir = temp_dir(tag);
+        let image = image_in(&dir, 600);
+        let root = dir.join("target");
+        let journal_path = dir.join("install.journal");
+        let err = execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path)
+            .unwrap_err();
+        assert_eq!(err[0].code, "sandbox-execution-failed");
+        manifest.files.pop();
+        (dir, image, root, journal_path, manifest)
+    }
+
+    #[test]
+    fn resume_after_mid_run_failure_completes_install() {
+        use crate::install_journal::{JobPhase, JournalPhase};
+        let (dir, image, root, journal_path, manifest) = interrupted("resume-ok");
+        assert!(head_is_zero(&image), "GPT not written before resume");
+        let outcome =
+            execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path).unwrap();
+        // Leading resume event; the Done mount job is skipped
+        // entirely, the Failed unpackfs job re-runs, and the
+        // deferred partition job runs last to 100%.
+        assert!(
+            outcome.events[0].contains("install_resumed")
+                && outcome.events[0].contains("from_job=0"),
+            "{}",
+            outcome.events[0]
+        );
+        assert!(
+            !outcome
+                .events
+                .iter()
+                .any(|e| e.contains("job_started") && e.contains("job=mount")),
+            "done job must not re-run: {:?}",
+            outcome.events
+        );
+        assert!(outcome
+            .events
+            .iter()
+            .any(|e| e.contains("job_started") && e.contains("job=unpackfs")));
+        let last = outcome.events.last().unwrap();
+        assert!(
+            last.contains("job=partition") && last.contains("percent=100"),
+            "{last}"
+        );
+        // Tree complete, including the etc/localtime symlink
+        // the interrupted unpackfs had already created.
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/machine-id")).unwrap(),
+            format!("{MACHINE_ID}\n")
+        );
+        assert!(root.join("boot/grub/grub.cfg").exists());
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_link(root.join("etc/localtime")).unwrap(),
+            PathBuf::from(format!("/usr/share/zoneinfo/{}", manifest.timezone))
+        );
+        // GPT written by the resumed partition job.
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(&image).unwrap();
+            file.seek(SeekFrom::Start(SECTOR)).unwrap();
+            let mut sig = [0u8; 8];
+            file.read_exact(&mut sig).unwrap();
+            assert_eq!(&sig, b"EFI PART");
+        }
+        let journal = InstallJournal::load(&journal_path).unwrap();
+        assert_eq!(journal.phase, JournalPhase::Completed);
+        assert_eq!(journal.failure_code, None);
+        assert!(journal.jobs.iter().all(|j| j.phase == JobPhase::Done));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_identity_mismatch_refuses_untouched() {
+        let (dir, image, root, journal_path, manifest) = interrupted("resume-identity");
+        let journal_before = std::fs::read(&journal_path).unwrap();
+        // Wrong manifest digest.
+        let mut wrong = manifest.clone();
+        wrong.digest_hex = "b".repeat(64);
+        let err =
+            execute_sandbox_resume(&wrong, &image, &root, MACHINE_ID, &journal_path).unwrap_err();
+        assert_eq!(err[0].code, "journal-identity-mismatch");
+        assert!(
+            err[0].message.contains("manifest digest"),
+            "{}",
+            err[0].message
+        );
+        // Disk serial the journal never sealed.
+        let mut wrong = manifest.clone();
+        wrong.disk_serial = "SERIAL999".into();
+        let err =
+            execute_sandbox_resume(&wrong, &image, &root, MACHINE_ID, &journal_path).unwrap_err();
+        assert_eq!(err[0].code, "journal-identity-mismatch");
+        assert!(err[0].message.contains("disk serial"), "{}", err[0].message);
+        // Different job module sequence, same digest field.
+        let mut wrong = manifest.clone();
+        wrong.jobs.swap(3, 4);
+        let err =
+            execute_sandbox_resume(&wrong, &image, &root, MACHINE_ID, &journal_path).unwrap_err();
+        assert_eq!(err[0].code, "journal-identity-mismatch");
+        assert!(
+            err[0].message.contains("job module sequence"),
+            "{}",
+            err[0].message
+        );
+        assert_eq!(std::fs::read(&journal_path).unwrap(), journal_before);
+        assert!(head_is_zero(&image), "nothing executed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_completed_and_not_started_refuse() {
+        let manifest = parsed();
+        let dir = temp_dir("resume-states");
+        let image = image_in(&dir, 600);
+        let root = dir.join("target");
+        let journal_path = dir.join("install.journal");
+        // Completed journal refuses, byte-identical after.
+        execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path).unwrap();
+        let before = std::fs::read(&journal_path).unwrap();
+        let err = execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path)
+            .unwrap_err();
+        assert_eq!(err[0].code, "journal-not-resumable");
+        assert!(err[0].message.contains("completed"), "{}", err[0].message);
+        assert_eq!(std::fs::read(&journal_path).unwrap(), before);
+        // Fresh dispatched journal (no job started) is
+        // start-from-the-beginning territory, not resume.
+        let mut fresh = InstallJournal::from_parsed(&manifest).unwrap();
+        fresh.mark_validated().unwrap();
+        fresh.mark_dispatched().unwrap();
+        fresh.save(&journal_path).unwrap();
+        let before = std::fs::read(&journal_path).unwrap();
+        let root2 = dir.join("target2");
+        let err = execute_sandbox_resume(&manifest, &image, &root2, MACHINE_ID, &journal_path)
+            .unwrap_err();
+        assert_eq!(err[0].code, "journal-not-resumable");
+        assert_eq!(std::fs::read(&journal_path).unwrap(), before);
+        assert!(!root2.exists(), "nothing executed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_missing_and_corrupt_journal_refuse() {
+        let manifest = parsed();
+        let dir = temp_dir("resume-missing-corrupt");
+        let image = image_in(&dir, 600);
+        let root = dir.join("target");
+        let journal_path = dir.join("install.journal");
+        let err = execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path)
+            .unwrap_err();
+        assert_eq!(err[0].code, "journal-missing");
+        assert!(!journal_path.exists(), "missing journal not created");
+        assert!(!root.exists(), "nothing executed");
+        std::fs::write(&journal_path, "not a journal\n").unwrap();
+        let err = execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path)
+            .unwrap_err();
+        assert_eq!(err[0].code, "journal-unreadable");
+        assert_eq!(
+            std::fs::read_to_string(&journal_path).unwrap(),
+            "not a journal\n",
+            "corrupt journal untouched"
+        );
+        assert!(!root.exists(), "nothing executed");
+        assert!(head_is_zero(&image));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_skips_done_jobs_and_never_rewrites_done_partition() {
+        use crate::install_journal::JournalPhase;
+        let manifest = parsed();
+        let dir = temp_dir("resume-skips-done");
+        let image = image_in(&dir, 600);
+        let root = dir.join("target");
+        let journal_path = dir.join("install.journal");
+        // Craft a journal (via the transition API) where
+        // partition, mount, unpackfs and machineid are Done:
+        // resume must skip all four, and the Done partition
+        // means the GPT is not written again.
+        let mut journal = InstallJournal::from_parsed(&manifest).unwrap();
+        journal.mark_validated().unwrap();
+        journal.mark_dispatched().unwrap();
+        for module in ["partition", "mount", "unpackfs", "machineid"] {
+            let index = manifest
+                .jobs
+                .iter()
+                .position(|j| j.module == module)
+                .unwrap();
+            journal.job_started(index).unwrap();
+            journal.job_done(index).unwrap();
+        }
+        journal.save(&journal_path).unwrap();
+        // A file an early Done job wrote, modified after the
+        // interruption: resume must not rewrite it.
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::write(root.join("etc/machine-id"), "marker\n").unwrap();
+        let outcome =
+            execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path).unwrap();
+        assert!(
+            outcome.events[0].contains("install_resumed")
+                && outcome.events[0].contains("from_job=4"),
+            "{}",
+            outcome.events[0]
+        );
+        for module in ["partition", "mount", "unpackfs", "machineid"] {
+            assert!(
+                !outcome
+                    .events
+                    .iter()
+                    .any(|e| e.contains("job_started") && e.contains(&format!("job={module}"))),
+                "done job {module} must not re-run: {:?}",
+                outcome.events
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/machine-id")).unwrap(),
+            "marker\n",
+            "done job's file not rewritten"
+        );
+        assert!(root.join("etc/fstab").exists());
+        assert!(root.join("boot/grub/grub.cfg").exists());
+        assert!(
+            head_is_zero(&image),
+            "done partition job: GPT never rewritten"
+        );
+        let journal = InstallJournal::load(&journal_path).unwrap();
+        assert_eq!(journal.phase, JournalPhase::Completed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_manual_intervention_refuses_untouched() {
+        let manifest = parsed();
+        let dir = temp_dir("resume-manual");
+        let image = image_in(&dir, 600);
+        let root = dir.join("target");
+        let journal_path = dir.join("install.journal");
+        // Started destructive partition job: the disk may be
+        // half-rewritten; never resume past it automatically.
+        let mut journal = InstallJournal::from_parsed(&manifest).unwrap();
+        journal.mark_validated().unwrap();
+        journal.mark_dispatched().unwrap();
+        journal.job_started(0).unwrap();
+        journal.save(&journal_path).unwrap();
+        let before = std::fs::read(&journal_path).unwrap();
+        let err = execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path)
+            .unwrap_err();
+        assert_eq!(err[0].code, "journal-not-resumable");
+        assert!(
+            err[0].message.contains("manual intervention")
+                && err[0].message.contains("destructive-job-interrupted"),
+            "{}",
+            err[0].message
+        );
+        assert_eq!(std::fs::read(&journal_path).unwrap(), before);
+        assert!(!root.exists(), "nothing executed");
+        assert!(head_is_zero(&image));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_preflight_refusal_leaves_journal_untouched() {
+        let (dir, image, root, journal_path, mut manifest) = interrupted("resume-preflight");
+        let before = std::fs::read(&journal_path).unwrap();
+        // Preflight still runs on resume (LUKS here) and a
+        // refusal there must not consume the failure record:
+        // the journal stays Failed, byte-identical.
+        manifest.encrypt_root = true;
+        let err = execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path)
+            .unwrap_err();
+        assert!(err.iter().any(|r| r.code == "luks-unavailable"), "{err:?}");
+        assert_eq!(std::fs::read(&journal_path).unwrap(), before);
+        assert!(head_is_zero(&image));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

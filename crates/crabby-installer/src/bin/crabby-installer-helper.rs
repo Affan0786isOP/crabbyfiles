@@ -20,7 +20,9 @@ use crabby_installer::helper::{
     secret_requirement, validate_binding, validate_request, ParsedManifest, PeerCred, Secret,
     SecretRequirement, MAX_REQUEST_BYTES, MAX_SECRET_BYTES,
 };
-use crabby_installer::helper_exec::{execute_sandbox, execute_sandbox_journaled};
+use crabby_installer::helper_exec::{
+    execute_sandbox, execute_sandbox_journaled, execute_sandbox_resume,
+};
 use crabby_installer::manifest::Refusal;
 use crabby_installer::probe::probe_live_system;
 use std::io::Read;
@@ -28,12 +30,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: crabby-installer-helper (--validate | --execute | \
-                     --execute-sandbox <image> --target-root <dir> [--journal <path>]) \
+                     --execute-sandbox <image> --target-root <dir> \
+                     [--journal <path> [--resume]]) \
                      [--request <file> | --socket <path>] [--audit-log <path>] \
                      [--allow-uid <uid>] [--secret-fd <fd>]\n\
                      One sealed-manifest request per invocation. --validate proves the\n\
                      plan against the helper's own probe; --execute additionally\n\
                      enumerates the execution gates that still refuse (no disk written).\n\
+                     --resume is only valid with --execute-sandbox and --journal <path>,\n\
+                     and resumes an interrupted journaled sandbox run instead of\n\
+                     starting a fresh one.\n\
                      Socket peers are checked against --allow-uid (or PKEXEC_UID under\n\
                      polkit) before the request is read. A LUKS passphrase, when the\n\
                      plan needs one, arrives only on --secret-fd (inherited, read to\n\
@@ -57,6 +63,7 @@ struct Args {
     sandbox_image: Option<PathBuf>,
     target_root: Option<PathBuf>,
     journal: Option<PathBuf>,
+    resume: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -69,6 +76,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut sandbox_image: Option<PathBuf> = None;
     let mut target_root: Option<PathBuf> = None;
     let mut journal: Option<PathBuf> = None;
+    let mut resume = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -100,6 +108,12 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             "--target-root" => take_value(&mut target_root, "--target-root")?,
             "--journal" => take_value(&mut journal, "--journal")?,
+            "--resume" => {
+                if resume {
+                    return Err("--resume given twice".into());
+                }
+                resume = true;
+            }
             "--request" => take_value(&mut request, "--request")?,
             "--socket" => take_value(&mut socket, "--socket")?,
             "--audit-log" => take_value(&mut audit_log, "--audit-log")?,
@@ -146,6 +160,12 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     if mode != Mode::ExecuteSandbox && journal.is_some() {
         return Err("--journal is only valid with --execute-sandbox".into());
     }
+    if resume && mode != Mode::ExecuteSandbox {
+        return Err("--resume is only valid with --execute-sandbox".into());
+    }
+    if resume && journal.is_none() {
+        return Err("--resume requires --journal <path>".into());
+    }
     Ok(Args {
         mode,
         request,
@@ -156,6 +176,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         sandbox_image,
         target_root,
         journal,
+        resume,
     })
 }
 
@@ -533,6 +554,13 @@ fn run(args: Args) -> (String, u8) {
                     let image = args.sandbox_image.as_ref().expect("sandbox image parsed");
                     let root = args.target_root.as_ref().expect("target root parsed");
                     let outcome = match &args.journal {
+                        Some(journal) if args.resume => {
+                            events.push_str(&event_line(
+                                "journal",
+                                &[("path", &journal.display().to_string()), ("resume", "true")],
+                            ));
+                            execute_sandbox_resume(m, image, root, &machine_id, journal)
+                        }
                         Some(journal) => {
                             events.push_str(&event_line(
                                 "journal",
@@ -704,6 +732,60 @@ mod tests {
             "b",
         ]))
         .is_err());
+        let resumed = parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal",
+            "install.journal",
+            "--resume",
+        ]))
+        .unwrap();
+        assert!(resumed.resume);
+        assert_eq!(
+            resumed.journal.as_deref(),
+            Some(std::path::Path::new("install.journal"))
+        );
+        // --resume may precede --journal; order does not matter.
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--resume",
+            "--journal",
+            "install.journal",
+        ]))
+        .is_ok());
+        assert!(!journaled.resume);
+        // --resume without --journal is a usage error.
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--resume",
+        ]))
+        .is_err());
+        // Repeated --resume is a usage error.
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal",
+            "install.journal",
+            "--resume",
+            "--resume",
+        ]))
+        .is_err());
+        // --resume with --validate/--execute is a usage error,
+        // with or without --journal.
+        assert!(parse_args(&args(&["--validate", "--resume"])).is_err());
+        assert!(parse_args(&args(&["--execute", "--resume"])).is_err());
+        assert!(parse_args(&args(&["--validate", "--journal", "j", "--resume"])).is_err());
+        assert!(parse_args(&args(&["--execute", "--journal", "j", "--resume"])).is_err());
         assert!(parse_args(&args(&["--validate", "--target-root", "target"])).is_err());
         assert!(parse_args(&args(&[
             "--execute-sandbox",

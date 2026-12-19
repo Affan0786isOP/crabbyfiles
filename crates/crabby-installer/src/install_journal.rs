@@ -74,8 +74,10 @@ impl JobPhase {
 }
 
 /// Whole-install progress recorded in the journal.
-/// `Completed`, `Failed` and `Aborted` are terminal: every
-/// transition refuses from them.
+/// `Completed` and `Aborted` are terminal: every transition
+/// refuses from them. `Failed` is terminal for every
+/// transition except [`InstallJournal::resume`], the one
+/// sanctioned way back to `Running`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalPhase {
     /// Journal created from a sealed manifest, not yet
@@ -841,6 +843,115 @@ impl InstallJournal {
         self.failure_code = Some(code.to_string());
         Ok(())
     }
+
+    /// `Running`/`Failed -> Running`: prepare an interrupted
+    /// install to continue. The single `Started` or `Failed`
+    /// job (if any) goes back to `Pending` so the executor
+    /// re-runs it from its start, `failure_code` is cleared,
+    /// and the index of the first job not `Done` is returned
+    /// as the resume point. `Done` jobs stay `Done` and are
+    /// the executor's to skip.
+    ///
+    /// Only `Running` (crashed mid-flight) and `Failed` (a
+    /// job reported failure) may resume. `Planned`/
+    /// `Validated`/`Dispatched` never started a job, so they
+    /// are start-from-the-beginning territory, not resume;
+    /// `Completed`/`Aborted` are terminal. Refuses, without
+    /// mutating, when more than one job is `Started`/`Failed`
+    /// (jobs run one at a time, so the interruption point
+    /// would be ambiguous), when a `Done` job appears after a
+    /// non-`Done` job (execution order was not the sealed
+    /// order), or when every job is already `Done` (that is
+    /// [`classify`]'s `journal-inconsistent`, not a resume).
+    ///
+    /// One order exception: a `Pending` `partition` job may
+    /// precede `Done` jobs. The sandbox executor defers the
+    /// partition/GPT write to the very end — after every tree
+    /// job — so an interrupted sandbox run normally records
+    /// `partition` still `Pending` ahead of `Done` tree jobs;
+    /// that is the designed state, not an inconsistency, and
+    /// the resume point is then the partition index while the
+    /// executor skips the `Done` jobs and runs partition
+    /// last. A `Started`/`Failed` partition gets no such
+    /// exception (and [`classify`] refuses it outright as a
+    /// destructive interruption).
+    ///
+    /// This transition does not itself decide that resuming
+    /// is safe — a `Started` destructive job resets here just
+    /// like an idempotent one. Callers gate on [`classify`]
+    /// returning [`RecoveryVerdict::Resume`] first.
+    pub fn resume(&mut self) -> Result<usize, String> {
+        match self.phase {
+            JournalPhase::Running | JournalPhase::Failed => {}
+            JournalPhase::Completed | JournalPhase::Aborted => {
+                return Err(format!(
+                    "journal-transition: terminal-phase: cannot resume a {} journal",
+                    self.phase.as_str()
+                ));
+            }
+            _ => return Err(self.illegal("resume", "running or failed")),
+        }
+        if self.jobs.is_empty() {
+            return Err(
+                "journal-transition: journal-inconsistent: a journal with no jobs \
+                 cannot resume"
+                    .into(),
+            );
+        }
+        let interrupted: Vec<usize> = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| matches!(job.phase, JobPhase::Started | JobPhase::Failed))
+            .map(|(index, _)| index)
+            .collect();
+        if interrupted.len() > 1 {
+            return Err(format!(
+                "journal-transition: journal-inconsistent: jobs {interrupted:?} are \
+                 started/failed; jobs run one at a time, so the interruption point \
+                 is ambiguous"
+            ));
+        }
+        // Order: no Done job after a non-Done job, except
+        // after a still-Pending partition job (deferred GPT
+        // write; see the doc comment above).
+        let mut blocked_by: Option<usize> = None;
+        for (index, job) in self.jobs.iter().enumerate() {
+            match job.phase {
+                JobPhase::Done => {
+                    if let Some(blocker) = blocked_by {
+                        return Err(format!(
+                            "journal-transition: journal-inconsistent: job {index} ({}) \
+                             is done after job {blocker} ({}) which is {}; execution \
+                             did not follow the sealed order",
+                            job.module,
+                            self.jobs[blocker].module,
+                            self.jobs[blocker].phase.as_str()
+                        ));
+                    }
+                }
+                JobPhase::Pending if job.module == "partition" => {}
+                _ => {
+                    if blocked_by.is_none() {
+                        blocked_by = Some(index);
+                    }
+                }
+            }
+        }
+        let Some(from_job) = self.jobs.iter().position(|j| j.phase != JobPhase::Done) else {
+            return Err(
+                "journal-transition: journal-inconsistent: every job is done but the \
+                 journal is not completed; nothing is left to resume"
+                    .into(),
+            );
+        };
+        if let Some(&index) = interrupted.first() {
+            self.jobs[index].phase = JobPhase::Pending;
+        }
+        self.failure_code = None;
+        self.phase = JournalPhase::Running;
+        Ok(from_job)
+    }
 }
 
 /// Whether re-running a job module after an interruption is
@@ -943,7 +1054,12 @@ pub enum RecoveryVerdict {
 /// All jobs `Done` without phase `Completed` is
 /// `journal-inconsistent`, not silently completed. An
 /// aborted/failed install where no destructive job started
-/// or finished may start over ([`RecoveryVerdict::NotStarted`]).
+/// or finished and no job is `Done` may start over
+/// ([`RecoveryVerdict::NotStarted`]); a `Done` job means a
+/// partial install already exists (the sandbox executor
+/// defers the partition/GPT job to last, so tree jobs can
+/// be `Done` with no destructive job touched), and that
+/// resumes rather than starting over existing content.
 /// Otherwise resume at the first job not `Done` — unless the
 /// target is absent, which blocks any resume.
 pub fn classify(journal: &InstallJournal, facts: &RecoveryFacts) -> RecoveryVerdict {
@@ -1030,7 +1146,14 @@ pub fn classify(journal: &InstallJournal, facts: &RecoveryFacts) -> RecoveryVerd
             (j.destructive || job_idempotency(&j.module) == Idempotency::Destructive)
                 && matches!(j.phase, JobPhase::Started | JobPhase::Done)
         });
-        if !destructive_touched {
+        // A Done job means part of the install already
+        // exists; starting over would run into that partial
+        // state. This is the normal interrupted sandbox
+        // journal: the partition/GPT job is deferred to last,
+        // so tree jobs are Done while no destructive job has
+        // been touched yet.
+        let any_done = journal.jobs.iter().any(|j| j.phase == JobPhase::Done);
+        if !destructive_touched && !any_done {
             return RecoveryVerdict::NotStarted;
         }
     }
@@ -1676,6 +1799,154 @@ mod tests {
         // But a done destructive-flagged job (grub) blocks
         // the start-over shortcut.
         journal.jobs[3].phase = JobPhase::Done;
+        assert_eq!(
+            classify(&journal, &facts),
+            RecoveryVerdict::Resume { from_job: 0 }
+        );
+    }
+
+    #[test]
+    fn resume_resets_interrupted_job_and_returns_resume_point() {
+        // Crashed mid-unpackfs (Running, job Started).
+        let mut journal = fixture();
+        journal.phase = JournalPhase::Running;
+        journal.jobs[0].phase = JobPhase::Done;
+        journal.jobs[1].phase = JobPhase::Done;
+        journal.jobs[2].phase = JobPhase::Started;
+        assert_eq!(journal.resume().unwrap(), 2);
+        assert_eq!(journal.phase, JournalPhase::Running);
+        assert_eq!(journal.jobs[2].phase, JobPhase::Pending);
+        assert_eq!(journal.jobs[0].phase, JobPhase::Done);
+        assert_eq!(journal.failure_code, None);
+        // The reset job can start again through the normal
+        // transition, exactly once.
+        journal.job_started(2).unwrap();
+        assert!(journal.resume().is_ok(), "started job resets again");
+
+        // Failed job: failure code cleared, phase Running.
+        let mut journal = fixture();
+        journal.phase = JournalPhase::Failed;
+        journal.failure_code = Some("grub-failed".into());
+        journal.jobs[0].phase = JobPhase::Done;
+        journal.jobs[1].phase = JobPhase::Done;
+        journal.jobs[2].phase = JobPhase::Done;
+        journal.jobs[3].phase = JobPhase::Failed;
+        assert_eq!(journal.resume().unwrap(), 3);
+        assert_eq!(journal.phase, JournalPhase::Running);
+        assert_eq!(journal.jobs[3].phase, JobPhase::Pending);
+        assert_eq!(journal.failure_code, None);
+
+        // Crash between jobs: nothing Started, resume at the
+        // first Pending job.
+        let mut journal = fixture();
+        journal.phase = JournalPhase::Running;
+        journal.jobs[0].phase = JobPhase::Done;
+        journal.jobs[1].phase = JobPhase::Done;
+        assert_eq!(journal.resume().unwrap(), 2);
+
+        // Sandbox interruption shape: partition still Pending
+        // (GPT write deferred to last) ahead of Done/Failed
+        // tree jobs. Resume point is the partition index;
+        // the Failed tree job resets, Done stays Done.
+        let mut journal = fixture();
+        journal.phase = JournalPhase::Failed;
+        journal.failure_code = Some("sandbox-job-failed".into());
+        journal.jobs[1].phase = JobPhase::Done;
+        journal.jobs[2].phase = JobPhase::Failed;
+        assert_eq!(journal.resume().unwrap(), 0);
+        assert_eq!(journal.jobs[0].phase, JobPhase::Pending);
+        assert_eq!(journal.jobs[1].phase, JobPhase::Done);
+        assert_eq!(journal.jobs[2].phase, JobPhase::Pending);
+        assert_eq!(journal.phase, JournalPhase::Running);
+        assert_eq!(journal.failure_code, None);
+    }
+
+    #[test]
+    fn resume_refuses_illegal_phases_without_mutating() {
+        for phase in [
+            JournalPhase::Planned,
+            JournalPhase::Validated,
+            // Dispatched with no job started is NotStarted
+            // territory, not resume.
+            JournalPhase::Dispatched,
+            JournalPhase::Completed,
+            JournalPhase::Aborted,
+        ] {
+            let mut journal = fixture();
+            journal.phase = phase;
+            let before = journal.clone();
+            let err = journal.resume().unwrap_err();
+            assert!(err.starts_with("journal-transition: "), "{phase:?}: {err}");
+            assert_eq!(journal, before, "{phase:?} must not mutate");
+        }
+    }
+
+    #[test]
+    fn resume_refuses_inconsistent_job_states_without_mutating() {
+        // Two interrupted jobs: ambiguous interruption point.
+        let mut journal = fixture();
+        journal.phase = JournalPhase::Running;
+        journal.jobs[0].phase = JobPhase::Done;
+        journal.jobs[1].phase = JobPhase::Started;
+        journal.jobs[2].phase = JobPhase::Started;
+        let before = journal.clone();
+        let err = journal.resume().unwrap_err();
+        assert!(err.contains("journal-inconsistent"), "{err}");
+        assert_eq!(journal, before);
+
+        // Done after a non-Done (non-partition) job.
+        let mut journal = fixture();
+        journal.phase = JournalPhase::Failed;
+        journal.failure_code = Some("mount-failed".into());
+        journal.jobs[0].phase = JobPhase::Done;
+        journal.jobs[1].phase = JobPhase::Failed;
+        journal.jobs[2].phase = JobPhase::Done;
+        let before = journal.clone();
+        let err = journal.resume().unwrap_err();
+        assert!(err.contains("journal-inconsistent"), "{err}");
+        assert_eq!(journal, before);
+
+        // Started partition ahead of Done jobs gets no
+        // deferred-partition exception.
+        let mut journal = fixture();
+        journal.phase = JournalPhase::Running;
+        journal.jobs[0].phase = JobPhase::Started;
+        journal.jobs[1].phase = JobPhase::Done;
+        let before = journal.clone();
+        assert!(journal.resume().is_err());
+        assert_eq!(journal, before);
+
+        // Every job Done but phase not Completed.
+        let mut journal = fixture();
+        journal.phase = JournalPhase::Running;
+        for job in &mut journal.jobs {
+            job.phase = JobPhase::Done;
+        }
+        let before = journal.clone();
+        let err = journal.resume().unwrap_err();
+        assert!(err.contains("journal-inconsistent"), "{err}");
+        assert_eq!(journal, before);
+    }
+
+    #[test]
+    fn classify_failed_with_done_tree_jobs_resumes() {
+        // Interrupted sandbox run: partition Pending (GPT
+        // deferred to last), mount Done, unpackfs Failed.
+        // No destructive job was touched, but a partial tree
+        // exists, so this resumes — it is not NotStarted.
+        let facts = matching_facts(&fixture());
+        let mut journal = fixture();
+        journal.phase = JournalPhase::Failed;
+        journal.failure_code = Some("sandbox-job-failed".into());
+        journal.jobs[1].phase = JobPhase::Done;
+        journal.jobs[2].phase = JobPhase::Failed;
+        assert_eq!(
+            classify(&journal, &facts),
+            RecoveryVerdict::Resume { from_job: 0 }
+        );
+        // Same shape aborted instead of failed.
+        journal.phase = JournalPhase::Aborted;
+        journal.jobs[2].phase = JobPhase::Pending;
         assert_eq!(
             classify(&journal, &facts),
             RecoveryVerdict::Resume { from_job: 0 }
