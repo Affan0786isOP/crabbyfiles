@@ -32,7 +32,12 @@
 //! tracking/bidi safety, multi-entry sequences), grid
 //! profiling/rendering/reshaping over structured tables,
 //! and value conversion (colours with WCAG contrast,
-//! dates/durations, URL dissection, unit quantities).
+//! dates/durations, URL dissection, unit quantities), and
+//! Leap-10 depth: a boolean/field query language with
+//! scored explanations, bulk-curation planning with a
+//! bounded undo/redo journal, capture/watcher policy
+//! simulation (echo/debounce/rate-limit decisions), and a
+//! provenance lineage graph with prune planning.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -47,6 +52,7 @@ pub mod agent;
 pub mod analytics;
 pub mod announce;
 pub mod bundle;
+pub mod capture;
 pub mod codec;
 pub mod collections;
 pub mod convert;
@@ -57,11 +63,14 @@ pub mod grid;
 pub mod i18n;
 pub mod insights;
 pub mod interchange;
+pub mod journal;
+pub mod lineage;
 pub mod metrics;
 pub mod mime;
 pub mod model;
 pub mod paste;
 pub mod persist;
+pub mod query;
 pub mod rich;
 pub mod share;
 pub mod structured;
@@ -205,4 +214,21 @@ pub use vault::{
     nino_valid, redaction_plan_for_entry, restore_text, scan_text, sha256, ssn_parts_valid,
     tokenize_entry, tokenize_text, RedactionPlan, TokenizedText, Validation, VaultEntry, VaultKind,
     VaultSpan, MAX_VAULT_SPANS,
+};
+
+pub use capture::{
+    next_poll_interval_ms, simulate_capture, CaptureConfig, CaptureDecision, CaptureDecisionKind,
+    CaptureReport, CaptureStats, Observation, SizeBucket, MAX_OBSERVATIONS,
+};
+pub use journal::{
+    plan_bulk, BulkAction, BulkDisposition, BulkPlan, BulkStep, Journal, JournalOp, JournalReport,
+    MAX_BULK_IDS, MAX_JOURNAL_OPS,
+};
+pub use lineage::{
+    DerivationKind, Lineage, LineageEdge, LineageNode, LineageSummary, MergeReport,
+    MAX_LINEAGE_EDGES, MAX_LINEAGE_NODES,
+};
+pub use query::{
+    evaluate_entry, parse_query, query_help, search_history, search_history_parsed, FieldFilter,
+    QueryHit, QueryNode, QueryReport, MAX_QUERY_CLAUSES, MAX_QUERY_HITS,
 };
