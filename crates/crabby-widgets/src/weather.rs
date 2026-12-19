@@ -32,8 +32,13 @@ impl WeatherReading {
         if self.source.trim().is_empty() {
             return Err("weather reading has no source attribution".into());
         }
-        if !(-90.0..=60.0).contains(&self.temp_c) {
+        if !self.temp_c.is_finite() || !(-90.0..=60.0).contains(&self.temp_c) {
             return Err(format!("implausible temperature {} C", self.temp_c));
+        }
+        if let Some(w) = self.wind_kmh {
+            if !w.is_finite() || !(0.0..=500.0).contains(&w) {
+                return Err(format!("implausible wind {w} km/h"));
+            }
         }
         if let Some(h) = self.humidity_percent {
             if h > 100 {
@@ -46,7 +51,7 @@ impl WeatherReading {
     /// Readings older than an hour are stale and must be
     /// labelled as such.
     pub fn is_stale(&self, now_unix: i64) -> bool {
-        now_unix - self.fetched_unix > 3600
+        now_unix.saturating_sub(self.fetched_unix) > 3600
     }
 
     pub fn temp_label(&self, celsius: bool) -> String {
@@ -55,6 +60,13 @@ impl WeatherReading {
 }
 
 pub fn format_temp(temp_c: f32, celsius: bool) -> String {
+    if !temp_c.is_finite() {
+        return if celsius {
+            "--°C".into()
+        } else {
+            "--°F".into()
+        };
+    }
     if celsius {
         format!("{temp_c:.0}°C")
     } else {
@@ -175,5 +187,21 @@ mod tests {
         r.temp_c = 4.0;
         r.humidity_percent = Some(101);
         assert!(r.validate().is_err());
+        r.humidity_percent = Some(40);
+        r.temp_c = f32::NAN;
+        assert!(r.validate().is_err());
+        assert_eq!(r.temp_label(true), "--°C");
+        r.temp_c = 4.0;
+        r.wind_kmh = Some(f32::NAN);
+        assert!(r.validate().is_err());
+        r.wind_kmh = Some(f32::INFINITY);
+        assert!(r.validate().is_err());
+        r.wind_kmh = Some(-1.0);
+        assert!(r.validate().is_err());
+        // Staleness saturates at extreme timestamps.
+        r.fetched_unix = i64::MIN;
+        assert!(r.is_stale(i64::MAX));
+        r.fetched_unix = i64::MAX;
+        assert!(!r.is_stale(i64::MIN));
     }
 }

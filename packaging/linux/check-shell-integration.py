@@ -98,6 +98,10 @@ def rust_template(src, fn_name):
         if c == '"':
             break
         if c == "\\":
+            if i + 1 >= len(src):
+                err(f"shell.rs: {fn_name} template ends in a "
+                    "dangling escape")
+                return None
             nxt = src[i + 1]
             if nxt == "\n":
                 # Line continuation: skip following whitespace.
@@ -108,7 +112,14 @@ def rust_template(src, fn_name):
             if nxt == "n":
                 out.append("\n")
             elif nxt == "x":
-                out.append(chr(int(src[i + 2:i + 4], 16)))
+                digits = src[i + 2:i + 4]
+                if len(digits) != 2 or any(
+                        ch not in "0123456789abcdefABCDEF"
+                        for ch in digits):
+                    err(f"shell.rs: {fn_name} template has a "
+                        "malformed \\x escape")
+                    return None
+                out.append(chr(int(digits, 16)))
                 i += 2
             else:
                 out.append(nxt)

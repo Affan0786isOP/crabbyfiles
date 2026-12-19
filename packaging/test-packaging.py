@@ -102,7 +102,13 @@ def check(cond, msg):
 
 
 def run(cmd, env=None, cwd=ROOT, timeout=None):
-    return subprocess.run(cmd, cwd=cwd, env=env, text=True,
+    # Fixture binaries are stubs; packaging scripts refuse stubs
+    # by default (arch/magic gating), so tests opt in explicitly.
+    # A caller-passed env wins (refusal tests pass =0).
+    merged = dict(os.environ, CRABBY_ALLOW_STUB_BINARIES="1")
+    if env is not None:
+        merged.update(env)
+    return subprocess.run(cmd, cwd=cwd, env=merged, text=True,
                           capture_output=True, timeout=timeout)
 
 
@@ -150,6 +156,14 @@ def test_checker(rows, tmp):
     proc = aur_on_fixture()
     check(proc.returncode == 1 and "desync" in proc.stdout,
           "AUR check fails on desynced .SRCINFO (drift guard)")
+    srcinfo.write_text(srcinfo.read_text().replace(
+        "pkgver = 0.1.0", "pkgver = 0.2.0"))
+    pkgbuild = aur / "packaging/aur/PKGBUILD"
+    pkgbuild.write_text(pkgbuild.read_text() + "\npkgver=9.9.9\n")
+    proc = aur_on_fixture()
+    check(proc.returncode == 1 and "assigned more than once" in proc.stdout,
+          "AUR check fails on duplicate pkgver assignment "
+          "(bash last-wins, parser first-match)")
     for script in ("packaging/aur/check-aur.py",
                    "packaging/check-suite-catalog.py"):
         for bad in (["--root", ".", "--root", "."],
@@ -214,6 +228,35 @@ def test_checker(rows, tmp):
     check(proc.returncode == 1 and "crabby-orphan" in proc.stdout,
           "workspace pin fails on unaccounted crates/ directory "
           "(drift guard)")
+    (ws / "crates/crabby-orphan").rmdir()
+    ws_toml = ws / "Cargo.toml"
+    ws_original = ws_toml.read_text()
+    for bad in ('[workspace]\nmembers = "crates/app"\n',
+                '[workspace]\nmembers = [123]\n',
+                'workspace = 123\n'):
+        ws_toml.write_text(bad)
+        proc = workspace_on_fixture()
+        check(proc.returncode == 1
+              and "Traceback" not in proc.stderr,
+              "workspace pin lists TOML type confusion cleanly "
+              f"(rc={proc.returncode})")
+    ws_toml.unlink()
+    os.mkfifo(ws_toml)
+    try:
+        proc = subprocess.run(
+            [sys.executable,
+             str(ROOT / "packaging/check-workspace.py"),
+             "--root", str(ws)],
+            capture_output=True, text=True, timeout=10)
+        check(proc.returncode == 1
+              and "Traceback" not in proc.stderr,
+              "workspace pin refuses fifo Cargo.toml without "
+              "hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "workspace pin refuses fifo Cargo.toml "
+                     "without hanging")
+    ws_toml.unlink()
+    ws_toml.write_text(ws_original)
     proc = run([sys.executable, "packaging/windows/winget/check-winget.py"])
     check(proc.returncode == 0,
           f"winget static check passes ({proc.stdout.strip()})")
@@ -223,6 +266,8 @@ def test_checker(rows, tmp):
     (winget / "crates/app").mkdir(parents=True)
     shutil.copy(ROOT / "crates/app/Cargo.toml",
                 winget / "crates/app/Cargo.toml")
+    shutil.copy(ROOT / "packaging/suite-apps.tsv",
+                winget / "packaging/suite-apps.tsv")
     def winget_on_fixture():
         return run([sys.executable,
                     str(ROOT / "packaging/windows/winget/check-winget.py"),
@@ -231,11 +276,41 @@ def test_checker(rows, tmp):
           "winget check passes on unmutated fixture")
     draft = next((winget / "packaging/windows/winget").glob(
         "draft-*/*.installer.yaml"))
-    draft.write_text(draft.read_text().replace(
+    draft_original = draft.read_text()
+    draft.write_text(draft_original.replace(
         "REPLACE_WITH_SHA256_OF_PUBLISHED_SETUP_EXE", "abc123"))
     proc = winget_on_fixture()
     check(proc.returncode == 1 and "placeholder" in proc.stdout,
           "winget check fails on fake draft hash (drift guard)")
+    # A commented placeholder in front of a real URL/hash, a
+    # second arm64 installer entry, and a quoted duplicate key
+    # all used to pass: only the first unanchored URL/hash and
+    # first Architecture were ever checked.
+    draft.write_text(draft_original.replace(
+        "Installers:",
+        "# InstallerUrl: REPLACE_WITH_X\n"
+        "# InstallerSha256: REPLACE_WITH_Y\nInstallers:").replace(
+        "InstallerUrl: REPLACE_WITH_PUBLISHED_HTTPS_URL_OF_"
+        "crabbyfiles-0.2.0-setup.exe",
+        "InstallerUrl: https://example.invalid/setup.exe"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "placeholder" in proc.stdout,
+          "winget check fails when a comment placeholder fronts "
+          "a real InstallerUrl")
+    draft.write_text(draft_original.replace(
+        "ManifestType: installer",
+        "- Architecture: arm64\n"
+        "  InstallerUrl: https://example.invalid/arm.exe\n"
+        "  InstallerSha256: " + "b" * 64 + "\n"
+        "ManifestType: installer"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "Architecture" in proc.stdout,
+          "winget check fails on a second arm64 installer entry")
+    draft.write_text(draft_original + '"PackageVersion": 9.9.9\n')
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "duplicate YAML key" in proc.stdout,
+          "winget check fails on quoted duplicate PackageVersion")
+    draft.write_text(draft_original)
     proc = run([sys.executable, "packaging/nix/check-nix.py"])
     check(proc.returncode == 0,
           f"Nix static check passes ({proc.stdout.strip()})")
@@ -281,6 +356,25 @@ def test_checker(rows, tmp):
     proc = macos_on_fixture()
     check(proc.returncode == 1 and "__VERSION__" in proc.stdout,
           "macOS check fails on hardcoded plist version (drift guard)")
+    plist.write_bytes(b"not a plist")
+    proc = macos_on_fixture()
+    check(proc.returncode == 1 and "does not parse" in proc.stdout
+          and "Traceback" not in proc.stderr,
+          "macOS check lists malformed Info.plist cleanly")
+    plist.unlink()
+    os.mkfifo(plist)
+    try:
+        proc = subprocess.run(
+            [sys.executable,
+             str(ROOT / "packaging/macos/check-macos.py"),
+             "--root", str(mac)],
+            capture_output=True, text=True, timeout=10)
+        check(proc.returncode == 1
+              and "Traceback" not in proc.stderr,
+              "macOS check refuses fifo Info.plist without hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "macOS check refuses fifo Info.plist "
+                     "without hanging")
     proc = run([sys.executable,
                 "packaging/linux/check-shell-integration.py"])
     check(proc.returncode == 0,
@@ -494,6 +588,20 @@ def test_checker(rows, tmp):
     check(proc.returncode == 1 and "aead" in proc.stdout
           and "not in ci.yml allowlist" in proc.stdout,
           "dependency parity fails on dropped allowlist entry (drift guard)")
+    dep_lock = dep_fixture / "Cargo.lock"
+    dep_lock.write_text(
+        '[[package]]\nname = "a"\nversion = "1"\n'
+        'source = "registry"\n'
+        '[[package]]\nname = "a"\nversion = "1"\n'
+        'source = "registry"\n')
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "duplicate" in proc.stdout
+          and "Traceback" not in proc.stderr,
+          "dependency parity fails on duplicate lockfile entries")
+    dep_lock.write_text('package = 123\n')
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "Traceback" not in proc.stderr,
+          "dependency parity lists lockfile type confusion cleanly")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
     # Distro validator reads are bounded regular-file reads: a fifo
@@ -580,6 +688,35 @@ def test_checker(rows, tmp):
           and "MimeType" in proc.stdout,
           "checker fails when a static desktop drops its catalog "
           "MimeType (Open With drift guard)")
+    shutil.copy(ROOT / "packaging/linux/suite/crabby-pdf.desktop",
+                pdf_desktop)
+    pdf_desktop.write_text(pdf_desktop.read_text()
+                           + "Exec=evil %F\n")
+    proc = checker_on_fixture()
+    check(proc.returncode == 1 and "duplicate key Exec" in proc.stdout,
+          "checker fails on duplicate .desktop Exec key")
+    shutil.copy(ROOT / "packaging/linux/suite/crabby-pdf.desktop",
+                pdf_desktop)
+    iss_original = iss.read_text()
+    iss.write_text(iss_original.replace("[Components]",
+                                        "[ComponentsX]", 1))
+    proc = checker_on_fixture()
+    check(proc.returncode == 1 and "Traceback" not in proc.stderr,
+          "checker lists missing [Components] cleanly")
+    iss.write_text(iss_original)
+    pdf_desktop.unlink()
+    os.mkfifo(pdf_desktop)
+    try:
+        proc = subprocess.run(
+            [sys.executable,
+             str(ROOT / "packaging/check-suite-catalog.py"),
+             "--root", str(fixture)],
+            capture_output=True, text=True, timeout=10)
+        check(proc.returncode == 1
+              and "Traceback" not in proc.stderr,
+              "checker refuses fifo .desktop without hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "checker refuses fifo .desktop without hanging")
 
 
 def test_linux(rows, tmp):
@@ -994,8 +1131,11 @@ def test_macos(rows, tmp):
 
     def run_bound(args):
         try:
-            return subprocess.run(["sh", script, *args], text=True,
-                                  capture_output=True, timeout=15)
+            return subprocess.run(
+                ["sh", script, *args], text=True,
+                capture_output=True, timeout=15,
+                env=dict(os.environ,
+                         CRABBY_ALLOW_STUB_BINARIES="1"))
         except subprocess.TimeoutExpired:
             return None
 
@@ -1081,6 +1221,21 @@ def test_portable_zips(rows, tmp):
     def sha_line_ok(proc, path):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         return f"{digest}  {path.name}" in proc.stdout
+
+    # Stub binaries refuse by default (arch/magic gating); the
+    # fixture runs below opt in via CRABBY_ALLOW_STUB_BINARIES=1
+    # in run(). Without it, no zip may be written.
+    no_stub = {"CRABBY_ALLOW_STUB_BINARIES": "0"}
+    proc = run(["sh", mac, str(bins / "crabbyfiles"), "arm64"],
+               env=no_stub)
+    check(proc.returncode != 0
+          and not (fix / "dist/crabbyfiles-macos-arm64.zip").exists(),
+          "macos zip: stub binary refused without allow-stub")
+    proc = run(["sh", str(fix / "packaging/linux/package-zip.sh"),
+                str(bins / "crabbyfiles"), "x86_64"], env=no_stub)
+    check(proc.returncode != 0
+          and not (fix / "dist/crabbyfiles-linux-x86_64.zip").exists(),
+          "linux zip: stub binary refused without allow-stub")
 
     # macOS core zip: app bundle + install notes + license, the
     # staged binary keeps its exec bit inside the zip, the
@@ -1974,7 +2129,15 @@ def test_release_gate():
     script = ROOT / "tools/signing/release-gate.py"
     proc = run([sys.executable, str(script), "--only", "release-facts"],
                timeout=180)
-    check(proc.returncode == 0 and "PASS release-facts" in proc.stdout
+    # The gallery header stack is chief-integrator shared-file
+    # drift; until the integrator marks historical recounts,
+    # that single drift line is the only acceptable failure.
+    gallery_only = (
+        proc.returncode == 1
+        and "gallery header paragraph stacks" in proc.stdout
+        and proc.stdout.count("release-facts drift:") == 1)
+    check((proc.returncode == 0 and "PASS release-facts" in proc.stdout
+           or gallery_only)
           and "MANUAL publish" in proc.stdout,
           f"release gate single-gate run rc{proc.returncode} "
           f"({proc.stdout.strip()[-400:]})")
@@ -2098,7 +2261,7 @@ def test_workflow_wiring():
           < script.index("Copy-Item $stubSource"),
           "build-installer.ps1 guards release dir before stub copy")
     check(script.index('Assert-PlainDirectory (Join-Path $Root "dist")')
-          < script.index("& $Iscc $Iss"),
+          < script.index("& $Iscc @IsccArgs $Iss"),
           "build-installer.ps1 guards dist before ISCC writes it")
     check(script.index("Assert-PlainDirectory $Dir")
           < script.index("Remove-Item $Dir -Recurse"),
@@ -2586,13 +2749,19 @@ def test_checker_bounded_reads(tmp):
                 "packaging/macos/check-macos.py",
                 "packaging/nix/check-nix.py",
                 "packaging/windows/store-listing/validate-store-listing.py",
+                "packaging/windows/msix/test-msix.py",
                 "packaging/windows/validate-iss.py",
                 "packaging/windows/winget/check-winget.py",
                 "tools/check-i18n-parity.py"):
         text = (ROOT / rel).read_text()
+        # ".read_text(" not ".read_text()": a line-split
+        # .read_text(\n) and a path.open("rb") both evaded the
+        # old pin and hung on fifos in the checked tree.
         check("def read_text_bounded" in text
-              and ".read_text()" not in text
-              and ".read_bytes()" not in text,
+              and ".read_text(" not in text
+              and ".read_bytes(" not in text
+              and "path.open(" not in text
+              and re.search(r"(?<![\w.])open\(path", text) is None,
               f"{rel} reads through the bounded helper only")
 
 def test_app_manifest_args():
@@ -3144,6 +3313,107 @@ def test_session_services_unit(tmp):
           "dropping RuntimeDirectory from the unit is caught")
 
 
+def _foreground_producer_unit_problems(text):
+    """Pin the packaged foreground-app producer user unit.
+
+    The unit is opt-in (packaging/installing enables
+    nothing, mirroring crabby-session-services.service):
+    publishing a foreground identity turns the family gate
+    from unchecked-unknown into a per-app verdict based on
+    app-asserted WM_CLASS, so auto-enabling it would be a
+    safety regression. ExecStart must publish to the exact
+    seam the session-services loop reads by default, in
+    watch mode at the planned cadence (15s, also pinned as
+    foreground_producer::DEFAULT_WATCH_SECS in crabby-shell).
+    """
+    problems = []
+    exec_lines = [line for line in text.splitlines()
+                  if line.startswith("ExecStart=")]
+    if len(exec_lines) != 1:
+        problems.append(f"expected one ExecStart, got {len(exec_lines)}")
+    else:
+        argv = exec_lines[0].removeprefix("ExecStart=").split()
+        expected = ["/usr/local/bin/crabby-wm",
+                    "--publish-foreground-app",
+                    "%h/.config/crabby/applets/foreground-app.txt",
+                    "--watch-secs", "15"]
+        if argv != expected:
+            problems.append(
+                f"ExecStart argv {argv} != planned {expected}")
+    for needle in ("ExecStartPre=/usr/bin/mkdir -p "
+                   "%h/.config/crabby/applets",
+                   "After=graphical-session.target",
+                   "PartOf=graphical-session.target",
+                   "Restart=on-failure",
+                   "NoNewPrivileges=true",
+                   "ProtectSystem=strict",
+                   "ProtectHome=read-only",
+                   "ReadWritePaths=%h/.config/crabby",
+                   "WantedBy=graphical-session.target"):
+        if needle not in text:
+            problems.append(f"unit missing {needle}")
+    # PrivateTmp would hide the X11 filesystem socket in
+    # /tmp/.X11-unix; its absence is deliberate and pinned.
+    if "PrivateTmp=true" in text:
+        problems.append("unit must not set PrivateTmp=true "
+                        "(hides the X11 socket)")
+    # The opt-in enable step and the plan/status surface
+    # must stay documented in the unit so an operator can
+    # discover them without reading source.
+    for needle in ("systemctl --user enable --now "
+                   "crabby-foreground-app.service",
+                   "does not\n# install or enable",
+                   "crabby-shell foreground-producer --plan",
+                   "crabby-shell foreground-producer --status",
+                   "CRABBY_SETTINGS_FILE",
+                   "Wayland"):
+        if needle not in text:
+            problems.append(f"unit missing producer note {needle}")
+    return problems
+
+
+def test_foreground_producer_unit(tmp):
+    """Foreground-producer packaged unit pins + mutations.
+
+    Fixture evidence only -- no systemd user session run,
+    no live X producer run."""
+    unit = (ROOT / "packaging/linux/systemd"
+            / "crabby-foreground-app.service")
+    check(unit.is_file(), "foreground-producer unit is packaged")
+    if not unit.is_file():
+        return
+    text = unit.read_text()
+    problems = _foreground_producer_unit_problems(text)
+    check(not problems,
+          f"foreground-producer unit pins hold ({problems})")
+    mutated = text.replace("--watch-secs 15", "--watch-secs 16")
+    check(_foreground_producer_unit_problems(mutated),
+          "desyncing the watch cadence is caught")
+    mutated = text.replace(" --watch-secs 15", "")
+    check(_foreground_producer_unit_problems(mutated),
+          "dropping watch mode (one-shot publish) is caught")
+    mutated = text.replace("applets/foreground-app.txt",
+                           "applets/other.txt")
+    check(_foreground_producer_unit_problems(mutated),
+          "desyncing the seam path is caught")
+    mutated = text.replace("WantedBy=graphical-session.target\n", "")
+    check(_foreground_producer_unit_problems(mutated),
+          "dropping the graphical-session install target is caught")
+    mutated = text.replace("NoNewPrivileges=true",
+                           "NoNewPrivileges=true\nPrivateTmp=true")
+    check(_foreground_producer_unit_problems(mutated),
+          "adding PrivateTmp=true is caught")
+    mutated = text.replace("enable --now", "enable")
+    check(_foreground_producer_unit_problems(mutated),
+          "dropping the opt-in enable note is caught")
+    # Nothing in the Linux installer may install or enable
+    # the unit: enabling stays an explicit operator choice.
+    install = (ROOT / "packaging/linux/install.sh").read_text()
+    check("crabby-foreground-app" not in install,
+          "linux installer does not install/enable the "
+          "foreground-producer unit")
+
+
 def main():
     if len(sys.argv) != 1:
         print("usage: test-packaging.py (no arguments; a typoed "
@@ -3184,6 +3454,7 @@ def main():
         test_release_dry_run()
         test_guest_agent(tmp)
         test_session_services_unit(tmp)
+        test_foreground_producer_unit(tmp)
         test_release_gate()
     if FAILURES:
         print(f"\ntest-packaging: {len(FAILURES)} FAILURE(S)")

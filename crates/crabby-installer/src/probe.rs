@@ -394,6 +394,17 @@ pub fn classify(facts: &[BlockFacts], mounts: &[Mount]) -> Vec<ProbedDisk> {
                         .iter()
                         .map(|p| ExistingPartition {
                             name: format!("/dev/{p}"),
+                            // MiB precision: sectors are
+                            // 512-byte units, so MiB =
+                            // sectors / 2048. A 512 MiB ESP
+                            // must not floor to 0 and block
+                            // manual UEFI installs.
+                            size_mib: f
+                                .partition_sizes
+                                .iter()
+                                .find(|(n, _)| n == p)
+                                .map(|(_, sectors)| sectors / 2048)
+                                .unwrap_or(0),
                             size_gib: f
                                 .partition_sizes
                                 .iter()
@@ -1024,6 +1035,21 @@ mod tests {
         assert!(parts[0].size_gib > 0);
         assert_eq!(parts[1].fs, "unknown");
         assert!(parts[1].uuid.is_empty());
+    }
+
+    #[test]
+    fn esp_512mib_keeps_mib_precision() {
+        let mut f = facts("nvme0n1", 512, false, &["nvme0n1p1", "nvme0n1p2"]);
+        // 512 MiB ESP = 512 * 2048 sectors; 100 GiB root.
+        f.partition_sizes = vec![
+            ("nvme0n1p1".into(), 512 * 2048),
+            ("nvme0n1p2".into(), 100 * 1024 * 2048),
+        ];
+        let disks = classify(&[f], &[]);
+        let esp = &disks[0].disk.partitions[0];
+        assert_eq!(esp.size_mib, 512);
+        assert_eq!(esp.size_gib, 0, "GiB floor is display-only");
+        assert_eq!(esp.effective_size_mib(), 512);
     }
 
     #[test]

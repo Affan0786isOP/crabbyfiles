@@ -6,8 +6,9 @@
 //! test host, so a refused verdict with target codes is the
 //! expected, honest outcome — what is proven is the whole
 //! invocation surface: preflight, private socket dir, request
-//! envelope, secret pipe, strict event parse, verdict,
-//! cleanup. Nothing touches a disk.
+//! envelope, two-secret pipes (user password fd 3, LUKS
+//! passphrase fd 4), strict event parse, verdict, cleanup.
+//! Nothing touches a disk.
 
 #![cfg(unix)]
 
@@ -58,26 +59,59 @@ fn validate_round_trip_refuses_unknown_target_and_cleans_up() {
         "{outcome:?}"
     );
     assert!(!outcome.refusal_codes.is_empty(), "{outcome:?}");
+    // Validate takes no secrets and reports what execute
+    // will require: user password always, LUKS only when
+    // encrypting (this plan is plain).
+    let required: Vec<Option<&str>> = outcome
+        .events
+        .iter()
+        .filter(|e| e.kind == "secret_required")
+        .map(|e| e.field("kind"))
+        .collect();
+    assert_eq!(required, vec![Some("user-password")], "{outcome:?}");
     // Private socket dir removed after the exchange.
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn execute_with_secret_pipe_reaches_helper_without_leaking() {
+fn execute_with_two_secret_pipes_reaches_helper_without_leaking() {
     let dir = temp_dir("secret");
     let mut inv = invocation(HelperMode::Execute, &dir);
+    inv.user_password = Some(Secret::from_bytes(b"user-password-value".to_vec()).unwrap());
     inv.secret = Some(Secret::from_bytes(b"correct horse battery".to_vec()).unwrap());
     let outcome = invoke(&request(true), inv).unwrap();
-    // Target refusals expected; secret-missing must NOT be
-    // among them (the pipe delivered), and the secret bytes
-    // appear nowhere in the outcome.
+    // Target refusals expected; neither missing code may be
+    // among them (both pipes delivered, user first), and
+    // neither secret's bytes appear in the outcome.
     assert!(outcome.refused(), "{outcome:?}");
-    assert!(
-        !outcome.refusal_codes.iter().any(|c| c == "secret-missing"),
+    for code in ["user-password-missing", "luks-passphrase-missing"] {
+        assert!(
+            !outcome.refusal_codes.iter().any(|c| c == code),
+            "{code} in {outcome:?}"
+        );
+    }
+    assert!(!format!("{outcome:?}").contains("correct horse"));
+    assert!(!format!("{outcome:?}").contains("user-password-value"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validate_encrypting_reports_both_secret_required_kinds() {
+    let dir = temp_dir("validate-encrypt");
+    let outcome = invoke(&request(true), invocation(HelperMode::Validate, &dir)).unwrap();
+    let required: Vec<Option<&str>> = outcome
+        .events
+        .iter()
+        .filter(|e| e.kind == "secret_required")
+        .map(|e| e.field("kind"))
+        .collect();
+    assert_eq!(
+        required,
+        vec![Some("user-password"), Some("luks-passphrase")],
         "{outcome:?}"
     );
-    assert!(!format!("{outcome:?}").contains("correct horse"));
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -85,10 +119,37 @@ fn execute_with_secret_pipe_reaches_helper_without_leaking() {
 #[test]
 fn preflight_refusal_never_spawns() {
     let dir = temp_dir("preflight");
-    // Encrypting execute without a secret: client refuses
-    // before launching anything (no socket dir created).
+    // Encrypting execute with neither secret: both missing
+    // codes, refused before launching anything (no socket
+    // dir created).
     let err = invoke(&request(true), invocation(HelperMode::Execute, &dir)).unwrap_err();
-    assert!(err.contains("secret-missing"), "{err}");
+    assert!(err.contains("user-password-missing"), "{err}");
+    assert!(err.contains("luks-passphrase-missing"), "{err}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // User password alone on an encrypting plan: only the
+    // LUKS code remains.
+    let mut inv = invocation(HelperMode::Execute, &dir);
+    inv.user_password = Some(Secret::from_bytes(b"user-password-value".to_vec()).unwrap());
+    let err = invoke(&request(true), inv).unwrap_err();
+    assert!(err.contains("luks-passphrase-missing"), "{err}");
+    assert!(!err.contains("user-password-missing"), "{err}");
+    // LUKS alone: only the user-password code.
+    let mut inv = invocation(HelperMode::Execute, &dir);
+    inv.secret = Some(Secret::from_bytes(b"correct horse battery".to_vec()).unwrap());
+    let err = invoke(&request(true), inv).unwrap_err();
+    assert!(err.contains("user-password-missing"), "{err}");
+    assert!(!err.contains("luks-passphrase-missing"), "{err}");
+    // Plain execute with a LUKS passphrase: unexpected.
+    let mut inv = invocation(HelperMode::Execute, &dir);
+    inv.user_password = Some(Secret::from_bytes(b"user-password-value".to_vec()).unwrap());
+    inv.secret = Some(Secret::from_bytes(b"correct horse battery".to_vec()).unwrap());
+    let err = invoke(&request(false), inv).unwrap_err();
+    assert!(err.contains("luks-passphrase-unexpected"), "{err}");
+    // Validate with a user password: unexpected, never spawns.
+    let mut inv = invocation(HelperMode::Validate, &dir);
+    inv.user_password = Some(Secret::from_bytes(b"user-password-value".to_vec()).unwrap());
+    let err = invoke(&request(false), inv).unwrap_err();
+    assert!(err.contains("user-password-unexpected"), "{err}");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

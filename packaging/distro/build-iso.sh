@@ -112,12 +112,27 @@ fi
 
 echo "== staging profile in $WORK =="
 mkdir -p "$WORK"
-cp -r "$PROFILE/config" "$WORK/"
-INC="$WORK/config/includes.chroot"
+# Fresh-config swap: cp -r into an existing $WORK/config merges,
+# so a payload file removed from the profile would keep shipping
+# from the stale tree. Stage into a fresh sibling and swap it in
+# only once staging succeeds; the old config is then removed
+# whole (rm -rf never follows symlinks inside it, and the config
+# dir itself was refused above if it is a symlink). A failed
+# stage leaves the previous config untouched.
+STAGE_DIR="$WORK/.config-staging.$$"
+if [ -e "$STAGE_DIR" ] || [ -L "$STAGE_DIR" ]; then
+  echo "refusing pre-existing staging dir: $STAGE_DIR" >&2; exit 2
+fi
+trap 'rm -rf "$STAGE_DIR"' EXIT INT TERM
+cp -r "$PROFILE/config" "$STAGE_DIR"
+INC="$STAGE_DIR/includes.chroot"
 if ! sh "$ROOT/packaging/distro/stage-suite.sh" "$ROOT/target/release" "$INC"; then
   echo "build them first (cargo build --release$PKGS) or unset SKIP_CARGO" >&2
   exit 1
 fi
+rm -rf "$WORK/config"
+mv "$STAGE_DIR" "$WORK/config"
+trap - EXIT INT TERM
 
 cd "$WORK"
 lb config \
