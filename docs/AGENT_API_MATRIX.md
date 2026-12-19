@@ -253,3 +253,23 @@ Mail and Calendar facades are now registered exactly
 once in full; the registry set-equality test still names
 the backup (9) and store (8) facade verbs owned by other
 lanes.
+
+## Update: mail JMAP vacation + pending edits (2026-12-18)
+
+Three Mail facade verbs joined the bus (Mail/Calendar
+Leap-24): `mail.vacation_response` (read, audited,
+sensitive because the reply subject/body are personal
+content; unknown is reported as unknown, never as
+disabled), `mail.queue_vacation_response` (control,
+always confirms, sensitive so the queued body never
+reaches the audit detail; queues only and never claims
+the server applied it; undo restores the previous queued
+update or cancels the queue), and
+`mail.pending_jmap_edits` (read, audited, sensitive;
+queued flag/move/destroy edits with attempts and last
+error). `mail.mailbox_quota` now also reflects JMAP
+RFC 9425 quotas fetched by sync. P1 registry catalog pin
+294 -> 297 (measured: +3 Mail verbs). Mail and Calendar
+facades remain registered exactly once in full; the
+registry set-equality test still names only the backup
+(9) and store (8) facade verbs owned by other lanes.

@@ -102,3 +102,17 @@ PARTICIPANT: `crates/crabby-calendar/src/participant.rs` parses/writes RFC 9073 
 VALARM extensions: `crates/crabby-calendar/src/alarm_ext.rs` parses/writes RFC 9074 ACKNOWLEDGED, PROXIMITY and RELATED-TO (snooze) alarms and plans delivery (acknowledged never re-fires, proximity never fires on time alone, snooze cycles invalid). Library/planner only; no location source, OS notification, GUI surface, or CalDAV server proof yet.
 
 JSCalendar: `crates/crabby-calendar/src/jscalendar.rs` converts RFC 8984 Event/Task/Group JSON to and from the local event model (recurrence rules/overrides, participants with participation status, locations, links, keywords, alerts, free/busy, all-day), with an explicit loss list for fields with no local equivalent (privacy, color, relatedTo, rscale/skip, task progress, extra locations/rules) and a top-level patch planner for JMAP-for-Calendars style updates. Leap-22 surfaces it: `--jscalendar in.json` imports (bounded, dedupe by id, losses printed; merges+persist with `--store`, in-memory alone), `--export-jscalendar out.json` exports per-calendar Groups, and the agent facade gains gated `import_jscalendar` (always confirms, additive, losses as warnings) / `export_jscalendar` (details grant, audited) verbs. Still no JMAP transport or real-server proof.
+
+Timeline drag (Leap-24): week/day timed blocks drag to
+move (including across days) and bottom-edge drag
+resizes the end, with 15-minute snapping, clamping to
+the visible 06:00-22:00 window, and a ghost preview
+showing the drop time. A press that does not move stays
+a click and opens the event; Escape cancels. Drops go
+through the editor save path (persist + Microsoft
+pending-write queue mirror). Recurring occurrences and
+all-day events are refused by name and point at the
+editor, which owns series/exception semantics; keyboard
+users keep the editor path. Pure planner in
+`src/views.rs` (`plan_drag`); real-desktop pointer proof
+owed (TESTING_BACKLOG Calendar section).

@@ -57,7 +57,8 @@ use crate::sieve::{
 };
 use crate::threading::{plan_threads_from_messages, ThreadPlan, ThreadingConfig};
 use crate::{
-    Address, Attachment, ComposeDraft, FolderKind, MailStore, Message, OutboxEntry, SearchQuery,
+    Address, Attachment, ComposeDraft, FolderKind, JmapVacation, MailStore, Message, OutboxEntry,
+    PendingJmapEdit, PendingVacation, SearchQuery,
 };
 
 /// Cap on rows returned by one read, so a single call cannot
@@ -222,6 +223,20 @@ pub struct AgentApi {
     next_draft: u64,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
+}
+
+/// Leap-24: cached JMAP VacationResponse state for one
+/// account. `known` is false when it was never fetched
+/// (never presented as disabled); `pending` is a queued
+/// update that has not reached the server yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VacationResponseView {
+    pub account_id: String,
+    pub is_jmap: bool,
+    pub known: bool,
+    pub vacation: Option<JmapVacation>,
+    pub fetched_unix: Option<i64>,
+    pub pending: Option<PendingVacation>,
 }
 
 impl AgentApi {
@@ -1409,6 +1424,178 @@ impl AgentApi {
         Ok(snapshots)
     }
 
+    /// Leap-24: cached JMAP VacationResponse singleton
+    /// (last fetched by a sync cycle or dialog refresh)
+    /// plus any queued update. Read-only and audited;
+    /// `known: false` means never fetched, never assumed
+    /// disabled. This facade holds no transport, so it
+    /// cannot fetch live.
+    pub fn vacation_response(
+        &mut self,
+        account_id: &str,
+        now: i64,
+    ) -> Result<VacationResponseView, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "vacation_response",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let account = self.store.account(account_id);
+        let jmap = account.and_then(|a| a.jmap.as_ref());
+        let view = VacationResponseView {
+            account_id: account_id.to_string(),
+            is_jmap: jmap.is_some(),
+            known: jmap.is_some_and(|j| j.vacation.is_some()),
+            vacation: jmap.and_then(|j| j.vacation.clone()),
+            fetched_unix: jmap.and_then(|j| j.vacation_fetched_unix),
+            pending: self
+                .store
+                .pending_vacation
+                .iter()
+                .find(|p| p.account_id == account_id)
+                .cloned(),
+        };
+        let detail = match (&view.vacation, &view.pending) {
+            (Some(v), Some(_)) => format!("{}; update queued, not applied", v.summary()),
+            (Some(v), None) => v.summary(),
+            (None, Some(_)) => "vacation response never fetched; update queued, not applied".into(),
+            (None, None) => {
+                if view.is_jmap {
+                    "vacation response unknown for this account (never fetched)".into()
+                } else {
+                    "not a JMAP account; no VacationResponse".into()
+                }
+            }
+        };
+        self.log(now, "vacation_response", detail, true, "read-only report");
+        Ok(view)
+    }
+
+    /// Leap-24: queue a VacationResponse update for the
+    /// next JMAP sync cycle. Needs `can_send` (it changes
+    /// what the server sends on the user's behalf) and
+    /// always explicit confirmation. The update is queued,
+    /// never reported applied; the sync cycle pushes it
+    /// with `ifInState` and names conflicts. Returns the
+    /// previously queued update so the caller can undo.
+    pub fn queue_vacation_response(
+        &mut self,
+        account_id: &str,
+        vacation: JmapVacation,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Option<PendingVacation>, String> {
+        let refuse = |api: &mut Self, msg: String| -> String {
+            api.log(
+                now,
+                "queue_vacation_response",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            msg
+        };
+        if !self.permissions.can_send {
+            return Err(refuse(
+                self,
+                "permission denied: changing the vacation reply needs the send grant".into(),
+            ));
+        }
+        if !confirmed {
+            return Err(refuse(
+                self,
+                "confirmation required: queueing a vacation reply change always confirms".into(),
+            ));
+        }
+        let Some(account) = self.store.account(account_id) else {
+            return Err(refuse(self, format!("unknown account {account_id}")));
+        };
+        if account.jmap.is_none() {
+            return Err(refuse(
+                self,
+                "not a JMAP account; VacationResponse is unavailable (local vacation rules are separate)".into(),
+            ));
+        }
+        if vacation.enabled
+            && vacation
+                .text_body
+                .as_deref()
+                .is_none_or(|b| b.trim().is_empty())
+            && vacation
+                .html_body
+                .as_deref()
+                .is_none_or(|b| b.trim().is_empty())
+        {
+            return Err(refuse(
+                self,
+                "vacation reply is enabled but has no message body".into(),
+            ));
+        }
+        if let (Some(from), Some(to)) = (&vacation.from_date, &vacation.to_date) {
+            if to <= from {
+                return Err(refuse(
+                    self,
+                    "vacation toDate must be after fromDate".into(),
+                ));
+            }
+        }
+        let summary = vacation.summary();
+        let previous = self
+            .store
+            .queue_vacation_response(account_id, vacation, now);
+        self.log(
+            now,
+            "queue_vacation_response",
+            format!("{summary}; queued for the next JMAP sync, not applied"),
+            true,
+            "cancel or replace the queued update",
+        );
+        Ok(previous)
+    }
+
+    /// Leap-24: queued local flag/move/delete edits on
+    /// JMAP mail that have not reached the server yet,
+    /// with attempt counts and last named failure/conflict.
+    /// Read-only and audited.
+    pub fn pending_jmap_edits(
+        &mut self,
+        account_id: &str,
+        now: i64,
+    ) -> Result<Vec<PendingJmapEdit>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "pending_jmap_edits",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let edits: Vec<PendingJmapEdit> = self
+            .store
+            .pending_jmap_edits_for(account_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        self.log(
+            now,
+            "pending_jmap_edits",
+            format!(
+                "{} pending JMAP edit(s) for account {account_id}",
+                edits.len()
+            ),
+            true,
+            "read-only report",
+        );
+        Ok(edits)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1663,7 +1850,7 @@ impl AgentApi {
                 "Run the stored vacation auto-reply trigger over Inbox mail (queues to Outbox, never sends; idempotent via suppression ledger)",
                 p.can_send,
                 true,
-                send_reason,
+                send_reason.clone(),
             ),
             info(
                 "plan_deferral",
@@ -1709,7 +1896,28 @@ impl AgentApi {
             ),
             info(
                 "mailbox_quota",
-                "Server-reported IMAP quota snapshots (RFC 2087/9208) with pressure and staleness; empty means unknown, never assumed ok; no live fetch in this facade",
+                "Server-reported quota snapshots (IMAP RFC 2087/9208 and JMAP RFC 9425, fetched by sync) with pressure and staleness; empty means unknown, never assumed ok; no live fetch in this facade",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "vacation_response",
+                "Cached JMAP VacationResponse singleton plus any queued update; known=false means never fetched, never assumed disabled; no live fetch in this facade",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "queue_vacation_response",
+                "Queue a JMAP VacationResponse update for the next sync cycle (queued, not applied; conflicts named by sync)",
+                p.can_send,
+                true,
+                send_reason.clone(),
+            ),
+            info(
+                "pending_jmap_edits",
+                "Queued local flag/move/delete edits on JMAP mail awaiting Email/set push, with last named failure or conflict",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -3303,5 +3511,74 @@ mod tests {
         assert!(denied
             .plan_outbox_drain(&OutboxPolicy::default(), now)
             .is_err());
+    }
+
+    #[test]
+    fn vacation_and_pending_edit_verbs_are_gated_and_honest() {
+        let now = 1_700_000_100i64;
+        let vacation = crate::JmapVacation {
+            enabled: true,
+            subject: Some("Out of office".into()),
+            text_body: Some("Away until January 3.".into()),
+            ..Default::default()
+        };
+        // Default grant (read only): unknown reported as
+        // unknown on a non-JMAP demo account; queue refused.
+        let (mut api, account, _inbox) = demo_api(AgentPermissions::default());
+        let view = api.vacation_response(&account, now).unwrap();
+        assert!(!view.is_jmap);
+        assert!(!view.known);
+        assert!(view.pending.is_none());
+        assert!(api
+            .queue_vacation_response(&account, vacation.clone(), true, now)
+            .is_err());
+        assert!(api.pending_jmap_edits(&account, now).unwrap().is_empty());
+
+        // Send grant + JMAP account: confirm required, then
+        // queued (not applied), previous returned for undo.
+        let perms = AgentPermissions {
+            can_send: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, account, _inbox) = demo_api(perms);
+        api.store.accounts[0].jmap = Some(crate::JmapAccountConfig::new(
+            "https://example.com/.well-known/jmap",
+            "demo@example.com",
+            crate::JmapAuthMode::Bearer,
+        ));
+        assert!(api
+            .queue_vacation_response(&account, vacation.clone(), false, now)
+            .is_err());
+        let previous = api
+            .queue_vacation_response(&account, vacation.clone(), true, now)
+            .unwrap();
+        assert!(previous.is_none());
+        let view = api.vacation_response(&account, now).unwrap();
+        assert!(view.is_jmap);
+        assert!(!view.known, "never fetched is unknown, not disabled");
+        assert!(view.pending.is_some());
+        // Enabled without a body refuses by name.
+        let empty = crate::JmapVacation {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(api
+            .queue_vacation_response(&account, empty, true, now)
+            .is_err());
+        // Audit never carries the vacation body.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("Away until January 3")));
+        for name in [
+            "vacation_response",
+            "queue_vacation_response",
+            "pending_jmap_edits",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
     }
 }

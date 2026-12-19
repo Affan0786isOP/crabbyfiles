@@ -8,6 +8,41 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-18 (Mail/Calendar Leap-24, chief)
+
+- Mail JMAP gaps closed: local flag/move/delete edits push
+  via `Email/set` with `ifInState` state checks, per-edit
+  classification against current server objects
+  (already-applied / patch / destroy / named conflict),
+  a persisted coalescing offline queue, and never fake
+  success (refusals and conflicts stay queued with the
+  reason); mailbox-deletion pruning (custom folders pruned
+  with their mail, pending-edit mail kept visible in
+  Inbox, system folders lose only the stale mapping);
+  JMAP quota fetch (RFC 9425 `Quota/get`, octets/count,
+  unlimited and non-Email quotas skipped) wired to the
+  accounts quota strip and `mailbox_quota` agent verb;
+  vacation reply GUI over `VacationResponse` (cached server
+  value vs queued update always labeled, queued push with
+  state check, named refusal without the capability);
+  push via the session `eventSourceUrl` EventSource
+  (HTTPS-only, StateChange resync) with labeled 5-minute
+  polling fallback when push is not supportable; initial
+  sync pages past 200/mailbox (2000/mailbox cap) with
+  footer progress and cancel, state recorded only on
+  complete paging; submission duplicate-draft mitigation
+  (recorded imported-draft reuse, Message-ID draft search,
+  existing-submission suppression). Three new agent verbs
+  (`vacation_response`, `queue_vacation_response`
+  always-confirms with queue-restore undo,
+  `pending_jmap_edits`; P1 pin 294 -> 297). Calendar:
+  week/day timeline drag move + bottom-edge resize
+  (15-minute snap, visible-window clamp, ghost preview,
+  editor save path incl. Microsoft queue mirror;
+  recurring/all-day refused by name). Still open: live
+  JMAP provider proof for all of the above, real-desktop
+  proof (TESTING_BACKLOG Mail/Calendar sections).
+
 ## Closed 2026-12-18 (Mail/Calendar Leap-23, chief)
 
 - Mail: every facade verb bus-wired (the last four -

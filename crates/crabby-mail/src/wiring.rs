@@ -1337,6 +1337,51 @@ impl CycleOutcome {
                     sync.move_errors.join("; ")
                 ));
             }
+            if sync.jmap_edits_pushed > 0 {
+                parts.push(format!(
+                    "pushed {} local edit(s) to the server",
+                    sync.jmap_edits_pushed
+                ));
+            }
+            if sync.jmap_destroys_pushed > 0 {
+                parts.push(format!(
+                    "permanently deleted {} on the server",
+                    sync.jmap_destroys_pushed
+                ));
+            }
+            if sync.jmap_edit_conflicts > 0 {
+                parts.push(format!(
+                    "{} local edit(s) conflicted with another client and stay queued",
+                    sync.jmap_edit_conflicts
+                ));
+            }
+            if sync.jmap_edits_pending > 0 {
+                parts.push(format!(
+                    "{} local edit(s) still queued for the server",
+                    sync.jmap_edits_pending
+                ));
+            }
+            if sync.folders_pruned > 0 {
+                parts.push(format!(
+                    "{} deleted server mailbox(es) pruned",
+                    sync.folders_pruned
+                ));
+            }
+            if sync.initial_sync_incomplete {
+                parts.push("initial sync incomplete; older mail not fetched yet".into());
+            }
+            if sync.vacation_pushed {
+                parts.push("vacation reply updated on the server".into());
+            }
+            if let Some(e) = &sync.vacation_error {
+                parts.push(e.clone());
+            }
+            if let Some(e) = &sync.quota_error {
+                parts.push(format!("quota not refreshed: {e}"));
+            }
+            if !sync.jmap_edit_errors.is_empty() {
+                parts.push(sync.jmap_edit_errors.join("; "));
+            }
             if !sync.folder_errors.is_empty() {
                 parts.push(format!(
                     "{} folder(s) skipped: {}",
@@ -1782,6 +1827,19 @@ pub fn perform_live_cycle(
     vault: &mut SessionVault,
     now_unix: i64,
 ) -> CycleOutcome {
+    perform_live_cycle_with_progress(store, account_id, vault, now_unix, &mut |_| true)
+}
+
+/// [`perform_live_cycle`] with JMAP initial-sync paging
+/// progress/cancellation (Leap-24). The callback returns
+/// `false` to cancel paging; IMAP cycles ignore it.
+pub fn perform_live_cycle_with_progress(
+    store: &mut MailStore,
+    account_id: &str,
+    vault: &mut SessionVault,
+    now_unix: i64,
+    progress: &mut dyn FnMut(&crate::jmap_sync::JmapSyncProgress) -> bool,
+) -> CycleOutcome {
     let email = store
         .account(account_id)
         .map(|a| a.email.clone())
@@ -1808,7 +1866,22 @@ pub fn perform_live_cycle(
             ..CycleOutcome::default()
         };
     };
-    perform_live_cycle_auth(store, account_id, &auth, now_unix)
+    perform_live_cycle_auth_with_progress(store, account_id, &auth, now_unix, progress)
+}
+
+/// Build the per-cycle JMAP credential from the vault
+/// credential without exposing the secret outside the
+/// crate (Leap-24 GUI event watcher).
+pub fn jmap_auth_for(
+    config: &JmapAccountConfig,
+    auth: &AuthCredential,
+) -> crate::jmap_sync::JmapAuth {
+    crate::jmap_sync::JmapAuth::from_secret(
+        config.auth_mode,
+        &config.username,
+        auth.secret().expose(),
+        auth.is_oauth(),
+    )
 }
 
 /// One JMAP cycle: sync, then drain due outbox entries via
@@ -1822,6 +1895,7 @@ fn perform_jmap_cycle_auth(
     config: &JmapAccountConfig,
     auth: &AuthCredential,
     now_unix: i64,
+    progress: &mut dyn FnMut(&crate::jmap_sync::JmapSyncProgress) -> bool,
 ) -> CycleOutcome {
     let jmap_auth = crate::jmap_sync::JmapAuth::from_secret(
         config.auth_mode,
@@ -1830,12 +1904,13 @@ fn perform_jmap_cycle_auth(
         auth.is_oauth(),
     );
     let transport = crate::jmap_sync::HttpsJmapTransport;
-    let sync = match crate::jmap_sync::sync_jmap_account(
+    let sync = match crate::jmap_sync::sync_jmap_account_with_progress(
         store,
         account_id,
         &transport,
         jmap_auth.clone(),
         now_unix,
+        progress,
     ) {
         Ok(report) => report,
         Err(e) => {
@@ -1884,13 +1959,24 @@ pub fn perform_live_cycle_auth(
     auth: &AuthCredential,
     now_unix: i64,
 ) -> CycleOutcome {
+    perform_live_cycle_auth_with_progress(store, account_id, auth, now_unix, &mut |_| true)
+}
+
+/// [`perform_live_cycle_auth`] with JMAP paging progress.
+pub fn perform_live_cycle_auth_with_progress(
+    store: &mut MailStore,
+    account_id: &str,
+    auth: &AuthCredential,
+    now_unix: i64,
+    progress: &mut dyn FnMut(&crate::jmap_sync::JmapSyncProgress) -> bool,
+) -> CycleOutcome {
     // JMAP accounts (Leap-23) run the JMAP cycle instead:
     // session discovery + Mailbox/Email sync, then outbox
     // submission. The vault secret is the Bearer token or
     // app password per the account's configured mode; an
     // OAuth access token is always Bearer.
     if let Some(config) = store.account(account_id).and_then(|a| a.jmap.clone()) {
-        return perform_jmap_cycle_auth(store, account_id, &config, auth, now_unix);
+        return perform_jmap_cycle_auth(store, account_id, &config, auth, now_unix, progress);
     }
     let sync = match sync_account_auth(store, account_id, auth, now_unix) {
         Ok(report) => report,
@@ -2097,6 +2183,53 @@ pub fn perform_live_attachment_refetch(
         let label = attachment_refetch_error_label(&e);
         scrub(&label, Some(auth.secret()))
     })
+}
+
+/// Production VacationResponse refresh for the GUI dialog
+/// (Leap-24): refresh OAuth if needed, discover the JMAP
+/// session, fetch the singleton and cache it on the store.
+/// Refuses by name for non-JMAP accounts and sessions
+/// without the vacation capability; a queued update is
+/// left for the sync cycle to push.
+pub fn perform_live_vacation_refresh(
+    store: &mut MailStore,
+    account_id: &str,
+    vault: &mut SessionVault,
+    now_unix: i64,
+) -> Result<crate::JmapVacation, String> {
+    let account = store
+        .account(account_id)
+        .cloned()
+        .ok_or_else(|| format!("unknown account {account_id}"))?;
+    let Some(jmap_config) = account.jmap.clone() else {
+        return Err(
+            "VacationResponse needs a JMAP account; this account has no JMAP configuration".into(),
+        );
+    };
+    let keychain = crate::SystemSecretStore::new();
+    vault.ensure_fresh(
+        &crate::oauth::HttpsTokenEndpoint,
+        Some(&keychain),
+        &account.email,
+        now_unix,
+    )?;
+    let auth = vault.auth_credential().ok_or_else(|| {
+        "no credential available for this session - open Account and enter it, then reopen the vacation reply dialog"
+            .to_string()
+    })?;
+    let jmap_auth = crate::jmap_sync::JmapAuth::from_secret(
+        jmap_config.auth_mode,
+        &jmap_config.username,
+        auth.secret().expose(),
+        auth.is_oauth(),
+    );
+    crate::jmap_sync::refresh_jmap_vacation(
+        store,
+        account_id,
+        &crate::jmap_sync::HttpsJmapTransport,
+        jmap_auth,
+        now_unix,
+    )
 }
 
 /// Write an OAuth-signed-in account into the store: provider

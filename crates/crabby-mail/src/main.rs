@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -620,6 +620,79 @@ type OAuthResult = Result<
 /// the fetched bytes or the honest failure.
 type RefetchResult = (MailStore, SessionVault, Result<AttachmentRefetch, String>);
 
+/// Leap-24 vacation reply dialog state (JMAP
+/// VacationResponse). Dates are typed as YYYY-MM-DD and
+/// converted to UTCDate on save; saving queues the update
+/// for the next sync cycle and never claims the server
+/// applied it.
+struct VacationState {
+    enabled: bool,
+    subject: String,
+    body: String,
+    from_date: String,
+    to_date: String,
+    /// Focused field: 0 subject, 1 body, 2 from, 3 until.
+    field: usize,
+    notice: String,
+    /// User edited since opening: a background refresh
+    /// must not overwrite their typing.
+    dirty: bool,
+}
+
+impl VacationState {
+    fn from_vacation(vacation: &JmapVacation, notice: String) -> VacationState {
+        let date = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(|v| v.chars().take(10).collect::<String>())
+                .unwrap_or_default()
+        };
+        VacationState {
+            enabled: vacation.enabled,
+            subject: vacation.subject.clone().unwrap_or_default(),
+            body: vacation.text_body.clone().unwrap_or_default(),
+            from_date: date(&vacation.from_date),
+            to_date: date(&vacation.to_date),
+            field: 0,
+            notice,
+            dirty: false,
+        }
+    }
+
+    fn field_mut(&mut self) -> &mut String {
+        match self.field {
+            0 => &mut self.subject,
+            1 => &mut self.body,
+            2 => &mut self.from_date,
+            _ => &mut self.to_date,
+        }
+    }
+}
+
+/// YYYY-MM-DD -> JMAP UTCDate, validated by shape and
+/// calendar range. Blank means no bound.
+fn vacation_date_to_utc(value: &str) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = value.split('-').collect();
+    let valid = parts.len() == 3
+        && parts[0].len() == 4
+        && parts[1].len() == 2
+        && parts[2].len() == 2
+        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()));
+    if !valid {
+        return Err(format!("date {value:?} must be YYYY-MM-DD"));
+    }
+    let month: u32 = parts[1].parse().unwrap_or(0);
+    let day: u32 = parts[2].parse().unwrap_or(0);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(format!("date {value:?} is not a real calendar date"));
+    }
+    Ok(Some(format!("{value}T00:00:00Z")))
+}
+
 struct App {
     theme: Theme,
     store: MailStore,
@@ -714,6 +787,17 @@ struct App {
     handoff_selected: usize,
     handoff_armed: Option<String>,
     handoff_notice: String,
+    /// Leap-24 vacation reply dialog (JMAP
+    /// VacationResponse), when open.
+    vacation: Option<VacationState>,
+    /// Background VacationResponse refresh result: updated
+    /// store + vault + outcome, like the refetch worker.
+    vacation_rx: Option<Receiver<(MailStore, SessionVault, Result<JmapVacation, String>)>>,
+    /// Leap-24 JMAP initial-sync progress lines from the
+    /// sync worker, shown in the footer while paging.
+    sync_progress_rx: Option<Receiver<String>>,
+    /// Leap-24 cancel flag for JMAP initial-sync paging.
+    sync_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl App {
@@ -843,6 +927,10 @@ impl App {
             handoff_selected: 0,
             handoff_armed: None,
             handoff_notice: String::new(),
+            vacation: None,
+            vacation_rx: None,
+            sync_progress_rx: None,
+            sync_cancel: None,
         }
     }
 
@@ -891,6 +979,229 @@ impl App {
             self.safety_cache.borrow_mut().take();
             self.status = "Screenshot demo: safety banner, no server contacted".into();
         }
+    }
+
+    /// Leap-24: open the vacation reply dialog. Seeds
+    /// from the queued update when one exists, else the
+    /// cached server value, else blank/unknown; then
+    /// refreshes from the server in the background when a
+    /// credential is in hand. Non-JMAP accounts get the
+    /// dialog with a named refusal instead of a fake form.
+    fn open_vacation(&mut self) {
+        self.accounts_open = false;
+        let account_id = self.account_id.clone();
+        let pending = self
+            .store
+            .pending_vacation
+            .iter()
+            .find(|p| p.account_id == account_id)
+            .cloned();
+        let jmap = self.account().and_then(|a| a.jmap.clone());
+        let (vacation, notice) = match (&pending, &jmap) {
+            (Some(pending), _) => (
+                pending.vacation.clone(),
+                match &pending.last_error {
+                    Some(error) => format!("Queued update not applied yet: {error}"),
+                    None => "Queued update not applied yet; it pushes on the next sync.".into(),
+                },
+            ),
+            (None, Some(jmap)) => match &jmap.vacation {
+                Some(cached) => (
+                    cached.clone(),
+                    "Server value from the last sync; refreshing...".into(),
+                ),
+                None => (
+                    JmapVacation::default(),
+                    "Server value not fetched yet; refreshing...".into(),
+                ),
+            },
+            (None, None) => (
+                JmapVacation::default(),
+                "VacationResponse needs a JMAP account; this account cannot use it.".into(),
+            ),
+        };
+        self.vacation = Some(VacationState::from_vacation(&vacation, notice));
+        if self.persist && jmap.is_some() && self.vault.has_credential() && !self.is_syncing() {
+            let mut store = self.store.clone();
+            let mut vault = std::mem::replace(&mut self.vault, SessionVault::empty());
+            let (tx, rx) = channel();
+            self.vacation_rx = Some(rx);
+            std::thread::spawn(move || {
+                let result =
+                    perform_live_vacation_refresh(&mut store, &account_id, &mut vault, now_unix());
+                let _ = tx.send((store, vault, result));
+            });
+        }
+    }
+
+    /// Collect a finished VacationResponse refresh. The
+    /// cached server value updates; dialog fields reseed
+    /// only when the user has not typed yet and no queued
+    /// update is being shown.
+    fn poll_vacation_refresh(&mut self) -> bool {
+        let Some(rx) = &self.vacation_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((store, vault, result)) => {
+                self.vacation_rx = None;
+                self.vault = vault;
+                // Only the vacation cache travels back; the
+                // rest of the store may have moved on.
+                let account_id = self.account_id.clone();
+                if let (Some(fresh), Some(current)) = (
+                    store.account(&account_id).and_then(|a| a.jmap.clone()),
+                    self.store
+                        .accounts
+                        .iter_mut()
+                        .find(|a| a.id == account_id)
+                        .and_then(|a| a.jmap.as_mut()),
+                ) {
+                    current.vacation = fresh.vacation;
+                    current.vacation_state = fresh.vacation_state;
+                    current.vacation_fetched_unix = fresh.vacation_fetched_unix;
+                }
+                let has_pending = self
+                    .store
+                    .pending_vacation
+                    .iter()
+                    .any(|p| p.account_id == account_id);
+                if let Some(state) = &mut self.vacation {
+                    match result {
+                        Ok(server) => {
+                            if !state.dirty && !has_pending {
+                                *state = VacationState::from_vacation(
+                                    &server,
+                                    "Server value, just fetched.".into(),
+                                );
+                            } else if has_pending {
+                                state.notice =
+                                    "Queued update not applied yet; it pushes on the next sync."
+                                        .into();
+                            }
+                        }
+                        Err(e) => {
+                            state.notice = format!("Could not fetch the server value: {e}");
+                        }
+                    }
+                }
+                self.save();
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.vacation_rx = None;
+                true
+            }
+        }
+    }
+
+    /// Leap-24: queue the dialog's vacation reply for the
+    /// next JMAP sync cycle and start that cycle when a
+    /// credential is in hand. Never claims the server
+    /// applied it; the sync outcome reports acceptance or
+    /// the named conflict.
+    fn save_vacation(&mut self) {
+        let Some(state) = &self.vacation else {
+            return;
+        };
+        if self.account().is_none_or(|a| a.jmap.is_none()) {
+            if let Some(state) = &mut self.vacation {
+                state.notice = "VacationResponse needs a JMAP account; nothing was queued.".into();
+            }
+            return;
+        }
+        let from_date = match vacation_date_to_utc(&state.from_date) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(state) = &mut self.vacation {
+                    state.notice = e;
+                }
+                return;
+            }
+        };
+        let to_date = match vacation_date_to_utc(&state.to_date) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(state) = &mut self.vacation {
+                    state.notice = e;
+                }
+                return;
+            }
+        };
+        if state.enabled && state.body.trim().is_empty() {
+            if let Some(state) = &mut self.vacation {
+                state.notice =
+                    "Write the reply message before turning the vacation reply on.".into();
+            }
+            return;
+        }
+        if let (Some(from), Some(to)) = (&from_date, &to_date) {
+            if to <= from {
+                if let Some(state) = &mut self.vacation {
+                    state.notice = "The until date must be after the from date.".into();
+                }
+                return;
+            }
+        }
+        let vacation = JmapVacation {
+            enabled: state.enabled,
+            from_date,
+            to_date,
+            subject: {
+                let subject = state.subject.trim().to_string();
+                (!subject.is_empty()).then_some(subject)
+            },
+            text_body: {
+                let body = state.body.clone();
+                (!body.trim().is_empty()).then_some(body)
+            },
+            html_body: None,
+        };
+        let account_id = self.account_id.clone();
+        self.store
+            .queue_vacation_response(&account_id, vacation, now_unix());
+        self.save();
+        self.vacation = None;
+        self.status =
+            "Vacation reply queued - it applies when the server accepts it on sync.".into();
+        if self.persist && self.vault.has_credential() && !self.is_syncing() {
+            self.start_sync_inner(false);
+        }
+    }
+
+    /// Screenshot-only vacation dialog seed (Leap-24): the
+    /// demo account becomes a JMAP account with a cached
+    /// enabled vacation reply. Render mode only; nothing
+    /// is contacted.
+    fn seed_demo_vacation(&mut self) {
+        let account_id = self.account_id.clone();
+        if let Some(acc) = self.store.accounts.iter_mut().find(|a| a.id == account_id) {
+            let mut config = JmapAccountConfig::new(
+                "https://example.com/.well-known/jmap",
+                "demo@example.com",
+                JmapAuthMode::Bearer,
+            );
+            config.vacation = Some(JmapVacation {
+                enabled: true,
+                from_date: Some("2026-12-20T00:00:00Z".into()),
+                to_date: Some("2027-01-03T00:00:00Z".into()),
+                subject: Some("Out of office".into()),
+                text_body: Some(
+                    "Thanks for your message. I am away until January 3 and will reply when I return."
+                        .into(),
+                ),
+                html_body: None,
+            });
+            config.vacation_fetched_unix = Some(now_unix() - 300);
+            acc.jmap = Some(config);
+            acc.sync_state = SyncState::Connected;
+        }
+        self.open_vacation();
+        if let Some(state) = &mut self.vacation {
+            state.notice = "Server value from the last sync (screenshot demo).".into();
+        }
+        self.status = "Screenshot demo: vacation reply, no server contacted".into();
     }
 
     fn open_setup(&mut self) {
@@ -1056,6 +1367,14 @@ impl App {
             return false;
         }
         self.status = "Syncing...".into();
+        // Leap-24: JMAP initial-sync paging progress +
+        // cancel. The worker reports each page; the footer
+        // Cancel button flips the flag and paging stops
+        // honestly (state unadvanced, resume next sync).
+        let (progress_tx, progress_rx) = channel::<String>();
+        self.sync_progress_rx = Some(progress_rx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sync_cancel = Some(cancel.clone());
         let mut store = self.store.clone();
         // The vault travels to the worker (OAuth refresh happens
         // there, off the UI thread) and comes back with the
@@ -1065,7 +1384,26 @@ impl App {
         let (tx, rx) = channel();
         self.sync_rx = Some(rx);
         std::thread::spawn(move || {
-            let outcome = perform_live_cycle(&mut store, &account_id, &mut vault, now_unix());
+            let outcome = perform_live_cycle_with_progress(
+                &mut store,
+                &account_id,
+                &mut vault,
+                now_unix(),
+                &mut |progress| {
+                    let line = match progress.total {
+                        Some(total) => format!(
+                            "Syncing {}: {} of {} messages...",
+                            progress.mailbox_name, progress.fetched, total
+                        ),
+                        None => format!(
+                            "Syncing {}: {} messages...",
+                            progress.mailbox_name, progress.fetched
+                        ),
+                    };
+                    let _ = progress_tx.send(line);
+                    !cancel.load(Ordering::Relaxed)
+                },
+            );
             let _ = tx.send((store, outcome, vault));
         });
         true
@@ -1075,12 +1413,22 @@ impl App {
     /// cycle runs, mutating input is ignored (see click/key
     /// handlers) so replacing the store cannot lose edits.
     fn poll_sync(&mut self) -> bool {
+        // Leap-24: surface the latest paging progress line.
+        let mut progress_changed = false;
+        if let Some(rx) = &self.sync_progress_rx {
+            while let Ok(line) = rx.try_recv() {
+                self.status = line;
+                progress_changed = true;
+            }
+        }
         let Some(rx) = &self.sync_rx else {
-            return false;
+            return progress_changed;
         };
         match rx.try_recv() {
             Ok((store, outcome, vault)) => {
                 self.sync_rx = None;
+                self.sync_progress_rx = None;
+                self.sync_cancel = None;
                 self.store = store;
                 self.vault = vault;
                 if self.store.folder(&self.folder_id).is_none() {
@@ -1137,9 +1485,11 @@ impl App {
                 }
                 true
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Empty) => progress_changed,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.sync_rx = None;
+                self.sync_progress_rx = None;
+                self.sync_cancel = None;
                 self.session.phase = SyncPhase::Failed;
                 self.session.last_error =
                     Some("Sync worker stopped unexpectedly; mail stays queued.".into());
@@ -1147,6 +1497,72 @@ impl App {
                 true
             }
         }
+    }
+
+    /// Leap-24: (Re)start the JMAP EventSource watcher.
+    /// Discovers the session, opens its declared
+    /// eventSourceUrl, and asks for a resync on
+    /// Email/Mailbox StateChanges. A session without a
+    /// usable event source falls back to labeled 5-minute
+    /// polling; stream failures reconnect with backoff
+    /// while polling covers the gap. Render/demo mode
+    /// never opens a watcher.
+    fn spawn_jmap_watcher(&mut self) {
+        if !self.persist {
+            return;
+        }
+        let Some(config) = self.account().and_then(|a| a.jmap.clone()) else {
+            return;
+        };
+        let Some(auth) = self.vault.auth_credential() else {
+            return;
+        };
+        let jmap_auth = jmap_auth_for(&config, &auth);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let (tx, rx) = channel::<&'static str>();
+        self.idle_stop = Some(stop);
+        self.idle_rx = Some(rx);
+        self.idle_label = "Watching for new mail (JMAP push)".into();
+        std::thread::spawn(move || {
+            let mut watch = IdleWatch::default();
+            while !stop_thread.load(Ordering::Relaxed) {
+                let tx_round = tx.clone();
+                let outcome = run_jmap_event_watch(
+                    &HttpsJmapTransport,
+                    &HttpsJmapEventTransport,
+                    jmap_auth.clone(),
+                    &config.session_url,
+                    &stop_thread,
+                    &mut move || {
+                        let _ = tx_round.send("jmap-watching");
+                    },
+                );
+                match outcome {
+                    JmapWatchOutcome::Resync => {
+                        let _ = tx.send("jmap-resync");
+                        return;
+                    }
+                    JmapWatchOutcome::Unsupported(_) => {
+                        let _ = tx.send("jmap-unsupported");
+                        return;
+                    }
+                    JmapWatchOutcome::Stopped => return,
+                    JmapWatchOutcome::Failed(_) => {
+                        let delay = match watch.on_failure("jmap event source lost") {
+                            IdleAction::Reconnect { delay_secs } => delay_secs,
+                            _ => 30,
+                        };
+                        let _ = tx.send("jmap-backoff");
+                        let mut slept = 0;
+                        while slept < delay && !stop_thread.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_secs(1));
+                            slept += 1;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// (Re)start the IDLE watcher on its own IMAP connection.
@@ -1161,6 +1577,13 @@ impl App {
         }
         if let Some(stop) = &self.idle_stop {
             stop.store(true, Ordering::Relaxed);
+        }
+        // Leap-24: JMAP accounts watch the session event
+        // source instead of IMAP IDLE, with the same labeled
+        // polling fallback when push is not supportable.
+        if self.account().is_some_and(|a| a.jmap.is_some()) {
+            self.spawn_jmap_watcher();
+            return;
         }
         let Some(config) = self.account().and_then(|a| a.imap.clone()) else {
             return;
@@ -1419,6 +1842,26 @@ impl App {
                     "unsupported" => {
                         self.idle_label = "Server has no IDLE; polling every 5 min".into();
                         self.next_poll_unix = Some(now_unix() + POLL_FALLBACK_SECS);
+                    }
+                    "jmap-resync" => {
+                        self.idle_label = "New mail arrived (JMAP push)".into();
+                        if !self.is_syncing() {
+                            self.start_sync_inner(false);
+                        }
+                    }
+                    "jmap-unsupported" => {
+                        self.idle_label = "Server offers no JMAP push; polling every 5 min".into();
+                        self.next_poll_unix = Some(now_unix() + POLL_FALLBACK_SECS);
+                    }
+                    "jmap-backoff" => {
+                        self.idle_label = "JMAP push reconnecting; polling meanwhile".into();
+                        if self.next_poll_unix.is_none() {
+                            self.next_poll_unix = Some(now_unix() + POLL_FALLBACK_SECS);
+                        }
+                    }
+                    "jmap-watching" => {
+                        self.idle_label = "Watching for new mail (JMAP push)".into();
+                        self.next_poll_unix = None;
                     }
                     "backoff" => {
                         self.idle_label = "IDLE reconnecting".into();
@@ -3404,14 +3847,42 @@ fn account_row_rects(app: &App, card: Rect) -> Vec<(String, Rect)> {
         .collect()
 }
 
-fn accounts_footer_rects(app: &App, card: Rect) -> [Rect; 3] {
+fn accounts_footer_rects(app: &App, card: Rect) -> [Rect; 4] {
     let y = accounts_quota_rect(app, card).bottom() + 8.0;
     let x = card.x() + 28.0;
     [
-        Rect::new(x, y, 160.0, 38.0),
-        Rect::new(x + 172.0, y, 196.0, 38.0),
-        Rect::new(card.right() - 28.0 - 104.0, y, 104.0, 38.0),
+        Rect::new(x, y, 110.0, 38.0),
+        Rect::new(x + 118.0, y, 158.0, 38.0),
+        Rect::new(x + 284.0, y, 132.0, 38.0),
+        Rect::new(card.right() - 28.0 - 76.0, y, 76.0, 38.0),
     ]
+}
+
+/// Leap-24 vacation dialog geometry: card, enable toggle,
+/// (subject, body, from, until) fields, (save, close).
+fn vacation_card(w: f32, h: f32) -> Rect {
+    let cw = 640.0f32.min(w - 64.0);
+    let ch = 560.0f32.min(h - 80.0);
+    Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
+}
+
+fn vacation_rects(card: Rect) -> (Rect, [Rect; 4], [Rect; 2]) {
+    let x = card.x() + 28.0;
+    let width = card.width() - 56.0;
+    let toggle = Rect::new(x, card.y() + 92.0, 220.0, 38.0);
+    let subject = Rect::new(x, card.y() + 162.0, width, 38.0);
+    let body = Rect::new(x, card.y() + 232.0, width, 128.0);
+    let half = (width - 12.0) / 2.0;
+    let from = Rect::new(x, card.y() + 392.0, half, 38.0);
+    let until = Rect::new(x + half + 12.0, card.y() + 392.0, half, 38.0);
+    let save = Rect::new(
+        card.right() - 28.0 - 196.0,
+        card.bottom() - 58.0,
+        196.0,
+        38.0,
+    );
+    let close = Rect::new(save.x() - 12.0 - 104.0, card.bottom() - 58.0, 104.0, 38.0);
+    (toggle, [subject, body, from, until], [save, close])
 }
 
 /// Smart-panel import/export geometry (left column, below the
@@ -3937,6 +4408,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     }
     if app.handoff_open {
         draw_handoff_dialog(app, text, &mut p, w, h);
+    }
+    if app.vacation.is_some() {
+        draw_vacation_dialog(app, text, &mut p, w, h);
     }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
@@ -5189,6 +5663,18 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
     }
 }
 
+/// Leap-24 footer Cancel button while a sync cycle runs
+/// (cancels JMAP initial-sync paging; the cycle itself
+/// finishes the current page honestly).
+fn sync_cancel_rect(l: &Layout) -> Rect {
+    Rect::new(
+        l.footer.right() - 20.0 - 118.0,
+        l.footer.y() + 3.0,
+        118.0,
+        l.footer.height() - 6.0,
+    )
+}
+
 fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.fill_rect(l.footer, NAVY_DEEP);
     let now = now_unix();
@@ -5246,14 +5732,36 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             .filter(|d| d.account_id == app.account_id)
             .count()
     );
-    text.draw_right(
-        p,
-        &right,
-        l.footer.right() - 20.0,
-        l.footer.center().y + 4.0,
-        12.0,
-        NAVY_MUTED,
-    );
+    if app.is_syncing() && app.sync_cancel.is_some() {
+        let cancel = sync_cancel_rect(l);
+        p.rounded_rect(cancel, 7.0, Color::WHITE.with_alpha(28));
+        p.border(cancel, 7.0, 1.0, NAVY_MUTED.with_alpha(160));
+        text.draw_center(
+            p,
+            app.t("cancel_sync"),
+            cancel.center().x,
+            cancel.center().y + 4.0,
+            12.0,
+            NAVY_TEXT,
+        );
+        text.draw_right(
+            p,
+            &right,
+            cancel.x() - 14.0,
+            l.footer.center().y + 4.0,
+            12.0,
+            NAVY_MUTED,
+        );
+    } else {
+        text.draw_right(
+            p,
+            &right,
+            l.footer.right() - 20.0,
+            l.footer.center().y + 4.0,
+            12.0,
+            NAVY_MUTED,
+        );
+    }
 }
 
 fn draw_undo_banner(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -6957,10 +7465,11 @@ fn draw_accounts_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             t.text_muted,
         );
     }
-    // Mailbox quota strip (Leap-23): server-reported IMAP
-    // quota for the current account, with pressure bar and
-    // staleness; unknown is stated, never shown as ok. JMAP
-    // quota is not fetched yet and says so.
+    // Mailbox quota strip (Leap-23, JMAP fetch Leap-24):
+    // server-reported quota for the current account (IMAP
+    // RFC 2087 or JMAP RFC 9425, both fetched by sync),
+    // with pressure bar and staleness; unknown is stated,
+    // never shown as ok.
     {
         let strip = accounts_quota_rect(app, card);
         p.rounded_rect(strip, 10.0, t.dialog_card());
@@ -7036,12 +7545,12 @@ fn draw_accounts_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             }
         }
     }
-    let [add, edit, close] = accounts_footer_rects(app, card);
+    let [add, edit, vacation, close] = accounts_footer_rects(app, card);
     button(
         text,
         p,
         add,
-        app.t("add_account"),
+        &text.fit(app.t("add_account"), 13.5, add.width() - 12.0),
         suite::Btn::Accent,
         app.hover,
         app.theme.kind,
@@ -7050,7 +7559,16 @@ fn draw_accounts_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         text,
         p,
         edit,
-        app.t("edit_account"),
+        &text.fit(app.t("edit_account"), 13.5, edit.width() - 12.0),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        vacation,
+        &text.fit(app.t("vacation_reply"), 13.5, vacation.width() - 12.0),
         suite::Btn::Normal,
         app.hover,
         app.theme.kind,
@@ -7059,6 +7577,197 @@ fn draw_accounts_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         text,
         p,
         close,
+        app.t("close"),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+}
+
+/// Leap-24 vacation reply dialog (JMAP VacationResponse).
+/// Opaque dialog surface in every theme, like the other
+/// modals. The notice line always states where the shown
+/// value came from (server cache, queued update, or named
+/// refusal); saving queues, never fakes applied.
+fn draw_vacation_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    let Some(state) = &app.vacation else { return };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let card = vacation_card(w, h);
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 16.0, t.dialog_surface());
+    p.border(card, 16.0, 1.0, t.border);
+    crab_mark(p, card.x() + 36.0, card.y() + 34.0, 11.0);
+    text.draw_bold(
+        p,
+        app.t("vacation_reply"),
+        card.x() + 58.0,
+        card.y() + 40.0,
+        18.0,
+        t.text,
+    );
+    let account_label = app.account().map(|a| a.email.clone()).unwrap_or_default();
+    text.draw_right(
+        p,
+        &text.fit(&account_label, 12.5, 260.0),
+        card.right() - 28.0,
+        card.y() + 40.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        &text.fit(app.t("vacation_note"), 12.5, card.width() - 56.0),
+        card.x() + 28.0,
+        card.y() + 66.0,
+        12.5,
+        t.text_muted,
+    );
+
+    let (toggle, fields, buttons) = vacation_rects(card);
+    // Enable toggle.
+    p.rounded_rect(
+        toggle,
+        10.0,
+        if state.enabled {
+            BRAND
+        } else {
+            t.dialog_card()
+        },
+    );
+    p.border(
+        toggle,
+        10.0,
+        1.0,
+        if state.enabled { BRAND } else { t.border },
+    );
+    text.draw_center(
+        p,
+        if state.enabled {
+            app.t("vacation_on")
+        } else {
+            app.t("vacation_off")
+        },
+        toggle.center().x,
+        toggle.center().y + 5.0,
+        13.5,
+        if state.enabled { Color::WHITE } else { t.text },
+    );
+
+    let labels = [
+        app.t("vacation_subject"),
+        app.t("vacation_message"),
+        app.t("vacation_from"),
+        app.t("vacation_until"),
+    ];
+    let values = [
+        state.subject.clone(),
+        state.body.clone(),
+        state.from_date.clone(),
+        state.to_date.clone(),
+    ];
+    let placeholders = [
+        app.t("vacation_subject"),
+        app.t("vacation_message"),
+        "YYYY-MM-DD",
+        "YYYY-MM-DD",
+    ];
+    for i in 0..4 {
+        let r = fields[i];
+        text.draw(p, labels[i], r.x() + 2.0, r.y() - 8.0, 12.0, t.text_muted);
+        let focused = state.field == i;
+        p.rounded_rect(r, 10.0, t.dialog_card());
+        p.border(
+            r,
+            10.0,
+            if focused { 1.6 } else { 1.0 },
+            if focused { BRAND } else { t.border },
+        );
+        if i == 1 {
+            // Message body, wrapped and clipped.
+            p.push_clip(Rect::new(
+                r.x() + 4.0,
+                r.y() + 4.0,
+                r.width() - 8.0,
+                r.height() - 8.0,
+            ));
+            if values[i].trim().is_empty() {
+                text.draw(
+                    p,
+                    placeholders[i],
+                    r.x() + 14.0,
+                    r.y() + 24.0,
+                    14.0,
+                    t.text_faint,
+                );
+            } else {
+                let mut y = r.y() + 24.0;
+                for paragraph in values[i].lines() {
+                    for line in text.wrap(paragraph, 14.0, r.width() - 28.0) {
+                        text.draw(p, &line, r.x() + 14.0, y, 14.0, t.text);
+                        y += 19.0;
+                        if y > r.bottom() - 6.0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            p.pop_clip();
+        } else if values[i].is_empty() {
+            text.draw(
+                p,
+                placeholders[i],
+                r.x() + 14.0,
+                r.center().y + 5.0,
+                14.0,
+                t.text_faint,
+            );
+        } else {
+            let shown = text.fit(&values[i], 14.0, r.width() - 28.0);
+            text.draw(p, &shown, r.x() + 14.0, r.center().y + 5.0, 14.0, t.text);
+            if focused {
+                let cx = r.x() + 14.0 + text.width(&shown, 14.0) + 2.0;
+                p.line(
+                    Point::new(cx, r.center().y - 8.0),
+                    Point::new(cx, r.center().y + 8.0),
+                    1.6,
+                    BRAND,
+                );
+            }
+        }
+    }
+
+    // Notice: provenance / queue state / refusal, wrapped
+    // to two lines above the footer buttons.
+    let mut y = card.bottom() - 96.0;
+    for line in text
+        .wrap(&state.notice, 12.5, card.width() - 56.0)
+        .into_iter()
+        .take(2)
+    {
+        text.draw(p, &line, card.x() + 28.0, y, 12.5, BRAND);
+        y += 17.0;
+    }
+
+    button(
+        text,
+        p,
+        buttons[0],
+        &text.fit(app.t("vacation_save"), 13.5, buttons[0].width() - 12.0),
+        suite::Btn::Accent,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        buttons[1],
         app.t("close"),
         suite::Btn::Normal,
         app.hover,
@@ -7428,6 +8137,13 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
     let mut hits = Hits::default();
     let l = layout(w, h);
+    if app.is_syncing() && app.sync_cancel.is_some() {
+        hits.push_semantic(
+            sync_cancel_rect(&l),
+            "sync-cancel".to_string(),
+            HitMeta::button(app.t("cancel_sync").to_string()),
+        );
+    }
     let btn = |hits: &mut Hits, r: Rect, id: String, label: String| {
         hits.push_semantic(r, id, HitMeta::button(label));
     };
@@ -7527,6 +8243,48 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
                 label.to_string(),
             );
         }
+        return hits;
+    }
+    if let Some(state) = &app.vacation {
+        let card = vacation_card(w, h);
+        let (toggle, fields, buttons) = vacation_rects(card);
+        btn(
+            &mut hits,
+            toggle,
+            "vacation-toggle".into(),
+            if state.enabled {
+                app.t("vacation_on").into()
+            } else {
+                app.t("vacation_off").into()
+            },
+        );
+        for (i, label) in [
+            app.t("vacation_subject"),
+            app.t("vacation_message"),
+            app.t("vacation_from"),
+            app.t("vacation_until"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            hits.push_semantic(
+                fields[i],
+                format!("vacation-field-{i}"),
+                HitMeta::button(label.to_string()).role(Role::TextField),
+            );
+        }
+        btn(
+            &mut hits,
+            buttons[0],
+            "vacation-save".into(),
+            app.t("vacation_save").into(),
+        );
+        btn(
+            &mut hits,
+            buttons[1],
+            "vacation-close".into(),
+            app.t("close").into(),
+        );
         return hits;
     }
     if app.handoff_open {
@@ -7721,7 +8479,7 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
                     .group("accounts"),
             );
         }
-        let [add, edit, close] = accounts_footer_rects(app, card);
+        let [add, edit, vacation, close] = accounts_footer_rects(app, card);
         btn(
             &mut hits,
             add,
@@ -7733,6 +8491,12 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             edit,
             "accounts-edit".into(),
             app.t("edit_account").into(),
+        );
+        btn(
+            &mut hits,
+            vacation,
+            "accounts-vacation".into(),
+            app.t("vacation_reply").into(),
         );
         btn(
             &mut hits,
@@ -8185,6 +8949,15 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     // switching is allowed, so the store swap on completion
     // cannot discard edits made mid-cycle.
     if app.is_syncing() {
+        if app.sync_cancel.is_some() && sync_cancel_rect(&l).contains(pt) {
+            if let Some(cancel) = &app.sync_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            app.status =
+                "Cancelling initial sync after this page - older mail stays unfetched, sync again to continue..."
+                    .into();
+            return;
+        }
         for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
             .iter()
             .enumerate()
@@ -8399,6 +9172,31 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
 
+    if app.vacation.is_some() {
+        let card = vacation_card(w, h);
+        let (toggle, fields, buttons) = vacation_rects(card);
+        if toggle.contains(pt) {
+            if let Some(state) = &mut app.vacation {
+                state.enabled = !state.enabled;
+                state.dirty = true;
+            }
+        } else if buttons[0].contains(pt) {
+            app.save_vacation();
+        } else if buttons[1].contains(pt) || !card.contains(pt) {
+            app.vacation = None;
+        } else {
+            for (i, r) in fields.iter().enumerate() {
+                if r.contains(pt) {
+                    if let Some(state) = &mut app.vacation {
+                        state.field = i;
+                    }
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
     if app.accounts_open {
         let card = accounts_card(app, w, h);
         for (account_id, r) in account_row_rects(app, card) {
@@ -8407,11 +9205,13 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
-        let [add, edit, close] = accounts_footer_rects(app, card);
+        let [add, edit, vacation, close] = accounts_footer_rects(app, card);
         if add.contains(pt) {
             app.open_add_account();
         } else if edit.contains(pt) {
             app.open_setup();
+        } else if vacation.contains(pt) {
+            app.open_vacation();
         } else if close.contains(pt) || !card.contains(pt) {
             app.accounts_open = false;
         }
@@ -8802,7 +9602,25 @@ fn compose_edit(app: &mut App, edit: impl FnOnce(&mut ComposeDraft)) {
 }
 
 fn handle_text(app: &mut App, s: &str) {
-    if app.keys_open && app.key_manager.verify.is_some() {
+    if app.vacation.is_some() {
+        let field = app.vacation.as_ref().unwrap().field;
+        let filtered: String = s
+            .chars()
+            .filter(|c| {
+                if field == 1 {
+                    !c.is_control() || *c == '\n'
+                } else if field >= 2 {
+                    c.is_ascii_digit() || *c == '-'
+                } else {
+                    !c.is_control()
+                }
+            })
+            .collect();
+        if let Some(state) = &mut app.vacation {
+            state.field_mut().push_str(&filtered);
+            state.dirty = true;
+        }
+    } else if app.keys_open && app.key_manager.verify.is_some() {
         if let Some(ceremony) = &mut app.key_manager.verify {
             ceremony.push_text(s);
         }
@@ -8862,7 +9680,12 @@ fn handle_text(app: &mut App, s: &str) {
 }
 
 fn handle_backspace(app: &mut App) {
-    if app.keys_open && app.key_manager.verify.is_some() {
+    if app.vacation.is_some() {
+        if let Some(state) = &mut app.vacation {
+            state.field_mut().pop();
+            state.dirty = true;
+        }
+    } else if app.keys_open && app.key_manager.verify.is_some() {
         if let Some(ceremony) = &mut app.key_manager.verify {
             ceremony.backspace();
         }
@@ -9105,6 +9928,9 @@ fn main() {
         }
         if args.view == ViewChoice::Safety {
             app.seed_demo_safety();
+        }
+        if args.view == ViewChoice::Vacation {
+            app.seed_demo_vacation();
         }
         if args.view == ViewChoice::Invite {
             // Select the demo calendar invite so the RSVP card
@@ -9387,6 +10213,7 @@ fn main() {
             || app.poll_refetch()
             || app.poll_idle()
             || app.poll_oauth()
+            || app.poll_vacation_refresh()
             || app.poll_productivity()
             || app.is_syncing()
             || !app.pending_sends.is_empty();
@@ -9426,7 +10253,9 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.handoff_open {
+                    if app.vacation.is_some() {
+                        app.vacation = None;
+                    } else if app.handoff_open {
                         app.handoff_open = false;
                     } else if app.keys_open && app.key_manager.verify.is_some() {
                         app.key_manager.cancel_verify();
@@ -9455,7 +10284,9 @@ fn main() {
                 }
                 Key::Backspace => handle_backspace(&mut app),
                 Key::Tab => {
-                    if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+                    if let Some(state) = &mut app.vacation {
+                        state.field = (state.field + 1) % 4;
+                    } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
                         app.key_manager.form.next_field();
                     } else if let Some(state) = &mut app.setup {
                         state.field = (state.field + 1) % setup_field_count(state.form.protocol);
@@ -9472,7 +10303,13 @@ fn main() {
                     }
                 }
                 Key::Enter => {
-                    if app.handoff_open {
+                    if app.vacation.is_some() {
+                        if app.vacation.as_ref().is_some_and(|v| v.field == 1) {
+                            handle_text(&mut app, "\n");
+                        } else {
+                            app.save_vacation();
+                        }
+                    } else if app.handoff_open {
                         app.handoff_queue_action();
                     } else if app.keys_open && app.key_manager.verify.is_some() {
                         if app

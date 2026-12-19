@@ -771,6 +771,80 @@ enum Dialog {
     CalDav(CalDavForm),
 }
 
+/// Leap-24 timeline drag state (week/day). A press on a
+/// timed block becomes a drag candidate; below the move
+/// threshold it stays a click (opens the event), above it
+/// a ghost preview follows the pointer and the drop
+/// moves/resizes through the same save path as the editor
+/// (persist + Microsoft queue mirror). Recurring and
+/// all-day occurrences are refused by name.
+struct EventDrag {
+    event_id: String,
+    title: String,
+    calendar_id: String,
+    orig_start: DateTime,
+    orig_end: DateTime,
+    mode: DragMode,
+    /// Minutes from event start to the grab point (move).
+    grab_offset_minutes: i64,
+    start_pt: Point,
+    current_pt: Point,
+    target_date: Date,
+    target_minute: i64,
+    moved: bool,
+    refusal: Option<String>,
+}
+
+impl EventDrag {
+    fn plan(&self) -> DragPlan {
+        plan_drag(
+            self.orig_start,
+            self.orig_end,
+            self.mode,
+            self.target_date,
+            self.target_minute,
+            DAY_START_HOUR * 60,
+            DAY_END_HOUR * 60,
+        )
+    }
+}
+
+/// Timeline geometry cached by the last draw so pointer
+/// handling converts pixels to (date, minute) with the
+/// exact same numbers the user saw.
+#[derive(Clone)]
+struct TimelineGeom {
+    area: Rect,
+    gutter: f32,
+    col_w: f32,
+    grid_y: f32,
+    hour_h: f32,
+    dates: Vec<Date>,
+}
+
+impl TimelineGeom {
+    fn minute_at(&self, y: f32) -> i64 {
+        DAY_START_HOUR * 60 + (((y - self.grid_y) / self.hour_h) * 60.0) as i64
+    }
+    fn date_at(&self, x: f32) -> Option<Date> {
+        if self.dates.is_empty() {
+            return None;
+        }
+        let idx = ((x - self.area.x() - self.gutter) / self.col_w).floor() as i64;
+        let idx = idx.clamp(0, self.dates.len() as i64 - 1) as usize;
+        Some(self.dates[idx])
+    }
+    fn y_for(&self, minute: i64) -> f32 {
+        self.grid_y + ((minute - DAY_START_HOUR * 60) as f32 / 60.0) * self.hour_h
+    }
+    fn column_x(&self, date: Date) -> Option<f32> {
+        self.dates
+            .iter()
+            .position(|d| *d == date)
+            .map(|i| self.area.x() + self.gutter + self.col_w * i as f32)
+    }
+}
+
 struct App {
     theme: Theme,
     store: CalendarStore,
@@ -830,6 +904,11 @@ struct App {
     win_w: f32,
     win_h: f32,
     locale: LocaleNames,
+    /// Leap-24 in-flight timeline drag, when pressing a
+    /// timed block in week/day view.
+    drag: Option<EventDrag>,
+    /// Geometry of the last drawn timeline (drag input).
+    timeline_geom: Option<TimelineGeom>,
 }
 
 impl App {
@@ -2457,6 +2536,160 @@ impl App {
     /// Activate a control by semantic id: the one path shared
     /// by pointer clicks, Enter/Space, roving-group arrows
     /// and AT commands.
+    /// Leap-24: press on a timed block starts a drag
+    /// candidate. Returns true when the press landed on a
+    /// block (the click is deferred to release, so a plain
+    /// click still opens the event). Bottom-edge presses
+    /// resize; elsewhere moves.
+    fn drag_begin(&mut self, pt: Point) -> bool {
+        if self.dialog.is_some() || self.is_syncing() {
+            return false;
+        }
+        if !matches!(self.view, ViewKind::Week | ViewKind::Day) {
+            return false;
+        }
+        let Some(geom) = self.timeline_geom.clone() else {
+            return false;
+        };
+        let days: Vec<DayColumn> = match self.view {
+            ViewKind::Week => {
+                week_view(&self.store, self.focus, self.week_start(), self.today).days
+            }
+            _ => vec![day_view(&self.store, self.focus, self.today)],
+        };
+        for (i, day) in days.iter().enumerate() {
+            let x0 = geom.area.x() + geom.gutter + geom.col_w * i as f32;
+            for block in &day.blocks {
+                if block.end_minute <= DAY_START_HOUR * 60
+                    || block.start_minute >= DAY_END_HOUR * 60
+                {
+                    continue;
+                }
+                let bw = (geom.col_w - 8.0) / block.columns as f32;
+                let bx = x0 + 4.0 + bw * block.column as f32;
+                let by = geom.y_for(block.start_minute.max(DAY_START_HOUR * 60));
+                let bh = (geom.y_for(block.end_minute.min(DAY_END_HOUR * 60)) - by).max(18.0);
+                let r = Rect::new(bx, by + 1.0, bw - 3.0, bh - 2.0);
+                if !r.contains(pt) {
+                    continue;
+                }
+                let occ = &block.occurrence;
+                let refusal = if occ.is_recurring {
+                    Some(self.locale.drag_recurring_refused.to_string())
+                } else if occ.all_day {
+                    Some(self.locale.drag_all_day_refused.to_string())
+                } else {
+                    None
+                };
+                let mode = if pt.y >= r.bottom() - 8.0 && bh >= 28.0 {
+                    DragMode::ResizeEnd
+                } else {
+                    DragMode::Move
+                };
+                self.drag = Some(EventDrag {
+                    event_id: occ.event_id.clone(),
+                    title: occ.title.clone(),
+                    calendar_id: occ.calendar_id.clone(),
+                    orig_start: occ.start,
+                    orig_end: occ.end,
+                    mode,
+                    grab_offset_minutes: geom.minute_at(pt.y)
+                        - occ.start.time.minutes_since_midnight(),
+                    start_pt: pt,
+                    current_pt: pt,
+                    target_date: occ.start.date,
+                    target_minute: match mode {
+                        DragMode::Move => occ.start.time.minutes_since_midnight(),
+                        DragMode::ResizeEnd => occ.end.time.minutes_since_midnight(),
+                    },
+                    moved: false,
+                    refusal,
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Leap-24: pointer moved during a drag candidate.
+    fn drag_update(&mut self, pt: Point) {
+        let Some(geom) = self.timeline_geom.clone() else {
+            return;
+        };
+        let Some(drag) = &mut self.drag else {
+            return;
+        };
+        drag.current_pt = pt;
+        let dx = pt.x - drag.start_pt.x;
+        let dy = pt.y - drag.start_pt.y;
+        if !drag.moved && (dx * dx + dy * dy) > 16.0 {
+            drag.moved = true;
+            if let Some(refusal) = &drag.refusal {
+                self.status = refusal.clone();
+            }
+        }
+        if !drag.moved {
+            return;
+        }
+        match drag.mode {
+            DragMode::Move => {
+                if let Some(date) = geom.date_at(pt.x) {
+                    drag.target_date = date;
+                }
+                drag.target_minute = geom.minute_at(pt.y) - drag.grab_offset_minutes;
+            }
+            DragMode::ResizeEnd => {
+                drag.target_minute = geom.minute_at(pt.y);
+            }
+        }
+    }
+
+    /// Leap-24: release. A candidate that never moved is a
+    /// click (opens the event); a moved drag drops through
+    /// the editor's save path (persist + Microsoft queue
+    /// mirror), or refuses by name for recurring/all-day.
+    /// Returns the click point when it was a plain click.
+    fn drag_finish(&mut self) -> Option<Point> {
+        let drag = self.drag.take()?;
+        if !drag.moved {
+            return Some(drag.start_pt);
+        }
+        if let Some(refusal) = &drag.refusal {
+            self.status = refusal.clone();
+            return None;
+        }
+        let plan = drag.plan();
+        if plan.start == drag.orig_start && plan.end == drag.orig_end {
+            return None;
+        }
+        let was_mapped =
+            self.graph_mapped_calendar_id().as_deref() == Some(drag.calendar_id.as_str());
+        let Some(event) = self.store.events.iter_mut().find(|e| e.id == drag.event_id) else {
+            self.status = self.locale.that_event_gone.into();
+            return None;
+        };
+        event.start = plan.start;
+        event.end = plan.end;
+        self.focus = plan.start.date;
+        self.status = match drag.mode {
+            DragMode::Move => self.locale.fill(
+                self.locale.drag_moved_template,
+                &[
+                    &drag.title,
+                    &plan.start.date.pretty(),
+                    &plan.start.time.pretty12(),
+                ],
+            ),
+            DragMode::ResizeEnd => self.locale.fill(
+                self.locale.drag_resized_template,
+                &[&drag.title, &plan.end.time.pretty12()],
+            ),
+        };
+        self.persist();
+        self.after_event_saved_graph(&drag.event_id, was_mapped);
+        None
+    }
+
     fn activate(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
             let kind = match name {
@@ -4736,6 +4969,15 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
     let hours = (DAY_END_HOUR - DAY_START_HOUR) as f32;
     let hour_h = grid_h / hours;
     let y_for = |minute: i64| grid_y + ((minute - DAY_START_HOUR * 60) as f32 / 60.0) * hour_h;
+    // Leap-24: cache the exact geometry for drag input.
+    app.timeline_geom = Some(TimelineGeom {
+        area,
+        gutter,
+        col_w,
+        grid_y,
+        hour_h,
+        dates: days.iter().map(|d| d.date).collect(),
+    });
 
     // Day headers + all-day chips.
     for (i, day) in days.iter().enumerate() {
@@ -4954,6 +5196,88 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
                     11.0,
                     Color::WHITE.with_alpha(190),
                 );
+            }
+        }
+    }
+
+    // Leap-24 drag ghost: where the drop would land,
+    // snapped, with the new time. Refused drags (recurring
+    // / all-day) draw in muted outline and the status line
+    // already names the refusal.
+    if let Some(drag) = &app.drag {
+        if drag.moved {
+            if let Some(geom) = &app.timeline_geom {
+                let plan = drag.plan();
+                if let Some(x0) = geom.column_x(plan.start.date) {
+                    let start_minute = plan.start.time.minutes_since_midnight();
+                    let end_minute = if plan.end.date == plan.start.date {
+                        plan.end.time.minutes_since_midnight()
+                    } else {
+                        DAY_END_HOUR * 60
+                    };
+                    let gy = geom.y_for(start_minute.max(DAY_START_HOUR * 60));
+                    let gh = (geom.y_for(end_minute.min(DAY_END_HOUR * 60)) - gy).max(18.0);
+                    let r = Rect::new(x0 + 4.0, gy + 1.0, col_w - 11.0, gh - 2.0);
+                    let color = app.calendar_color(&drag.calendar_id);
+                    if drag.refusal.is_some() {
+                        p.rounded_rect(r, 6.0, t.control.with_alpha(200));
+                        p.border(r, 6.0, 1.6, t.text_muted);
+                    } else {
+                        p.rounded_rect(r, 6.0, color.with_alpha(150));
+                        p.border(r, 6.0, 2.0, BRAND);
+                    }
+                    let ink = if drag.refusal.is_some() {
+                        t.text
+                    } else {
+                        Color::WHITE
+                    };
+                    text.draw(
+                        p,
+                        &text.fit(&drag.title, 12.0, r.width() - 12.0),
+                        r.x() + 6.0,
+                        r.y() + 16.0,
+                        12.0,
+                        ink,
+                    );
+                    if gh < 38.0 {
+                        // Short ghost: drop time under the block
+                        // so it is always readable.
+                        let label = format!(
+                            "{} – {}",
+                            plan.start.time.pretty12(),
+                            plan.end.time.pretty12()
+                        );
+                        let lw = text.width(&label, 11.0) + 12.0;
+                        let chip = Rect::new(r.x(), r.bottom() + 3.0, lw, 18.0);
+                        p.rounded_rect(chip, 5.0, BRAND);
+                        text.draw(
+                            p,
+                            &label,
+                            chip.x() + 6.0,
+                            chip.y() + 13.0,
+                            11.0,
+                            Color::WHITE,
+                        );
+                    }
+                    if gh >= 38.0 {
+                        text.draw(
+                            p,
+                            &text.fit(
+                                &format!(
+                                    "{} – {}",
+                                    plan.start.time.pretty12(),
+                                    plan.end.time.pretty12()
+                                ),
+                                11.0,
+                                r.width() - 12.0,
+                            ),
+                            r.x() + 6.0,
+                            r.y() + 32.0,
+                            11.0,
+                            ink.with_alpha(220),
+                        );
+                    }
+                }
             }
         }
     }
@@ -6816,6 +7140,7 @@ CRABBY_LOCALE (UI language, --locale overrides it).
 CRABBY_CAL_RENDER_STATE=a11y-focus renders keyboard focus;
 caldav-auth renders the CalDAV auth-mode dialog;
 graph-queue renders a Microsoft account with queued writes;
+drag renders a week timeline mid-drag;
 detail-invite renders an event with attendees (Invite via
 Crabby Mail) for screenshots. Scheduling replies and
 invitations are handed to Crabby Mail (Scheduling replies
@@ -7280,6 +7605,8 @@ fn build_app(args: &Args) -> Result<App, String> {
         win_w: 1280.0,
         win_h: 800.0,
         locale,
+        drag: None,
+        timeline_geom: None,
     };
     if let Some(q) = &args.search {
         app.query = q.clone();
@@ -7652,6 +7979,40 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             &[&app.graph_pending_count().to_string()],
         );
     }
+    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("drag") {
+        // Leap-24: week timeline mid-drag. Warm draw caches
+        // geometry, then seed a moved drag ghost on a demo
+        // timed event. Demo data only; nothing is saved.
+        app.view = ViewKind::Week;
+        draw(app, text, &mut fb, w as f32, h as f32, 1.0);
+        let wv = week_view(&app.store, app.focus, app.week_start(), app.today);
+        'seed: for day in &wv.days {
+            for block in &day.blocks {
+                let occ = &block.occurrence;
+                if occ.is_recurring || occ.all_day {
+                    continue;
+                }
+                let target_date = day.date.add_days(1);
+                app.drag = Some(EventDrag {
+                    event_id: occ.event_id.clone(),
+                    title: occ.title.clone(),
+                    calendar_id: occ.calendar_id.clone(),
+                    orig_start: occ.start,
+                    orig_end: occ.end,
+                    mode: DragMode::Move,
+                    grab_offset_minutes: 0,
+                    start_pt: Point::new(0.0, 0.0),
+                    current_pt: Point::new(0.0, 0.0),
+                    target_date,
+                    target_minute: occ.start.time.minutes_since_midnight() + 120,
+                    moved: true,
+                    refusal: None,
+                });
+                app.status = "Dragging to reschedule (screenshot demo, nothing is saved)".into();
+                break 'seed;
+            }
+        }
+    }
     if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("a11y-focus") {
         app.status = "Focus: New event (Tab moves)".into();
         // Warm draw registers the controls; Tab through to
@@ -7765,13 +8126,28 @@ fn main() {
                 w = width;
                 h = height;
             }
-            Some(WindowEvent::MouseMove { x, y, .. }) => app.hover = Point::new(x as f32, y as f32),
+            Some(WindowEvent::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+                app.drag_update(app.hover);
+            }
             Some(WindowEvent::MouseDown {
                 x,
                 y,
                 button: MouseButton::Left,
                 ..
-            }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            }) => {
+                if !app.drag_begin(Point::new(x as f32, y as f32)) {
+                    click(&mut app, x as f32, y as f32, w as f32, h as f32);
+                }
+            }
+            Some(WindowEvent::MouseUp {
+                button: MouseButton::Left,
+                ..
+            }) => {
+                if let Some(pt) = app.drag_finish() {
+                    click(&mut app, pt.x, pt.y, w as f32, h as f32);
+                }
+            }
             Some(WindowEvent::Wheel { delta_y, .. }) => {
                 if app.dialog.is_none() {
                     app.step_period(if delta_y > 0.0 { 1 } else { -1 });
@@ -7855,7 +8231,9 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.dialog.is_some() {
+                    if app.drag.take().is_some() {
+                        // Cancelled drag: nothing moved.
+                    } else if app.dialog.is_some() {
                         app.close_dialog();
                     } else if !app.query.is_empty() {
                         app.query.clear();

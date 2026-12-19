@@ -342,6 +342,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "pgp_assess_message"
                 | "pgp_import_key"
                 | "mailbox_quota"
+                // Leap-24: vacation subject/body and pending
+                // edit targets are personal content/metadata;
+                // the queued vacation body argument must not
+                // reach audit detail either.
+                | "vacation_response"
+                | "queue_vacation_response"
+                | "pending_jmap_edits"
         ) | (
             "calendar",
             "get_event"
@@ -3289,6 +3296,33 @@ impl SemanticApp for MailApp {
                     ],
                 ),
                 verb("mailbox_quota", false, &[("account_id", "string", true)]),
+                // Leap-24 JMAP vacation + pending edits.
+                // Reads are sensitive (subject/body, edit
+                // targets); queueing is destructive-class
+                // (always confirms, facade gates on the send
+                // grant too) with undo restoring the previous
+                // queued update.
+                verb(
+                    "vacation_response",
+                    false,
+                    &[("account_id", "string", true)],
+                ),
+                destructive(
+                    "queue_vacation_response",
+                    &[
+                        ("account_id", "string", true),
+                        ("enabled", "boolean", true),
+                        ("from_date", "string", false),
+                        ("to_date", "string", false),
+                        ("subject", "string", false),
+                        ("text_body", "string", false),
+                    ],
+                ),
+                verb(
+                    "pending_jmap_edits",
+                    false,
+                    &[("account_id", "string", true)],
+                ),
                 verb(
                     "create_rsvp_draft",
                     true,
@@ -5111,10 +5145,225 @@ impl SemanticApp for MailApp {
                     (
                         "note",
                         Json::s(if known {
-                            "server-reported quota from the last sync; no live fetch in the facade"
+                            "server-reported quota from the last sync (IMAP or JMAP); no live fetch in the facade"
                         } else {
-                            "quota unknown for this account (server does not advertise QUOTA, or never synced); not assumed ok"
+                            "quota unknown for this account (server does not advertise quota, or never synced); not assumed ok"
                         }),
+                    ),
+                ]))
+            }
+            // Leap-24: JMAP VacationResponse cached state,
+            // queued update, and pending local edits. Reads
+            // are sensitive; queueing always confirms in the
+            // facade as well as at the bus, and its undo
+            // restores the previously queued update (or
+            // cancels the queue when there was none). Nothing
+            // here claims the server applied anything.
+            "vacation_response" => {
+                let account_id = arg_str(args, "account_id")?.to_string();
+                let view = self
+                    .api
+                    .vacation_response(&account_id, now)
+                    .map_err(classify)?;
+                let vacation_json = |v: &crabby_mail::JmapVacation| {
+                    Json::obj(vec![
+                        ("enabled", Json::Bool(v.enabled)),
+                        (
+                            "from_date",
+                            v.from_date.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "to_date",
+                            v.to_date.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "subject",
+                            v.subject.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "text_body",
+                            v.text_body.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        ("summary", Json::s(v.summary())),
+                    ])
+                };
+                ok_read(Json::obj(vec![
+                    ("account_id", Json::s(account_id)),
+                    ("is_jmap", Json::Bool(view.is_jmap)),
+                    ("known", Json::Bool(view.known)),
+                    (
+                        "vacation",
+                        view.vacation
+                            .as_ref()
+                            .map(vacation_json)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "fetched_at_unix",
+                        view.fetched_unix
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "pending",
+                        view.pending
+                            .as_ref()
+                            .map(|pending| {
+                                Json::obj(vec![
+                                    ("vacation", vacation_json(&pending.vacation)),
+                                    ("queued_unix", Json::Num(pending.queued_unix as f64)),
+                                    ("attempts", Json::Num(pending.attempts as f64)),
+                                    (
+                                        "last_error",
+                                        pending
+                                            .last_error
+                                            .as_ref()
+                                            .map(Json::s)
+                                            .unwrap_or(Json::Null),
+                                    ),
+                                ])
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "note",
+                        Json::s(if view.known {
+                            "cached server VacationResponse from the last sync; a pending update is queued, not applied; no live fetch in the facade"
+                        } else if view.is_jmap {
+                            "vacation response unknown for this account (never fetched); not assumed disabled"
+                        } else {
+                            "not a JMAP account; no VacationResponse"
+                        }),
+                    ),
+                ]))
+            }
+            "queue_vacation_response" => {
+                let account_id = arg_str(args, "account_id")?.to_string();
+                let vacation = crabby_mail::JmapVacation {
+                    enabled: args.get("enabled").and_then(Json::as_bool).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: "missing boolean argument \"enabled\"".into(),
+                        }
+                    })?,
+                    from_date: opt_str(args, "from_date").map(str::to_string),
+                    to_date: opt_str(args, "to_date").map(str::to_string),
+                    subject: opt_str(args, "subject").map(str::to_string),
+                    text_body: opt_str(args, "text_body").map(str::to_string),
+                    html_body: None,
+                };
+                let summary = vacation.summary();
+                let previous = self
+                    .api
+                    .queue_vacation_response(&account_id, vacation, confirmed, now)
+                    .map_err(classify)?;
+                let previous_json = previous
+                    .as_ref()
+                    .map(|pending| {
+                        Json::obj(vec![
+                            ("enabled", Json::Bool(pending.vacation.enabled)),
+                            (
+                                "from_date",
+                                pending
+                                    .vacation
+                                    .from_date
+                                    .as_ref()
+                                    .map(Json::s)
+                                    .unwrap_or(Json::Null),
+                            ),
+                            (
+                                "to_date",
+                                pending
+                                    .vacation
+                                    .to_date
+                                    .as_ref()
+                                    .map(Json::s)
+                                    .unwrap_or(Json::Null),
+                            ),
+                            (
+                                "subject",
+                                pending
+                                    .vacation
+                                    .subject
+                                    .as_ref()
+                                    .map(Json::s)
+                                    .unwrap_or(Json::Null),
+                            ),
+                            (
+                                "text_body",
+                                pending
+                                    .vacation
+                                    .text_body
+                                    .as_ref()
+                                    .map(Json::s)
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .unwrap_or(Json::Null);
+                ok_undoable(
+                    Json::obj(vec![
+                        ("account_id", Json::s(&account_id)),
+                        ("queued", Json::Bool(true)),
+                        ("summary", Json::s(summary)),
+                        (
+                            "note",
+                            Json::s(
+                                "queued for the next JMAP sync cycle; not applied until the server accepts it",
+                            ),
+                        ),
+                    ]),
+                    format!("Restore previous queued vacation reply for {account_id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_vacation_queue")),
+                        ("id", Json::s(account_id)),
+                        ("previous", previous_json),
+                    ]),
+                )
+            }
+            "pending_jmap_edits" => {
+                let account_id = arg_str(args, "account_id")?.to_string();
+                let edits = self
+                    .api
+                    .pending_jmap_edits(&account_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("account_id", Json::s(account_id)),
+                    ("count", Json::Num(edits.len() as f64)),
+                    (
+                        "edits",
+                        Json::Arr(
+                            edits
+                                .iter()
+                                .map(|edit| {
+                                    Json::obj(vec![
+                                        ("email_id", Json::s(&edit.email_id)),
+                                        (
+                                            "message_id",
+                                            edit.message_id
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        ("summary", Json::s(edit.summary())),
+                                        ("destroy", Json::Bool(edit.destroy)),
+                                        ("attempts", Json::Num(edit.attempts as f64)),
+                                        (
+                                            "last_error",
+                                            edit.last_error
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "local edits not yet accepted by the server; pushed by the next JMAP sync cycle",
+                        ),
                     ),
                 ]))
             }
@@ -5339,6 +5588,50 @@ impl SemanticApp for MailApp {
                     });
                 }
                 Ok(Json::obj(vec![("removed_keys", Json::Num(removed as f64))]))
+            }
+            Some("restore_vacation_queue") => {
+                let previous = token.payload.get("previous").cloned().unwrap_or(Json::Null);
+                if matches!(previous, Json::Null) {
+                    let dropped = self.api.store.cancel_pending_vacation(&id);
+                    if dropped.is_none() {
+                        return Err(BusError::Failed {
+                            reason: "queued vacation reply is already gone".into(),
+                        });
+                    }
+                    Ok(Json::obj(vec![
+                        ("account_id", Json::s(id)),
+                        ("queued", Json::Bool(false)),
+                    ]))
+                } else {
+                    let vacation = crabby_mail::JmapVacation {
+                        enabled: previous
+                            .get("enabled")
+                            .and_then(Json::as_bool)
+                            .unwrap_or(false),
+                        from_date: previous
+                            .get("from_date")
+                            .and_then(Json::as_str)
+                            .map(str::to_string),
+                        to_date: previous
+                            .get("to_date")
+                            .and_then(Json::as_str)
+                            .map(str::to_string),
+                        subject: previous
+                            .get("subject")
+                            .and_then(Json::as_str)
+                            .map(str::to_string),
+                        text_body: previous
+                            .get("text_body")
+                            .and_then(Json::as_str)
+                            .map(str::to_string),
+                        html_body: None,
+                    };
+                    self.api.store.queue_vacation_response(&id, vacation, now);
+                    Ok(Json::obj(vec![
+                        ("account_id", Json::s(id)),
+                        ("queued", Json::Bool(true)),
+                    ]))
+                }
             }
             Some("cancel_deferral") => {
                 let kind = defer_kind(&token.payload)?;

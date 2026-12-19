@@ -7,6 +7,33 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail JMAP edit push, quota, vacation, push; Calendar drag (2026-12-18)
+- **JMAP local edits now push**: flag/move/delete edits
+  made offline queue persistently and push via
+  `Email/set` with state checks; conflicts (another
+  client filed the mail elsewhere, read-only account,
+  per-object refusal) stay queued and named, never
+  reported applied. Deleted server mailboxes prune
+  locally. Initial sync pages past 200 per mailbox with
+  progress and a footer Cancel. Sending reuses the
+  imported server draft on retry and suppresses a
+  duplicate submission when one already exists.
+- **Quota, vacation, push**: server quota (RFC 9425)
+  feeds the accounts quota strip and the agent quota
+  verb; a vacation reply dialog (Accounts panel) reads
+  and queues `VacationResponse` updates, always labeled
+  cached vs queued; new mail arrives via the session
+  EventSource when offered, else labeled 5-minute
+  polling. New strings localized en/es/fr/de.
+- **Agent bus**: `vacation_response`,
+  `queue_vacation_response` (always confirms, undo
+  restores the previous queue) and `pending_jmap_edits`;
+  P1 catalog pin 294 -> 297.
+- **Calendar drag**: week/day timeline events drag to
+  move (across days) and bottom-edge drag resizes, with
+  15-minute snapping and a ghost preview; recurring and
+  all-day events refuse by name and point at the editor.
+
 ### Mail JMAP transport, safety banner, quota strip, agent verbs (2026-12-18)
 - **JMAP is a working account type**: HTTPS-only session
   discovery (downgrade refused by name), Bearer token or

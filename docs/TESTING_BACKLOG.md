@@ -246,10 +246,31 @@ app, the testing still owed before the app can be called done.
       es/fr/de safety/quota/JMAP strings reviewed by a
       native speaker. VM proof: scripted-transport tests
       only, Light/Dark/Glass screenshots for the JMAP
-      dialog and safety banner. Also owed by design:
-      JMAP local flag/move/delete push, mailbox-deletion
-      pruning, push/EventSource, vacation GUI, JMAP quota
-      capability fetch
+      dialog and safety banner. (JMAP local
+      flag/move/delete push, mailbox-deletion pruning,
+      push/EventSource, vacation GUI and JMAP quota fetch
+      landed in Leap-24; live proof for them is the next
+      item.)
+- [ ] Mail Leap-24 live proof: real JMAP provider account
+      for Email/set edit push (flag/move/destroy incl.
+      another-client conflict and stateMismatch race),
+      mailbox deletion on another client pruning locally,
+      Quota/get values against the provider's own UI,
+      VacationResponse get/set round trip, EventSource
+      push delivery + reconnect, initial sync paging past
+      200/mailbox with cancel/resume, submission retry
+      after a lost response (no duplicate draft/send);
+      vacation dialog + sync progress/cancel on real
+      Windows/macOS; es/fr/de vacation strings reviewed
+      by a native speaker. VM proof: scripted-transport
+      tests only, Light/Dark/Glass screenshots for the
+      vacation dialog and accounts panel.
+- [ ] Calendar Leap-24 live proof: timeline drag
+      move/resize on real Windows/macOS (pointer capture,
+      high-DPI), drag of a Microsoft-mapped event replaying
+      through the pending-write queue against a real
+      account. VM proof: pure planner tests + drag-ghost
+      screenshots Light/Dark/Glass.
 
 ### Calendar (chief)
 

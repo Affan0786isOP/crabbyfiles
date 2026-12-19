@@ -300,7 +300,11 @@ fn every_facade_action_registered_exactly_once() {
     // 294. Set equality still fails only on other lanes'
     // unwired verbs (backup x9, store x8 at this landing);
     // mail and calendar catalogs are fully registered.
-    assert_eq!(actual.len(), 294);
+    // +3 mail Leap-24 JMAP facade verbs
+    // (vacation_response, queue_vacation_response,
+    // pending_jmap_edits; Mail/Calendar chief lane):
+    // measured 297.
+    assert_eq!(actual.len(), 297);
 }
 
 #[test]
