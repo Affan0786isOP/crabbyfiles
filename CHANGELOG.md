@@ -39,6 +39,36 @@ version (currently 0.2.0, pre-release; packaging prep on
   re-enables or triggers it, and no outreach, spending,
   signing or store step is implied by this note.
 
+### Shell/Settings/Search: hostile-input hardening (2026-12-19, chief lane 5)
+- **Planted settings journal cannot rewrite history**:
+  lines with duplicate/reordered/zero sequence numbers, a
+  malformed redacted flag, a no-op transition, or a present
+  value that fails validation are now dropped whole —
+  previously an invalid value silently became "unset", so
+  undo could clear a key the entry never cleared. Journal
+  and search-history loads accept regular files only
+  (bounded), so a planted FIFO/oversized file cannot block
+  or slurp startup. `peek_undo`/`peek_redo` replace the
+  clone-probe in journal status, skipping redacted entries
+  exactly as undo/redo do.
+- **Search corpus honesty**: duplicate result ids collapse
+  to their best-ranked copy (score-separated duplicates
+  previously survived `dedup_by`, leaving two Enter
+  targets with one id) in both search and the empty-query
+  home; recent subtitles are cleaned like titles (control
+  characters/escapes degrade to a plain label); frecency
+  age saturates instead of overflowing on planted extreme
+  timestamps; keyword/subtitle/title folding and history
+  parsing are capped. A history query starting with `#`
+  now round-trips instead of being read back as a comment.
+- **Settings search bounds**: caller-supplied row scans cap
+  at 16,384 rows with per-field folding capped at 512
+  chars (tail matches past the cap are an honest limit),
+  and ranking tie-breaks are fully deterministic
+  (score/label/category/id). No new agent verbs; catalog
+  unchanged on this branch (691; 761 on main, see the
+  fold-in note above).
+
 ### Shell/Settings/Search: journal undo/redo affordances (2026-12-19)
 - **Undo/redo reachable**: the Settings change journal now
   has user surfaces, not just library functions —

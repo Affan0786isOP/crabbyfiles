@@ -1159,13 +1159,24 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
     if tokens.is_empty() {
         return Vec::new();
     }
+    // Bounded scan: the row set is caller-supplied, so a
+    // hostile or corrupt corpus must not turn one keystroke
+    // into unbounded folding. The real registry is ~1k rows;
+    // 16k is far above it. Per-field folding is likewise
+    // capped (labels/descriptions past 512 chars cannot be
+    // matched on their tail — an honest limit, not a silent
+    // full-text claim).
+    fn fold_capped(s: &str) -> String {
+        fold(&s.chars().take(512).collect::<String>())
+    }
     let mut hits: Vec<SearchHit> = all
         .iter()
+        .take(16_384)
         .filter(|(_, r)| !r.id.ends_with(".__header"))
         .filter_map(|(cat, r)| {
-            let label = fold(&r.label);
-            let desc = fold(&r.desc);
-            let id = fold(&r.id);
+            let label = fold_capped(&r.label);
+            let desc = fold_capped(&r.desc);
+            let id = fold_capped(&r.id);
             let keywords =
                 r.id.strip_prefix("ext.")
                     .and_then(|rest| rest.split('.').next())
@@ -1204,7 +1215,15 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
             })
         })
         .collect();
-    hits.sort_by(|a, b| b.score.cmp(&a.score).then(a.row.label.cmp(&b.row.label)));
+    // Deterministic even for duplicate labels/ids in a
+    // caller-supplied corpus: score, label, category, id.
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then(a.row.label.cmp(&b.row.label))
+            .then(a.category.label().cmp(b.category.label()))
+            .then(a.row.id.cmp(&b.row.id))
+    });
     hits
 }
 
@@ -3828,18 +3847,10 @@ pub struct JournalStatus {
 pub fn journal_status_from(
     journal: &crate::settings_change_history::SettingsJournal,
 ) -> JournalStatus {
-    let undo_label = journal
-        .entries()
-        .iter()
-        .rev()
-        .find(|e| !e.redacted)
-        .map(|e| e.describe());
-    // The redo tail is not exposed; probe a clone rather than
-    // widening the journal surface.
-    let mut probe = journal.clone();
-    let redo_label = probe.redo().map(|(key, value)| match value {
-        Some(v) => format!("{key} set to {v}"),
-        None => format!("{key} cleared"),
+    let undo_label = journal.peek_undo().map(|e| e.describe());
+    let redo_label = journal.peek_redo().map(|e| match &e.new_value {
+        Some(v) => format!("{} set to {v}", e.key),
+        None => format!("{} cleared", e.key),
     });
     JournalStatus {
         can_undo: undo_label.is_some(),

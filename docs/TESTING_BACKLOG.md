@@ -2398,3 +2398,18 @@ PNGs on both trees (no screenshot diff).
       re-run green on the union tree; journal undo/redo
       surfaces re-checked against the 761 catalog (this
       lane added no verbs)
+
+## Shell/Settings/Search hostile-input hardening (2026-12-19, chief lane 5)
+- [ ] Real-input proof: Search overlay with a host corpus
+      containing duplicate installed-app/recent ids and
+      control-char subtitles renders one cleaned row per
+      id in Light/Dark/Glass; Settings journal status
+      labels match the entry undo/redo actually restores
+      when redacted entries sit at the cursor
+- [ ] Planted-file proof on a real profile: oversized /
+      FIFO / corrupt `settings-journal.txt` and
+      `search-history.txt` read as empty-or-valid-prefix
+      without blocking Settings/Search startup
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      (targeted journal/search/registry subsets run
+      offline this cycle; see commit message for results)
