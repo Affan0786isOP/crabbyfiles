@@ -135,6 +135,7 @@ pub mod tools;
 pub mod url;
 pub mod urlpattern;
 pub mod web_anim;
+pub mod web_security;
 pub mod webapi;
 pub mod webfonts;
 
@@ -192,7 +193,8 @@ pub use engine::{
     AddressSpace, AlignItems, AttrOp, AttrSelector, BorderRadius, Clear, ClipRect, Combinator,
     ComputedStyle, Containment, ControlHit, ControlKind, CornerRadii, CssColor, Declaration,
     Display, Document, Element, FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState,
-    HttpRequest, InterceptedResponse, Justify, Layout, LinkHit, MediaEnv, MediaQuery,
+    CredentialsMode, HttpRequest, InterceptedResponse, Justify, Layout, LinkHit, MediaEnv,
+    MediaQuery,
     MediaQueryList, Node, Offset, Overflow, Paint, Position, PseudoClass, RadiusValue,
     RedirectMode, RootOverflow, RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit,
     Selector, SimpleSelector, StyleRule, StyleSheet, TrackSize, ViewportOverflowSource,
@@ -200,6 +202,7 @@ pub use engine::{
 };
 pub use forms::{
     encode_multipart, encode_text_plain, encode_urlencoded, submit_form,
+    submit_form_from_document,
     ControlKind as FormControlKind, Enctype, Form, FormControl, FormEntry, FormMethod,
     SelectOption, Submission,
 };
@@ -321,6 +324,11 @@ pub use webapi::{
     MAX_RANDOM_VALUES_BYTES, MAX_WEBAPI_BYTES,
 };
 
+pub use web_security::{
+    check_actual_response, check_preflight_response, filter_exposed_headers,
+    is_cross_origin, mixed_content_verdict, needs_preflight, origin_of,
+    verify_integrity, CspPolicy, CspSet, MixedVerdict, ResourceKind,
+};
 pub use urlpattern::{
     ComponentMatch as UrlPatternComponentMatch, UrlPattern, UrlPatternInit, UrlPatternMatch,
 };

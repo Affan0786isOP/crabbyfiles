@@ -43,7 +43,10 @@ use std::path::{Path, PathBuf};
 use foundation::crypto::sha256;
 use foundation::verify::{ed25519_public_key, sign_ed25519, verify_ed25519};
 
-use crate::{hex, list_snapshots, read_manifest_text, BackupError, BackupJob, Result};
+use crate::{
+    create_unique_temp, hex, list_snapshots, read_manifest_text, rename_replace, BackupError,
+    BackupJob, Result,
+};
 
 pub const SIGNATURE_NAME: &str = "manifest.sig";
 const SIG_HEADER: &str = "crabby-backup-manifest-sig v1";
@@ -315,13 +318,15 @@ pub fn sign_manifest(
             ));
         }
     }
-    let tmp = snapshot_dir.join(".manifest.sig.tmp");
+    let (tmp, mut f) = create_unique_temp(snapshot_dir, "manifest-sig")?;
     {
-        let mut f = crate::create_temp_file(&tmp)?;
         f.write_all(sig.to_text().as_bytes())?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, &target)?;
+    if let Err(e) = rename_replace(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(sig)
 }
 

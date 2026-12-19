@@ -6,6 +6,44 @@
 //! without a device and reusable by the engine sink chain.
 
 pub const EQ_BANDS_HZ: [f32; 5] = [60.0, 230.0, 910.0, 3600.0, 14000.0];
+
+/// Live output-chain configuration pushed from settings to
+/// the engine: EQ, normalization, varispeed, crossfade /
+/// gapless arming, and the sleep-timer fade countdown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DspConfig {
+    pub eq_enabled: bool,
+    pub eq_gains_db: [f32; 5],
+    pub normalize: crate::settings::NormalizeMode,
+    pub normalize_preamp_db: f32,
+    /// Varispeed factor (pitch follows speed).
+    pub speed: f32,
+    pub crossfade_secs: f32,
+    pub gapless: bool,
+    /// Seconds until the sleep timer pauses playback;
+    /// the engine fades over the last
+    /// [`SLEEP_FADE_SECS`].
+    pub sleep_remaining_secs: Option<f64>,
+}
+
+pub const SLEEP_FADE_SECS: f64 = 30.0;
+/// Normalization target for track/album modes.
+pub const NORMALIZE_TARGET_DBFS: f32 = -14.0;
+
+impl Default for DspConfig {
+    fn default() -> Self {
+        Self {
+            eq_enabled: false,
+            eq_gains_db: [0.0; 5],
+            normalize: crate::settings::NormalizeMode::Off,
+            normalize_preamp_db: 0.0,
+            speed: 1.0,
+            crossfade_secs: 0.0,
+            gapless: true,
+            sleep_remaining_secs: None,
+        }
+    }
+}
 const EQ_Q: f32 = 1.0;
 
 /// One RBJ peaking biquad (direct form I), per channel state.

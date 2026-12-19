@@ -992,6 +992,14 @@ printf 'victim\n' > "$BRAND_TMP/victim/hostname"
 ln -s "$BRAND_TMP/victim/os-release" "$BRAND_TMP/root/etc/os-release"
 ln -s "$BRAND_TMP/victim/issue.net" "$BRAND_TMP/root/etc/issue.net"
 ln -s "$BRAND_TMP/victim/hostname" "$BRAND_TMP/root/etc/hostname"
+mkdir -p "$BRAND_TMP/root/etc/skel/.config/openbox" "$BRAND_TMP/root/usr/local/bin"
+for f in etc/skel/.config/openbox/autostart usr/local/bin/crabby-first-boot \
+    usr/local/bin/crabby-boot-smoke usr/local/bin/crabby-persistence-setup \
+    usr/local/bin/crabby-recovery-status usr/local/bin/crabby-snapshot-setup \
+    usr/local/bin/crabby-update usr/local/bin/crabby-update-check; do
+  printf '#!/bin/sh\n' > "$BRAND_TMP/root/$f"
+  chmod 644 "$BRAND_TMP/root/$f"
+done
 CRABBY_BRANDING_ROOT="$BRAND_TMP/root" \
   sh "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
   || err "branding hook failed on symlinked-destination fixture"
@@ -1009,6 +1017,20 @@ CRABBY_BRANDING_ROOT="$BRAND_TMP/root" \
 grep -q 'autologin-user=crabby' \
   "$BRAND_TMP/root/etc/lightdm/lightdm.conf.d/10-crabby-autologin.conf" \
   || err "branding hook autologin missing on fixture"
+[ -x "$BRAND_TMP/root/usr/local/bin/crabby-first-boot" ] \
+  && [ -x "$BRAND_TMP/root/usr/local/bin/crabby-update" ] \
+  || err "branding hook did not make live scripts executable"
+# Missing live script: the hook must fail the build, not shrug.
+mkdir -p "$BRAND_TMP/root3/etc"
+rc=0; CRABBY_BRANDING_ROOT="$BRAND_TMP/root3" \
+  sh "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
+  >/dev/null 2>&1 || rc=$?
+[ "$rc" != "0" ] || err "branding hook accepted missing live scripts"
+# Relative fixture root refuses.
+rc=0; CRABBY_BRANDING_ROOT="relative/root" \
+  sh "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
+  >/dev/null 2>&1 || rc=$?
+[ "$rc" != "0" ] || err "branding hook accepted relative root"
 mkdir -p "$BRAND_TMP/root2/etc/lightdm" "$BRAND_TMP/victim/conf.d"
 ln -s "$BRAND_TMP/victim/conf.d" "$BRAND_TMP/root2/etc/lightdm/lightdm.conf.d"
 rc=0; CRABBY_BRANDING_ROOT="$BRAND_TMP/root2" \
@@ -1018,7 +1040,7 @@ rc=0; CRABBY_BRANDING_ROOT="$BRAND_TMP/root2" \
 [ ! -e "$BRAND_TMP/victim/conf.d/10-crabby-autologin.conf" ] \
   || err "branding hook wrote autologin through symlinked conf.d"
 rm -rf "$BRAND_TMP"
-echo "branding hook: symlinked destinations replaced, conf.d link refused"
+echo "branding hook: symlinked destinations replaced, conf.d link refused, live scripts required executable"
 
 # --- GRUB theme + boot-menu hook (fixture, idempotent) ---
 python3 - "$CFG/includes.binary/boot/grub/themes/crabby" <<'PYEOF' || FAIL=1

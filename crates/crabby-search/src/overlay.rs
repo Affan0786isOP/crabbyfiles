@@ -15,7 +15,32 @@
 //! platform job; this module parses, validates, formats and
 //! conflict-checks chords so every surface agrees on them.
 
-use crate::model::SourceStatus;
+use crate::model::{SourceStatus, MAX_SEARCH_QUERY_CHARS};
+
+/// Longest provider label kept for the honest provider strip.
+pub const MAX_PROVIDER_LABEL_CHARS: usize = 64;
+/// Most providers aggregated into one health summary.
+pub const MAX_PROVIDERS: usize = 64;
+
+/// Clean user/pasted query text for a single-line search box:
+/// control and bidi-override characters are dropped (a pasted
+/// query must not reorder its own rendering or forge a second
+/// line in recents/history), tabs become spaces, and the result
+/// is capped at the engine's query bound.
+pub fn sanitize_query_text(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|c| match c {
+            '\t' => Some(' '),
+            c if c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}') =>
+            {
+                None
+            }
+            c => Some(c),
+        })
+        .take(MAX_SEARCH_QUERY_CHARS)
+        .collect()
+}
 
 // ---------- hotkey chord ----------
 
@@ -231,7 +256,7 @@ impl OverlayState {
     }
     /// Typing resets selection to the best match.
     pub fn set_query(&mut self, query: &str) {
-        self.query = query.to_string();
+        self.query = sanitize_query_text(query);
         self.selected = 0;
     }
     /// Results shrank/grew: clamp selection into range.
@@ -247,8 +272,12 @@ impl OverlayState {
         if self.result_count == 0 {
             return None;
         }
-        let next = self.selected as i32 + delta;
-        self.selected = next.clamp(0, self.result_count as i32 - 1) as usize;
+        // i64 arithmetic: result_count/selected are public fields
+        // and a hostile or buggy host could set values past i32,
+        // where the old cast wrapped and selection jumped.
+        let next =
+            (self.selected.min(self.result_count - 1) as i64).saturating_add(i64::from(delta));
+        self.selected = next.clamp(0, self.result_count as i64 - 1) as usize;
         Some(self.selected)
     }
     /// Escape first clears a query, then closes (Spotlight /
@@ -269,7 +298,7 @@ impl OverlayState {
 
 // ---------- provider health + empty states ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProviderHealth {
     pub live: usize,
     pub demo: usize,
@@ -288,14 +317,20 @@ impl ProviderHealth {
             not_wired: 0,
             not_wired_labels: Vec::new(),
         };
-        for (label, status, _) in notes {
+        for (label, status, _) in notes.iter().take(MAX_PROVIDERS) {
             match status {
                 SourceStatus::Live => health.live += 1,
                 SourceStatus::Demo => health.demo += 1,
                 SourceStatus::Catalog => health.catalog += 1,
                 SourceStatus::NotWired => {
                     health.not_wired += 1;
-                    health.not_wired_labels.push(label.clone());
+                    health.not_wired_labels.push(
+                        sanitize_query_text(label)
+                            .trim()
+                            .chars()
+                            .take(MAX_PROVIDER_LABEL_CHARS)
+                            .collect(),
+                    );
                 }
             }
         }
@@ -341,21 +376,25 @@ pub fn empty_state_message(
                 .into(),
         );
     }
+    // Echo a bounded, cleaned form: this string is rendered and
+    // announced to assistive tech, so it must not carry a pasted
+    // megabyte or bidi overrides from the query.
+    let shown: String = sanitize_query_text(query).trim().chars().take(80).collect();
     if health.live == 0 && health.catalog == 0 && health.not_wired > 0 {
         return Some(format!(
-            "No results for {query:?}. The providers that could match ({}) are not wired yet, \
+            "No results for {shown:?}. The providers that could match ({}) are not wired yet, \
              so this is not proof nothing exists.",
             health.not_wired_labels.join(", ")
         ));
     }
     if health.not_wired > 0 {
         return Some(format!(
-            "No results for {query:?} in the wired providers. {} not wired yet: {}.",
+            "No results for {shown:?} in the wired providers. {} not wired yet: {}.",
             health.not_wired,
             health.not_wired_labels.join(", ")
         ));
     }
-    Some(format!("No results for {query:?}."))
+    Some(format!("No results for {shown:?}."))
 }
 
 // ---------- recent queries ----------
@@ -375,7 +414,9 @@ impl RecentQueries {
         Self::default()
     }
     pub fn record(&mut self, query: &str) {
-        let q = query.trim();
+        // Trim before the cap so padding cannot eat the budget.
+        let q = sanitize_query_text(query.trim());
+        let q = q.trim();
         if q.is_empty() {
             return;
         }
@@ -398,7 +439,8 @@ impl RecentQueries {
             out.push_str(
                 &q.replace('%', "%25")
                     .replace('\t', "%09")
-                    .replace('\n', "%0A"),
+                    .replace('\n', "%0A")
+                    .replace('\r', "%0D"),
             );
             out.push('\n');
         }
@@ -411,13 +453,26 @@ impl RecentQueries {
             _ => return RecentQueries::new(),
         }
         let mut out = RecentQueries::new();
-        for line in lines {
-            let q = line
+        // Bounded scan with the same hygiene as `record`: the old
+        // loop walked (and unescaped) every line of a hostile
+        // file even after the cap filled, kept duplicates and
+        // control characters, and kept over-long queries whole.
+        for line in lines.take(MAX_RECENT_QUERIES * 4) {
+            if out.queries.len() >= MAX_RECENT_QUERIES {
+                break;
+            }
+            if line.chars().count() > MAX_SEARCH_QUERY_CHARS * 3 {
+                continue;
+            }
+            let raw = line
                 .replace("%0A", "\n")
+                .replace("%0D", "\r")
                 .replace("%09", "\t")
                 .replace("%25", "%");
-            if !q.trim().is_empty() && out.queries.len() < MAX_RECENT_QUERIES {
-                out.queries.push(q);
+            let q = sanitize_query_text(&raw);
+            let q = q.trim();
+            if !q.is_empty() && !out.queries.iter().any(|e| e.eq_ignore_ascii_case(q)) {
+                out.queries.push(q.to_string());
             }
         }
         out
@@ -513,5 +568,33 @@ mod tests {
         assert_eq!(back, r);
         assert_eq!(RecentQueries::deserialize("junk").list().len(), 0);
         assert_eq!(r.clear(), 2);
+    }
+
+    #[test]
+    fn hostile_query_selection_and_recents_are_bounded() {
+        let mut o = OverlayState::new();
+        o.show();
+        o.set_query(&format!("a\u{202e}b\nc\t{}", "x".repeat(5_000)));
+        assert!(!o.query.contains('\u{202e}'));
+        assert!(!o.query.contains('\n'));
+        assert_eq!(o.query.chars().count(), MAX_SEARCH_QUERY_CHARS);
+        // Selection arithmetic does not wrap past i32.
+        o.set_result_count(usize::MAX / 2);
+        o.selected = usize::MAX / 2 - 1;
+        assert_eq!(o.move_selection(5), Some(usize::MAX / 2 - 1));
+        assert_eq!(o.move_selection(-3), Some(usize::MAX / 2 - 4));
+
+        let mut r = RecentQueries::new();
+        r.record(&format!("  {}  ", "q".repeat(5_000)));
+        assert_eq!(r.list()[0].chars().count(), MAX_SEARCH_QUERY_CHARS);
+        let mut text = String::from("crabby-search-queries\t1\n");
+        for _ in 0..1_000 {
+            text.push_str("same\n");
+        }
+        text.push_str("other\n");
+        let back = RecentQueries::deserialize(&text);
+        assert_eq!(back.list(), &["same".to_string()]);
+        let msg = empty_state_message(&"z".repeat(5_000), 0, &ProviderHealth::default()).unwrap();
+        assert!(msg.chars().count() < 120, "{msg}");
     }
 }

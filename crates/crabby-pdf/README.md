@@ -100,14 +100,23 @@ rotated in-file).
   across runs gets no rectangle). Extraction
   applies each font's `/ToUnicode` CMap (bfchar/bfrange,
   codespaces, ligature/surrogate destinations), so CID-keyed
-  subset fonts search as real Unicode; font resources resolve
+  subset fonts search as real Unicode; simple fonts without
+  `/ToUnicode` extract through their `/Encoding` (WinAnsi
+  base plus `/Differences` glyph names, incl. `uniXXXX`/
+  `uXXXXX` and `.suffix` variants); font resources resolve
   inline/referenced and inherit from page-tree parents.
+  Content, Form XObject, xref/object and embedded-file
+  streams decode Flate/LZW/ASCIIHex/ASCII85/RunLength
+  filter chains with per-stage `/DecodeParms` (predictors
+  after Flate/LZW).
 - Embedded files: catalog `/Names /EmbeddedFiles` name tree
   (nested `/Kids` included) lists attachments with description,
   MIME type and size in the Files dialog; saving writes a copy
   next to the PDF under a filesystem-safe name and never
-  overwrites (numeric suffix instead). Non-Flate EF streams
-  and oversize files are named per-file, not faked. Poppler
+  overwrites (numeric suffix instead). EF streams decode
+  Flate/LZW/ASCIIHex/ASCII85/RunLength filter chains;
+  image-only filters (DCT/JPX/CCITT/JBIG2) and oversize files
+  are named per-file, not faked. Poppler
   `pdfdetach` agrees on the committed fixture.
 - Annotations: highlight/underline/strikeout/free-text by
   dragging (Notes-tab tool row or Ctrl+H/U/K/T; free text opens
@@ -176,7 +185,19 @@ rotated in-file).
   merge/organize), present-but-invalid xref-stream
   `/Index`/`/Size` and indirect stream `/Filter` are errors
   rather than silent defaults, and content/CMap operand,
-  token, run, and decoded-text floods are capped. The password prompt localizes
+  token, run, and decoded-text floods are capped. Depth
+  round 3 adds XFDF spelling/entity/CDATA handling (a
+  value-less or commented-out field never applies, overlong
+  names cannot truncate onto a prefix field), embedded-file
+  name-tree truncation reported instead of claimed complete
+  (pairs capped during the walk, metadata strings capped),
+  object-stream `/N` refused past the contained-object
+  budget before allocation, overlapping xref subsections
+  refused as corrupt, form array/ref/string materialisation
+  capped during parsing, linear multiline appearance
+  wrapping, and a signature-scan work budget so planted
+  `/ByteRange` tokens cannot force quadratic window scans
+  (the remainder is reported unverified). The password prompt localizes
   fully (en/fr/de/es, accessible name included).
 - Layout extraction (`src/extract.rs`): positioned text runs
   (Tm/Td/Tf/Tc/Tw/Tz/TJ) grouped into lines/words in reading
@@ -240,15 +261,19 @@ rotated in-file).
 
 - Outline/metadata/text/form scanning resolves xref tables and
   xref streams (`/W`, entry types 0/1/2, `/Index`, `/Prev`,
-  hybrid `/XRefStm`) plus FlateDecode object streams (PNG/TIFF
+  hybrid `/XRefStm`) plus object streams (PNG/TIFF
   predictors), so compressed catalog/outline/page/form objects
   are visible to search, forms, bake and signing. Corrupt
   xref/object streams surface an honest scan error
-  instead of a fake empty outline/form; only FlateDecode is
-  decoded for xref/object streams (another filter there is an
-  error, not a silent skip).
-- Fonts without a ToUnicode CMap fall back to WinAnsi-ish byte
-  decoding (clean for standard fonts, approximate otherwise).
+  instead of a fake empty outline/form. Stream filters
+  decoded everywhere: Flate/LZW/ASCIIHex/ASCII85/RunLength
+  chains; image-only filters (DCT/JPX/CCITT/JBIG2) in
+  text/object streams are an error, not a silent skip.
+- Fonts without a ToUnicode CMap extract via `/Encoding`
+  (WinAnsi base + `/Differences`); a non-WinAnsi named base
+  without Differences still falls back to WinAnsi-ish byte
+  decoding (approximate), since exact MacRoman/Standard/
+  PDFDoc tables are not carried.
   Text inside Form XObjects (`Do`) is extracted recursively
   (depth/byte capped, resource shadowing honoured).
 - Annotations live in the sidecar while editing; Bake writes a
@@ -270,11 +295,12 @@ rotated in-file).
   source. Merging pages from another document is not
   implemented. The plan itself is session state; only the
   saved copy persists.
-- No text editing. Form write-back appearances are Helvetica
-  sized to the widget (document `/DA` font/colour and `/Q`
-  alignment not reproduced; comb fields render as plain
-  text; an inline AcroForm dict keeps its
-  `/NeedAppearances` value).
+- No text editing. Form write-back appearances honour the
+  document `/DA` font size and colour (inherited AcroForm →
+  field → widget), `/Q` alignment and comb-field cells, and
+  clear `/NeedAppearances` for both referenced and inline
+  AcroForm dicts; the DA font name itself is still
+  substituted with Helvetica.
   Signatures are Ed25519 detached CMS (RFC 8419): real and
   independently verifiable, but readers without RFC 8419
   support (poppler/NSS and OpenSSL 3.0 on the QA VM) parse

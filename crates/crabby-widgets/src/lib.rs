@@ -2,7 +2,7 @@
 //! calendar, weather, system, notes/to-do, media, battery,
 //! network), grid packing, shell focus/accessibility/layout
 //! diagnostics, JSON persistence, real Linux
-//! `/proc` + `/sys` readouts, honest stub providers for
+//! `/proc` + `/sys` readouts, live MPRIS media provider, honest stub providers for
 //! weather and media, and a semantic agent API with
 //! deny-by-default permissions, confirmation and audit.
 //!
@@ -32,7 +32,8 @@ pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, ConfigPatch, MAX_AUDIT_ENTRIES,
 };
 pub use media::{
-    format_track_time, MediaProvider, MediaSession, MediaState, PlaybackState, StubMediaProvider,
+    format_track_time, send_transport, MediaProvider, MediaSession, MediaState,
+    MprisMediaProvider, PlaybackState, StubMediaProvider, TransportAction,
 };
 pub use model::{
     Board, Placement, RefreshState, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize,

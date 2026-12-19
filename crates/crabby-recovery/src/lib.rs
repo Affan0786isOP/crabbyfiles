@@ -308,6 +308,14 @@ impl RecoveryState {
     }
 
     pub fn readiness(&self, now_unix: i64) -> (u32, Vec<String>) {
+        // Sample data is fabricated: it scores nothing, however
+        // available/verified its invented providers look.
+        if self.sample_data {
+            return (
+                0,
+                vec!["Sample data (--demo): readiness is not measured on this machine".into()],
+            );
+        }
         let mut score = 0u32;
         let mut reasons = Vec::new();
         if self.usable_providers() > 0 {
@@ -594,15 +602,30 @@ fn is_executable_file(path: &Path) -> bool {
 pub fn root_fstype_from_mounts(mounts: &str) -> Option<String> {
     // Last root mount wins: a later overmount of / is the
     // effective root filesystem, not the first line in the table.
+    // A malformed root line (missing/invalid fstype) clears any
+    // earlier verdict: the effective root is then unknown, not
+    // whatever an earlier, overmounted line claimed. Fstype is
+    // a kernel token ([a-z0-9._-]); anything else (control or
+    // escape bytes, uppercase inventions) is not a fstype.
     let mut found = None;
     for line in mounts.lines() {
         let mut f = line.split_whitespace();
-        // A malformed/short line must not hide a later root line.
-        let (Some(_dev), Some(mount), Some(fstype)) = (f.next(), f.next(), f.next()) else {
+        let (Some(_dev), Some(mount)) = (f.next(), f.next()) else {
             continue;
         };
         if mount == "/" {
-            found = Some(fstype.to_string());
+            found = f
+                .next()
+                .filter(|t| {
+                    !t.is_empty()
+                        && t.len() <= 64
+                        && t.bytes().all(|b| {
+                            b.is_ascii_lowercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'.' | b'_' | b'-')
+                        })
+                })
+                .map(str::to_string);
         }
     }
     found
@@ -913,6 +936,11 @@ pub fn xml_field(xml: &str, tag: &str) -> Option<String> {
     {
         return None;
     }
+    // A DOCTYPE can define entities / carry fake fields in its
+    // internal subset; snapper info.xml never needs one.
+    if xml.contains("<!DOCTYPE") || xml.contains("<!ENTITY") {
+        return None;
+    }
     // Strip comments, CDATA and PIs; an unterminated one refuses.
     let mut cleaned = String::with_capacity(xml.len());
     let mut rest = xml;
@@ -959,8 +987,25 @@ pub fn xml_field(xml: &str, tag: &str) -> Option<String> {
             return None; // duplicate field: ambiguous
         }
         let after_open = if is_attr {
-            let gt = hay[idx..].find('>')? + idx;
-            if hay[..gt].ends_with('/') {
+            // Quote-aware '>': an attribute value may contain
+            // '>' (or a fake close tag) without ending the tag.
+            let bytes = hay.as_bytes();
+            let mut gt = None;
+            let mut quote: Option<u8> = None;
+            for i in idx..bytes.len() {
+                match (quote, bytes[i]) {
+                    (Some(q), b) if b == q => quote = None,
+                    (Some(_), _) => {}
+                    (None, b'"' | b'\'') => quote = Some(bytes[i]),
+                    (None, b'>') => {
+                        gt = Some(i);
+                        break;
+                    }
+                    (None, _) => {}
+                }
+            }
+            let gt = gt?;
+            if hay[idx..gt].trim_end().ends_with('/') {
                 return None; // self-closing: no text field
             }
             &hay[gt + 1..]
@@ -1194,6 +1239,9 @@ fn list_subdirs_capped(
 /// Snapper config names, bounded the same way: only the first
 /// `MAX_SNAPPER_CONFIGS` names are kept for the status detail.
 fn snapper_config_names(dir: &Path) -> Vec<String> {
+    if has_symlink_component(dir) {
+        return Vec::new();
+    }
     std::fs::read_dir(dir)
         .map(|rd| {
             rd.take(MAX_STORE_ENTRIES_SCANNED)
@@ -1255,13 +1303,17 @@ fn timeshift_point(name: &str, info: &str, now: i64) -> Option<RestorePoint> {
         None => true,
         Some(c) => {
             let c = c.trim();
-            c == name.replace('_', " ") || c.parse::<i64>().map(|t| t == created).unwrap_or(false)
+            c == name.replace('_', " ")
+                || (c.len() <= 19
+                    && c.bytes().all(|b| b.is_ascii_digit())
+                    && c.parse::<i64>().map(|t| t == created).unwrap_or(false))
         }
     };
-    let metadata_ok = created_agrees
-        && (json_string_field(info, "comments").is_some()
-            || json_string_field(info, "tags").is_some()
-            || created_field.is_some());
+    // Present-but-empty fields prove nothing: {"comments":""}
+    // is a planted shell, not metadata.
+    let nonempty = |k: &str| json_string_field(info, k).is_some_and(|v| !v.trim().is_empty());
+    let metadata_ok =
+        created_agrees && (nonempty("comments") || nonempty("tags") || created_field.is_some());
     let verified = metadata_ok && sane_point_time(created, now);
     Some(RestorePoint {
         id: format!("timeshift:{name}"),
@@ -1289,16 +1341,38 @@ fn timeshift_point(name: &str, info: &str, now: i64) -> Option<RestorePoint> {
 /// info.xml text. `verified` only when the metadata parses
 /// (snapshot element, known type, sane date).
 fn snapper_point(num: &str, info: &str, now: i64) -> Option<RestorePoint> {
-    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+    // Canonical number only: "01" and "1" are one snapshot,
+    // not two points; unbounded digit strings are not ids.
+    if num.is_empty()
+        || num.len() > 10
+        || !num.bytes().all(|b| b.is_ascii_digit())
+        || (num.len() > 1 && num.starts_with('0'))
+    {
         return None;
     }
-    let date_label = xml_field(info, "date").unwrap_or_default();
-    let desc: String = xml_field(info, "description")
+    // Fields count only inside the single <snapshot> element:
+    // a date/type after </snapshot> (or in a second element)
+    // verifies nothing.
+    let inner = (|| {
+        let t = info.trim();
+        let t = t
+            .strip_prefix("<?xml")
+            .and_then(|r| r.split_once("?>").map(|(_, rest)| rest.trim()))
+            .unwrap_or(t);
+        let body = t.strip_prefix("<snapshot>")?.strip_suffix("</snapshot>")?;
+        if body.contains("<snapshot>") || body.contains("</snapshot>") {
+            return None;
+        }
+        Some(body)
+    })()
+    .unwrap_or("");
+    let date_label = xml_field(inner, "date").unwrap_or_default();
+    let desc: String = xml_field(inner, "description")
         .unwrap_or_default()
         .chars()
         .take(256)
         .collect();
-    let typ = xml_field(info, "type").unwrap_or_default();
+    let typ = xml_field(inner, "type").unwrap_or_default();
     let kind = match typ.as_str() {
         "single" => SnapshotKind::Manual,
         "pre" | "post" => SnapshotKind::PreUpdate,
@@ -1345,6 +1419,24 @@ fn snapper_point(num: &str, info: &str, now: i64) -> Option<RestorePoint> {
     })
 }
 
+/// True when any existing component of `path` (including
+/// itself) is a symlink: a linked parent (/timeshift -> /tmp/x)
+/// makes the store under it prove nothing, even when the leaf
+/// directory itself is real.
+fn has_symlink_component(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if std::fs::symlink_metadata(&cur)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
     let exe = find_in_path("timeshift");
     let stores = [
@@ -1357,11 +1449,7 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
         let p = Path::new(store);
         // A symlinked store root points outside the expected
         // store; its contents prove nothing about Timeshift.
-        if std::fs::symlink_metadata(p)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(true)
-            || !p.is_dir()
-        {
+        if has_symlink_component(p) || !p.is_dir() {
             continue;
         }
         match list_subdirs(p) {
@@ -1440,11 +1528,7 @@ fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
     let store = Path::new("/.snapshots");
     let mut denied = false;
     let mut readable = false;
-    if store.is_dir()
-        && !std::fs::symlink_metadata(store)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(true)
-    {
+    if store.is_dir() && !has_symlink_component(store) {
         match list_subdirs(store) {
             Ok(dirs) => {
                 readable = true;
@@ -2050,7 +2134,7 @@ pub fn gate_restore(state: &RecoveryState, point_id: &str) -> Result<(), String>
     if state.point(point_id).is_none() {
         return Err(format!(
             "Unknown restore point \"{}\".",
-            sanitize_text(point_id)
+            sanitize_text(&point_id.chars().take(128).collect::<String>())
         ));
     }
     Err("Restore is disabled in Crabby Recovery: rolling back replaces system files and needs a privileged, reboot-aware helper that does not exist yet. Use the provider's own restore flow (Timeshift/Snapper/WinRE/macOS Recovery).".into())
@@ -2060,7 +2144,7 @@ pub fn gate_reset(state: &RecoveryState, reset_id: &str) -> Result<(), String> {
     match state.reset_options.iter().find(|r| r.id == reset_id) {
         None => Err(format!(
             "Unknown reset option \"{}\".",
-            sanitize_text(reset_id)
+            sanitize_text(&reset_id.chars().take(128).collect::<String>())
         )),
         Some(r) if !r.enabled => Err(r.gate_reason.clone()),
         Some(_) => Err("Reset is disabled.".into()),
@@ -2580,7 +2664,7 @@ fn csv_field(raw: &str) -> String {
     let guarded;
     // Spreadsheets trim leading spaces/BOM before evaluating a
     // formula, so the guard must look past them too.
-    let probe = s.trim_start_matches([' ', '\u{feff}']);
+    let probe = s.trim_start_matches(|c: char| c == ' ' || c == '\u{feff}' || c.is_whitespace());
     let s = if probe.starts_with(['=', '+', '-', '@', '\t', '\r', '|', '%']) {
         guarded = format!("'{s}");
         &guarded
@@ -3301,6 +3385,15 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
     if a.dialog.is_some() && (a.once || a.json || a.export_csv || a.boot_status) {
         return Err("--dialog only applies to the GUI/--render (try --help)".into());
     }
+    // One-shot modes ignore GUI presentation flags in main's
+    // dispatch; refuse instead of silently dropping them.
+    if (a.once || a.json || a.export_csv)
+        && (a.theme.is_some() || a.section.is_some() || a.locale.is_some())
+    {
+        return Err(
+            "--theme/--section/--locale only apply to the GUI/--render (try --help)".into(),
+        );
+    }
     Ok(a)
 }
 
@@ -3819,12 +3912,11 @@ mod tests {
         assert_eq!(RecoveryState::readiness_label(score), "Not protected");
         assert!(reasons.len() >= 3);
 
-        // Sample points are unverified by construction, so they
-        // score only the available-provider component: sample
-        // data must never read as "Well covered".
+        // Sample data scores nothing at all: fabricated
+        // providers/points must never read as coverage.
         let demo = sample_state(now);
         let (score, _) = demo.readiness(now);
-        assert_eq!(score, 30);
+        assert_eq!(score, 0);
         assert_eq!(demo.points.len(), 5);
         assert!(demo.sample_data);
         assert!(demo.points.iter().all(|p| !p.verified));
@@ -4112,9 +4204,15 @@ mod tests {
         )
         .unwrap();
         assert!(a.boot_status && a.boot_status_json);
-        let a = parse_args(["--locale=fr", "--once"].into_iter().map(String::from)).unwrap();
+        let a = parse_args(
+            ["--locale=fr", "--render", "x.png"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
         assert_eq!(a.locale, Some(Locale::Fr));
-        assert!(a.once);
+        assert!(a.render.is_some());
+        assert!(parse_args(["--locale=fr", "--once"].into_iter().map(String::from)).is_err());
     }
 
     #[test]
@@ -4176,14 +4274,21 @@ mod tests {
             &mut audit,
         );
         assert_eq!(denied.code, "permission_denied");
-        let args = parse_args(
+        // --locale only applies to GUI/--render; with --export-csv
+        // it is refused rather than silently ignored.
+        assert!(parse_args(
             ["--locale", "fr", "--export-csv"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
+        let args = parse_args(
+            ["--locale", "fr", "--render", "x.png"]
                 .into_iter()
                 .map(String::from),
         )
         .unwrap();
         assert_eq!(args.locale, Some(Locale::Fr));
-        assert!(args.export_csv);
     }
 
     #[test]

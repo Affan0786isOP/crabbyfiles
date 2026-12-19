@@ -86,6 +86,12 @@ still a human release step).
   the suite exes yet (same TODO as the core exe icon), so shortcuts
   show each exe's default icon until that lands.
 - Desktop icon opt-in (core only).
+- Optional, opt-in, per-user file associations (`fileassoc` task,
+  unchecked by default): each selected suite app is listed in
+  Explorer "Open with" (OpenWithProgids) and Settings > Default
+  apps (Capabilities registration) for the file types / URL
+  schemes its catalog row claims. It never changes an existing
+  default handler; uninstall removes the registrations.
 - Optional, opt-in, per-user folder context-menu entry
   ("Open with CrabbyFiles"). It does **not** replace Explorer as the
   default shell. The default folder handler and the full context-menu set
@@ -209,7 +215,7 @@ crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /COMPON
 Per-user by default (no admin); `/CURRENTUSER` / `/ALLUSERS`
 force the scope (`PrivilegesRequiredOverridesAllowed=dialog
 commandline`), `/DIR="C:\path"` overrides the install dir, and
-optional tasks are `/TASKS="desktopicon,folderassoc"` (both
+optional tasks are `/TASKS="desktopicon,folderassoc,fileassoc"` (all
 unchecked by default, including in silent installs; the shell
 component likewise never installs unless named in `/COMPONENTS`).
 Component names are the catalog ids from `packaging/suite-apps.tsv`

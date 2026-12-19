@@ -54,6 +54,18 @@ pub struct BootInfo {
     pub runtime_services_addr: u64,
 }
 
+// Pin the repr(C) ABI: a field reorder/resize must break the
+// build here, not silently corrupt the bootloader handoff.
+const _: () = {
+    assert!(core::mem::size_of::<FramebufferInfo>() == 32);
+    assert!(core::mem::offset_of!(FramebufferInfo, width) == 16);
+    assert!(core::mem::size_of::<BootInfo>() == 104);
+    assert!(core::mem::offset_of!(BootInfo, framebuffer) == 24);
+    assert!(core::mem::offset_of!(BootInfo, memory_map_addr) == 56);
+    assert!(core::mem::offset_of!(BootInfo, rsdp_addr) == 88);
+    assert!(core::mem::offset_of!(BootInfo, runtime_services_addr) == 96);
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootInfoError {
     BadMagic,
@@ -125,6 +137,12 @@ impl BootInfo {
                 && fb.base.checked_add(fb.size_bytes).is_some()
                 && fb.width > 0
                 && fb.height > 0
+                // Dimension/size caps: a 1x1 framebuffer claiming
+                // hundreds of GiB must not size the identity map.
+                && fb.width <= 16384
+                && fb.height <= 16384
+                && fb.stride_pixels <= 32768
+                && fb.size_bytes <= 1024 * 1024 * 1024
                 && fb.stride_pixels >= fb.width
                 && fb.pixel_format <= 1
                 && matches!(need, Some(n) if n <= fb.size_bytes);
@@ -139,9 +157,9 @@ impl BootInfo {
             // bootloader allocated is 8-byte aligned, so a
             // misaligned address is a corrupt handoff.
             || self.memory_map_addr % 8 != 0
-            // efi_main allocates a 64 KiB map buffer; a larger
-            // claimed map slices past that allocation.
-            || self.memory_map_size > 64 * 1024
+            // efi_main grows the map buffer to at most 256 KiB; a
+            // larger claimed map slices past that allocation.
+            || self.memory_map_size > 256 * 1024
             || self.memory_descriptor_size < 40
             || self.memory_descriptor_size > 1024
             || self.memory_map_size < self.memory_descriptor_size
@@ -284,10 +302,10 @@ mod hostile_round3_tests {
         let mut b = valid();
         b.framebuffer_present = 2;
         assert!(b.validate().is_err());
-        // Map larger than the 64 KiB buffer efi_main allocated:
+        // Map larger than the 256 KiB buffer efi_main grows to:
         // kernel_main would slice past the allocation.
         let mut b = valid();
-        b.memory_map_size = 40 * 4096;
+        b.memory_map_size = 40 * 30000;
         assert_eq!(b.validate(), Err(BootInfoError::BadMemoryMap));
         // Absurd descriptor stride.
         let mut b = valid();
@@ -371,7 +389,7 @@ mod hostile_round4_tests {
                     assert!(need <= fb.size_bytes);
                     assert!(fb.base.checked_add(fb.size_bytes).is_some());
                 }
-                assert!(b.memory_map_size <= 64 * 1024);
+                assert!(b.memory_map_size <= 256 * 1024);
                 assert_eq!(b.memory_map_size % b.memory_descriptor_size, 0);
             }
         }

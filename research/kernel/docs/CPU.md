@@ -90,7 +90,7 @@ Stage 2 runs on our stack:
   against PIT channel 2. Calibration failure is reported and a
   nominal count is used rather than programming garbage. The rate
   is approximate (PIT one-shot granularity); it is a tick source
-  for bring-up, not a clock. HPET/TSC calibration is future work.
+  for bring-up, not a clock. HPET table/capabilities parsing and calibration math are in core (host-tested, not boot-wired); HPET/TSC calibration against hardware is future work.
 - PS/2 keyboard on IRQ1 via the IOAPIC (edge, active-high unless
   the MADT override says otherwise), set-1 scancodes decoded in
   the core crate (shift/caps/extended prefix). No mouse, no

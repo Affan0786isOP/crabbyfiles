@@ -8,7 +8,10 @@ cannot (ISCC has no TSV reader), so this checker verifies that
 crabbyfiles.iss carries, for every catalog row, a component (or
 the shared unchecked "shell" component for the shell layer), a
 [Files] entry bound to it, a Start Menu [Icons] entry unless
-the row is nodisplay, and a deselect-on-upgrade sweep entry.
+the row is nodisplay, a deselect-on-upgrade sweep entry, and (for rows claiming
+MimeTypes) the opt-in fileassoc OpenWithProgids/Capabilities
+associations derived from the catalog; make-app.sh must carry
+the same MIME->UTI translation for macOS bundles.
 
 It also checks the reverse direction, which is how the shell
 surfaces (launcher/notifications/quicksettings/search/widgets/
@@ -72,6 +75,53 @@ def read_head_bounded(path, count):
     return _read_bounded(path, count, head=True)
 
 GROUPS = {"core", "apps", "tools", "shell"}
+
+# Catalog MimeType -> (macOS UTI, file extensions). The catalog
+# row is the claim; Linux reads it directly (.desktop MimeType),
+# macOS translates it in make-app.sh (mime_uti_exts, same table),
+# and Windows cannot read the TSV, so the .iss OpenWithProgids /
+# Capabilities entries are verified against this derivation. A
+# catalog MIME type with no entry here fails: associations must
+# never silently exist on one platform and vanish on another.
+MIME_HANDLERS = {
+    'application/zip': ('public.zip-archive', ['zip']),
+    'application/x-tar': ('public.tar-archive', ['tar']),
+    'application/gzip': ('org.gnu.gnu-zip-archive', ['gz', 'tgz']),
+    'application/x-xz': ('org.tukaani.xz-archive', ['xz']),
+    'application/x-bzip2': ('org.bzip.bzip2-archive', ['bz2']),
+    'application/zstd': ('com.github.facebook.zstd', ['zst']),
+    'application/x-7z-compressed': ('org.7-zip.7-zip-archive', ['7z']),
+    'application/vnd.rar': ('com.rarlab.rar-archive', ['rar']),
+    'text/html': ('public.html', ['html', 'htm']),
+    'text/calendar': ('com.apple.ical.ics', ['ics']),
+    'image/png': ('public.png', ['png']),
+    'image/jpeg': ('public.jpeg', ['jpg', 'jpeg']),
+    'image/gif': ('com.compuserve.gif', ['gif']),
+    'image/webp': ('org.webmproject.webp', ['webp']),
+    'image/bmp': ('com.microsoft.bmp', ['bmp']),
+    'image/svg+xml': ('public.svg-image', ['svg']),
+    'audio/mpeg': ('public.mp3', ['mp3']),
+    'audio/flac': ('org.xiph.flac', ['flac']),
+    'audio/ogg': ('org.xiph.ogg-audio', ['ogg', 'oga']),
+    'audio/wav': ('com.microsoft.waveform-audio', ['wav']),
+    'video/mp4': ('public.mpeg-4', ['mp4', 'm4v']),
+    'video/webm': ('org.webmproject.webm', ['webm']),
+    'video/x-matroska': ('org.matroska.mkv', ['mkv']),
+    'application/pdf': ('com.adobe.pdf', ['pdf']),
+    'text/plain': ('public.plain-text', ['txt', 'text', 'log']),
+    'text/markdown': ('net.daringfireball.markdown', ['md', 'markdown']),
+    'text/x-rust': ('org.rust-lang.rust', ['rs']),
+    'text/x-python': ('public.python-script', ['py']),
+    'text/x-csrc': ('public.c-source', ['c', 'h']),
+    'text/x-shellscript': ('public.shell-script', ['sh']),
+    'application/json': ('public.json', ['json']),
+}
+
+def _progid(app_id):
+    return "CrabbyFiles." + "".join(
+        w.capitalize() for w in app_id.split("-"))
+
+
 
 # Workspace binary targets deliberately NOT in the catalog.
 # Adding a binary crate without a catalog row fails this check
@@ -323,6 +373,79 @@ def main() -> int:
             err(f"crabbyfiles.iss header: build list misses -p {package}")
     if "crabby-shell-dll" not in built:
         err("crabbyfiles.iss header: build list misses -p crabby-shell-dll")
+
+
+    # File/URL associations: catalog MimeType claims must land
+    # on Windows (.iss, verified here) and macOS (make-app.sh
+    # translation table covers every claimed MIME type). The
+    # fileassoc task is opt-in/unchecked and OpenWithProgids +
+    # Capabilities never seize an existing default.
+    if not re.search(r'Name: "fileassoc";[^\n]*Flags: unchecked', iss):
+        err("crabbyfiles.iss: fileassoc task must exist, unchecked")
+    make_app = read_text_bounded(root / "packaging/macos/make-app.sh")
+    for (app_id, binary, display, group, _cat, _comment,
+         _nodisplay, _generic, mime, *_rest) in rows:
+        exts, schemes = [], []
+        for claim in filter(None, mime.split(";")):
+            if claim.startswith("x-scheme-handler/"):
+                schemes.append(claim.split("/", 1)[1])
+            elif claim == "inode/directory":
+                if group != "core":
+                    err(f"{app_id}: inode/directory is core-only")
+            elif claim in MIME_HANDLERS:
+                exts += MIME_HANDLERS[claim][1]
+                uti = MIME_HANDLERS[claim][0]
+                if f"{claim}) printf" not in make_app or uti not in make_app:
+                    err(f"make-app.sh: no UTI mapping for {claim} "
+                        f"({uti}) claimed by {app_id}")
+            else:
+                err(f"{app_id}: catalog MIME type {claim} has no "
+                    "handler mapping in check-suite-catalog.py "
+                    "(add UTI/extensions + .iss associations)")
+        if group == "core" or (not exts and not schemes):
+            continue
+        component = f"{group}\\{app_id.replace('-', '_')}"
+        pid = _progid(app_id)
+        want = [
+            f'Software\\Classes\\{pid}\\shell\\open\\command',
+            f'{binary}.exe"" ""%1"',
+            f'Software\\RegisteredApplications"; ValueType: string; '
+            f'ValueName: "{display}"',
+        ]
+        for ext in exts:
+            want.append(
+                f'Software\\Classes\\.{ext}\\OpenWithProgids"; '
+                f'ValueType: string; ValueName: "{pid}"')
+            want.append(
+                f'{display}\\Capabilities\\FileAssociations"; '
+                f'ValueType: string; ValueName: ".{ext}"; '
+                f'ValueData: "{pid}"')
+        for scheme in schemes:
+            want.append(
+                f'{display}\\Capabilities\\URLAssociations"; '
+                f'ValueType: string; ValueName: "{scheme}"; '
+                f'ValueData: "{pid}"')
+        for needle in want:
+            line = next((ln for ln in iss.splitlines()
+                         if needle in ln), None)
+            if line is None:
+                err(f"crabbyfiles.iss: {app_id} association missing: "
+                    f"{needle}")
+            elif "Tasks: fileassoc" not in line or \
+                    f"Components: {component}" not in line:
+                err(f"crabbyfiles.iss: {app_id} association not "
+                    f"gated on fileassoc+{component}: {needle}")
+    # No association may write a default handler: the extension
+    # key itself (Software\Classes\.<ext> default value) and
+    # UserChoice are never ours to set from an installer.
+    if "UserChoice" in iss:
+        err("crabbyfiles.iss: must not write UserChoice defaults")
+    for ext in sorted({e for _u, es in MIME_HANDLERS.values()
+                       for e in es}):
+        if re.search(rf'Subkey: "Software\\Classes\\\.{ext}";',
+                     iss):
+            err(f"crabbyfiles.iss: .{ext} default handler must not "
+                "be seized (OpenWithProgids only)")
 
     # Version strings packaging repeats.
     app_manifest = read_text_bounded((root / "crates/app/Cargo.toml"))

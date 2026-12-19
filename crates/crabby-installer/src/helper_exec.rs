@@ -39,9 +39,10 @@
 
 use crate::configgen::{LUKS_MAPPER_NAME, PASSWORD_PENDING_MARKER};
 use crate::helper::{
-    event_line, refuse_symlinked_dir_components, valid_fs, valid_hostname, valid_keyboard,
-    valid_locale, valid_mount, valid_role, valid_timezone, valid_username, ParsedManifest,
-    ParsedPartition, Secret, JOB_TABLE, MIN_SECRET_CHARS,
+    event_line, partition_number, refuse_symlinked_dir_components, valid_bootloader,
+    valid_disk_device, valid_disk_serial, valid_fs, valid_hostname, valid_keyboard, valid_locale,
+    valid_mount, valid_role, valid_timezone, valid_username, ParsedManifest, ParsedPartition,
+    Secret, JOB_TABLE, MIN_SECRET_CHARS,
 };
 use crate::install_journal::{
     classify, verdict_summary, InstallJournal, JobPhase, RecoveryFacts, RecoveryVerdict,
@@ -525,6 +526,11 @@ fn write_target_file(
             "target file {relative:?} escapes the target root; refusing"
         ));
     }
+    if content.len() > 1_048_576 || mode & 0o7133 != 0 {
+        return Err(format!(
+            "target file {relative:?} content/mode ({mode:o}) is outside executor bounds; refusing"
+        ));
+    }
     let path: PathBuf = root.join(relative);
     // Symlink-parent guard before and after creating parents.
     check_parent_components(root, relative)?;
@@ -539,6 +545,20 @@ fn write_target_file(
                 "target {} exists and is not a plain file; refusing",
                 path.display()
             ));
+        }
+        // A hard link to a file outside the target tree is
+        // indistinguishable by path: truncating it would
+        // write through to the outside victim.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.nlink() != 1 {
+                return Err(format!(
+                    "target {} has {} hard links; refusing to write through it",
+                    path.display(),
+                    md.nlink()
+                ));
+            }
         }
         // Idempotent overwrite (resume re-runs a job whose
         // files may already exist): a file a previous run
@@ -560,7 +580,9 @@ fn write_target_file(
     // exact mode on the fd, and only then write content, so
     // content never sits at a default or wider mode.
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // No truncate on open: the fd checks below must pass
+    // before any existing content is destroyed.
+    opts.write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -575,12 +597,29 @@ fn write_target_file(
         .map_err(|e| format!("target {}: {e}", path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Re-check on the opened fd: a hard link planted
+        // between the path check and the open is caught here
+        // before truncation or any content write.
+        let md = file
+            .metadata()
+            .map_err(|e| format!("target {}: {e}", path.display()))?;
+        if !md.is_file() || md.nlink() != 1 {
+            return Err(format!(
+                "target {} is not a single-link plain file; refusing",
+                path.display()
+            ));
+        }
         file.set_permissions(std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("target {} mode: {e}", path.display()))?;
     }
     #[cfg(not(unix))]
     let _ = mode;
+    // Seek + truncate only now that the fd is verified, so
+    // overwriting a longer previous file leaves no tail.
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.set_len(0))
+        .map_err(|e| format!("target {}: {e}", path.display()))?;
     file.write_all(content.as_bytes())
         .map_err(|e| format!("target {}: {e}", path.display()))?;
     file.sync_all()
@@ -842,9 +881,101 @@ fn preflight_manifest(manifest: &ParsedManifest, refusals: &mut Vec<Refusal>) {
             "sealed disk_size_gib is zero; refusing".into(),
         ));
     }
+    // Count caps first: a hand-built manifest must not make
+    // preflight (or execution) allocate unbounded refusals,
+    // files, or GPT entries.
+    if manifest.partitions.len() > 128
+        || manifest.files.len() > 512
+        || manifest.jobs.len() > JOB_TABLE.len()
+        || manifest.warnings.len() > 64
+    {
+        refusals.push(refusal(
+            "manifest-oversized-plan",
+            "plan exceeds the executor's partition/file/job/warning caps".into(),
+        ));
+        return;
+    }
+    // Scalar shape the executor interpolates or trusts:
+    // mode/bootloader/digest/device/serial spellings and the
+    // boot-medium flag. A mutated ParsedManifest that never
+    // went through parse_manifest gets no free pass here.
+    if !matches!(
+        manifest.mode.as_str(),
+        "erase-disk" | "alongside" | "manual"
+    ) {
+        refusals.push(refusal(
+            "manifest-mode",
+            format!("unknown partition mode {:?}", manifest.mode),
+        ));
+    }
+    if !valid_bootloader(&manifest.bootloader) {
+        refusals.push(refusal(
+            "manifest-bootloader",
+            format!(
+                "bootloader {:?} is not a known bootloader label",
+                manifest.bootloader
+            ),
+        ));
+    }
+    if manifest.digest_hex.len() != 64
+        || !manifest
+            .digest_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        refusals.push(refusal(
+            "manifest-digest",
+            "sealed digest is not 64 lowercase hex characters".into(),
+        ));
+    }
+    if !valid_disk_device(&manifest.disk_device) {
+        refusals.push(refusal(
+            "manifest-target",
+            format!(
+                "disk_device {:?} is not a plain /dev node",
+                manifest.disk_device
+            ),
+        ));
+    }
+    if manifest.disk_model.is_empty()
+        || manifest.disk_model.chars().count() > 128
+        || manifest.disk_model.chars().any(|c| c.is_control())
+    {
+        refusals.push(refusal(
+            "manifest-disk-model",
+            "disk_model is empty, over-long, or contains control characters".into(),
+        ));
+    }
+    if !manifest.disk_serial.is_empty() && !valid_disk_serial(&manifest.disk_serial) {
+        refusals.push(refusal(
+            "manifest-disk-serial",
+            "disk_serial is not in probe-normalised form".into(),
+        ));
+    }
+    if manifest.disk_is_boot_medium {
+        refusals.push(refusal(
+            "boot-medium",
+            format!(
+                "{:?} is marked as the live boot medium",
+                manifest.disk_device
+            ),
+        ));
+    }
+    if manifest.disk_size_gib < 16 {
+        refusals.push(refusal(
+            "disk-too-small",
+            format!(
+                "target is {} GiB, below the 16 GiB floor",
+                manifest.disk_size_gib
+            ),
+        ));
+    }
     // Partitions: mount/fs/role allowlists, root present, no
     // duplicate mounts.
     let mut mounts: BTreeSet<&str> = BTreeSet::new();
+    let mut devices: BTreeSet<&str> = BTreeSet::new();
+    let disk_mib = u64::from(manifest.disk_size_gib).saturating_mul(1024);
+    let mut total_mib: u64 = 0;
     for (index, partition) in manifest.partitions.iter().enumerate() {
         if !valid_mount(&partition.mount) {
             refusals.push(refusal(
@@ -882,6 +1013,89 @@ fn preflight_manifest(manifest: &ParsedManifest, refusals: &mut Vec<Refusal>) {
                 format!("mount {:?} appears twice in the layout", partition.mount),
             ));
         }
+        if !devices.insert(partition.device.as_str()) {
+            refusals.push(refusal(
+                "partition-duplicate-device",
+                format!("device {:?} appears twice in the layout", partition.device),
+            ));
+        }
+        if partition_number(&manifest.disk_device, &partition.device).is_none() {
+            refusals.push(refusal(
+                "partition-device-unbound",
+                format!(
+                    "partition device {:?} is not a partition node of target {:?}",
+                    partition.device, manifest.disk_device
+                ),
+            ));
+        }
+        // Mount/fs/role agreement and minimum sizes, mirroring
+        // helper.rs: fstab/GPT generation below trusts these
+        // fields, so a conflicting triple must refuse here.
+        let inconsistent = (partition.role == "esp") != (partition.mount == "/boot/efi")
+            || (partition.role == "swap") != (partition.mount == "swap")
+            || (partition.role == "bios_grub") != (partition.mount == "bios_grub")
+            || (partition.role == "home") != (partition.mount == "/home")
+            || (partition.role == "luks" && (partition.mount != "/" || !manifest.encrypt_root))
+            || (partition.mount == "/"
+                && partition.role
+                    != if manifest.encrypt_root {
+                        "luks"
+                    } else {
+                        "root"
+                    })
+            || (partition.mount == "/boot/efi"
+                && !matches!(partition.fs.as_str(), "fat32" | "vfat"))
+            || (partition.mount == "swap" && partition.fs != "swap")
+            || (partition.mount == "/home"
+                && !matches!(partition.fs.as_str(), "ext4" | "btrfs" | "xfs"))
+            || (partition.mount == "/" && !matches!(partition.fs.as_str(), "ext4" | "btrfs"));
+        if inconsistent {
+            refusals.push(refusal(
+                "partition-inconsistent",
+                format!(
+                    "partition {} mount {:?} fs {:?} role {:?} do not agree",
+                    index + 1,
+                    partition.mount,
+                    partition.fs,
+                    partition.role
+                ),
+            ));
+        }
+        let min_mib: u64 = match partition.mount.as_str() {
+            "/" => 16 * 1024,
+            "/boot/efi" => 256,
+            "/home" => 1024,
+            "swap" => 256,
+            _ => 1,
+        };
+        if partition.size_mib < min_mib || partition.size_mib > disk_mib {
+            refusals.push(refusal(
+                "partition-geometry",
+                format!(
+                    "partition {} ({}) size {} MiB is below the {min_mib} MiB minimum or beyond the sealed disk",
+                    index + 1,
+                    partition.mount,
+                    partition.size_mib
+                ),
+            ));
+        }
+        total_mib = total_mib.saturating_add(partition.size_mib);
+        if let Some(start) = partition.start_mib {
+            // Known geometry must fit the sealed disk (the
+            // sandbox image may be larger; the plan may not
+            // grow into the extra space), clear of GPT
+            // head/tail reserves.
+            let end = start.saturating_add(partition.size_mib);
+            if start < 1 || end > disk_mib.saturating_sub(1) {
+                refusals.push(refusal(
+                    "partition-geometry",
+                    format!(
+                        "partition {} spans {start}..{end} MiB, outside the sealed disk's usable range",
+                        index + 1
+                    ),
+                ));
+            }
+        }
         // Format rules, mirroring helper.rs/model.rs: root
         // and swap are always formatted (mkswap for swap),
         // a new /home is formatted but a manual existing
@@ -894,7 +1108,10 @@ fn preflight_manifest(manifest: &ParsedManifest, refusals: &mut Vec<Refusal>) {
             "bios_grub" => Some(false),
             "/" | "swap" => Some(true),
             "/home" if !existing => Some(true),
-            "/boot/efi" => Some(!existing),
+            // Formatted only when erase mode creates it; a
+            // known offset in alongside/manual does not make
+            // a shared ESP reformattable.
+            "/boot/efi" => Some(manifest.mode == "erase-disk"),
             _ => None,
         };
         if let Some(required) = required_format {
@@ -993,6 +1210,33 @@ fn preflight_manifest(manifest: &ParsedManifest, refusals: &mut Vec<Refusal>) {
             "layout has no root (/) partition".into(),
         ));
     }
+    if total_mib > disk_mib {
+        refusals.push(refusal(
+            "partition-geometry",
+            format!(
+                "partitions total {total_mib} MiB, beyond the sealed {} GiB disk",
+                manifest.disk_size_gib
+            ),
+        ));
+    }
+    // Firmware/bootloader agreement (helper.rs mirrors this):
+    // UEFI needs an ESP and no bios_grub; BIOS the reverse.
+    if manifest.bootloader.contains("UEFI")
+        && (!mounts.contains("/boot/efi") || mounts.contains("bios_grub"))
+    {
+        refusals.push(refusal(
+            "plan-inconsistent",
+            "UEFI bootloader but the layout has no ESP or contains bios_grub".into(),
+        ));
+    }
+    if manifest.bootloader.contains("BIOS")
+        && (!mounts.contains("bios_grub") || mounts.contains("/boot/efi"))
+    {
+        refusals.push(refusal(
+            "plan-inconsistent",
+            "BIOS bootloader but the layout has no bios_grub or contains an ESP".into(),
+        ));
+    }
     // Jobs: allowlisted, in helper table order (so no
     // duplicates and config jobs cannot run before unpackfs),
     // and complete.
@@ -1004,6 +1248,33 @@ fn preflight_manifest(manifest: &ParsedManifest, refusals: &mut Vec<Refusal>) {
                 format!("job module {:?} is not in the helper allowlist", job.module),
             )),
             Some(rank) => {
+                if JOB_TABLE[rank].1 != job.destructive {
+                    refusals.push(refusal(
+                        "job-destructive-flag",
+                        format!(
+                            "job {:?} declares destructive={} but the helper table says {}",
+                            job.module, job.destructive, JOB_TABLE[rank].1
+                        ),
+                    ));
+                }
+                if !(1..=100).contains(&job.weight) {
+                    refusals.push(refusal(
+                        "job-weight",
+                        format!(
+                            "job {:?} weight {} is outside 1..=100",
+                            job.module, job.weight
+                        ),
+                    ));
+                }
+                if job.title.chars().count() > 128 || job.title.chars().any(|c| c.is_control()) {
+                    refusals.push(refusal(
+                        "job-title",
+                        format!(
+                            "job {:?} title is over-long or contains controls",
+                            job.module
+                        ),
+                    ));
+                }
                 if last_rank.is_some_and(|last| rank <= last) {
                     refusals.push(refusal(
                         "job-order",
@@ -1027,6 +1298,50 @@ fn preflight_manifest(manifest: &ParsedManifest, refusals: &mut Vec<Refusal>) {
                 missing.join(", ")
             ),
         ));
+    }
+    let destructive = manifest.jobs.iter().filter(|j| j.destructive).count();
+    if destructive != manifest.destructive_jobs {
+        refusals.push(refusal(
+            "destructive-count",
+            format!(
+                "manifest seals destructive_jobs={} but lists {destructive} destructive jobs",
+                manifest.destructive_jobs
+            ),
+        ));
+    }
+    // Admin/autologin file presence iff the flags say so
+    // (helper.rs mirrors this at parse time).
+    {
+        let has_file = |path: &str| manifest.files.iter().any(|f| f.path == path);
+        let sudoers = format!("etc/sudoers.d/{}", manifest.username);
+        if manifest.admin != has_file(&sudoers) {
+            refusals.push(refusal(
+                "plan-inconsistent",
+                "admin flag and sudoers drop-in presence disagree".into(),
+            ));
+        }
+        if manifest.autologin != has_file("etc/lightdm/lightdm.conf.d/50-crabby-autologin.conf") {
+            refusals.push(refusal(
+                "plan-inconsistent",
+                "autologin flag and lightdm drop-in presence disagree".into(),
+            ));
+        }
+        for required in [
+            "etc/fstab",
+            "etc/passwd (append)",
+            "etc/group (append)",
+            "etc/shadow (append)",
+            "etc/hostname",
+            "etc/locale.conf",
+            "etc/timezone",
+        ] {
+            if !has_file(required) {
+                refusals.push(refusal(
+                    "plan-inconsistent",
+                    format!("plan is missing {required}"),
+                ));
+            }
+        }
     }
     // File entries: containment, modes, the one allowed
     // symlink, and conflicts among themselves and against
@@ -1061,6 +1376,46 @@ fn preflight_manifest(manifest: &ParsedManifest, refusals: &mut Vec<Refusal>) {
                 ),
             ));
         }
+        // Append/sensitive discipline mirroring helper.rs:
+        // appends only to account files; no ssh/sudoers paths
+        // beyond the admin user's exact 0440 drop-in.
+        let is_append = file.path.ends_with(" (append)");
+        if is_append && !matches!(base, "etc/passwd" | "etc/group" | "etc/shadow") {
+            refusals.push(refusal(
+                "file-append-target",
+                format!("generated file {:?} may not be an append entry", file.path),
+            ));
+        }
+        let sudoers_dropin = manifest.admin
+            && base
+                .strip_prefix("etc/sudoers.d/")
+                .is_some_and(|name| name == manifest.username)
+            && file.mode == "0440";
+        if base == "etc/sudoers"
+            || base.starts_with("etc/sudoers/")
+            || (base == "etc/sudoers.d" || base.starts_with("etc/sudoers.d/")) && !sudoers_dropin
+            || base.split('/').any(|c| c == ".ssh")
+        {
+            refusals.push(refusal(
+                "file-sensitive-path",
+                format!("generated file {:?} names a sensitive path", file.path),
+            ));
+        }
+        if file.sha256_hex.len() != 64
+            || !file
+                .sha256_hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || file.bytes > 1_048_576
+        {
+            refusals.push(refusal(
+                "file-hash",
+                format!(
+                    "generated file {:?} has a malformed sha256 or oversized byte count",
+                    file.path
+                ),
+            ));
+        }
         // Mode: exactly four octal digits; no setuid/setgid/
         // sticky bits and no world-writable files. The
         // etc/localtime symlink entry seals the conventional
@@ -1078,13 +1433,22 @@ fn preflight_manifest(manifest: &ParsedManifest, refusals: &mut Vec<Refusal>) {
             ));
         } else if !is_symlink {
             let mode = parse_mode(&file.mode);
-            if mode & 0o7000 != 0 || mode & 0o002 != 0 {
+            if mode & 0o7000 != 0 || mode & 0o022 != 0 || mode & 0o111 != 0 {
                 refusals.push(refusal(
                     "file-mode",
                     format!(
-                        "generated file {:?} mode {:?} has special bits or is \
-                         world-writable; refusing",
+                        "generated file {:?} mode {:?} has special bits, is \
+                         group/world-writable, or is executable; refusing",
                         file.path, file.mode
+                    ),
+                ));
+            }
+            if base == "etc/shadow" && mode & !0o640 != 0 {
+                refusals.push(refusal(
+                    "file-mode",
+                    format!(
+                        "etc/shadow mode {:?} is more permissive than 0640",
+                        file.mode
                     ),
                 ));
             }
@@ -1240,6 +1604,20 @@ pub fn execute_sandbox_journaled(
     user_password: &Secret,
     journal_path: &Path,
 ) -> Result<SandboxOutcome, Vec<Refusal>> {
+    // The journal is recovery evidence beside the install,
+    // never inside the target tree or the image itself:
+    // aliasing either would corrupt the tree/image or make
+    // the fresh-target emptiness check fail after creation.
+    if journal_path == image || journal_path.starts_with(target_root) {
+        return Err(vec![refusal(
+            "journal-path-alias",
+            format!(
+                "recovery journal {} aliases the image or lies inside the target root {}; refusing",
+                journal_path.display(),
+                target_root.display()
+            ),
+        )]);
+    }
     if std::fs::symlink_metadata(journal_path).is_ok() {
         return Err(vec![match InstallJournal::load(journal_path) {
             Ok(existing) => {
@@ -1317,6 +1695,16 @@ pub fn execute_sandbox_resume(
     user_password: &Secret,
     journal_path: &Path,
 ) -> Result<SandboxOutcome, Vec<Refusal>> {
+    if journal_path == image || journal_path.starts_with(target_root) {
+        return Err(vec![refusal(
+            "journal-path-alias",
+            format!(
+                "recovery journal {} aliases the image or lies inside the target root {}; refusing",
+                journal_path.display(),
+                target_root.display()
+            ),
+        )]);
+    }
     // The journal must exist and load exactly; either way
     // nothing is written and the journal is untouched.
     match std::fs::symlink_metadata(journal_path) {
@@ -1470,10 +1858,14 @@ fn execute_sandbox_inner(
             .chars()
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
         || machine_id_hex.bytes().all(|b| b == b'0')
+        || machine_id_hex
+            .bytes()
+            .all(|b| Some(b) == machine_id_hex.bytes().next())
     {
         refusals.push(refusal(
             "machine-id-invalid",
-            "machine id must be 32 lowercase hex characters and not all zero".into(),
+            "machine id must be 32 lowercase hex characters, not all zero or one repeated digit"
+                .into(),
         ));
     }
     // Defense-in-depth manifest preflight (fields, jobs,
@@ -1910,9 +2302,20 @@ fn execute_sandbox_inner(
                                 continue;
                             }
                             let pass = if p.mount == "/" { 1 } else { 2 };
+                            // fstab type/options per mount: the
+                            // ESP mounts as vfat (fat32 is not
+                            // an fstab type), data mounts are
+                            // nodev, /tmp is nosuid/nodev/noexec.
+                            let (fs, options) = match p.mount.as_str() {
+                                "/boot/efi" => ("vfat", "umask=0077,shortname=winnt"),
+                                "/" => (p.fs.as_str(), "defaults,noatime"),
+                                "/home" => (p.fs.as_str(), "defaults,noatime,nodev"),
+                                "/tmp" => (p.fs.as_str(), "defaults,nosuid,nodev,noexec"),
+                                _ => (p.fs.as_str(), "defaults,nodev"),
+                            };
                             fstab.push_str(&format!(
-                                "PARTUUID={} {} {} defaults 0 {}\n",
-                                layout.partuuid, p.mount, p.fs, pass
+                                "PARTUUID={} {} {} {} 0 {}\n",
+                                layout.partuuid, p.mount, fs, options, pass
                             ));
                         }
                         write_target_file(target_root, "etc/fstab", &fstab, 0o644, written)?;
@@ -2041,6 +2444,20 @@ fn execute_sandbox_inner(
                             0o644,
                             written,
                         )?;
+                        // Admin means a real sudoers drop-in,
+                        // not the empty placeholder unpackfs
+                        // materialised from the sealed entry.
+                        if manifest.admin {
+                            write_target_file(
+                                target_root,
+                                &format!("etc/sudoers.d/{user}"),
+                                &format!(
+                                    "# Generated by crabby-installer-helper (sandbox execution)\n{user} ALL=(ALL:ALL) ALL\n"
+                                ),
+                                0o440,
+                                written,
+                            )?;
+                        }
                         create_target_dir(target_root, &format!("home/{user}"))?;
                     }
                     "displaymanager" => {
@@ -2054,6 +2471,21 @@ fn execute_sandbox_inner(
                             0o644,
                             written,
                         )?;
+                        // Autologin means the real lightdm
+                        // drop-in content, not the empty
+                        // sealed placeholder.
+                        if manifest.autologin {
+                            write_target_file(
+                                target_root,
+                                "etc/lightdm/lightdm.conf.d/50-crabby-autologin.conf",
+                                &format!(
+                                    "[Seat:*]\nautologin-user={}\nautologin-user-timeout=0\n",
+                                    manifest.username
+                                ),
+                                0o644,
+                                written,
+                            )?;
+                        }
                     }
                     "grub" => {
                         let root = layouts
@@ -3819,6 +4251,62 @@ mod tests {
         assert!(!root.join("bios_grub").exists());
         let fstab = std::fs::read_to_string(root.join("etc/fstab")).unwrap();
         assert!(!fstab.contains("bios_grub"), "{fstab}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mutated_manifest_false_ready_shapes_refuse_preflight() {
+        let cases: [(fn(&mut ParsedManifest), &str); 8] = [
+            (|m| m.disk_is_boot_medium = true, "boot-medium"),
+            (|m| m.mode = "wipe-everything".into(), "manifest-mode"),
+            (|m| m.digest_hex = "not-a-digest".into(), "manifest-digest"),
+            (
+                |m| m.partitions[1].device = "/dev/sdz9".into(),
+                "partition-device-unbound",
+            ),
+            (|m| m.partitions[1].size_mib = 1, "partition-geometry"),
+            (|m| m.jobs[0].destructive = false, "job-destructive-flag"),
+            (|m| m.destructive_jobs = 0, "destructive-count"),
+            (
+                |m| m.files.push(file_entry("etc/sudoers", "0644")),
+                "file-sensitive-path",
+            ),
+        ];
+        for (index, (mutate, code)) in cases.into_iter().enumerate() {
+            let mut manifest = parsed();
+            mutate(&mut manifest);
+            let mut refusals = Vec::new();
+            preflight_manifest(&manifest, &mut refusals);
+            assert!(
+                refusals.iter().any(|r| r.code == code),
+                "case {index}: {refusals:?}"
+            );
+        }
+        // Admin tree carries real sudoers content, not the
+        // empty sealed placeholder.
+        let manifest = parsed();
+        assert!(manifest.admin);
+        let (dir, _image, root, result) = attempt(&manifest, "sudoers-content");
+        result.unwrap();
+        let sudoers =
+            std::fs::read_to_string(root.join(format!("etc/sudoers.d/{}", manifest.username)))
+                .unwrap();
+        assert!(sudoers.contains("ALL=(ALL:ALL) ALL"), "{sudoers}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_target_file_refuses_hard_link_to_outside() {
+        let dir = temp_dir("hardlink");
+        let root = dir.join("target");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep\n").unwrap();
+        std::fs::hard_link(&victim, root.join("etc/passwd")).unwrap();
+        let mut written = Vec::new();
+        assert!(write_target_file(&root, "etc/passwd", "evil\n", 0o644, &mut written).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -91,8 +91,8 @@ D5 multi-year or third-party-blocked.
 |---|---|---|---|---|
 | serial-16550 | **Prototype** (COM1, polled) | — | D1 | IRQ-driven RX later; MMIO UARTs for ARM64 much later |
 | gop-framebuffer | **Prototype** (console) | — | D1 | No mode setting, no acceleration; flicker-free handoff = keep firmware mode |
-| ps2-keyboard/mouse | Prototype (keyboard IRQ decode) | mouse, LED/layouts | D1 | First real interrupt consumer; trivial protocol |
-| PCI enumeration + ECAM | **Implemented (probe rung)** | — | D2 | ECAM via MCFG + CF8 fallback, BAR sizing; BAR *assignment* for unconfigured devices still not done (firmware pre-assigns on q35); MSI/MSI-X not yet |
+| ps2-keyboard/mouse | Prototype (keyboard IRQ decode; registry stage Prototype) | mouse, LED/layouts | D1 | First real interrupt consumer; trivial protocol |
+| PCI enumeration + ECAM | **Implemented (probe rung)** | — | D2 | ECAM via MCFG + CF8 fallback, BAR sizing; BAR *assignment* for unconfigured devices still not done (firmware pre-assigns on q35); MSI/MSI-X decode/encode model in core, not enabled on devices |
 | virtio-blk / virtio-net | **ProbeOnly** | DMA/IOMMU policy, IRQ (MSI-X), virtqueue + heap/sched (subsets landed) | D2 | Best first storage/net drivers: spec'd, QEMU-native, no firmware blobs. Probe reads features (VERSION_1 set, queues counted); operating needs DMA grant |
 | NVMe | **ProbeOnly** | MSI-X, DMA, admin queue | D2–D3 | Probe reads/decodes CAP/VS/CC/CSTS from BAR0 (QEMU: v1.4, MQES 2047, ready); controller not enabled by us. Clean spec; queue pairs + PRP/SGL next |
 | AHCI/SATA | DesignOnly | PCI enum, DMA | D2 | Legacy but ubiquitous; FIS/command-list model |

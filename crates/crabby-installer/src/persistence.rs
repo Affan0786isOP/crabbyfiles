@@ -145,6 +145,39 @@ pub fn valid_persistence_device(device: &str) -> bool {
     let Some(base) = device.strip_prefix("/dev/") else {
         return false;
     };
+    // Shape alone admits character devices that can never hold
+    // a partition (/dev/null validated as a plan target before):
+    // known non-disk nodes refuse however exact the typed
+    // confirmation is. This is a denylist of last resort; the
+    // probed-facts gates still decide real disks.
+    const NON_DISK: &[&str] = &[
+        "null",
+        "zero",
+        "full",
+        "random",
+        "urandom",
+        "console",
+        "ptmx",
+        "mem",
+        "kmem",
+        "port",
+        "kmsg",
+        "fuse",
+        "btrfs-control",
+        "loop-control",
+        "mapper",
+        "pts",
+        "shm",
+        "mqueue",
+        "hugepages",
+    ];
+    if NON_DISK.contains(&base)
+        || base.starts_with("tty")
+        || base.starts_with("watchdog")
+        || base.starts_with("ram")
+    {
+        return false;
+    }
     !base.is_empty()
         && device.len() <= 128
         && base != "."
@@ -319,7 +352,9 @@ pub fn default_boot_params() -> &'static str {
 /// are read (the extra byte proves oversize, which `check_conf`
 /// then reports exactly as before), and a non-regular file (fifo,
 /// device) is refused instead of blocking the checker. A symlink
-/// to a regular file is followed, as with a plain read. Non-UTF-8
+/// is refused (matching check-persistence.py): the conf checked
+/// must be the file spelled, not wherever a link points today.
+/// Non-UTF-8
 /// content within the cap is an error, as `read_to_string` was.
 pub fn read_conf_file(path: &std::path::Path) -> std::io::Result<String> {
     use std::io::Read;
@@ -328,7 +363,8 @@ pub fn read_conf_file(path: &std::path::Path) -> std::io::Result<String> {
     // O_NONBLOCK then closes the stat-then-open swap window (it is
     // harmless on a regular file); the fstat re-check refuses a
     // non-regular file swapped in after the stat.
-    if !std::fs::metadata(path)?.is_file() {
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
@@ -339,11 +375,14 @@ pub fn read_conf_file(path: &std::path::Path) -> std::io::Result<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW closes the stat-then-open swap to a symlink.
         #[cfg(target_os = "linux")]
-        const O_NONBLOCK: i32 = 0o4000;
-        #[cfg(not(target_os = "linux"))]
-        const O_NONBLOCK: i32 = 0x0004;
-        opts.custom_flags(O_NONBLOCK);
+        const FLAGS: i32 = 0o4000 | 0o400000; // O_NONBLOCK | O_NOFOLLOW
+        #[cfg(target_os = "macos")]
+        const FLAGS: i32 = 0x0004 | 0x0100;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const FLAGS: i32 = 0x0004;
+        opts.custom_flags(FLAGS);
     }
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
@@ -381,11 +420,20 @@ pub fn check_conf_scoped(text: &str, scope: Scope) -> Vec<String> {
         problems.push(format!("conf is oversized (>{MAX_CONF_BYTES} bytes)"));
         return problems;
     }
-    if text
-        .chars()
-        .any(|c| c.is_control() && c != '\n' && c != '\t' && c != '\r')
-    {
-        problems.push("conf contains control characters".into());
+    // ASCII whitespace only, mirroring check-persistence.py:
+    // live-boot splits on space/tab, so a NBSP/Unicode-space
+    // separator Rust's split_whitespace accepted would be one
+    // malformed field to the consumer (false-ready). Bidi,
+    // zero-width and line-separator spoofing chars refuse too.
+    if text.chars().any(|c| {
+        (c.is_control() && c != '\n' && c != '\t' && c != '\r')
+            || (c.is_whitespace() && !matches!(c, ' ' | '\t' | '\r' | '\n'))
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}')
+            || ('\u{200b}'..='\u{200f}').contains(&c)
+            || ('\u{202a}'..='\u{202e}').contains(&c)
+            || ('\u{2066}'..='\u{2069}').contains(&c)
+    }) {
+        problems.push("conf contains control or non-ASCII whitespace characters".into());
         return problems;
     }
     let mut entries: Vec<(&str, &str)> = Vec::new();
@@ -395,11 +443,11 @@ pub fn check_conf_scoped(text: &str, scope: Scope) -> Vec<String> {
             problems.push(format!("line {lineno}: oversized line"));
             continue;
         }
-        let line = raw.trim();
+        let line = raw.trim_matches([' ', '\t', '\r']);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let parts: Vec<&str> = line.split_whitespace().collect();
+        let parts: Vec<&str> = line.split([' ', '\t']).filter(|p| !p.is_empty()).collect();
         if parts.len() != 2 {
             problems.push(format!(
                 "line {lineno}: expected '<path> <option>', got {raw:?}"
@@ -482,9 +530,28 @@ pub fn status_from_reads(
 }
 
 pub fn status_from_facts(cmdline: &str, mounts: &str, label_present: bool) -> PersistenceStatus {
-    let tokens: Vec<&str> = cmdline.split_whitespace().collect();
+    // Kernel cmdline/mounts are ASCII-space separated; Unicode
+    // whitespace (NBSP) inside a token must not split it into a
+    // persistence opt-in the kernel never saw.
+    let tokens: Vec<&str> = cmdline.split_ascii_whitespace().collect();
     let opted_in = tokens.contains(&"persistence");
     let recovery = tokens.contains(&"crabby.recovery=1");
+    // Ambiguous persistence spellings (persistence=1, a bare
+    // persistence-encryption, persistence-read-only, ...) may
+    // or may not engage live-boot; never report them as plain
+    // inactive/active by ignoring the token.
+    if let Some(tok) = tokens.iter().find(|t| {
+        ((t.starts_with("persistence=") || t.starts_with("persistence-"))
+            && !t.starts_with("persistence-encryption="))
+            // NBSP/Unicode-space glued spellings are one token
+            // to the kernel, never an opt-in plus parameter.
+            || (t.contains("persistence")
+                && t.chars().any(|c| c.is_whitespace() && !c.is_ascii_whitespace()))
+    }) {
+        return PersistenceStatus::Inconsistent(format!(
+            "ambiguous persistence parameter {tok:?} (not guessed)"
+        ));
+    }
     let enc_tokens: Vec<&str> = tokens
         .iter()
         .filter_map(|t| t.strip_prefix("persistence-encryption="))
@@ -501,14 +568,32 @@ pub fn status_from_facts(cmdline: &str, mounts: &str, label_present: bool) -> Pe
     // reference the persistence mount (upperdir/lowerdir),
     // counts; its absence after opt-in is the inconsistency.
     let overlay_mounted = mounts.lines().any(|l| {
-        let f: Vec<&str> = l.split_whitespace().collect();
-        f.get(2) == Some(&"overlay")
-            && (f
-                .get(1)
-                .is_some_and(|m| *m == "/home" || m.starts_with("/home/"))
-                || f.get(3).is_some_and(|o| o.contains("persistence")))
+        let f: Vec<&str> = l.split_ascii_whitespace().collect();
+        // A real /proc/mounts line has exactly six fields; a
+        // truncated/hostile line is not evidence. The overlay
+        // must be writable (ro persistence keeps nothing) and
+        // either on the persisted home itself or backed by a
+        // path with an exact `persistence` component — a mere
+        // substring (upperdir=/run/notpersistence-evil) or an
+        // unrelated /home/<other> overlay proves nothing.
+        if f.len() != 6 || f[0] != "overlay" || f[2] != "overlay" {
+            return false;
+        }
+        let opts: Vec<&str> = f[3].split(',').collect();
+        if !opts.contains(&"rw") || opts.contains(&"ro") {
+            return false;
+        }
+        if f[1] == PERSISTED_HOME {
+            return true;
+        }
+        opts.iter().any(|o| {
+            o.split_once('=').is_some_and(|(k, v)| {
+                matches!(k, "upperdir" | "workdir" | "lowerdir")
+                    && v.split('/').any(|seg| seg == "persistence")
+            })
+        })
     });
-    if recovery && opted_in {
+    if recovery && (opted_in || enc_token.is_some()) {
         return PersistenceStatus::Inconsistent(
             "recovery boot carries persistence parameters (recovery must not              mount the persistent home)"
                 .into(),
@@ -539,6 +624,12 @@ pub fn status_from_facts(cmdline: &str, mounts: &str, label_present: bool) -> Pe
     if !overlay_mounted {
         return PersistenceStatus::Inconsistent(
             "opted into persistence but no overlay mount is present              (partition missing, unlock failed, or conf rejected)"
+                .into(),
+        );
+    }
+    if !label_present {
+        return PersistenceStatus::Inconsistent(
+            "overlay present but no filesystem labelled 'persistence' is visible              (facts disagree, not guessed)"
                 .into(),
         );
     }
@@ -887,5 +978,106 @@ mod tests {
             status_from_reads(Ok("boot=live".into()), Ok(String::new()), false),
             PersistenceStatus::NotActive
         );
+    }
+
+    #[test]
+    fn unicode_whitespace_and_spoof_chars_are_not_separators() {
+        // NBSP: split_whitespace accepted this; live-boot sees
+        // one malformed field. Zero-width/bidi spoofing too.
+        assert!(!check_conf("/home/crabby\u{a0}union\n").is_empty());
+        assert!(!check_conf("/home/crabby\u{2003}union\n").is_empty());
+        assert!(!check_conf("\u{feff}/home/crabby union\n").is_empty());
+        assert!(!check_conf("/home/crabby union\u{202e}\n").is_empty());
+        assert!(!check_conf("/home/crabby\r union\n").is_empty(), "lone CR");
+        assert!(check_conf("  /home/crabby   union  \n").is_empty());
+    }
+
+    #[test]
+    fn status_ambiguous_tokens_and_weak_overlay_evidence_refuse() {
+        let overlay = "overlay /home/crabby overlay rw,relatime 0 0\n";
+        // persistence=1 / persistence-read-only are not ignored.
+        for cmd in [
+            "persistence=1 persistence-encryption=luks",
+            "persistence persistence-encryption=luks persistence-read-only",
+            "crabby.recovery=1 persistence=1",
+            // Recovery carrying only the encryption parameter.
+            "crabby.recovery=1 persistence-encryption=luks",
+            // NBSP does not split a cmdline token for the kernel.
+            "persistence\u{a0}persistence-encryption=luks",
+        ] {
+            assert!(
+                matches!(
+                    status_from_facts(cmd, overlay, true),
+                    PersistenceStatus::Inconsistent(_)
+                ),
+                "{cmd:?}"
+            );
+        }
+        let cmd = "persistence persistence-encryption=luks";
+        for mounts in [
+            // Substring is not a persistence path component.
+            "overlay / overlay rw,upperdir=/run/notpersistence-evil/rw 0 0\n",
+            // Unrelated home overlay.
+            "overlay /home/other overlay rw,relatime 0 0\n",
+            // Read-only overlay keeps nothing.
+            "overlay /home/crabby overlay ro,relatime 0 0\n",
+            // Truncated mounts line is not evidence.
+            "overlay /home/crabby overlay\n",
+            // Non-overlay source name.
+            "evil /home/crabby overlay rw,relatime 0 0\n",
+        ] {
+            assert!(
+                matches!(
+                    status_from_facts(cmd, mounts, true),
+                    PersistenceStatus::Inconsistent(_)
+                ),
+                "{mounts:?}"
+            );
+        }
+        // Overlay without a visible persistence label disagrees.
+        assert!(matches!(
+            status_from_facts(cmd, overlay, false),
+            PersistenceStatus::Inconsistent(_)
+        ));
+    }
+
+    #[test]
+    fn non_disk_device_nodes_refuse() {
+        for bad in [
+            "/dev/null",
+            "/dev/zero",
+            "/dev/urandom",
+            "/dev/tty1",
+            "/dev/console",
+            "/dev/mem",
+            "/dev/watchdog0",
+            "/dev/ram0",
+        ] {
+            assert!(!valid_persistence_device(bad), "{bad}");
+            let plan = PersistencePlan {
+                device: bad.into(),
+                confirmed_device: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(!plan.validate(ok_facts()).is_ok(), "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_conf_file_refuses_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-installer-conf-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.conf");
+        std::fs::write(&real, TEMPLATE_CONF).unwrap();
+        let link = dir.join("link.conf");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_conf_file(&link).is_err(), "symlinked conf refused");
+        assert_eq!(read_conf_file(&real).unwrap(), TEMPLATE_CONF);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

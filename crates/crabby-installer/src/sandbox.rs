@@ -152,16 +152,40 @@ fn decode_mount_field(field: &str) -> PathBuf {
 /// Mountpoints and mount sources from /proc/mounts text, with
 /// kernel octal escapes decoded so space-containing paths
 /// match the real filesystem path.
+/// Cap matching `execute_sandbox`'s kernel-text read; the
+/// fixture entry point enforces it too so a hostile mount
+/// table cannot force unbounded allocation here.
+const MAX_MOUNTS_BYTES: usize = 4 * 1024 * 1024;
+
 fn mounted_paths(mounts_text: &str) -> Vec<PathBuf> {
     let mut v = Vec::new();
     for line in mounts_text.lines() {
-        let mut fields = line.split_whitespace();
+        let mut fields = line.split_ascii_whitespace();
         if let (Some(source), Some(point)) = (fields.next(), fields.next()) {
             v.push(decode_mount_field(source));
             v.push(decode_mount_field(point));
         }
     }
     v
+}
+
+/// A mount table that does not parse cannot prove the image
+/// is unmounted: every non-empty line must be a real
+/// /proc/mounts record (six fields, numeric dump/pass).
+/// Silently skipping a malformed line could skip exactly the
+/// mount the refusal depends on.
+fn mounts_well_formed(mounts_text: &str) -> bool {
+    mounts_text.lines().all(|line| {
+        if line.trim().is_empty() {
+            return true;
+        }
+        let f: Vec<&str> = line.split_ascii_whitespace().collect();
+        f.len() == 6
+            && f[4].bytes().all(|b| b.is_ascii_digit())
+            && f[5].bytes().all(|b| b.is_ascii_digit())
+            && !f[4].is_empty()
+            && !f[5].is_empty()
+    })
 }
 
 /// First existing parent component of `path` that is a symlink,
@@ -227,6 +251,17 @@ pub fn execute_sandbox_with_mounts(
     mounts_text: &str,
 ) -> Result<SandboxReport, Vec<Refusal>> {
     let mut refusals: Vec<Refusal> = Vec::new();
+    if mounts_text.len() > MAX_MOUNTS_BYTES {
+        refusals.push(refusal(
+            "mount-table-oversized",
+            "mount table exceeds the size cap; cannot prove image path is unmounted".into(),
+        ));
+    } else if !mounts_well_formed(mounts_text) {
+        refusals.push(refusal(
+            "mount-table-malformed",
+            "mount table does not parse; cannot prove image path is unmounted".into(),
+        ));
+    }
 
     // --- plan side: sealed manifest + structured geometry ---
     let manifest = match build_manifest(state) {
@@ -238,7 +273,20 @@ pub fn execute_sandbox_with_mounts(
             None
         }
     };
-    let bundle = build_config_bundle(state).ok();
+    let bundle = match build_config_bundle(state) {
+        Ok(b) => Some(b),
+        Err(report) => {
+            // build_manifest already surfaces bundle errors;
+            // only add them here if it somehow sealed anyway,
+            // so the missing bundle refuses instead of panicking.
+            if manifest.is_some() {
+                for issue in report.errors() {
+                    refusals.push(refusal("plan-invalid", issue.message.clone()));
+                }
+            }
+            None
+        }
+    };
     if state.mode != PartitionMode::EraseDisk {
         refusals.push(refusal(
             "mode-not-sandboxable",
@@ -249,7 +297,29 @@ pub fn execute_sandbox_with_mounts(
     }
     let mut required_bytes: u64 = 0;
     if let Some(bundle) = &bundle {
+        if bundle.partitions.is_empty() {
+            refusals.push(refusal(
+                "layout-unmodelled",
+                "plan has no partitions; nothing to lay out".into(),
+            ));
+        }
+        let mut starts: Vec<u64> = Vec::new();
         for p in &bundle.partitions {
+            if p.size_mib == 0 {
+                refusals.push(refusal(
+                    "layout-unmodelled",
+                    format!("partition {} has zero size", p.device_node),
+                ));
+            }
+            if let Some(start) = p.start_mib {
+                if starts.contains(&start) {
+                    refusals.push(refusal(
+                        "layout-unmodelled",
+                        format!("duplicate partition start offset {start} MiB"),
+                    ));
+                }
+                starts.push(start);
+            }
             match p.end_mib() {
                 Some(end) => required_bytes = required_bytes.max(end.saturating_mul(MIB)),
                 None => refusals.push(refusal(
@@ -384,6 +454,23 @@ pub fn execute_sandbox_with_mounts(
                             ));
                         }
                     }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        // A hard link aliases another path (e.g.
+                        // a system file) under an innocent name;
+                        // writing through it corrupts that file.
+                        if meta.is_file() && meta.nlink() > 1 {
+                            refusals.push(refusal(
+                                "hardlink-target",
+                                format!(
+                                    "image {} has {} hard links; multiply-linked images are refused",
+                                    image.display(),
+                                    meta.nlink()
+                                ),
+                            ));
+                        }
+                    }
                     if !meta.is_file() {
                         refusals.push(refusal(
                             "not-regular-file",
@@ -426,8 +513,12 @@ pub fn execute_sandbox_with_mounts(
     if !refusals.is_empty() {
         return Err(refusals);
     }
-    let manifest = manifest.expect("manifest present when no refusals");
-    let bundle = bundle.expect("bundle present when no refusals");
+    let (Some(manifest), Some(bundle)) = (manifest, bundle) else {
+        return Err(vec![refusal(
+            "plan-invalid",
+            "plan did not seal a manifest and layout".into(),
+        )]);
+    };
 
     // --- write inert layout metadata, image file only ---
     let mut opts = OpenOptions::new();
@@ -468,6 +559,12 @@ pub fn execute_sandbox_with_mounts(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(vec![refusal(
+                "hardlink-target",
+                "opened image is multiply linked; refusing".into(),
+            )]);
+        }
         if validated_id != Some((meta.dev(), meta.ino())) {
             return Err(vec![refusal(
                 "image-changed",
@@ -482,6 +579,26 @@ pub fn execute_sandbox_with_mounts(
                 "opened image is a device; the sandbox writes regular files only".into(),
             )]);
         }
+    }
+
+    // Every header block must fit inside the existing image:
+    // writing past EOF would extend a file the sandbox promises
+    // never to create, truncate or extend.
+    let header_fits = |offset: u64| {
+        offset
+            .checked_add(HEADER_BYTES as u64)
+            .is_some_and(|end| end <= meta.len())
+    };
+    if !header_fits(0)
+        || bundle.partitions.iter().any(|p| {
+            p.start_mib
+                .is_none_or(|s| !header_fits(s.saturating_mul(MIB)))
+        })
+    {
+        return Err(vec![refusal(
+            "image-too-small",
+            "image is too small for the layout header blocks; refusing to extend it".into(),
+        )]);
     }
 
     let mut actions = vec![
@@ -515,7 +632,15 @@ pub fn execute_sandbox_with_mounts(
 
     let mut blocks = 1usize;
     for p in &bundle.partitions {
-        let start_mib = p.start_mib.expect("checked above");
+        let Some(start_mib) = p.start_mib else {
+            return Err(vec![refusal(
+                "layout-unmodelled",
+                format!(
+                    "partition {} reuses an existing partition with no probed offset",
+                    p.device_node
+                ),
+            )]);
+        };
         let lines = vec![
             SANDBOX_MAGIC.to_string(),
             "inert partition header: no filesystem was created here".into(),
@@ -796,5 +921,57 @@ mod tests {
             decode_mount_field("/mnt/My\\040USB"),
             PathBuf::from("/mnt/My USB")
         );
+    }
+
+    #[test]
+    fn malformed_or_oversized_mount_table_refuses_and_writes_nothing() {
+        let state = ready();
+        let img = temp_image("badmounts", 512 * GIB);
+        for mounts in [
+            "garbage\n",
+            "/dev/sda1 /mnt ext4 rw 0\n",
+            "/dev/sda1 /mnt ext4 rw x 0\n",
+            // A well-formed line does not launder a bad one.
+            "/dev/sda1 / ext4 rw 0 0\ntruncated line\n",
+        ] {
+            let err =
+                execute_sandbox_with_mounts(&state, &digest(&state), &img, mounts).unwrap_err();
+            assert!(
+                codes(&err).contains(&"mount-table-malformed"),
+                "{mounts:?}: {err:?}"
+            );
+        }
+        let big = "x".repeat(MAX_MOUNTS_BYTES + 1);
+        let err = execute_sandbox_with_mounts(&state, &digest(&state), &img, &big).unwrap_err();
+        assert!(codes(&err).contains(&"mount-table-oversized"), "{err:?}");
+        let mut buf = [0u8; 16];
+        std::fs::File::open(&img)
+            .unwrap()
+            .read_exact(&mut buf)
+            .unwrap();
+        assert_eq!(buf, [0u8; 16], "refusal must not write");
+        std::fs::remove_dir_all(img.parent().unwrap()).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinked_image_refuses() {
+        // A hard link aliases another file under an innocent
+        // name; the sandbox must not write through it.
+        let state = ready();
+        let img = temp_image("hardlink", 512 * GIB);
+        let alias = img.parent().unwrap().join("alias.img");
+        std::fs::hard_link(&img, &alias).unwrap();
+        for target in [&img, &alias] {
+            let err = execute_sandbox_with_mounts(&state, &digest(&state), target, "").unwrap_err();
+            assert!(codes(&err).contains(&"hardlink-target"), "{err:?}");
+        }
+        let mut buf = [0u8; 16];
+        std::fs::File::open(&img)
+            .unwrap()
+            .read_exact(&mut buf)
+            .unwrap();
+        assert_eq!(buf, [0u8; 16]);
+        std::fs::remove_dir_all(img.parent().unwrap()).ok();
     }
 }

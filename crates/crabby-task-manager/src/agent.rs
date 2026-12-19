@@ -1815,7 +1815,28 @@ impl AgentApi {
             return Err(format!("pid {pid} is not in the latest snapshot"));
         };
         let name = row.proc.name.clone();
+        let start_ticks = row.proc.start_ticks;
         let insp = (self.inspector)(pid);
+        // The backend reads by bare pid; if the pid was reused
+        // since the snapshot, the inspection belongs to a
+        // different process and none of it (exe/cwd/fd paths
+        // above all) may be disclosed under this row's name.
+        // Unknown identity fields (empty/0) cannot disprove.
+        if insp.available
+            && ((!insp.name.is_empty() && insp.name != name)
+                || (insp.start_ticks != 0 && start_ticks != 0 && insp.start_ticks != start_ticks))
+        {
+            self.log(
+                now,
+                "process_inspector",
+                format!("refused inspection of pid {pid}: identity changed since snapshot"),
+                false,
+                "read-only",
+            );
+            return Err(format!(
+                "pid {pid} changed identity since the snapshot; refusing to report a reused pid"
+            ));
+        }
         let paths_allowed = self.permissions.can_read_cmdline;
         if paths_allowed {
             self.log(
@@ -2778,6 +2799,36 @@ mod tests {
         assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
         assert_eq!(api.audit_dropped(), 50);
         assert!(api.audit().iter().all(|e| e.detail.chars().count() <= 513));
+    }
+
+    #[test]
+    fn inspector_refuses_reused_pid_identity() {
+        // Backend returns an inspection belonging to a different
+        // process instance than the snapshot row (pid reused):
+        // nothing may be disclosed under the row's name, even
+        // with the cmdline grant.
+        let backend = |pid: u32| ProcessInspection {
+            pid,
+            name: "someone-else".into(),
+            start_ticks: 999_999,
+            available: true,
+            exe: Some("/home/u/secret".into()),
+            ..ProcessInspection::default()
+        };
+        let mut api = AgentApi::new(
+            snapshot(),
+            AgentPermissions {
+                can_read_cmdline: true,
+                ..AgentPermissions::default()
+            },
+        )
+        .with_inspector_backend(Box::new(backend));
+        let err = api.process_inspector(4242, 1_700_000_200).unwrap_err();
+        assert!(err.contains("reused pid"), "{err}");
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "process_inspector" && !e.ok));
     }
 
     #[test]

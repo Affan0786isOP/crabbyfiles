@@ -151,9 +151,12 @@ pub(crate) fn valid_timezone(tz: &str) -> bool {
     }
     !tz.is_empty() && tz.len() <= 64 && {
         let parts: Vec<&str> = tz.split('/').collect();
-        (1..=3).contains(&parts.len())
+        // Area/City[/Sub] only: a lone component ("America")
+        // names a zoneinfo directory, not a zone file, and
+        // would seal a broken etc/localtime symlink.
+        (2..=3).contains(&parts.len())
             && parts.iter().all(|p| {
-                !p.is_empty()
+                p.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
                     && p.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
             })
@@ -274,7 +277,7 @@ pub(crate) fn valid_role(role: &str) -> bool {
 /// (`nvme0n1` -> `nvme0n1p2`, `mmcblk0` -> `mmcblk0p1`), others
 /// append the number directly (`sda` -> `sda2`). Numbers start
 /// at 1, have no leading zeros, and fit the GPT entry table.
-fn partition_number(disk_device: &str, device: &str) -> Option<u64> {
+pub(crate) fn partition_number(disk_device: &str, device: &str) -> Option<u64> {
     let rest = device.strip_prefix(disk_device)?;
     let digits = if disk_device
         .bytes()
@@ -389,12 +392,13 @@ pub fn parse_request(text: &str) -> Result<HelperRequest, Vec<Refusal>> {
             break;
         }
         if ended {
-            if !line.is_empty() {
-                refusals.push(refusal(
-                    "request-trailing",
-                    "content after manifest_end refuses".into(),
-                ));
-            }
+            // render_request ends at manifest_end + LF, which
+            // lines() does not surface as an extra line: any
+            // line here, blank included, is trailing content.
+            refusals.push(refusal(
+                "request-trailing",
+                "content after manifest_end refuses".into(),
+            ));
             continue;
         }
         if in_manifest {
@@ -409,10 +413,18 @@ pub fn parse_request(text: &str) -> Result<HelperRequest, Vec<Refusal>> {
             Some(("typed_device", v)) if typed_device.is_none() && !v.is_empty() => {
                 typed_device = Some(v.to_string());
             }
-            Some(("approved_digest", v)) if approved_digest.is_none() => {
+            Some(("approved_digest", v)) if approved_digest.is_none() && typed_device.is_some() => {
                 approved_digest = Some(v.to_string());
             }
-            _ if line == "manifest_begin" => in_manifest = true,
+            // Envelope order is canonical: both binding fields
+            // precede the manifest, so one request has exactly
+            // one spelling.
+            _ if line == "manifest_begin"
+                && typed_device.is_some()
+                && approved_digest.is_some() =>
+            {
+                in_manifest = true
+            }
             _ => refusals.push(refusal(
                 "request-unknown-line",
                 format!("unknown or duplicate request line {line:?}"),
@@ -491,12 +503,20 @@ fn unquote_json_str(s: &str) -> Option<String> {
                 'n' => out.push('\n'),
                 'u' => {
                     let hex: String = chars.by_ref().take(4).collect();
-                    if hex.len() != 4 {
+                    if hex.len() != 4
+                        || !hex
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
                         return None;
                     }
                     let n = u32::from_str_radix(&hex, 16).ok()?;
-                    if n >= 0x20 {
-                        return None; // json_str only escapes controls
+                    // json_str spells newline as \n and other
+                    // controls as \u00xx (lowercase): accepting
+                    // \u000a or \u000A too would give one value
+                    // several sealed spellings/digests.
+                    if n >= 0x20 || n == 0x0a {
+                        return None;
                     }
                     out.push(char::from_u32(n)?);
                 }
@@ -562,6 +582,17 @@ pub fn parse_manifest(text: &str) -> Result<ParsedManifest, Vec<Refusal>> {
             format!("manifest exceeds {MAX_REQUEST_BYTES} bytes; refusing whole"),
         )]);
     }
+    if text
+        .lines()
+        .filter(|l| l.starts_with("digest_sha256="))
+        .count()
+        != 1
+    {
+        return Err(vec![refusal(
+            "manifest-digest-line",
+            "manifest must end with exactly one digest_sha256=<64 lowercase hex> line".into(),
+        )]);
+    }
     if !verify_rendered(text) {
         return Err(vec![refusal(
             "manifest-digest",
@@ -593,6 +624,12 @@ pub fn parse_manifest(text: &str) -> Result<ParsedManifest, Vec<Refusal>> {
     let mut job_lines: Vec<&str> = Vec::new();
     let mut file_lines: Vec<&str> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    // Canonical order (scalars in schema order, then
+    // partitions, jobs, files, warnings, digest): a shuffled
+    // resealed manifest is a second spelling of one plan
+    // with a different digest, and the strict parser's whole
+    // point is that the sealed form is unique.
+    let mut last_rank: usize = 0;
     for line in text.lines() {
         if refusals.len() > MAX_REFUSALS {
             break;
@@ -604,6 +641,21 @@ pub fn parse_manifest(text: &str) -> Result<ParsedManifest, Vec<Refusal>> {
             ));
             continue;
         };
+        let rank = match key {
+            "partition" => 100,
+            "job" => 101,
+            "file" => 102,
+            "warning" => 103,
+            "digest_sha256" => 104,
+            k => SCALAR_KEYS.iter().position(|s| *s == k).unwrap_or(105),
+        };
+        if rank < last_rank {
+            refusals.push(refusal(
+                "manifest-order",
+                format!("manifest key {key:?} is out of canonical order"),
+            ));
+        }
+        last_rank = last_rank.max(rank);
         match key {
             "digest_sha256" => {}
             "partition" if partition_lines.len() < MAX_PARTITIONS => partition_lines.push(value),
@@ -626,7 +678,12 @@ pub fn parse_manifest(text: &str) -> Result<ParsedManifest, Vec<Refusal>> {
                 format!("more than {MAX_WARNINGS} warnings in the plan"),
             )),
             "warning" => match unquote_json_str(value) {
-                Some(w) if w.chars().count() <= MAX_WARNING_CHARS => warnings.push(w),
+                Some(w)
+                    if w.chars().count() <= MAX_WARNING_CHARS
+                        && !w.chars().any(|c| c.is_control()) =>
+                {
+                    warnings.push(w)
+                }
                 Some(_) => refusals.push(refusal(
                     "manifest-warning-too-long",
                     format!("warning exceeds {MAX_WARNING_CHARS} characters"),
@@ -849,44 +906,62 @@ pub fn parse_manifest(text: &str) -> Result<ParsedManifest, Vec<Refusal>> {
 
 fn parse_partitions(lines: &[&str], refusals: &mut Vec<Refusal>) -> Vec<ParsedPartition> {
     let mut out = Vec::new();
+    let mut seen_uuids: Vec<String> = Vec::new();
     for line in lines {
         // <device> mount=<m> start_mib=<n|existing> size_mib=<n>
         // fs=<fs> role=<r> format=<bool> uuid=placeholder:<id>
+        // Exact token order: a find-first field search would
+        // accept duplicate/conflicting fields (two mount=
+        // tokens, the second hiding a missing field's slot)
+        // and shuffled spellings of one plan.
         let tokens: Vec<&str> = line.split(' ').collect();
-        let field = |name: &str| {
+        let field = |index: usize, name: &str| {
             tokens
-                .iter()
-                .find_map(|t| t.strip_prefix(name).and_then(|r| r.strip_prefix('=')))
+                .get(index)
+                .and_then(|t| t.strip_prefix(name))
+                .and_then(|r| r.strip_prefix('='))
         };
         let parsed = (|| {
             if tokens.len() != 8 {
                 return None;
             }
-            let start_mib = match field("start_mib")? {
+            let start_mib = match field(2, "start_mib")? {
                 "existing" => None,
                 v => Some(parse_uint(v)?),
             };
-            // Placeholder UUIDs must stay labelled placeholders;
+            // Placeholder UUIDs must stay labelled placeholders
+            // in the generator's exact form
+            // (placeholder:00000000-0000-4000-8000-<number>):
             // real UUIDs are read back after formatting, never
-            // trusted from the manifest.
-            let uuid = field("uuid")?;
-            if !uuid.starts_with("placeholder:")
-                || uuid.len() == "placeholder:".len()
-                || uuid.len() > 64
-                || !uuid
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.'))
+            // trusted from the manifest, and a placeholder
+            // naming a different partition number than the
+            // device node is a conflicting plan, not a variant.
+            let uuid = field(7, "uuid")?.strip_prefix("placeholder:")?;
+            let device_number: u64 = tokens[0]
+                .bytes()
+                .rev()
+                .take_while(|b| b.is_ascii_digit())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|b| b as char)
+                .collect::<String>()
+                .parse()
+                .ok()?;
+            if uuid != format!("00000000-0000-4000-8000-{device_number:012}")
+                || seen_uuids.iter().any(|seen| seen == uuid)
             {
                 return None;
             }
+            seen_uuids.push(uuid.to_string());
             Some(ParsedPartition {
                 device: tokens[0].to_string(),
-                mount: field("mount")?.to_string(),
+                mount: field(1, "mount")?.to_string(),
                 start_mib,
-                size_mib: parse_uint(field("size_mib")?)?,
-                fs: field("fs")?.to_string(),
-                role: field("role")?.to_string(),
-                format: parse_bool(field("format")?)?,
+                size_mib: parse_uint(field(3, "size_mib")?)?,
+                fs: field(4, "fs")?.to_string(),
+                role: field(5, "role")?.to_string(),
+                format: parse_bool(field(6, "format")?)?,
             })
         })();
         match parsed {
@@ -983,6 +1058,17 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
     // order, required core, sealed destructive count.
     let mut last_rank: Option<usize> = None;
     for job in &m.jobs {
+        // Generator weights are 1..=45; zero/huge weights are
+        // a progress-denominator lie, not a plan variant.
+        if !(1..=100).contains(&job.weight) {
+            refusals.push(refusal(
+                "job-weight",
+                format!(
+                    "job {:?} weight {} is outside 1..=100",
+                    job.module, job.weight
+                ),
+            ));
+        }
         match JOB_TABLE.iter().position(|(name, _)| *name == job.module) {
             None => refusals.push(refusal(
                 "job-not-allowlisted",
@@ -1102,13 +1188,22 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
         let inconsistent = (p.role == "esp") != (p.mount == "/boot/efi")
             || (p.role == "swap") != (p.mount == "swap")
             || (p.role == "bios_grub") != (p.mount == "bios_grub")
-            || (p.role == "home" && p.mount != "/home")
+            || (p.role == "home") != (p.mount == "/home")
             || (p.role == "luks" && (p.mount != "/" || !m.encrypt_root))
+            || (p.mount == "/" && p.role != if m.encrypt_root { "luks" } else { "root" })
+            || (!matches!(
+                p.mount.as_str(),
+                "/" | "/boot/efi" | "/home" | "swap" | "bios_grub"
+            ) && p.role != "root")
             || (p.mount == "/boot/efi" && !matches!(p.fs.as_str(), "fat32" | "vfat"))
             || (p.mount == "swap" && p.fs != "swap")
             || (p.mount == "bios_grub" && (p.fs != "none" || p.format))
             || (p.mount == "/home" && !matches!(p.fs.as_str(), "ext4" | "btrfs" | "xfs"))
-            || (p.mount == "/" && !matches!(p.fs.as_str(), "ext4" | "btrfs"));
+            || (p.mount == "/" && !matches!(p.fs.as_str(), "ext4" | "btrfs"))
+            || (matches!(
+                p.mount.as_str(),
+                "/boot" | "/var" | "/var/log" | "/tmp" | "/opt" | "/srv" | "/usr" | "/usr/local"
+            ) && !matches!(p.fs.as_str(), "ext4" | "ext3" | "ext2" | "btrfs" | "xfs"));
         if inconsistent {
             refusals.push(refusal(
                 "partition-inconsistent",
@@ -1126,6 +1221,44 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
                     p.device, p.size_mib, m.disk_size_gib
                 ),
             ));
+        }
+        // Minimum sizes and format discipline, mirroring
+        // configgen: the helper must not call a 1 MiB root,
+        // a reformatted shared ESP (however its offset is
+        // spelled), or an unformatted root "validated".
+        let min_mib: u64 = match p.mount.as_str() {
+            "/" => 16 * 1024,
+            "/boot/efi" => 256,
+            "/home" => 1024,
+            "swap" => 256,
+            _ => 1,
+        };
+        if p.size_mib < min_mib {
+            refusals.push(refusal(
+                "partition-too-small",
+                format!(
+                    "partition {:?} ({}) is {} MiB; minimum is {min_mib} MiB",
+                    p.device, p.mount, p.size_mib
+                ),
+            ));
+        }
+        let required_format: Option<bool> = match p.mount.as_str() {
+            "/" | "swap" => Some(true),
+            "bios_grub" => Some(false),
+            "/boot/efi" => Some(m.mode == "erase-disk"),
+            "/home" if m.mode != "manual" => Some(true),
+            _ => None,
+        };
+        if let Some(required) = required_format {
+            if p.format != required {
+                refusals.push(refusal(
+                    "partition-format",
+                    format!(
+                        "partition {:?} ({}) format={} but the plan rules require format={required}",
+                        p.device, p.mount, p.format
+                    ),
+                ));
+            }
         }
         total_mib = total_mib.saturating_add(p.size_mib);
         match p.start_mib {
@@ -1248,10 +1381,36 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
             "BIOS bootloader but the layout contains an EFI system partition".into(),
         ));
     }
-    // LUKS boot files and the two-secret protocol file are
-    // part of the sealed plan: present iff they apply.
+    // The generated bundle is part of the sealed plan:
+    // every core config file present (exact spelling,
+    // append/symlink annotations included), conditional
+    // files present iff they apply. A resealed manifest
+    // missing etc/fstab or the account files, carrying an
+    // autologin drop-in for a non-autologin plan, or naming
+    // an admin user with no sudoers drop-in is not the plan
+    // the Summary step approved.
     let has_file = |path: &str| m.files.iter().any(|f| f.path == path);
-    for (path, needed, what) in [
+    let grub_bootloader = m.bootloader.starts_with("GRUB");
+    let sudoers_dropin = format!("etc/sudoers.d/{}", m.username);
+    let mut file_rules: Vec<(&str, bool, &str)> = vec![
+        ("etc/locale.conf", true, "locale config"),
+        ("etc/vconsole.conf", true, "console keymap"),
+        ("etc/default/keyboard", true, "keyboard config"),
+        ("etc/timezone", true, "timezone file"),
+        ("etc/localtime (symlink)", true, "localtime symlink"),
+        ("etc/fstab", true, "fstab"),
+        ("etc/passwd (append)", true, "passwd entry"),
+        ("etc/group (append)", true, "group entry"),
+        ("etc/shadow (append)", true, "shadow entry"),
+        ("etc/hostname", true, "hostname file"),
+        ("etc/hosts", true, "hosts file"),
+        (
+            "etc/crabby/install-secrets.conf",
+            true,
+            "two-secret protocol file",
+        ),
+        ("etc/default/grub", grub_bootloader, "GRUB defaults"),
+        ("boot/grub/grub.cfg", grub_bootloader, "GRUB config"),
         ("etc/crypttab", m.encrypt_root, "LUKS crypttab"),
         (
             "etc/cryptsetup-initramfs/conf-hook",
@@ -1259,11 +1418,25 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
             "cryptsetup-initramfs conf-hook",
         ),
         (
-            "etc/crabby/install-secrets.conf",
-            true,
-            "two-secret protocol file",
+            "etc/lightdm/lightdm.conf.d/50-crabby-autologin.conf",
+            m.autologin,
+            "autologin drop-in",
         ),
-    ] {
+        // The generator seals the systemd-boot alternative
+        // entry set on every UEFI plan, GRUB included.
+        (
+            "EFI/loader/loader.conf",
+            uefi_bootloader,
+            "systemd-boot loader config",
+        ),
+        (
+            "EFI/loader/entries/crabby.conf",
+            uefi_bootloader,
+            "systemd-boot entry",
+        ),
+    ];
+    file_rules.push((sudoers_dropin.as_str(), m.admin, "sudoers drop-in"));
+    for (path, needed, what) in file_rules {
         if needed && !has_file(path) {
             refusals.push(refusal(
                 "plan-inconsistent",
@@ -1273,14 +1446,21 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
         if !needed && has_file(path) {
             refusals.push(refusal(
                 "plan-inconsistent",
-                format!("unencrypted plan carries {path} ({what})"),
+                format!("plan carries {path} ({what}) but it does not apply"),
             ));
         }
     }
 
     // Files: contained relative paths under the target root,
     // sane modes, sealed hashes, bounded sizes, no duplicates
-    // on the bare path (append/symlink suffix stripped).
+    // on the bare path (append/symlink suffix stripped), in
+    // the canonical sorted order build_manifest seals.
+    if m.files.windows(2).any(|w| w[0].path >= w[1].path) {
+        refusals.push(refusal(
+            "file-order",
+            "generated files are not in canonical sorted order".into(),
+        ));
+    }
     let mut seen: Vec<&str> = Vec::new();
     for f in &m.files {
         let (bare, suffix) = if let Some(b) = f.path.strip_suffix(" (append)") {
@@ -1378,8 +1558,15 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
                             format!("symlink {:?} must seal mode 0777, not {:?}", f.path, f.mode),
                         ));
                     }
-                } else if mode & 0o7000 != 0 || mode & 0o002 != 0 {
-                    // No setuid/setgid/sticky, never world-writable.
+                } else if mode & 0o7000 != 0
+                    || mode & 0o022 != 0
+                    || mode & 0o111 != 0
+                    || mode & 0o400 == 0
+                {
+                    // Generated config: no setuid/setgid/
+                    // sticky, never group/world-writable, never
+                    // executable, and owner-readable (a 0000
+                    // fstab is a broken install, not a variant).
                     refusals.push(refusal(
                         "file-mode",
                         format!(
@@ -1403,11 +1590,11 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
                 format!("generated file {:?} has a malformed sha256", f.path),
             ));
         }
-        if f.bytes > MAX_FILE_BYTES {
+        if f.bytes == 0 || f.bytes > MAX_FILE_BYTES {
             refusals.push(refusal(
                 "file-oversized",
                 format!(
-                    "generated file {:?} seals {} bytes, over the {MAX_FILE_BYTES} cap",
+                    "generated file {:?} seals {} bytes; generated config is non-empty and capped at {MAX_FILE_BYTES}",
                     f.path, f.bytes
                 ),
             ));
@@ -1423,6 +1610,21 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
 /// identity check in `validate_request`.
 pub fn validate_binding(req: &HelperRequest, manifest: &ParsedManifest) -> Vec<Refusal> {
     let mut refusals = Vec::new();
+    // ParsedManifest fields are pub: a hand-built/mutated one
+    // must not bind by matching its own forged digest/device
+    // strings. Shape-check both sides of the binding.
+    if !is_hex64(&manifest.digest_hex) || !is_hex64(&req.approved_digest) {
+        refusals.push(refusal(
+            "digest-malformed",
+            "approved/sealed digest must be 64 lowercase hex characters".into(),
+        ));
+    }
+    if !valid_disk_device(&manifest.disk_device) || !valid_disk_device(&req.typed_device) {
+        refusals.push(refusal(
+            "typed-confirmation-malformed",
+            "typed/sealed device must be a plain /dev node".into(),
+        ));
+    }
     if req.typed_device != manifest.disk_device {
         refusals.push(refusal(
             "typed-confirmation-mismatch",
@@ -1468,17 +1670,33 @@ pub fn validate_request(
     probed: &[ProbedDisk],
 ) -> Vec<Refusal> {
     let mut refusals = validate_binding(req, manifest);
-    let matches: Vec<&ProbedDisk> = probed
-        .iter()
-        .filter(|d| d.disk.device == manifest.disk_device)
-        .collect();
+    // Bounded scan, no collection: a hostile/buggy probe
+    // list must not make validation allocate per entry.
+    let mut matches: Vec<&ProbedDisk> = Vec::new();
+    for d in probed.iter().take(4096) {
+        if d.disk.device == manifest.disk_device {
+            matches.push(d);
+            if matches.len() > 1 {
+                break;
+            }
+        }
+    }
+    if probed.len() > 4096 {
+        refusals.push(refusal(
+            "target-probe-oversized",
+            format!(
+                "probe returned {} disks; refusing an unbounded identity scan",
+                probed.len()
+            ),
+        ));
+    }
     if matches.len() > 1 {
         // Ambiguous identity: two probed entries claim the
         // target device, so neither can be trusted as it.
         refusals.push(refusal(
             "target-probe-duplicate",
             format!(
-                "the helper's probe returned {} entries for {:?}; identity is ambiguous",
+                "the helper's probe returned at least {} entries for {:?}; identity is ambiguous",
                 matches.len(),
                 manifest.disk_device
             ),
@@ -1572,7 +1790,7 @@ pub fn validate_request(
                     ),
                 ));
             }
-            for r in &found.refusals {
+            for r in found.refusals.iter().take(MAX_REFUSALS) {
                 let code = match r {
                     TargetRefusal::BootMedium => "boot-medium",
                     TargetRefusal::HostsRunningRoot => "hosts-running-root",
@@ -1625,8 +1843,15 @@ fn sanitize_field(v: &str) -> String {
 }
 
 pub fn event_line(kind: &str, fields: &[(&str, &str)]) -> String {
-    let mut out = format!("event={}", sanitize_field(kind));
-    for (k, v) in fields {
+    // Bounded: kind/keys/values are short codes, digests and
+    // device nodes; truncating a hostile oversized field
+    // fails any downstream binding closed instead of
+    // allocating an unbounded event line.
+    let truncate = |s: &str| -> String { sanitize_field(s).chars().take(256).collect() };
+    let mut out = format!("event={}", truncate(kind));
+    for (k, v) in fields.iter().take(32) {
+        let (k, v) = (truncate(k), truncate(v));
+        let (k, v) = (k.as_str(), v.as_str());
         // Values are helper-generated (codes, digests, device
         // nodes); refuse anything that could forge a field.
         out.push_str(&format!(" {}={}", sanitize_field(k), sanitize_field(v)));
@@ -1647,7 +1872,11 @@ pub fn audit_line(
 ) -> String {
     let digest = manifest.map(|m| m.digest_hex.as_str()).unwrap_or("-");
     let device = manifest.map(|m| m.disk_device.as_str()).unwrap_or("-");
-    let codes: Vec<String> = refusals.iter().map(|r| sanitize_field(r.code)).collect();
+    let codes: Vec<String> = refusals
+        .iter()
+        .take(MAX_REFUSALS + 1)
+        .map(|r| sanitize_field(r.code).chars().take(64).collect())
+        .collect();
     // Every interpolated field is sanitised exactly like an
     // event value: a hostile timestamp/device/verdict string
     // cannot forge fields or extra audit lines.
@@ -1696,6 +1925,14 @@ fn effective_uid() -> Option<u32> {
 /// is synced before success is reported.
 pub fn append_audit_log(path: &Path, line: &str) -> Result<(), String> {
     use std::io::Write;
+    // One bounded, LF-terminated record: anything else could
+    // forge extra audit lines or fill the log in one call.
+    if line.len() > 4096
+        || !line.ends_with('\n')
+        || line[..line.len() - 1].chars().any(|c| c.is_control())
+    {
+        return Err("audit record is not a single bounded line; refusing".into());
+    }
     if !path.is_absolute() {
         return Err(format!("audit log path {path:?} is not absolute; refusing"));
     }
@@ -1889,6 +2126,16 @@ impl Secret {
             }
             return Err("secret must be a single line without NUL bytes".into());
         }
+        // Both secrets are typed text: non-UTF-8 bytes would
+        // hash/unlock to a credential the user cannot type at
+        // the login/LUKS prompt, and lossy character counting
+        // would misjudge the length floor.
+        if std::str::from_utf8(&bytes).is_err() {
+            for b in &mut bytes {
+                *b = 0;
+            }
+            return Err("secret must be valid UTF-8 text".into());
+        }
         Ok(Secret(bytes))
     }
 
@@ -1899,7 +2146,12 @@ impl Secret {
     /// Character count (UTF-8 aware) for the length floor;
     /// never rendered or logged.
     pub fn char_len(&self) -> usize {
-        String::from_utf8_lossy(&self.0).chars().count()
+        // from_bytes guarantees UTF-8; the byte-length
+        // fallback only covers a hand-constructed value and
+        // never undercounts.
+        std::str::from_utf8(&self.0)
+            .map(|s| s.chars().count())
+            .unwrap_or(self.0.len())
     }
 
     /// Raw bytes for the one legitimate consumer: the GUI
@@ -2735,7 +2987,7 @@ mod tests {
             (
                 "/dev/nvme0n1p2 mount=/",
                 "/dev/nvme0n1 mount=/",
-                "partition-device-unbound",
+                "manifest-malformed-partition",
             ),
             (
                 "/dev/nvme0n1p2 mount=/",
@@ -2745,7 +2997,9 @@ mod tests {
             (
                 "/dev/nvme0n1p1 mount=",
                 "/dev/nvme0n1p2 mount=",
-                "partition-duplicate-device",
+                // Placeholder UUID binds to p1, so the duplicate
+                // device is caught as malformed at parse time.
+                "manifest-malformed-partition",
             ),
             ("mount=/boot/efi", "mount=/etc", "partition-mount"),
             ("fs=ext4 role=root", "fs=ntfs role=root", "partition-fs"),
@@ -2995,5 +3249,109 @@ mod tests {
         // encrypt_root without a luks job refuses.
         let encrypt = reseal(&text, "encrypt_root=false", "encrypt_root=true");
         assert!(codes(&encrypt).contains(&"plan-inconsistent"));
+    }
+
+    #[test]
+    fn resealed_false_ready_plans_refuse() {
+        let (text, _, _) = sealed();
+        let body = text.split("digest_sha256=").next().unwrap().to_string();
+        let reseal_lines = |f: &dyn Fn(&str) -> Option<String>| -> String {
+            let out: String = body
+                .lines()
+                .filter_map(|l| f(l))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            seal_body(&out)
+        };
+        // Tiny root (geometry fits, install cannot).
+        let tiny_root = reseal_lines(&|l| {
+            if l.starts_with("partition=") && l.contains(" mount=/ ") {
+                let mut parts: Vec<&str> = l.split(' ').collect();
+                for part in &mut parts {
+                    if part.starts_with("size_mib=") {
+                        *part = "size_mib=1";
+                    }
+                }
+                Some(parts.join(" "))
+            } else {
+                Some(l.to_string())
+            }
+        });
+        assert!(codes(&tiny_root).contains(&"partition-too-small"));
+        // Missing core config file.
+        let no_fstab = reseal_lines(&|l| {
+            if l.contains("\"etc/fstab\"") {
+                None
+            } else {
+                Some(l.to_string())
+            }
+        });
+        assert!(codes(&no_fstab).contains(&"plan-inconsistent"));
+        // Autologin flag flipped without its drop-in (and
+        // admin without sudoers is the same shape).
+        assert!(codes(&reseal(&text, "autologin=false", "autologin=true"))
+            .contains(&"plan-inconsistent"));
+        // Duplicate/conflicting partition field token.
+        let dup_field = reseal(&text, " mount=/boot/efi ", " mount=/boot/efi mount=/ ");
+        assert!(codes(&dup_field).contains(&"manifest-malformed-partition"));
+        // Placeholder naming another partition number.
+        let bad_placeholder = reseal(
+            &text,
+            "uuid=placeholder:00000000-0000-4000-8000-000000000001",
+            "uuid=placeholder:00000000-0000-4000-8000-000000000099",
+        );
+        assert!(codes(&bad_placeholder).contains(&"manifest-malformed-partition"));
+        // Shuffled canonical order (job line before scalars end).
+        let mut lines: Vec<&str> = body.lines().collect();
+        let job_at = lines.iter().position(|l| l.starts_with("job=")).unwrap();
+        let job_line = lines.remove(job_at);
+        lines.insert(0, job_line);
+        let shuffled = seal_body(&format!("{}\n", lines.join("\n")));
+        assert!(codes(&shuffled).contains(&"manifest-order"));
+        // Zero/huge job weight, zero-byte and group-writable files.
+        assert!(codes(&reseal(&text, "weight=10", "weight=0")).contains(&"job-weight"));
+        assert!(codes(&reseal(&text, "weight=10", "weight=4294967295")).contains(&"job-weight"));
+        let zero_file = reseal_lines(&|l| {
+            if l.contains("\"etc/fstab\"") {
+                let mut parts: Vec<&str> = l.split(' ').collect();
+                for part in &mut parts {
+                    if part.starts_with("bytes=") {
+                        *part = "bytes=0";
+                    }
+                }
+                Some(parts.join(" "))
+            } else {
+                Some(l.to_string())
+            }
+        });
+        assert!(codes(&zero_file).contains(&"file-oversized"));
+        assert!(codes(&reseal(
+            &text,
+            "\"etc/fstab\" mode=0644",
+            "\"etc/fstab\" mode=0664"
+        ))
+        .contains(&"file-mode"));
+        // Non-UTF-8 secret bytes refuse; audit forging refuses.
+        assert!(Secret::from_bytes(vec![0xff; 16]).is_err());
+        let dir = std::env::temp_dir();
+        assert!(append_audit_log(&dir.join("crabby-audit-forge-test.log"), "a\nb\n").is_err());
+    }
+
+    #[test]
+    fn request_envelope_order_and_trailing_blank_refuse() {
+        let (text, digest, device) = sealed();
+        let req = HelperRequest {
+            typed_device: device.clone(),
+            approved_digest: digest.clone(),
+            manifest_text: text.clone(),
+        };
+        let rendered = render_request(&req);
+        assert!(parse_request(&rendered).is_ok());
+        assert!(parse_request(&format!("{rendered}\n")).is_err());
+        // Manifest before the binding fields.
+        let reordered = format!(
+            "crabby-installer-helper-request schema=1\nmanifest_begin\n{text}manifest_end\ntyped_device={device}\napproved_digest={digest}\n"
+        );
+        assert!(parse_request(&reordered).is_err());
     }
 }

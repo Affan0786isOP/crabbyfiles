@@ -79,8 +79,11 @@ pub enum ElfError {
     SegmentOverflow,    // vaddr+memsz wraps
     FileszExceedsMemsz,
     EmptySegment,
-    BadAlignment,     // p_align not a power of two, or vaddr/offset incongruent
-    WriteExecute,     // W+X segment or page
+    BadAlignment, // p_align not a power of two, or vaddr/offset incongruent
+    WriteExecute,
+    /// Segments sharing a page with differing permissions:
+    /// the page PTE would union them, widening the stricter one.
+    MixedPagePermissions, // W+X segment or page
     NoPermissions,    // PT_LOAD with no R/W/X at all
     UnknownFlags,     // flag bits outside R/W/X
     OutsideUserSpace, // segment or entry outside the user window
@@ -278,7 +281,7 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
             return Err(ElfError::FileszExceedsMemsz);
         }
         if p_align > 1 {
-            if !p_align.is_power_of_two() || p_align > PAGE_SIZE {
+            if !p_align.is_power_of_two() || p_align > 2 * 1024 * 1024 {
                 return Err(ElfError::BadAlignment);
             }
             if p_vaddr % p_align != p_offset % p_align {
@@ -318,20 +321,38 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
     if image.segment_count == 0 {
         return Err(ElfError::NoLoadSegments);
     }
-    if image.map_end - image.map_start > MAX_IMAGE_BYTES {
-        return Err(ElfError::ImageTooLarge);
-    }
-
-    // W^X at page granularity: segments sharing a page union their
-    // permissions in that page's PTE.
-    let mut va = image.map_start;
-    while va < image.map_end {
-        if let Some(info) = page_info(&image, va) {
-            if info.flags & pf::W != 0 && info.flags & pf::X != 0 {
-                return Err(ElfError::WriteExecute);
+    // Cap *mapped* bytes (union of segment pages), not the span:
+    // a sparse image with segments far apart maps few pages.
+    // Per-page permission check rides the same walk over live
+    // segments only (bounded by segment count, not span).
+    {
+        let mut mapped_pages: u64 = 0;
+        let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+        for seg in image.segments[..live].iter().flatten() {
+            let mut va = seg.page_start();
+            while va < seg.page_end() {
+                // Count each page once (first covering segment).
+                let first = image.segments[..live]
+                    .iter()
+                    .flatten()
+                    .find(|o| va >= o.page_start() && va < o.page_end());
+                if first.is_some_and(|o| o.vaddr == seg.vaddr && o.flags == seg.flags) {
+                    mapped_pages += 1;
+                    if mapped_pages * PAGE_SIZE > MAX_IMAGE_BYTES {
+                        return Err(ElfError::ImageTooLarge);
+                    }
+                    // All segments covering this page must agree
+                    // on permissions exactly; a union would widen
+                    // the stricter segment's bytes.
+                    for o in image.segments[..live].iter().flatten() {
+                        if va >= o.page_start() && va < o.page_end() && o.flags != seg.flags {
+                            return Err(ElfError::MixedPagePermissions);
+                        }
+                    }
+                }
+                va += PAGE_SIZE;
             }
         }
-        va += PAGE_SIZE;
     }
 
     let entry = entry_raw
@@ -427,36 +448,42 @@ pub fn page_info(image: &ElfImage, va: u64) -> Option<PageInfo> {
             info.copy_count += 1;
         }
     }
-    if info.flags == 0 {
+    // Fail closed on a W+X union (forged image): never hand the
+    // shell a page plan it would map writable+executable.
+    if info.flags == 0 || (info.flags & pf::W != 0 && info.flags & pf::X != 0) {
         None
     } else {
         Some(info)
     }
 }
 
-/// Number of pages the shell will map for this image.
+/// Number of pages the shell will map for this image, derived
+/// from live valid segments (forged map bounds cannot change it).
 pub fn mapped_page_count(image: &ElfImage) -> u64 {
-    // Forged map bounds must not turn this into an unbounded loop:
-    // parse() guarantees an aligned span of at most
-    // MAX_IMAGE_BYTES inside user space.
-    if !image.map_start.is_multiple_of(PAGE_SIZE)
-        || !image.map_end.is_multiple_of(PAGE_SIZE)
-        || image.map_start < USER_VA_MIN
-        || image.map_end > USER_VA_MAX
-        || image.map_end <= image.map_start
-        || image.map_end - image.map_start > MAX_IMAGE_BYTES
+    let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+    let mut n: u64 = 0;
+    for (i, seg) in image.segments[..live]
+        .iter()
+        .flatten()
+        .filter(|s| segment_is_valid(s))
+        .enumerate()
     {
-        return 0;
-    }
-    let mut n = 0;
-    let mut va = image.map_start;
-    while va < image.map_end {
-        if page_info(image, va).is_some() {
-            n += 1;
-        }
-        match va.checked_add(PAGE_SIZE) {
-            Some(next) => va = next,
-            None => break,
+        let mut va = seg.page_start();
+        while va < seg.page_end() {
+            // Count a page only under its first covering segment.
+            let covered_earlier = image.segments[..live]
+                .iter()
+                .flatten()
+                .filter(|s| segment_is_valid(s))
+                .take(i)
+                .any(|o| va >= o.page_start() && va < o.page_end());
+            if !covered_earlier {
+                n += 1;
+                if n * PAGE_SIZE > MAX_IMAGE_BYTES {
+                    return n; // cap: forged huge segment stops here
+                }
+            }
+            va += PAGE_SIZE;
         }
     }
     n
@@ -561,17 +588,26 @@ pub fn build_initial_stack(
     buf[str_off..str_off + argv0.len()].copy_from_slice(argv0);
     let argv0_va = stack_top - str_len as u64;
 
-    let aux: [(u64, u64); 9] = [
-        (auxv::AT_PHDR, image.phdr_vaddr),
-        (auxv::AT_PHENT, image.phent_size as u64),
-        (auxv::AT_PHNUM, image.phnum as u64),
-        (auxv::AT_PAGESZ, PAGE_SIZE),
-        (auxv::AT_ENTRY, image.entry),
-        (auxv::AT_UID, 0),
-        (auxv::AT_EUID, 0),
-        (auxv::AT_GID, 0),
-        (auxv::AT_EGID, 0),
-    ];
+    // No phdr triple when phdrs are unmapped (AT_PHDR=0 invites
+    // a null deref); uid/gid are nobody (65534), never root.
+    let mut aux = [(0u64, 0u64); 9];
+    let mut aux_len = 0usize;
+    let mut push_aux = |k: u64, v: u64| {
+        aux[aux_len] = (k, v);
+        aux_len += 1;
+    };
+    if image.phdr_vaddr != 0 {
+        push_aux(auxv::AT_PHDR, image.phdr_vaddr);
+        push_aux(auxv::AT_PHENT, image.phent_size as u64);
+        push_aux(auxv::AT_PHNUM, image.phnum as u64);
+    }
+    push_aux(auxv::AT_PAGESZ, PAGE_SIZE);
+    push_aux(auxv::AT_ENTRY, image.entry);
+    push_aux(auxv::AT_UID, 65534);
+    push_aux(auxv::AT_EUID, 65534);
+    push_aux(auxv::AT_GID, 65534);
+    push_aux(auxv::AT_EGID, 65534);
+    let aux = &aux[..aux_len];
     // Words below the strings: argc, argv0, NULL, envp NULL,
     // auxv pairs, AT_NULL pair.
     let words = 1 + 2 + 1 + aux.len() * 2 + 2;
@@ -849,8 +885,8 @@ mod hostile_tests {
         };
         assert!(page_info(&img, 0x400001).is_none()); // unaligned va
         assert_eq!(page_info(&img, 0x400000).unwrap().flags, pf::R | pf::X);
-        // Forged map span: bounded answer, not an endless loop.
-        assert_eq!(mapped_page_count(&img), 0);
+        // Forged map span: count derives from segments (1 page).
+        assert_eq!(mapped_page_count(&img), 1);
         // Forged auxv entry/phdr and interior-NUL argv0 refused,
         // and a too-small buffer is left untouched on error.
         let mut buf = [0xAAu8; 4096];
