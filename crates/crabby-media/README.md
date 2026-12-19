@@ -165,6 +165,15 @@ missing synthesis stage.
   packet/bad-page floods and forged granules, Vorbis
   codebook amplification, quadratic embedded-subtitle
   end-bound scans, and uncapped tag/duration metadata.
+  Depth round 3 (same corpus file) covers subtitle/lyrics
+  timing strictness (fractional hour/minute and bare-fraction
+  stamps rejected, LRC offset overflow clamps), embedded-cue
+  text/time caps matching sidecars, playlist URL handling
+  (scheme-without-`//` is remote, `file://localhost.evil`
+  is a host not localhost, percent-decoded controls refused,
+  export paths cannot inject entries), cover-art dimension
+  caps (a tiny header claiming 100000x100000 is refused
+  before decode), and saturating play counts.
   Not done: coverage-guided corpus fuzzing (the
   sweep is deterministic regression, not a fuzzer),
   streaming decode for over-cap media, WASAPI/CoreAudio,

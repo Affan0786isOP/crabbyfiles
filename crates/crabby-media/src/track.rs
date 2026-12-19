@@ -339,9 +339,104 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Declared pixel dimensions from the image header, when
+/// parseable. The byte cap alone does not bound decode
+/// memory: a tiny PNG/JPEG header can claim 100000x100000
+/// and drive a multi-gigabyte allocation in the decoder.
+fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    let be32 = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let le16 = |at: usize| -> Option<u32> {
+        Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as u32)
+    };
+    let le32 = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    match mime {
+        "image/png" => {
+            // IHDR is the first chunk: width/height BE.
+            if bytes.get(12..16) != Some(b"IHDR".as_slice()) {
+                return None;
+            }
+            Some((be32(16)?, be32(20)?))
+        }
+        "image/gif" => Some((le16(6)?, le16(8)?)),
+        "image/bmp" => {
+            let dib = le32(14)?;
+            if dib >= 40 {
+                let w = le32(18)? as i32;
+                let h = le32(22)? as i32;
+                Some((w.unsigned_abs(), h.unsigned_abs()))
+            } else {
+                Some((le16(18)?, le16(20)?))
+            }
+        }
+        "image/webp" => match bytes.get(12..16)? {
+            b"VP8X" => {
+                let w = 1
+                    + (bytes.get(24).copied()? as u32
+                        | (bytes.get(25).copied()? as u32) << 8
+                        | (bytes.get(26).copied()? as u32) << 16);
+                let h = 1
+                    + (bytes.get(27).copied()? as u32
+                        | (bytes.get(28).copied()? as u32) << 8
+                        | (bytes.get(29).copied()? as u32) << 16);
+                Some((w, h))
+            }
+            b"VP8L" => {
+                let bits = le32(21)?;
+                Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+            }
+            b"VP8 " => Some((le16(26)? & 0x3FFF, le16(28)? & 0x3FFF)),
+            _ => None,
+        },
+        "image/jpeg" => {
+            // Walk segments to a Start-Of-Frame marker.
+            let mut at = 2usize;
+            loop {
+                if bytes.get(at) != Some(&0xFF) {
+                    return None;
+                }
+                let marker = *bytes.get(at + 1)?;
+                if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                    at += 2;
+                    continue;
+                }
+                let len = u16::from_be_bytes(bytes.get(at + 2..at + 4)?.try_into().ok()?) as usize;
+                if len < 2 {
+                    return None;
+                }
+                if matches!(
+                    marker,
+                    0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+                ) {
+                    let h = u16::from_be_bytes(bytes.get(at + 5..at + 7)?.try_into().ok()?) as u32;
+                    let w = u16::from_be_bytes(bytes.get(at + 7..at + 9)?.try_into().ok()?) as u32;
+                    return Some((w, h));
+                }
+                if marker == 0xDA {
+                    return None; // scan data before any SOF
+                }
+                at = at.checked_add(2 + len)?;
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Cover-art pixel caps: real covers are at most a few
+/// thousand pixels square; past this the decoder allocation
+/// is the attack, whatever the encoded byte count.
+const MAX_COVER_DIMENSION: u32 = 8192;
+const MAX_COVER_PIXELS: u64 = 32 * 1024 * 1024;
+
 fn cover_from(mime: &str, bytes: &[u8]) -> Option<CoverArt> {
     if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
         return None;
+    }
+    if mime.len() > 128 {
+        return None; // claimed type is a short token, not a blob
     }
     let mime = mime.trim().to_ascii_lowercase();
     // ID3 sometimes stores "-->" (linked image) or a bare
@@ -357,6 +452,16 @@ fn cover_from(mime: &str, bytes: &[u8]) -> Option<CoverArt> {
     // whose magic matches a real image format, and report
     // the sniffed type, never the claimed one.
     let sniffed = sniff_image_mime(bytes)?;
+    if let Some((w, h)) = image_dimensions(sniffed, bytes) {
+        if w == 0
+            || h == 0
+            || w > MAX_COVER_DIMENSION
+            || h > MAX_COVER_DIMENSION
+            || w as u64 * h as u64 > MAX_COVER_PIXELS
+        {
+            return None;
+        }
+    }
     let mime = sniffed.to_string();
     Some(CoverArt {
         mime,

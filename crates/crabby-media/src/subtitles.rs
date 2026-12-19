@@ -426,30 +426,36 @@ impl CueSheet {
             } else {
                 strip_markup(&cue.text)
             };
-            if text.is_empty() || !cue.start_secs.is_finite() || cue.start_secs < 0.0 {
+            if text.is_empty()
+                || !cue.start_secs.is_finite()
+                || cue.start_secs < 0.0
+                || cue.start_secs > MAX_CUE_SECS
+            {
                 continue;
             }
             let end_secs = cue
                 .end_secs
-                .filter(|end| end.is_finite())
+                .filter(|end| end.is_finite() && *end <= MAX_CUE_SECS)
                 .or_else(|| {
                     track
                         .default_duration_ns
-                        .filter(|ns| *ns > 0)
+                        .filter(|ns| *ns > 0 && *ns as f64 <= MAX_CUE_SECS * 1_000_000_000.0)
                         .map(|ns| cue.start_secs + ns as f64 / 1_000_000_000.0)
                 })
                 .or(next_starts[i])
                 .or_else(|| {
                     container_duration_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
                 });
-            let Some(end_secs) = end_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
+            let Some(end_secs) = end_secs
+                .map(|end| end.min(MAX_CUE_SECS))
+                .filter(|end| end.is_finite() && *end > cue.start_secs)
             else {
                 continue;
             };
             cues.push(Cue {
                 start_secs: cue.start_secs,
                 end_secs,
-                text,
+                text: cap_cue_text(text),
             });
         }
         cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
@@ -476,24 +482,30 @@ impl CueSheet {
         let mut cues = Vec::new();
         for (i, cue) in track.cues.iter().take(MAX_CUES).enumerate() {
             let text = strip_markup(&cue.text);
-            if text.is_empty() || !cue.start_secs.is_finite() || cue.start_secs < 0.0 {
+            if text.is_empty()
+                || !cue.start_secs.is_finite()
+                || cue.start_secs < 0.0
+                || cue.start_secs > MAX_CUE_SECS
+            {
                 continue;
             }
             let end_secs = cue
                 .end_secs
-                .filter(|end| end.is_finite())
+                .filter(|end| end.is_finite() && *end <= MAX_CUE_SECS)
                 .or(next_starts[i])
                 .or_else(|| {
                     container_duration_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
                 });
-            let Some(end_secs) = end_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
+            let Some(end_secs) = end_secs
+                .map(|end| end.min(MAX_CUE_SECS))
+                .filter(|end| end.is_finite() && *end > cue.start_secs)
             else {
                 continue;
             };
             cues.push(Cue {
                 start_secs: cue.start_secs,
                 end_secs,
-                text,
+                text: cap_cue_text(text),
             });
         }
         cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
@@ -539,30 +551,41 @@ fn parse_timestamp(s: &str) -> Option<f64> {
     // Strict digit components only: Rust's f64 parser also
     // accepts "NaN"/"inf"/"1e2"/"-0", which would poison
     // sorting/lookup or silently misread the stamp.
-    let component = |part: &str| -> Option<f64> {
+    // Fraction belongs on the seconds component only, with
+    // digits on both sides of the dot: "1.5:30" (fractional
+    // minute) and "00:00:.500" (bare fraction) are not stamps,
+    // matching the lyrics parser's strictness.
+    let component = |part: &str, allow_fraction: bool| -> Option<f64> {
         let part = part.trim();
-        if part.is_empty()
-            || !part.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            || part.matches('.').count() > 1
-        {
+        let (int, frac) = match part.split_once('.') {
+            Some((i, f)) if allow_fraction => (i, Some(f)),
+            Some(_) => return None,
+            None => (part, None),
+        };
+        if int.is_empty() || !int.bytes().all(|b| b.is_ascii_digit()) {
             return None;
+        }
+        if let Some(frac) = frac {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
         }
         let v: f64 = part.parse().ok()?;
         v.is_finite().then_some(v)
     };
     let s = s.trim().replace(',', ".");
     let mut parts = s.split(':');
-    let first = component(parts.next()?)?;
+    let first = component(parts.next()?, false)?;
     let total = match (parts.next(), parts.next(), parts.next()) {
         (Some(m), Some(sec), None) => {
-            let (m, sec) = (component(m)?, component(sec)?);
+            let (m, sec) = (component(m, false)?, component(sec, true)?);
             if m >= 60.0 || sec >= 60.0 {
                 return None;
             }
             first * 3600.0 + m * 60.0 + sec
         }
         (Some(sec), None, None) => {
-            let sec = component(sec)?;
+            let sec = component(sec, true)?;
             if sec >= 60.0 {
                 return None;
             }
@@ -581,15 +604,18 @@ fn parse_timestamp(s: &str) -> Option<f64> {
 fn next_greater_starts(starts: &[f64]) -> Vec<Option<f64>> {
     let mut out = vec![None; starts.len()];
     let mut stack: Vec<usize> = Vec::new();
+    // A forged start past the plausibility bound is not a
+    // usable end bound for its neighbour either.
+    let usable = |t: f64| t.is_finite() && (0.0..=MAX_CUE_SECS).contains(&t);
     for i in (0..starts.len()).rev() {
         while let Some(&j) = stack.last() {
-            if starts[j].is_finite() && starts[j] > starts[i] {
+            if usable(starts[j]) && starts[j] > starts[i] {
                 break;
             }
             stack.pop();
         }
         out[i] = stack.last().map(|&j| starts[j]);
-        if starts[i].is_finite() {
+        if usable(starts[i]) {
             stack.push(i);
         }
     }

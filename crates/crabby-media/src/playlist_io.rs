@@ -126,10 +126,18 @@ impl PlaylistEntry {
     /// (percent-escapes, `localhost`, Windows drive form).
     pub fn local_path(&self, base_dir: &Path) -> Option<PathBuf> {
         let loc = self.location.trim();
-        if let Some(rest) = strip_scheme(loc, "file") {
-            return file_url_to_path(rest);
+        if let Some(scheme) = scheme_of(loc) {
+            if scheme.eq_ignore_ascii_case("file") {
+                let path = file_url_to_path(&loc[scheme.len() + 1..])?;
+                return if path.is_absolute() || has_windows_drive(&path.to_string_lossy()) {
+                    Some(path)
+                } else {
+                    Some(normalize_path(&base_dir.join(path)))
+                };
+            }
+            return None;
         }
-        if remote_scheme(loc).is_some() {
+        if loc.chars().any(|c| matches!(c, '\0' | '\n' | '\r')) {
             return None;
         }
         let p = PathBuf::from(loc.replace('\\', "/"));
@@ -153,15 +161,22 @@ pub struct ParsedPlaylist {
     pub truncated: bool,
 }
 
-fn remote_scheme(loc: &str) -> Option<&str> {
-    let (scheme, _) = loc.split_once("://")?;
-    if scheme.len() <= 16
+/// URI scheme of `loc` (`http`, `file`, ...), with or
+/// without the `//` authority marker: `http:example/x` is
+/// still a remote URL, never a local file whose name starts
+/// `http:`. A scheme starts with a letter (`123://x` is a
+/// path), and a single letter is a Windows drive (`C:/x`).
+fn scheme_of(loc: &str) -> Option<&str> {
+    let (scheme, _) = loc.split_once(':')?;
+    if scheme.len() > 1
+        && scheme.len() <= 32
+        && scheme
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic())
         && scheme
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        && !scheme.eq_ignore_ascii_case("file")
-        // `C://` is a Windows path, not a scheme.
-        && scheme.len() > 1
     {
         Some(scheme)
     } else {
@@ -169,9 +184,8 @@ fn remote_scheme(loc: &str) -> Option<&str> {
     }
 }
 
-fn strip_scheme<'a>(loc: &'a str, scheme: &str) -> Option<&'a str> {
-    let (s, rest) = loc.split_once("://")?;
-    s.eq_ignore_ascii_case(scheme).then_some(rest)
+fn remote_scheme(loc: &str) -> Option<&str> {
+    scheme_of(loc.trim()).filter(|s| !s.eq_ignore_ascii_case("file"))
 }
 
 fn has_windows_drive(loc: &str) -> bool {
@@ -200,10 +214,27 @@ fn percent_decode(s: &str) -> String {
 
 fn file_url_to_path(rest: &str) -> Option<PathBuf> {
     // file:///abs/path, file://localhost/abs, file:///C:/path,
-    // file://host/share (UNC-ish: kept as //host/share).
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let decoded = percent_decode(rest);
-    if decoded.is_empty() {
+    // file://host/share (UNC-ish: kept as //host/share),
+    // file:/abs, file:relative. `localhost` only counts as
+    // the whole authority: file://localhost.evil/share is a
+    // remote host, and stripping the prefix would leave a
+    // relative ".evil/..." path resolved against the
+    // playlist folder.
+    let path = if let Some(authority) = rest.strip_prefix("//") {
+        if authority == "localhost" || authority.is_empty() {
+            return None;
+        } else if let Some(p) = authority.strip_prefix("localhost/") {
+            format!("/{p}")
+        } else if authority.starts_with('/') {
+            authority.to_string()
+        } else {
+            format!("//{authority}")
+        }
+    } else {
+        rest.to_string()
+    };
+    let decoded = percent_decode(&path);
+    if decoded.is_empty() || decoded.chars().any(|c| matches!(c, '\0' | '\n' | '\r')) {
         return None;
     }
     if has_windows_drive(decoded.trim_start_matches('/')) {
@@ -276,7 +307,9 @@ pub fn parse_m3u(text: &str) -> ParsedPlaylist {
             }
             continue;
         }
-        if line.chars().count() > MAX_ENTRY_CHARS {
+        if line.chars().count() > MAX_ENTRY_CHARS
+            || line.chars().any(|c| matches!(c, '\0' | '\n' | '\r'))
+        {
             out.skipped_lines += 1;
             pending = None;
             continue;
@@ -335,7 +368,9 @@ pub fn parse_pls(text: &str) -> ParsedPlaylist {
         });
         match kind {
             "file" => {
-                if value.chars().count() <= MAX_ENTRY_CHARS {
+                if value.chars().count() <= MAX_ENTRY_CHARS
+                    && !value.chars().any(|c| matches!(c, '\0' | '\n' | '\r'))
+                {
                     entry.location = value.to_string();
                 } else {
                     out.skipped_lines += 1;
@@ -507,7 +542,14 @@ pub fn export_m3u(
             Some(base) => relative_path(&track.path, base),
             None => track.path.clone(),
         };
-        text.push_str(&format!("{}\n", path.display()));
+        // A path is one playlist line: a newline in a hostile
+        // filename must not forge extra entries on re-import,
+        // and a leading '#' would re-import as a comment.
+        let mut line = sanitize_line(&path.display().to_string());
+        if line.starts_with('#') {
+            line = format!("./{line}");
+        }
+        text.push_str(&format!("{line}\n"));
         report.written += 1;
     }
     report.text = text;
@@ -540,7 +582,7 @@ pub fn export_pls(
             .unwrap_or(-1);
         body.push_str(&format!(
             "File{n}={}\nTitle{n}={}\nLength{n}={secs}\n",
-            path.display(),
+            sanitize_line(&path.display().to_string()),
             sanitize_line(&display_title(&track.artist, &track.title))
         ));
         report.written += 1;
@@ -681,7 +723,11 @@ pub fn parse_xspf(text: &str) -> ParsedPlaylist {
                     percent_decode(l)
                 }
             })
-            .filter(|l| !l.is_empty() && l.chars().count() <= MAX_ENTRY_CHARS)
+            .filter(|l| {
+                !l.is_empty()
+                    && l.chars().count() <= MAX_ENTRY_CHARS
+                    && !l.chars().any(|c| matches!(c, '\0' | '\n' | '\r'))
+            })
         else {
             parsed.skipped_lines += 1;
             continue;
@@ -783,7 +829,13 @@ pub fn export_xspf(
 
 fn sanitize_line(s: &str) -> String {
     s.chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\0') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .trim()
         .to_string()
