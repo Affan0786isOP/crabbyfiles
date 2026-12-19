@@ -156,6 +156,14 @@ def test_checker(rows, tmp):
     proc = aur_on_fixture()
     check(proc.returncode == 1 and "desync" in proc.stdout,
           "AUR check fails on desynced .SRCINFO (drift guard)")
+    srcinfo.write_text(srcinfo.read_text().replace(
+        "pkgver = 0.1.0", "pkgver = 0.2.0"))
+    pkgbuild = aur / "packaging/aur/PKGBUILD"
+    pkgbuild.write_text(pkgbuild.read_text() + "\npkgver=9.9.9\n")
+    proc = aur_on_fixture()
+    check(proc.returncode == 1 and "assigned more than once" in proc.stdout,
+          "AUR check fails on duplicate pkgver assignment "
+          "(bash last-wins, parser first-match)")
     for script in ("packaging/aur/check-aur.py",
                    "packaging/check-suite-catalog.py"):
         for bad in (["--root", ".", "--root", "."],
@@ -220,6 +228,35 @@ def test_checker(rows, tmp):
     check(proc.returncode == 1 and "crabby-orphan" in proc.stdout,
           "workspace pin fails on unaccounted crates/ directory "
           "(drift guard)")
+    (ws / "crates/crabby-orphan").rmdir()
+    ws_toml = ws / "Cargo.toml"
+    ws_original = ws_toml.read_text()
+    for bad in ('[workspace]\nmembers = "crates/app"\n',
+                '[workspace]\nmembers = [123]\n',
+                'workspace = 123\n'):
+        ws_toml.write_text(bad)
+        proc = workspace_on_fixture()
+        check(proc.returncode == 1
+              and "Traceback" not in proc.stderr,
+              "workspace pin lists TOML type confusion cleanly "
+              f"(rc={proc.returncode})")
+    ws_toml.unlink()
+    os.mkfifo(ws_toml)
+    try:
+        proc = subprocess.run(
+            [sys.executable,
+             str(ROOT / "packaging/check-workspace.py"),
+             "--root", str(ws)],
+            capture_output=True, text=True, timeout=10)
+        check(proc.returncode == 1
+              and "Traceback" not in proc.stderr,
+              "workspace pin refuses fifo Cargo.toml without "
+              "hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "workspace pin refuses fifo Cargo.toml "
+                     "without hanging")
+    ws_toml.unlink()
+    ws_toml.write_text(ws_original)
     proc = run([sys.executable, "packaging/windows/winget/check-winget.py"])
     check(proc.returncode == 0,
           f"winget static check passes ({proc.stdout.strip()})")
@@ -239,11 +276,41 @@ def test_checker(rows, tmp):
           "winget check passes on unmutated fixture")
     draft = next((winget / "packaging/windows/winget").glob(
         "draft-*/*.installer.yaml"))
-    draft.write_text(draft.read_text().replace(
+    draft_original = draft.read_text()
+    draft.write_text(draft_original.replace(
         "REPLACE_WITH_SHA256_OF_PUBLISHED_SETUP_EXE", "abc123"))
     proc = winget_on_fixture()
     check(proc.returncode == 1 and "placeholder" in proc.stdout,
           "winget check fails on fake draft hash (drift guard)")
+    # A commented placeholder in front of a real URL/hash, a
+    # second arm64 installer entry, and a quoted duplicate key
+    # all used to pass: only the first unanchored URL/hash and
+    # first Architecture were ever checked.
+    draft.write_text(draft_original.replace(
+        "Installers:",
+        "# InstallerUrl: REPLACE_WITH_X\n"
+        "# InstallerSha256: REPLACE_WITH_Y\nInstallers:").replace(
+        "InstallerUrl: REPLACE_WITH_PUBLISHED_HTTPS_URL_OF_"
+        "crabbyfiles-0.2.0-setup.exe",
+        "InstallerUrl: https://example.invalid/setup.exe"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "placeholder" in proc.stdout,
+          "winget check fails when a comment placeholder fronts "
+          "a real InstallerUrl")
+    draft.write_text(draft_original.replace(
+        "ManifestType: installer",
+        "- Architecture: arm64\n"
+        "  InstallerUrl: https://example.invalid/arm.exe\n"
+        "  InstallerSha256: " + "b" * 64 + "\n"
+        "ManifestType: installer"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "Architecture" in proc.stdout,
+          "winget check fails on a second arm64 installer entry")
+    draft.write_text(draft_original + '"PackageVersion": 9.9.9\n')
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "duplicate YAML key" in proc.stdout,
+          "winget check fails on quoted duplicate PackageVersion")
+    draft.write_text(draft_original)
     proc = run([sys.executable, "packaging/nix/check-nix.py"])
     check(proc.returncode == 0,
           f"Nix static check passes ({proc.stdout.strip()})")
@@ -289,6 +356,25 @@ def test_checker(rows, tmp):
     proc = macos_on_fixture()
     check(proc.returncode == 1 and "__VERSION__" in proc.stdout,
           "macOS check fails on hardcoded plist version (drift guard)")
+    plist.write_bytes(b"not a plist")
+    proc = macos_on_fixture()
+    check(proc.returncode == 1 and "does not parse" in proc.stdout
+          and "Traceback" not in proc.stderr,
+          "macOS check lists malformed Info.plist cleanly")
+    plist.unlink()
+    os.mkfifo(plist)
+    try:
+        proc = subprocess.run(
+            [sys.executable,
+             str(ROOT / "packaging/macos/check-macos.py"),
+             "--root", str(mac)],
+            capture_output=True, text=True, timeout=10)
+        check(proc.returncode == 1
+              and "Traceback" not in proc.stderr,
+              "macOS check refuses fifo Info.plist without hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "macOS check refuses fifo Info.plist "
+                     "without hanging")
     proc = run([sys.executable,
                 "packaging/linux/check-shell-integration.py"])
     check(proc.returncode == 0,
@@ -502,6 +588,20 @@ def test_checker(rows, tmp):
     check(proc.returncode == 1 and "aead" in proc.stdout
           and "not in ci.yml allowlist" in proc.stdout,
           "dependency parity fails on dropped allowlist entry (drift guard)")
+    dep_lock = dep_fixture / "Cargo.lock"
+    dep_lock.write_text(
+        '[[package]]\nname = "a"\nversion = "1"\n'
+        'source = "registry"\n'
+        '[[package]]\nname = "a"\nversion = "1"\n'
+        'source = "registry"\n')
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "duplicate" in proc.stdout
+          and "Traceback" not in proc.stderr,
+          "dependency parity fails on duplicate lockfile entries")
+    dep_lock.write_text('package = 123\n')
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "Traceback" not in proc.stderr,
+          "dependency parity lists lockfile type confusion cleanly")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
     # Distro validator reads are bounded regular-file reads: a fifo
@@ -588,6 +688,35 @@ def test_checker(rows, tmp):
           and "MimeType" in proc.stdout,
           "checker fails when a static desktop drops its catalog "
           "MimeType (Open With drift guard)")
+    shutil.copy(ROOT / "packaging/linux/suite/crabby-pdf.desktop",
+                pdf_desktop)
+    pdf_desktop.write_text(pdf_desktop.read_text()
+                           + "Exec=evil %F\n")
+    proc = checker_on_fixture()
+    check(proc.returncode == 1 and "duplicate key Exec" in proc.stdout,
+          "checker fails on duplicate .desktop Exec key")
+    shutil.copy(ROOT / "packaging/linux/suite/crabby-pdf.desktop",
+                pdf_desktop)
+    iss_original = iss.read_text()
+    iss.write_text(iss_original.replace("[Components]",
+                                        "[ComponentsX]", 1))
+    proc = checker_on_fixture()
+    check(proc.returncode == 1 and "Traceback" not in proc.stderr,
+          "checker lists missing [Components] cleanly")
+    iss.write_text(iss_original)
+    pdf_desktop.unlink()
+    os.mkfifo(pdf_desktop)
+    try:
+        proc = subprocess.run(
+            [sys.executable,
+             str(ROOT / "packaging/check-suite-catalog.py"),
+             "--root", str(fixture)],
+            capture_output=True, text=True, timeout=10)
+        check(proc.returncode == 1
+              and "Traceback" not in proc.stderr,
+              "checker refuses fifo .desktop without hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "checker refuses fifo .desktop without hanging")
 
 
 def test_linux(rows, tmp):
@@ -2620,13 +2749,19 @@ def test_checker_bounded_reads(tmp):
                 "packaging/macos/check-macos.py",
                 "packaging/nix/check-nix.py",
                 "packaging/windows/store-listing/validate-store-listing.py",
+                "packaging/windows/msix/test-msix.py",
                 "packaging/windows/validate-iss.py",
                 "packaging/windows/winget/check-winget.py",
                 "tools/check-i18n-parity.py"):
         text = (ROOT / rel).read_text()
+        # ".read_text(" not ".read_text()": a line-split
+        # .read_text(\n) and a path.open("rb") both evaded the
+        # old pin and hung on fifos in the checked tree.
         check("def read_text_bounded" in text
-              and ".read_text()" not in text
-              and ".read_bytes()" not in text,
+              and ".read_text(" not in text
+              and ".read_bytes(" not in text
+              and "path.open(" not in text
+              and re.search(r"(?<![\w.])open\(path", text) is None,
               f"{rel} reads through the bounded helper only")
 
 def test_app_manifest_args():

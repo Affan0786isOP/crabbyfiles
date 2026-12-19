@@ -201,7 +201,7 @@ def check(root):
         if text is None:
             fail(f"{name}: missing file or current-state block")
             continue
-        for claim in re.findall(r"(\d+) binaries", text):
+        for claim in re.findall(r"(\d{1,9}) binaries", text):
             if int(claim) != binaries:
                 fail(f"{name}: claims {claim} binaries, "
                      f"catalog has {binaries}")
@@ -221,13 +221,19 @@ def check(root):
     # is current-state prose even outside the block).
     installer_doc = read(root, "docs/DISTRO_INSTALLER.md", problems) or ""
     claims = re.findall(
-        r"cargo test -p crabby-installer` — (\d+) (?:tests|`#\[test\]` in `src/`)",
+        r"cargo test -p crabby-installer` — (\d{1,9}) (?:tests|`#\[test\]` in `src/`)",
         installer_doc)
     if not claims:
         fail("docs/DISTRO_INSTALLER.md: no installer test-count claim")
-    elif int(claims[0]) != installer_tests:
-        fail(f"docs/DISTRO_INSTALLER.md: claims {claims[0]} installer "
-             f"tests, source has {installer_tests} #[test]")
+    # Every claim, not just the first: a stacked second claim
+    # (union-merge artifact) stale-passes if only claims[0]
+    # is compared. Digit caps keep a several-thousand-digit
+    # claim from tripping int()'s conversion limit as a
+    # traceback instead of a listed drift.
+    for claim in claims:
+        if int(claim) != installer_tests:
+            fail(f"docs/DISTRO_INSTALLER.md: claims {claim} installer "
+                 f"tests, source has {installer_tests} #[test]")
 
     for rel, needles in REQUIRED:
         text = read(root, rel, problems)

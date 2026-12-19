@@ -124,7 +124,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 def catalog_size(root):
     bus = read_text_bounded((root / "crates/crabby-agent/tests/bus.rs"))
     m = re.search(r"assert_eq!\(reg\.descriptors\(\)\.len\(\), (\d+)\)", bus)
-    return int(m.group(1)) if m else None
+    return _num(m.group(1)) if m else None
 
 
 def suite_rows(root):
@@ -170,7 +170,7 @@ def gallery_index_problems(root, gallery):
     toc = {}
     for name, n in re.findall(
             r"^- \[([^\]]+)\]\(#[^)]+\) — (\d+) shots\.", gallery, re.M):
-        toc[name] = int(n)
+        toc[name] = _num(n)
     for name in sorted(set(toc) | set(per_dir)):
         if toc.get(name) != per_dir.get(name):
             problems.append(
@@ -190,7 +190,7 @@ def check(root):
         problems.append("catalog size assert not found in bus.rs")
     else:
         readme = read_text_bounded((root / "README.md"))
-        claims = [int(n) for n in re.findall(r"\*\*(\d+) typed actions\*\*", readme)]
+        claims = [_num(n) for n in re.findall(r"\*\*(\d+) typed actions\*\*", readme)]
         if not claims:
             problems.append("README makes no typed-actions claim")
         for n in claims:
@@ -207,7 +207,7 @@ def check(root):
     problems.extend(gallery_first_paragraph_problems(gallery, shots))
     problems.extend(gallery_index_problems(root, gallery))
     crates = crate_count(root)
-    claims = [int(n) for n in re.findall(r"\*\*(\d+) crates\*\*", readme)]
+    claims = [_num(n) for n in re.findall(r"\*\*(\d+) crates\*\*", readme)]
     if not claims:
         problems.append("README makes no crate-count claim")
     for n in claims:
@@ -218,7 +218,7 @@ def check(root):
     m = re.search(r"suite-apps\.tsv`, (\d+) rows", draft)
     if not m:
         problems.append("draft notes make no suite-apps.tsv row claim")
-    elif int(m.group(1)) != rows:
+    elif _num(m.group(1)) != rows:
         problems.append(f"draft notes claim {m.group(1)} suite rows, tsv has {rows}")
     if "DRAFT release notes (not published)" not in draft:
         problems.append("draft notes lost their DRAFT/not-published label")
@@ -499,15 +499,15 @@ def settings_page_counts(root):
         root / "crates/crabby-shell/src/settings_core.rs")
     m = re.search(r"assert_eq!\(CORE_PAGES\.len\(\), (\d+)\)", text)
     doc = re.search(r"The (\d+) core pages \((\d+) launch", text)
-    if not m or not doc or int(doc.group(1)) != int(m.group(1)):
+    if not m or not doc or _num(doc.group(1)) != _num(m.group(1)):
         return None
     array = text.split("pub const CORE_PAGES", 1)[-1] \
         .split("\n];", 1)[0]
     entries = len(re.findall(
         r"^\s+(?:page|sibling_page)\(", array, re.M))
-    if entries != int(m.group(1)):
+    if entries != _num(m.group(1)):
         return None
-    return int(m.group(1)), int(doc.group(2))
+    return _num(m.group(1)), _num(doc.group(2))
 
 
 def readme_claim_problems(root, shots, crates):
@@ -781,7 +781,11 @@ def app_version(root):
 
 
 def _num(text):
-    return int(text.replace(",", ""))
+    # A several-thousand-digit claim must be a listed drift
+    # (never equal to a real count), not a ValueError from
+    # int()'s digit-conversion limit crashing the checker.
+    digits = text.replace(",", "")
+    return int(digits) if len(digits) <= 12 else -1
 
 
 def version_problems(root, size, shots, crates, rows):
@@ -861,7 +865,7 @@ def changelog_problems(root):
     for label, suffix in headings:
         if not re.fullmatch(r"\d+\.\d+\.\d+", label):
             continue
-        semver = tuple(int(p) for p in label.split("."))
+        semver = tuple(_num(p) for p in label.split("."))
         if suffix == "unreleased":
             unreleased_versions.append((semver, label))
             continue

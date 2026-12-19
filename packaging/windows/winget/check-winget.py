@@ -94,13 +94,20 @@ def duplicate_keys(text):
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        indent = len(line) - len(line.lstrip(" "))
+        indent = len(line) - len(line.lstrip(" \t"))
         body = line.strip()
         if body.startswith("- "):
-            seen = {k: v for k, v in seen.items() if k < indent}
+            # A sequence item starts a fresh nested mapping, but
+            # the parent mapping (same indent in these manifests:
+            # Installers: then "- Architecture:") stays open --
+            # clearing it let a quoted duplicate of an earlier
+            # top-level key after the list pass unseen.
+            seen = {k: v for k, v in seen.items() if k <= indent}
             body = body[2:]
             indent += 2
-        m = re.match(r"([A-Za-z][A-Za-z0-9]*):", body)
+        # Quoted keys are the same YAML key: "PackageVersion":
+        # after PackageVersion: is a duplicate, not a new field.
+        m = re.match(r"""["']?([A-Za-z][A-Za-z0-9]*)["']?:""", body)
         if not m:
             continue
         seen = {k: v for k, v in seen.items() if k <= indent}
@@ -143,10 +150,27 @@ def check_set(directory, problems):
             != field(parsed["defaultLocale"][1], "PackageLocale")):
         problems.append(f"{directory.name}: DefaultLocale != PackageLocale")
     installer = parsed["installer"][1]
-    if not re.search(r"^\s*-?\s*Architecture:\s*x64\s*$",
-                     installer, re.M):
-        problems.append(f"{directory.name}: installer lacks "
-                        "Architecture: x64")
+    # Every installer entry, not just the first: a second
+    # arm64 entry with a real URL/hash after the placeholder
+    # x64 entry used to pass, as did a commented-out
+    # "# InstallerUrl: REPLACE_WITH..." line in front of a
+    # real URL (the search was unanchored). Anchored,
+    # non-comment occurrences only, and all of them checked.
+    archs = re.findall(r"^\s*-?\s*Architecture:\s*(\S+)\s*$",
+                       installer, re.M)
+    if not archs or any(a != "x64" for a in archs):
+        problems.append(f"{directory.name}: every installer "
+                        f"entry must be Architecture: x64 "
+                        f"(got {archs})")
+    urls = re.findall(r"^\s*-?\s*InstallerUrl:\s*(\S+)\s*$",
+                      installer, re.M)
+    shas = re.findall(r"^\s*-?\s*InstallerSha256:\s*(\S+)\s*$",
+                      installer, re.M)
+    if len(urls) != len(archs) or len(shas) != len(archs):
+        problems.append(f"{directory.name}: {len(archs)} "
+                        f"installer entries but {len(urls)} "
+                        f"InstallerUrl / {len(shas)} "
+                        "InstallerSha256 values")
     modes = re.search(r"^InstallModes:[ ]*(.*)$", installer, re.M)
     modes_text = modes.group(1) if modes else ""
     if not modes_text.strip():
@@ -165,8 +189,8 @@ def check_set(directory, problems):
         "version": field(parsed["version"][1], "PackageVersion"),
         "type": field(installer, "InstallerType"),
         "scope": field(installer, "Scope"),
-        "url": (re.search(r"InstallerUrl:\s*(\S+)", installer) or [None, None])[1],
-        "sha": (re.search(r"InstallerSha256:\s*(\S+)", installer) or [None, None])[1],
+        "urls": urls,
+        "shas": shas,
     }
 
 
@@ -178,7 +202,12 @@ def check(root):
     if not drafts:
         problems.append("no draft-* manifest set found")
     cargo = read_text_bounded((root / "crates/app/Cargo.toml"))
-    app_version = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M).group(1)
+    version_match = re.search(r'^version\s*=\s*"([^"]+)"',
+                              cargo, re.M)
+    if not version_match:
+        problems.append("crates/app/Cargo.toml: no version found")
+        return problems
+    app_version = version_match.group(1)
     sets = [("top-level", top)]
     for draft in drafts:
         info = check_set(draft, problems)
@@ -189,11 +218,13 @@ def check(root):
     for name, info in sets:
         if info is None:
             continue
-        for key in ("url", "sha"):
-            if not (info[key] or "").startswith("REPLACE_WITH"):
-                problems.append(f"{name}: {key} must stay a "
-                                "REPLACE_WITH placeholder until a "
-                                "setup.exe release asset exists")
+        for key in ("urls", "shas"):
+            for value in info[key]:
+                if not value.startswith("REPLACE_WITH"):
+                    problems.append(
+                        f"{name}: {key[:-1]} must stay a "
+                        "REPLACE_WITH placeholder until a "
+                        "setup.exe release asset exists")
     kinds = {(i["type"], i["scope"]) for _, i in sets if i}
     if kinds != {("inno", "user")}:
         problems.append(f"InstallerType/Scope desync: {sorted(str(k) for k in kinds)}")
