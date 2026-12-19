@@ -293,7 +293,16 @@ real partitioning, or booting; the QEMU install harness
   sandbox form via `--journal-state-dir PATH` (conflicts
   with `--journal`, `--resume` allowed), preparing the
   parent directory guarded (0700 creation, symlinked
-  components refused). Real-execution journaling and
+  components refused, and the immediate parent pinned:
+  no group/other permission bits and owned by the
+  effective uid where knowable — a pre-planted loose or
+  foreign-owned state directory is refused, never
+  silently repaired). Recovery identity re-probe matches
+  serial-first, so device-node renumbering across a
+  reboot does not hide the target; duplicate serial (or
+  duplicate path when no serial was sealed) is
+  `target-ambiguous` manual intervention, never a guessed
+  first match. Real-execution journaling and
   recovery proof remain gates 4–5 work.
 - Nothing here is a hardware claim: probing verdicts are
   fixture- and VM-proven only until gate 5.

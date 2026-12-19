@@ -54,6 +54,22 @@ version (currently 0.2.0, pre-release; packaging prep on
   "not proven gone" (a reused pid reads live), and no
   guest attachment is proven. Fixture/socket CLI evidence
   only; live QEMU guest and shell/UI consumer still owed.
+### Installer recovery hardening follow-ups (2026-12-18)
+- **Journal parent pin + serial-first recovery match**
+  (Remy cross-review follow-ups on #655/#657): preparing
+  the canonical journal parent now refuses a pre-existing
+  state directory with group/other permission bits or a
+  foreign owner (effective uid where knowable) instead of
+  accepting it as-is — refusal, never silent chmod/chown;
+  ancestors above the state directory are not pinned.
+  Recovery identity re-probe now matches the sealed disk
+  serial first, so sdX renumbering across a reboot still
+  finds the target; duplicate serial matches (or duplicate
+  device paths when no serial was sealed) classify as
+  `target-ambiguous` manual intervention rather than
+  first-wins, and a path match never overrides a sealed
+  serial. Fixture evidence only; execution remains
+  gate-refused, QEMU/hardware recovery proof still owed.
 
 ### Installer recovery identity re-probe (2026-12-18)
 - **Recovery identity is re-probed, not trusted from the
