@@ -64,6 +64,25 @@ impl ImageFormat {
     }
 }
 
+/// Bitmaps header extension: where the bitmap directory
+/// lives. Directory entries and bitmap tables/data are not
+/// walked by this reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qcow2BitmapDirectory {
+    pub bitmap_count: u32,
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// Full-disk-encryption header pointer extension (LUKS):
+/// cluster-aligned offset and written length of the
+/// encryption header clusters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qcow2EncryptionHeader {
+    pub offset: u64,
+    pub length: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Qcow2Header {
     pub version: u32,
@@ -88,6 +107,15 @@ pub struct Qcow2Header {
     /// Compatible feature: refcounts may be stale, so refcount
     /// block contents are not proof of anything.
     pub lazy_refcounts: bool,
+    /// Backing-file format name from its header extension,
+    /// when present (only with a backing file).
+    pub backing_format: Option<String>,
+    /// Bitmap directory location from the bitmaps header
+    /// extension, when present.
+    pub bitmap_directory: Option<Qcow2BitmapDirectory>,
+    /// Encryption header location from the FDE pointer
+    /// extension; present exactly for LUKS images.
+    pub encryption_header: Option<Qcow2EncryptionHeader>,
 }
 
 /// Reader limits, far above real images, that keep a hostile
@@ -126,17 +154,22 @@ fn be_u64(b: &[u8], off: usize) -> Option<u64> {
 
 /// Parse a qcow2 header from the first bytes of a file. Layout per
 /// the QEMU qcow2 spec: magic `QFI\xfb`, then big-endian fields.
-/// The backing-file name lives at an offset in the header, so
-/// `bytes` must cover it (callers read the first header cluster,
-/// capped at 2 MiB).
+/// The backing-file name and header extensions live in the
+/// header cluster, so `bytes` must cover them (callers read
+/// the first header cluster, capped at 2 MiB).
 ///
 /// This checks everything decidable from the header alone:
 /// feature/crypt/refcount-order sanity, L1 coverage of the
-/// virtual size, and cluster alignment plus mutual overlap of
+/// virtual size, cluster alignment plus mutual overlap of
 /// the header cluster, L1 table, refcount table, and snapshot
-/// table. It does *not* prove those tables exist in the file;
-/// [`inspect_image`] additionally validates the tables against
-/// the actual file before calling a format verified.
+/// table, and the header extension area (bounds, duplicate
+/// types, known-extension field sanity, and the spec's
+/// presence rules: bitmaps autoclear requires the bitmaps
+/// extension, LUKS requires the encryption-header pointer
+/// and no other crypt method may carry one). It does *not*
+/// prove those tables exist in the file; [`inspect_image`]
+/// additionally validates the tables against the actual
+/// file before calling a format verified.
 pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
     if bytes.len() < 72 || &bytes[0..4] != b"QFI\xfb" {
         return None;
@@ -176,7 +209,7 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
     // lazy refcounts (bit 0) is recorded because it voids
     // refcount-content checks. Refcount entries are
     // `1 << refcount_order` bits wide, at most 64.
-    let (header_len, refcount_order, lazy_refcounts) = if version == 3 {
+    let (header_len, refcount_order, lazy_refcounts, autoclear_bitmaps) = if version == 3 {
         if bytes.len() < 104 {
             return None;
         }
@@ -184,9 +217,11 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
             return None;
         }
         let lazy_refcounts = be_u64(bytes, 80)? & 1 != 0;
-        if be_u64(bytes, 88)? & !1 != 0 {
+        let autoclear = be_u64(bytes, 88)?;
+        if autoclear & !1 != 0 {
             return None;
         }
+        let autoclear_bitmaps = autoclear & 1 != 0;
         let refcount_order = be_u32(bytes, 96)?;
         if refcount_order > 6 {
             return None;
@@ -202,9 +237,14 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         if header_length >= 112 && *bytes.get(104)? != 0 {
             return None;
         }
-        (header_length, refcount_order, lazy_refcounts)
+        (
+            header_length,
+            refcount_order,
+            lazy_refcounts,
+            autoclear_bitmaps,
+        )
     } else {
-        (72, 4, false)
+        (72, 4, false, false)
     };
     let virtual_size_bytes = be_u64(bytes, 24)?;
     let l1_size = be_u32(bytes, 36)?;
@@ -297,6 +337,148 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         }
         _ => return None,
     };
+    // Header extensions: type/length pairs after the fixed
+    // header, data padded to 8 bytes, terminated by a zero
+    // type, all before the backing-file name (or the end of
+    // the header cluster). Each type appears at most once.
+    // Unknown extensions are ignored per spec; known ones
+    // get field sanity plus their presence rules. Bytes past
+    // the end marker are backing name / padding and are not
+    // interpreted.
+    let ext_limit = if backing_offset != 0 {
+        backing_offset
+    } else {
+        cluster_size
+    };
+    let mut cursor = header_len;
+    let mut seen_types: Vec<u32> = Vec::new();
+    let mut backing_format: Option<String> = None;
+    let mut bitmap_directory: Option<Qcow2BitmapDirectory> = None;
+    let mut encryption_header: Option<Qcow2EncryptionHeader> = None;
+    loop {
+        if cursor == ext_limit {
+            break;
+        }
+        if cursor + 8 > ext_limit {
+            return None;
+        }
+        let at = usize::try_from(cursor).ok()?;
+        let ext_type = be_u32(bytes, at)?;
+        let ext_len = be_u32(bytes, at + 4)? as u64;
+        if ext_type == 0 {
+            if ext_len != 0 {
+                return None;
+            }
+            break;
+        }
+        if seen_types.contains(&ext_type) {
+            return None;
+        }
+        seen_types.push(ext_type);
+        let data_start = cursor + 8;
+        let data_end = data_start.checked_add(ext_len)?;
+        let padded_end = data_end.checked_add(7)? / 8 * 8;
+        if padded_end > ext_limit {
+            return None;
+        }
+        let data = bytes.get(data_start as usize..data_end as usize)?;
+        match ext_type {
+            // Backing file format name string.
+            0xe279_2aca => {
+                if backing_file.is_none() || data.is_empty() || data.len() > 1023 {
+                    return None;
+                }
+                let name = std::str::from_utf8(data).ok()?;
+                if name.chars().any(|c| c.is_control()) {
+                    return None;
+                }
+                backing_format = Some(name.to_string());
+            }
+            // Feature name table: 48-byte entries of
+            // type (0 incompatible, 1 compatible, 2 autoclear),
+            // bit number, and a zero-padded printable name.
+            0x6803_f857 => {
+                if data.is_empty() || data.len() % 48 != 0 {
+                    return None;
+                }
+                for entry in data.chunks_exact(48) {
+                    if entry[0] > 2 || entry[1] > 63 || entry[2] == 0 {
+                        return None;
+                    }
+                    let name = &entry[2..48];
+                    let name_len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                    if name[..name_len]
+                        .iter()
+                        .any(|&c| !(0x20..=0x7e).contains(&c))
+                        || name[name_len..].iter().any(|&c| c != 0)
+                    {
+                        return None;
+                    }
+                }
+            }
+            // Bitmaps extension. A present extension with the
+            // autoclear bit clear means inconsistent bitmap
+            // data, which a reader that ignores bitmaps may
+            // still open; the directory range is validated
+            // against the file in `inspect_image` either way.
+            0x2385_2875 => {
+                if data.len() < 24 {
+                    return None;
+                }
+                let bitmap_count = be_u32(data, 0)?;
+                let reserved = be_u32(data, 4)?;
+                let size = be_u64(data, 8)?;
+                let offset = be_u64(data, 16)?;
+                // Each directory entry is at least 24 fixed
+                // bytes plus a non-empty name, padded to 8.
+                if bitmap_count == 0
+                    || reserved != 0
+                    || size < bitmap_count as u64 * 32
+                    || offset < cluster_size
+                    || offset % cluster_size != 0
+                    || offset >= QCOW2_OFFSET_LIMIT
+                {
+                    return None;
+                }
+                bitmap_directory = Some(Qcow2BitmapDirectory {
+                    bitmap_count,
+                    offset,
+                    size,
+                });
+            }
+            // Full-disk-encryption header pointer.
+            0x0537_be77 => {
+                if data.len() < 16 {
+                    return None;
+                }
+                let offset = be_u64(data, 0)?;
+                let length = be_u64(data, 8)?;
+                if length == 0
+                    || offset < cluster_size
+                    || offset % cluster_size != 0
+                    || offset >= QCOW2_OFFSET_LIMIT
+                {
+                    return None;
+                }
+                encryption_header = Some(Qcow2EncryptionHeader { offset, length });
+            }
+            // External data file name: only meaningful with
+            // the external-data incompatible feature, which
+            // this reader already refused above.
+            0x4441_5441 => return None,
+            _ => {}
+        }
+        cursor = padded_end;
+    }
+    // Presence rules: the bitmaps autoclear bit is an error
+    // without the bitmaps extension, and the encryption
+    // header pointer must be present exactly for LUKS.
+    if autoclear_bitmaps && bitmap_directory.is_none() {
+        return None;
+    }
+    if (crypt_method == 2) != encryption_header.is_some() {
+        return None;
+    }
     Some(Qcow2Header {
         version,
         virtual_size_bytes,
@@ -311,6 +493,9 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         refcount_order,
         snapshots_offset,
         lazy_refcounts,
+        backing_format,
+        bitmap_directory,
+        encryption_header,
     })
 }
 
@@ -438,8 +623,8 @@ fn qcow2_ranges_overlap(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
 ///
 /// Honest limits: this is still not `qemu-img check` (absent
 /// here; fixture evidence only). Guest data and compressed
-/// payloads are not read or decompressed. Bitmap tables,
-/// header extensions, LUKS header clusters, and snapshot
+/// payloads are not read or decompressed. Bitmap directory
+/// entries/tables/data, LUKS header contents, and snapshot
 /// extra data (including VM-state size, though VM-state
 /// clusters reachable from a snapshot L1 are audited as data)
 /// are not walked, so a stored refcount above the computed
@@ -540,6 +725,23 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     match range_in_file(header.refcount_table_offset, refcount_table_bytes) {
         Some(r) => ranges.push(r),
         None => return false,
+    }
+    // Bitmap directory and LUKS encryption header clusters
+    // are metadata: in-file, overlapping nothing else, and
+    // refcounted like the tables above. Their contents
+    // (directory entries, bitmap tables, LUKS payload) are
+    // not walked.
+    if let Some(dir) = &header.bitmap_directory {
+        match range_in_file(dir.offset, dir.size) {
+            Some(r) => ranges.push(r),
+            None => return false,
+        }
+    }
+    if let Some(enc) = &header.encryption_header {
+        match range_in_file(enc.offset, enc.length) {
+            Some(r) => ranges.push(r),
+            None => return false,
+        }
     }
     if header.internal_snapshots > 0
         && range_in_file(
@@ -1021,6 +1223,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     }
     true
 }
+
 #[derive(Clone, Debug)]
 pub struct ImageInspection {
     pub path: PathBuf,
@@ -4092,7 +4295,7 @@ mod proof3_qcow2_tests {
             assert!(parse_qcow2_header(&b).is_none(), "incompatible bit {bit}");
         }
         // Autoclear: raw-external-data and unknown bits refused;
-        // the bitmaps bit alone is benign for a reader.
+        // the bitmaps bit needs its extension, checked below.
         for (why, v) in [
             ("autoclear raw external", 2u64),
             ("autoclear unknown", 1 << 9),
@@ -4101,9 +4304,11 @@ mod proof3_qcow2_tests {
             put64(&mut b, 88, v);
             assert!(parse_qcow2_header(&b).is_none(), "{why}");
         }
+        // Autoclear bitmaps without a bitmaps extension is a
+        // spec error (see hostile_header_extensions_refused).
         let mut b = base.clone();
         put64(&mut b, 88, 1);
-        assert!(parse_qcow2_header(&b).is_some(), "autoclear bitmaps");
+        assert!(parse_qcow2_header(&b).is_none(), "autoclear bitmaps alone");
         // Compression type byte present (header_length 112) but
         // the incompatible feature bit clear: forged.
         let mut b = base.clone();
@@ -4132,11 +4337,18 @@ mod proof3_qcow2_tests {
         let mut b = base.clone();
         put32(&mut b, 96, 6);
         assert!(parse_qcow2_header(&b).is_some(), "refcount_order 6 parses");
-        // Crypt: LUKS (2) is v3-only; unknown methods refused.
+        // Crypt: LUKS (2) is v3-only and requires the FDE
+        // header pointer extension; unknown methods refused.
         let mut b = base.clone();
         put32(&mut b, 32, 2);
-        let h = parse_qcow2_header(&b).expect("LUKS v3 parses");
+        assert!(parse_qcow2_header(&b).is_none(), "LUKS without FDE pointer");
+        let mut fde = Vec::new();
+        fde.extend_from_slice(&(10u64 << 16).to_be_bytes());
+        fde.extend_from_slice(&592u64.to_be_bytes());
+        put_ext(&mut b, 104, 0x0537_be77, &fde);
+        let h = parse_qcow2_header(&b).expect("LUKS v3 with FDE pointer parses");
         assert!(h.encrypted);
+        assert_eq!(h.encryption_header.unwrap().length, 592);
         let spec = Spec {
             version: 2,
             ..Spec::default()
@@ -4693,5 +4905,251 @@ mod proof3_qcow2_tests {
         let mut b = base.clone();
         put64(&mut b, lay.rc_table_off as usize, lay.rc_block_off + 512);
         assert_refused(&b, "refcount block unaligned by 512");
+    }
+
+    /// Write one header extension at `at`; returns the offset
+    /// just past its 8-byte padding.
+    fn put_ext(b: &mut [u8], at: usize, ext_type: u32, data: &[u8]) -> usize {
+        put32(b, at, ext_type);
+        put32(b, at + 4, data.len() as u32);
+        b[at + 8..at + 8 + data.len()].copy_from_slice(data);
+        at + 8 + data.len().div_ceil(8) * 8
+    }
+    fn bitmaps_ext_data(nb: u32, reserved: u32, dir_size: u64, dir_offset: u64) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend_from_slice(&nb.to_be_bytes());
+        d.extend_from_slice(&reserved.to_be_bytes());
+        d.extend_from_slice(&dir_size.to_be_bytes());
+        d.extend_from_slice(&dir_offset.to_be_bytes());
+        d
+    }
+
+    #[test]
+    fn valid_header_extensions_verify() {
+        let spec = Spec {
+            data_clusters: 2,
+            ..Spec::default()
+        };
+        let (base, lay) = build(&spec);
+        // Unknown extension: ignored per spec.
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x1234_5678, b"abc");
+        put_ext(&mut b, next, 0, &[]);
+        assert!(inspect_bytes(&b).format_verified, "unknown extension");
+        // Feature name table: one 48-byte entry.
+        let mut b = base.clone();
+        let mut entry = vec![0u8; 48];
+        entry[0] = 1; // compatible feature
+        entry[1] = 0; // bit 0
+        entry[2..16].copy_from_slice(b"lazy refcounts");
+        let next = put_ext(&mut b, 104, 0x6803_f857, &entry);
+        put_ext(&mut b, next, 0, &[]);
+        assert!(inspect_bytes(&b).format_verified, "feature name table");
+        // Bitmaps extension with the autoclear bit set and a
+        // real directory cluster.
+        let mut b = base.clone();
+        put64(&mut b, 88, 1);
+        let data = bitmaps_ext_data(1, 0, 32, lay.data_off);
+        let next = put_ext(&mut b, 104, 0x2385_2875, &data);
+        put_ext(&mut b, next, 0, &[]);
+        assert!(inspect_bytes(&b).format_verified, "bitmaps extension");
+        // LUKS with its full-disk-encryption header pointer
+        // naming a real cluster.
+        let mut b = base.clone();
+        put32(&mut b, 32, 2);
+        let mut fde = Vec::new();
+        fde.extend_from_slice(&lay.data_off.to_be_bytes());
+        fde.extend_from_slice(&592u64.to_be_bytes());
+        let next = put_ext(&mut b, 104, 0x0537_be77, &fde);
+        put_ext(&mut b, next, 0, &[]);
+        let got = inspect_bytes(&b);
+        assert!(
+            got.format_verified,
+            "LUKS with FDE pointer: {:?}",
+            got.warnings
+        );
+        assert!(got.qcow2.unwrap().encrypted);
+        // Backing format extension alongside a backing file
+        // (backing name sits at offset 512 in the fixture).
+        let spec = Spec {
+            backing: Some("base.qcow2"),
+            ..Spec::default()
+        };
+        let (mut b, _) = build(&spec);
+        let next = put_ext(&mut b, 104, 0xe279_2aca, b"qcow2");
+        put_ext(&mut b, next, 0, &[]);
+        let got = inspect_bytes(&b);
+        assert!(got.format_verified, "backing format extension");
+        assert_eq!(got.qcow2.unwrap().backing_format.as_deref(), Some("qcow2"));
+    }
+
+    #[test]
+    fn hostile_header_extensions_refused() {
+        let spec = Spec {
+            data_clusters: 2,
+            ..Spec::default()
+        };
+        let (base, lay) = build(&spec);
+        let c = lay.cluster;
+        let cases: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>)> = vec![
+            (
+                "extension length overruns header cluster",
+                Box::new(move |b| {
+                    put32(b, 104, 0x1234_5678);
+                    put32(b, 108, c as u32);
+                }),
+            ),
+            (
+                "duplicate extension type",
+                Box::new(|b| {
+                    let next = put_ext(b, 104, 0x1234_5678, b"a");
+                    put_ext(b, next, 0x1234_5678, b"b");
+                }),
+            ),
+            (
+                "end marker with nonzero length",
+                Box::new(|b| {
+                    put32(b, 104, 0);
+                    put32(b, 108, 8);
+                }),
+            ),
+            (
+                "autoclear bitmaps without bitmaps extension",
+                Box::new(|b| put64(b, 88, 1)),
+            ),
+            ("LUKS without FDE pointer", Box::new(|b| put32(b, 32, 2))),
+            (
+                "FDE pointer without LUKS",
+                Box::new(move |b| {
+                    let mut fde = Vec::new();
+                    fde.extend_from_slice(&lay.data_off.to_be_bytes());
+                    fde.extend_from_slice(&592u64.to_be_bytes());
+                    put_ext(b, 104, 0x0537_be77, &fde);
+                }),
+            ),
+            (
+                "backing format without backing file",
+                Box::new(|b| {
+                    put_ext(b, 104, 0xe279_2aca, b"qcow2");
+                }),
+            ),
+            (
+                "external data name without incompatible bit",
+                Box::new(|b| {
+                    put_ext(b, 104, 0x4441_5441, b"data.raw");
+                }),
+            ),
+            (
+                "feature table length not multiple of 48",
+                Box::new(|b| {
+                    put_ext(b, 104, 0x6803_f857, &[0u8; 47]);
+                }),
+            ),
+            (
+                "feature table bad feature type",
+                Box::new(|b| {
+                    let mut entry = vec![0u8; 48];
+                    entry[0] = 3;
+                    put_ext(b, 104, 0x6803_f857, &entry);
+                }),
+            ),
+            (
+                "feature table bit out of range",
+                Box::new(|b| {
+                    let mut entry = vec![0u8; 48];
+                    entry[1] = 64;
+                    put_ext(b, 104, 0x6803_f857, &entry);
+                }),
+            ),
+            (
+                "bitmaps extension nb_bitmaps zero",
+                Box::new(move |b| {
+                    put64(b, 88, 1);
+                    put_ext(
+                        b,
+                        104,
+                        0x2385_2875,
+                        &bitmaps_ext_data(0, 0, 32, lay.data_off),
+                    );
+                }),
+            ),
+            (
+                "bitmaps extension reserved nonzero",
+                Box::new(move |b| {
+                    put64(b, 88, 1);
+                    put_ext(
+                        b,
+                        104,
+                        0x2385_2875,
+                        &bitmaps_ext_data(1, 1, 32, lay.data_off),
+                    );
+                }),
+            ),
+            (
+                "bitmap directory unaligned",
+                Box::new(move |b| {
+                    put64(b, 88, 1);
+                    put_ext(
+                        b,
+                        104,
+                        0x2385_2875,
+                        &bitmaps_ext_data(1, 0, 32, lay.data_off + 512),
+                    );
+                }),
+            ),
+            (
+                "bitmap directory overlaps metadata",
+                Box::new(move |b| {
+                    put64(b, 88, 1);
+                    put_ext(
+                        b,
+                        104,
+                        0x2385_2875,
+                        &bitmaps_ext_data(1, 0, 32, lay.rc_block_off),
+                    );
+                }),
+            ),
+            (
+                "bitmap directory beyond EOF",
+                Box::new(|b| {
+                    put64(b, 88, 1);
+                    put_ext(b, 104, 0x2385_2875, &bitmaps_ext_data(1, 0, 32, 1 << 40));
+                }),
+            ),
+            (
+                "FDE header overlaps metadata",
+                Box::new(move |b| {
+                    put32(b, 32, 2);
+                    let mut fde = Vec::new();
+                    fde.extend_from_slice(&lay.rc_block_off.to_be_bytes());
+                    fde.extend_from_slice(&592u64.to_be_bytes());
+                    put_ext(b, 104, 0x0537_be77, &fde);
+                }),
+            ),
+            (
+                "FDE header beyond EOF",
+                Box::new(|b| {
+                    put32(b, 32, 2);
+                    let mut fde = Vec::new();
+                    fde.extend_from_slice(&(1u64 << 40).to_be_bytes());
+                    fde.extend_from_slice(&592u64.to_be_bytes());
+                    put_ext(b, 104, 0x0537_be77, &fde);
+                }),
+            ),
+        ];
+        for (why, mutate) in cases {
+            let mut b = base.clone();
+            mutate(&mut b);
+            assert_refused(&b, why);
+        }
+        // Extension data overlapping the backing-file name.
+        let spec = Spec {
+            backing: Some("base.qcow2"),
+            ..Spec::default()
+        };
+        let (mut b, _) = build(&spec);
+        put32(&mut b, 104, 0x1234_5678);
+        put32(&mut b, 108, 500);
+        assert_refused(&b, "extension overlaps backing name");
     }
 }
