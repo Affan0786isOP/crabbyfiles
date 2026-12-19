@@ -229,6 +229,297 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
     Ok((stored, valid - stored))
 }
 
+
+// ---- FADT (FACP) and HPET tables ----
+
+/// ACPI Generic Address Structure (12 bytes): where a register
+/// block lives, without dereferencing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenericAddress {
+    /// 0 = system memory, 1 = system I/O, 2 = PCI config, ...
+    pub address_space: u8,
+    pub bit_width: u8,
+    pub bit_offset: u8,
+    pub access_size: u8,
+    pub address: u64,
+}
+
+fn parse_gas(bytes: &[u8], off: usize) -> GenericAddress {
+    GenericAddress {
+        address_space: bytes[off],
+        bit_width: bytes[off + 1],
+        bit_offset: bytes[off + 2],
+        access_size: bytes[off + 3],
+        address: u64::from_le_bytes(bytes[off + 4..off + 12].try_into().unwrap()),
+    }
+}
+
+/// The FADT fields this kernel can act on without an AML
+/// interpreter: where the DSDT/FACS live, the SCI interrupt,
+/// the fixed PM register blocks, feature flags, and the
+/// reset register when firmware advertises one. Parsing is
+/// checksum-verified like every table here; a zero DSDT is
+/// refused because the shell would dereference it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fadt {
+    pub revision: u8,
+    /// FACS address (x_firmware_ctrl preferred when present).
+    pub firmware_ctrl: u64,
+    /// DSDT address (x_dsdt preferred when present).
+    pub dsdt: u64,
+    pub preferred_pm_profile: u8,
+    pub sci_interrupt: u16,
+    pub smi_command_port: u32,
+    pub acpi_enable: u8,
+    pub acpi_disable: u8,
+    pub pm1a_event_block: u32,
+    pub pm1b_event_block: u32,
+    pub pm1a_control_block: u32,
+    pub pm1b_control_block: u32,
+    pub pm_timer_block: u32,
+    pub gpe0_block: u32,
+    pub gpe1_block: u32,
+    pub pm1_event_len: u8,
+    pub pm1_control_len: u8,
+    pub pm_timer_len: u8,
+    pub flags: u32,
+    /// Present only when the table is long enough and the
+    /// RESET_REG_SUP flag (bit 10) is set.
+    pub reset_register: Option<GenericAddress>,
+    pub reset_value: u8,
+    /// IAPC boot architecture flags (0 when the table predates
+    /// the field).
+    pub iapc_boot_arch: u16,
+}
+
+impl Fadt {
+    /// HW_REDUCED_ACPI flag (bit 20): no fixed PM registers.
+    pub fn hw_reduced(&self) -> bool {
+        self.flags & (1 << 20) != 0
+    }
+}
+
+pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
+    let header = parse_sdt(bytes)?;
+    if &header.signature != b"FACP" {
+        return Err(AcpiError::BadSignature);
+    }
+    let len = header.length as usize;
+    // 116 bytes covers the ACPI 1.0 layout through `flags`;
+    // anything shorter cannot carry the fixed blocks.
+    if len < 116 {
+        return Err(AcpiError::BadLength);
+    }
+    let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+    let u64_at = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+    // The 64-bit pointers (ACPI 2.0+, offsets 132/140) win
+    // when the table carries them and they are non-zero;
+    // firmware that leaves them zero keeps the 32-bit pair.
+    let firmware_ctrl = if len >= 140 && u64_at(132) != 0 {
+        u64_at(132)
+    } else {
+        u64::from(u32_at(36))
+    };
+    let dsdt = if len >= 148 && u64_at(140) != 0 {
+        u64_at(140)
+    } else {
+        u64::from(u32_at(40))
+    };
+    if dsdt == 0 {
+        return Err(AcpiError::BadLength);
+    }
+    let flags = u32_at(112);
+    let (reset_register, reset_value) = if len >= 129 && flags & (1 << 10) != 0 {
+        let gas = parse_gas(bytes, 116);
+        // A reset register firmware claims but addresses at
+        // zero, or in an address space no reset can use, is
+        // not a reset path; refuse the table rather than
+        // record a register a later rung would write to.
+        if gas.address == 0 || gas.address_space > 1 || gas.access_size > 4 {
+            return Err(AcpiError::BadLength);
+        }
+        (Some(gas), bytes[128])
+    } else {
+        (None, 0)
+    };
+    Ok(Fadt {
+        revision: header.revision,
+        firmware_ctrl,
+        dsdt,
+        preferred_pm_profile: bytes[45],
+        sci_interrupt: u16::from_le_bytes(bytes[46..48].try_into().unwrap()),
+        smi_command_port: u32_at(48),
+        acpi_enable: bytes[52],
+        acpi_disable: bytes[53],
+        pm1a_event_block: u32_at(56),
+        pm1b_event_block: u32_at(60),
+        pm1a_control_block: u32_at(64),
+        pm1b_control_block: u32_at(68),
+        pm_timer_block: u32_at(76),
+        gpe0_block: u32_at(80),
+        gpe1_block: u32_at(84),
+        pm1_event_len: bytes[88],
+        pm1_control_len: bytes[89],
+        pm_timer_len: bytes[91],
+        flags,
+        reset_register,
+        reset_value,
+        iapc_boot_arch: u16::from_le_bytes(bytes[109..111].try_into().unwrap()),
+    })
+}
+
+/// HPET description table: the timer block's MMIO base and
+/// identity. This parses and validates the table only;
+/// operating the HPET (and calibrating against it) is a
+/// later rung and needs boot evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hpet {
+    pub event_timer_block_id: u32,
+    pub base: GenericAddress,
+    pub number: u8,
+    pub minimum_tick: u16,
+    pub page_protection: u8,
+}
+
+pub fn parse_hpet(bytes: &[u8]) -> Result<Hpet, AcpiError> {
+    let header = parse_sdt(bytes)?;
+    if &header.signature != b"HPET" {
+        return Err(AcpiError::BadSignature);
+    }
+    if (header.length as usize) < 56 {
+        return Err(AcpiError::BadLength);
+    }
+    let base = parse_gas(bytes, 40);
+    // The HPET register block is memory-mapped by definition;
+    // an I/O-space or zero base is not an HPET we can map.
+    if base.address == 0 || base.address_space != 0 {
+        return Err(AcpiError::BadLength);
+    }
+    Ok(Hpet {
+        event_timer_block_id: u32::from_le_bytes(bytes[36..40].try_into().unwrap()),
+        base,
+        number: bytes[52],
+        minimum_tick: u16::from_le_bytes(bytes[53..55].try_into().unwrap()),
+        page_protection: bytes[55],
+    })
+}
+
+#[cfg(test)]
+mod fadt_hpet_tests {
+    use super::*;
+
+    fn fix_checksum(b: &mut [u8]) {
+        b[9] = 0;
+        let sum: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(sum);
+    }
+
+    fn make_fadt(len: usize) -> [u8; 276] {
+        let mut b = [0u8; 276];
+        b[0..4].copy_from_slice(b"FACP");
+        b[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        b[8] = 6;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[36..40].copy_from_slice(&0x7FFF_0000u32.to_le_bytes()); // FACS
+        b[40..44].copy_from_slice(&0x7FFE_0000u32.to_le_bytes()); // DSDT
+        b[45] = 1; // desktop profile
+        b[46..48].copy_from_slice(&9u16.to_le_bytes()); // SCI
+        b[48..52].copy_from_slice(&0xB2u32.to_le_bytes()); // SMI cmd
+        b[52] = 0xA0;
+        b[53] = 0xA1;
+        b[56..60].copy_from_slice(&0x600u32.to_le_bytes());
+        b[64..68].copy_from_slice(&0x604u32.to_le_bytes());
+        b[76..80].copy_from_slice(&0x608u32.to_le_bytes());
+        b[88] = 4;
+        b[89] = 2;
+        b[91] = 4;
+        b[109..111].copy_from_slice(&0x0003u16.to_le_bytes());
+        // flags: RESET_REG_SUP
+        b[112..116].copy_from_slice(&(1u32 << 10).to_le_bytes());
+        if len >= 129 {
+            b[116] = 1; // reset reg: system I/O
+            b[117] = 8;
+            b[119] = 1;
+            b[120..128].copy_from_slice(&0xCF9u64.to_le_bytes());
+            b[128] = 0x06;
+        }
+        if len >= 148 {
+            b[132..140].copy_from_slice(&0x1_7FFF_0000u64.to_le_bytes());
+            b[140..148].copy_from_slice(&0x1_7FFE_0000u64.to_le_bytes());
+        }
+        fix_checksum(&mut b[..len]);
+        b
+    }
+
+    #[test]
+    fn parses_fadt_prefers_64bit_pointers() {
+        let f = parse_fadt(&make_fadt(276)[..276]).unwrap();
+        assert_eq!(f.dsdt, 0x1_7FFE_0000);
+        assert_eq!(f.firmware_ctrl, 0x1_7FFF_0000);
+        assert_eq!(f.sci_interrupt, 9);
+        assert_eq!(f.pm1a_control_block, 0x604);
+        assert_eq!(f.pm_timer_block, 0x608);
+        assert_eq!(f.iapc_boot_arch, 3);
+        assert!(!f.hw_reduced());
+        let reset = f.reset_register.unwrap();
+        assert_eq!((reset.address_space, reset.address), (1, 0xCF9));
+        assert_eq!(f.reset_value, 0x06);
+        // ACPI 1.0-length table: 32-bit pointers, no reset reg.
+        let f = parse_fadt(&make_fadt(116)[..116]).unwrap();
+        assert_eq!(f.dsdt, 0x7FFE_0000);
+        assert_eq!(f.reset_register, None);
+    }
+
+    #[test]
+    fn fadt_refuses_zero_dsdt_short_and_bogus_reset() {
+        let mut b = make_fadt(276);
+        b[40..44].copy_from_slice(&0u32.to_le_bytes());
+        b[140..148].copy_from_slice(&0u64.to_le_bytes());
+        fix_checksum(&mut b);
+        assert_eq!(parse_fadt(&b[..276]), Err(AcpiError::BadLength));
+        assert_eq!(parse_fadt(&make_fadt(100)[..100]), Err(AcpiError::BadLength));
+        let mut b = make_fadt(276);
+        b[120..128].copy_from_slice(&0u64.to_le_bytes());
+        fix_checksum(&mut b);
+        assert_eq!(parse_fadt(&b), Err(AcpiError::BadLength));
+        let mut b = make_fadt(276);
+        b[0] = b'X';
+        fix_checksum(&mut b);
+        assert_eq!(parse_fadt(&b), Err(AcpiError::BadSignature));
+        // Corrupt checksum refuses even with good fields.
+        let mut b = make_fadt(276);
+        b[45] ^= 1;
+        assert_eq!(parse_fadt(&b), Err(AcpiError::BadChecksum));
+    }
+
+    #[test]
+    fn parses_hpet_and_refuses_non_mmio_base() {
+        let mut b = [0u8; 56];
+        b[0..4].copy_from_slice(b"HPET");
+        b[4..8].copy_from_slice(&56u32.to_le_bytes());
+        b[8] = 1;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[36..40].copy_from_slice(&0x8086_A201u32.to_le_bytes());
+        b[40] = 0; // system memory
+        b[41] = 64;
+        b[44..52].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
+        b[52] = 0;
+        b[53..55].copy_from_slice(&0x0080u16.to_le_bytes());
+        fix_checksum(&mut b);
+        let h = parse_hpet(&b).unwrap();
+        assert_eq!(h.base.address, 0xFED0_0000);
+        assert_eq!(h.minimum_tick, 0x80);
+        let mut bad = b.clone();
+        bad[40] = 1; // I/O space is not an HPET base
+        fix_checksum(&mut bad);
+        assert_eq!(parse_hpet(&bad), Err(AcpiError::BadLength));
+        let mut bad = b;
+        bad[44..52].copy_from_slice(&0u64.to_le_bytes());
+        fix_checksum(&mut bad);
+        assert_eq!(parse_hpet(&bad), Err(AcpiError::BadLength));
+    }
+}
+
 #[cfg(test)]
 mod mcfg_tests {
     use super::*;

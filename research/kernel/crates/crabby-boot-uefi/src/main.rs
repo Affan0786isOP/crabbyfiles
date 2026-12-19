@@ -636,6 +636,41 @@ mod uefi {
             madt.pcat_compat
         );
 
+        // ACPI FADT/HPET discovery: parsed and logged only.
+        // Nothing drives the fixed PM registers, reset path,
+        // or HPET yet; absence/corruption is reported, never
+        // papered over with invented values.
+        match apic_hw::discover_fadt(boot_info.rsdp_addr) {
+            Some(f) => {
+                let _ = writeln!(
+                    serial,
+                    "acpi fadt: found rev={} dsdt={:#x} facs={:#x} sci={} profile={} hw_reduced={} reset={}",
+                    f.revision,
+                    f.dsdt,
+                    f.firmware_ctrl,
+                    f.sci_interrupt,
+                    f.preferred_pm_profile,
+                    f.hw_reduced(),
+                    f.reset_register.is_some()
+                );
+            }
+            None => {
+                let _ = writeln!(serial, "acpi fadt: NOT FOUND");
+            }
+        }
+        match apic_hw::discover_hpet(boot_info.rsdp_addr) {
+            Some(h) => {
+                let _ = writeln!(
+                    serial,
+                    "acpi hpet: found base={:#x} number={} min_tick={}",
+                    h.base.address, h.number, h.minimum_tick
+                );
+            }
+            None => {
+                let _ = writeln!(serial, "acpi hpet: NOT FOUND");
+            }
+        }
+
         // ---- PCI enumeration + virtio/NVMe probe ----
         // Stage 1, firmware identity map: BAR/ECAM MMIO mappings
         // are firmware's (uncacheable device windows). See pci_hw.

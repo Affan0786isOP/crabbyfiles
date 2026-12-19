@@ -194,7 +194,7 @@ a regression test. Real hardware remains untested.
 | Memory-map sanitize + bump frame allocator | Implemented, host-tested |
 | Buddy frame allocator + reclaim policy | Implemented in core, host-tested; **not yet wired into boot path** (bump allocator still runs at boot) — see `docs/FRAME_ALLOC.md` |
 | ACPI RSDP discovery + MADT walk | Implemented in boot path (RSDP → XSDT/RSDT → MADT, checksum-verified; defaults + log if absent) |
-| ACPI table parsing (RSDP/XSDT/MADT/MCFG, checksums) | Implemented in core, host-tested, wired to real tables |
+| ACPI table parsing (RSDP/XSDT/MADT/MCFG/FADT/HPET, checksums) | Implemented in core, host-tested; MADT/MCFG wired to real tables, FADT/HPET parsed + logged at boot (log-only, no PM/reset/HPET operation, fresh QEMU boot evidence owed) |
 | PCI decode (IDs, BARs, match rules) | Implemented in core, host-tested |
 | PCI enumeration (ECAM + CF8/CFC) | Implemented + QEMU-verified (bridge recursion, multi-function, BAR sizing/restore, capability walk) |
 | Driver registry (match + capability policy) | Implemented; enumerated devices bound under probe policy (DMA drivers Denied until IOMMU; design-only matches report `DesignOnly`, never Bound) |
@@ -276,7 +276,7 @@ so `cargo test` for the whole research workspace works anywhere.
    Remaining: MSI/MSI-X, UC MMIO mapping under our page tables,
    IOMMU (VT-d/AMD-Vi) policy grant, then first *operating*
    drivers (virtio-blk/net, NVMe admin+IO queues).
-3. **ACPI depth**: FADT in the boot path (MADT/MCFG done); AML
+3. **ACPI depth**: FADT/HPET parsing + boot log done (operating PM/reset/HPET still owed, QEMU evidence owed); AML
    interpreter decision (port an existing one vs. write) is a
    major fork — see `docs/DRIVERS.md`.
 4. ~~**Heap + kernel threads/scheduler subsets**~~ and
