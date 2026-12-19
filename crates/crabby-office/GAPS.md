@@ -793,3 +793,11 @@ What does **not** exist — no compatibility is claimed:
   are the sources). Saved merge jobs store mapping +
   labels only, never record values. Excel/Word mail-merge
   interop (MERGEFIELD parts) is not implemented.
+
+- Leap-35 tracked changes are a local redline model:
+  accept/reject one/all/by author over insert/delete/
+  replace/format changes with a 0600 sidecar, but
+  Word/LibreOffice revision interop (w:ins/w:del,
+  tracked formatting runs, comments anchored to ranges)
+  is not implemented, and the GUI reviews a labelled
+  demo revision (real revisions arrive via CLI/agent).

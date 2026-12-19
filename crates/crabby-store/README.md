@@ -642,3 +642,16 @@ Windows/macOS proof.
 ```sh
 cargo test --manifest-path crates/crabby-store/Cargo.toml
 ```
+
+## Leap-35 sharing + bundles
+
+Library/family sharing records (owned/shared-out/
+shared-in/borrowed/revoked, member cap 6, share plans)
+and app bundles with complete-my-bundle quotes/plans
+live in `sharing.txt` / `bundles.txt` (strict atomic
+0600) behind Detail > Sharing / Bundles dialogs, CLI
+`--sharing*` / `--bundle*`, and bus `store.sharing_list`
++ `store.sharing_plan` / `store.bundle_quote` +
+`store.bundle_plan`. Local records and quotes only: no
+family backend, checkout or payment exists, so nobody is
+granted access and plans buy nothing.

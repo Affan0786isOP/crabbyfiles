@@ -741,6 +741,135 @@ impl AgentApi {
         Ok(lines)
     }
 
+    /// Library/family sharing (Leap-35): local records
+    /// only; no family backend exists.
+    pub fn sharing_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("sharing_list", now)?;
+        let sharing = crate::sharing::load_sharing(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = sharing.lines(50);
+        self.log(
+            now,
+            "sharing_list",
+            sharing.summary(),
+            true,
+            "read-only; local records only",
+        );
+        Ok(lines)
+    }
+
+    pub fn sharing_plan(
+        &mut self,
+        app_id: &str,
+        member: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("sharing_plan", confirmed, now)?;
+        let (home, _) = self.library_state("sharing_plan", now)?;
+        let mut sharing = crate::sharing::load_sharing(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let mut lines = sharing.share_plan(app_id, member)?;
+        let entry = sharing
+            .get(app_id)
+            .expect("share plan checked entry")
+            .clone();
+        let mut members = entry.members.clone();
+        members.push(member.to_string());
+        sharing.record(
+            app_id,
+            &entry.owner_label,
+            crate::sharing::ShareState::SharedOut,
+            members,
+            now.max(0) as u64,
+        )?;
+        crate::sharing::save_sharing(&home, &sharing)
+            .map_err(|e| format!("could not save sharing: {e}"))?;
+        lines.push(format!("Recorded: {}", sharing.summary()));
+        self.log(
+            now,
+            "sharing_plan",
+            format!("share plan {app_id} -> {member}"),
+            true,
+            "local record only; nobody invited or granted access",
+        );
+        Ok(lines)
+    }
+
+    /// App bundles (Leap-35): complete-my-bundle quote /
+    /// plan over recorded bundles. No checkout exists.
+    pub fn bundle_quote(
+        &mut self,
+        bundle_id: &str,
+        owned_csv: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("bundle_quote", now)?;
+        let bundles = crate::bundles::load_bundles(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let bundle = bundles
+            .get(bundle_id)
+            .ok_or_else(|| format!("no bundle {bundle_id:?} recorded"))?;
+        let owned: Vec<String> = owned_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        let quote = bundle.quote(&owned)?;
+        let lines = quote.lines();
+        self.log(
+            now,
+            "bundle_quote",
+            format!("bundle {bundle_id} quote"),
+            true,
+            "quote only; nothing bought",
+        );
+        Ok(lines)
+    }
+
+    pub fn bundle_plan(
+        &mut self,
+        bundle_id: &str,
+        owned_csv: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("bundle_plan", confirmed, now)?;
+        let (home, _) = self.library_state("bundle_plan", now)?;
+        let mut bundles = crate::bundles::load_bundles(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let owned: Vec<String> = owned_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        let quote = bundles.record_plan(bundle_id, &owned, now.max(0) as u64)?;
+        crate::bundles::save_bundles(&home, &bundles)
+            .map_err(|e| format!("could not save bundles: {e}"))?;
+        let mut lines = quote.lines();
+        lines.push(format!("Recorded: {}", bundles.summary()));
+        self.log(
+            now,
+            "bundle_plan",
+            format!("bundle {bundle_id} complete plan"),
+            true,
+            "plan only; nothing bought, no payment backend",
+        );
+        Ok(lines)
+    }
+
     /// Gift / redeem code (Leap-34): format validation
     /// only. No account/balance backend exists; codes are
     /// never stored or logged (masked form only).
@@ -2346,6 +2475,42 @@ impl AgentApi {
             mk(
                 "gift_redeem_plan",
                 "Record a gift redeem plan (masked code only) awaiting a store backend; redeems and credits nothing (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "sharing_list",
+                "Library/family sharing records (owned/shared-out/shared-in/borrowed); local records only, no family backend (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "sharing_plan",
+                "Record a family share plan for an owned app and exact member (local record only; nobody invited or granted access; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "bundle_quote",
+                "Complete-my-bundle quote for a recorded bundle (owned credit, exact missing apps, saving); quote only, no checkout (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "bundle_plan",
+                "Record a complete-my-bundle plan naming exact missing apps and price; buys nothing, no payment backend (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

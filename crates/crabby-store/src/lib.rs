@@ -136,6 +136,13 @@ pub use storage_usage::{
     human_bytes, load_usage, parse_sizes, save_usage, usage_path, AppUsage, ClearCachePlan,
     ClearTarget, StorageUsage, UsageCategory,
 };
+pub mod bundles;
+pub use bundles::{
+    bundles_path, load_bundles, money as bundle_money, save_bundles, Bundle,
+    BundleItem as AppBundleItem, BundlePlan, BundleQuote, Bundles,
+};
+pub mod sharing;
+pub use sharing::{load_sharing, save_sharing, sharing_path, ShareEntry, ShareState, Sharing};
 pub mod wishlist;
 pub use wishlist::{
     load_wishlist, save_wishlist, valid_collection, wishlist_path, Wishlist, DEFAULT_COLLECTION,

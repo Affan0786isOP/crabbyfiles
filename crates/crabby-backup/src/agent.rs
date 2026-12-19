@@ -2658,6 +2658,20 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "transfer_window_assess",
+                "Bandwidth + schedule-window assessment for a job (throttle, allowed hours, metered/battery policy, ETA); assessment only, daemon does not enforce yet",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "set_transfer_window",
+                "Record the per-job bandwidth + schedule-window policy (rate/start/end/metered/battery spec); assessment only, daemon does not enforce yet",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
                 self.permissions.can_read,
@@ -3130,6 +3144,67 @@ impl AgentApi {
             summary.clone(),
             true,
             "record again to replace the plan; no secret material stored",
+        );
+        Ok(summary)
+    }
+
+    /// Transfer-window assessment (Leap-35): the recorded
+    /// policy (or a caller spec) assessed at a minute of
+    /// day. Read-only; starts and throttles nothing.
+    pub fn transfer_window_assess(
+        &mut self,
+        job_id: &str,
+        spec: &str,
+        minute: u32,
+        metered_now: bool,
+        on_battery: bool,
+        bytes: u64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("transfer_window_assess", now)?;
+        let job = self.job(job_id)?.clone();
+        let window = if spec.is_empty() {
+            crate::load_window(&job.job_dir())?.ok_or_else(|| {
+                format!("no transfer window recorded for job {job_id}; set one first")
+            })?
+        } else {
+            crate::TransferWindow::parse_spec(job_id, spec, now.max(0) as u64)?
+        };
+        let assessment = window.assess(minute, metered_now, on_battery, bytes)?;
+        let mut lines = window.lines();
+        lines.extend(assessment.lines());
+        self.log(
+            now,
+            "transfer_window_assess",
+            assessment.summary(),
+            true,
+            "assessment only; nothing started or throttled",
+        );
+        Ok(lines)
+    }
+
+    /// Record the transfer-window policy (control +
+    /// confirmation). Assessment only until the daemon
+    /// enforces it, and the summary says so.
+    pub fn set_transfer_window(
+        &mut self,
+        job_id: &str,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("set_transfer_window", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let window = crate::TransferWindow::parse_spec(job_id, spec, now.max(0) as u64)?;
+        crate::save_window(&job.job_dir(), &window)
+            .map_err(|e| format!("could not save transfer window: {e}"))?;
+        let summary = format!("recorded {}", window.summary());
+        self.log(
+            now,
+            "set_transfer_window",
+            summary.clone(),
+            true,
+            "record again to replace; daemon enforcement is still owed",
         );
         Ok(summary)
     }

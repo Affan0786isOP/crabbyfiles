@@ -262,6 +262,7 @@ pub use signing::{
 pub mod recovery_kit;
 pub mod shared_store;
 pub mod timeline;
+pub mod transfer_window;
 pub mod verify_plan;
 pub mod verify_schedule;
 pub use planning::{
@@ -288,6 +289,10 @@ pub use timeline::{
     ChainHealth, Churn, ChurnEntry, ChurnKind, DeletedFile, FileVersion, QuotaForecast,
     SnapshotGrowth, Timeline, TimelineReportOptions, TimelineRestoreAction, TimelineRestoreKind,
     TimelineRestorePlan, MAX_TIMELINE_RESULTS, MAX_TIMELINE_SNAPSHOTS,
+};
+pub use transfer_window::{
+    clock_label, load_window, parse_clock, save_window, window_path, MeteredPolicy, TransferWindow,
+    WindowAssessment,
 };
 pub use verify_plan::{
     plan_verification, prune_guard, ChecksumTier, FindingKind, PruneGuardReport, PruneRefusal,
@@ -5539,6 +5544,19 @@ pub struct Args {
     pub kit_fingerprint: Option<String>,
     pub kit_escrow: Option<String>,
     pub kit_record: bool,
+    /// `--transfer-window <job-id> [--window-spec <spec>]
+    /// [--window-at HH:MM] [--window-metered]
+    /// [--window-battery] [--window-bytes <n>]
+    /// [--window-record]`: bandwidth + schedule-window
+    /// assessment (Leap-35); --window-record records the
+    /// spec first. Assessment only; daemon enforcement owed.
+    pub transfer_window: Option<String>,
+    pub window_spec: Option<String>,
+    pub window_at: Option<String>,
+    pub window_metered: bool,
+    pub window_battery: bool,
+    pub window_bytes: Option<u64>,
+    pub window_record: bool,
     /// `--skip-missed`: overdue jobs wait for next occurrence.
     pub skip_missed: bool,
     /// `--jobs <path>`: jobs file for the GUI / `--once`
@@ -6151,10 +6169,14 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             }
             "--shared-retire" => a.shared_retire = true,
             "--kit-record" => a.kit_record = true,
+            "--window-metered" => a.window_metered = true,
+            "--window-battery" => a.window_battery = true,
+            "--window-record" => a.window_record = true,
             "--service-plan" | "--service-exe" | "--service-jobs" | "--tz-next" | "--tz"
             | "--tz-due" | "--verify-schedule" | "--verify-set" | "--verify-record"
             | "--verify-snapshot" | "--verify-tier" | "--recovery-kit" | "--kit-fingerprint"
-            | "--kit-escrow" => {
+            | "--kit-escrow" | "--transfer-window" | "--window-spec" | "--window-at"
+            | "--window-bytes" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6173,6 +6195,16 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--recovery-kit" => a.recovery_kit = Some(v),
                     "--kit-fingerprint" => a.kit_fingerprint = Some(v),
                     "--kit-escrow" => a.kit_escrow = Some(v),
+                    "--transfer-window" => a.transfer_window = Some(v),
+                    "--window-spec" => a.window_spec = Some(v),
+                    "--window-at" => a.window_at = Some(v),
+                    "--window-bytes" => {
+                        a.window_bytes = Some(v.parse().map_err(|_| {
+                            BackupError::Invalid(format!(
+                                "--window-bytes needs a byte count, got {v:?}"
+                            ))
+                        })?)
+                    }
                     _ => a.tz = Some(v),
                 }
             }
@@ -6327,6 +6359,28 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if let Some(escrow) = &a.kit_escrow {
         crate::recovery_kit::EscrowChoice::parse(escrow).map_err(BackupError::Invalid)?;
     }
+    if a.transfer_window.is_none()
+        && (a.window_spec.is_some()
+            || a.window_at.is_some()
+            || a.window_metered
+            || a.window_battery
+            || a.window_bytes.is_some()
+            || a.window_record)
+    {
+        return invalid(
+            "--window-spec/--window-at/--window-metered/--window-battery/--window-bytes/--window-record need --transfer-window <job-id>",
+        );
+    }
+    if a.window_record && a.window_spec.is_none() {
+        return invalid("--window-record needs --window-spec <spec>");
+    }
+    if let (Some(job_id), Some(spec)) = (&a.transfer_window, &a.window_spec) {
+        crate::transfer_window::TransferWindow::parse_spec(job_id, spec, 0)
+            .map_err(BackupError::Invalid)?;
+    }
+    if let Some(at) = &a.window_at {
+        crate::transfer_window::parse_clock(at).map_err(BackupError::Invalid)?;
+    }
     let shared_cmds = [
         a.shared_store_plan.is_some(),
         a.shared_store_execute.is_some(),
@@ -6375,7 +6429,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule|recovery-kit picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -6463,6 +6517,21 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    printed or transmitted and no escrow
                    service is contacted. --kit-record also
                    records the plan in the job directory
+  --transfer-window <job-id> [--jobs <path>]
+                   [--window-spec rate=KiB/s,metered_rate=KiB/s,
+                   start=HH:MM,end=HH:MM,metered=allow|pause|
+                   throttle,battery=pause|run]
+                   [--window-at HH:MM] [--window-metered]
+                   [--window-battery] [--window-bytes <n>]
+                   [--window-record]
+                   Bandwidth + schedule-window assessment:
+                   throttle, allowed hours (may wrap
+                   midnight), metered/battery policy, ETA
+                   and next allowed hour. Without a spec
+                   the recorded policy is assessed;
+                   --window-record records the spec first.
+                   Assessment only: the daemon does not
+                   yet enforce throttling or windows
   --jobs <path>    Jobs file for the window / --once
                    (default: $CRABBY_BACKUP_JOBS or
                    ~/.config/crabby/backup-jobs.txt)

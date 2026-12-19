@@ -568,6 +568,15 @@ struct App {
     kit_escrow_idx: usize,
     kit_pending_record: bool,
     kit_note: String,
+    /// Transfer-window dialog (Leap-35): preset cycle +
+    /// two-step record over the selected job's policy.
+    /// Demo jobs show a labelled in-memory preview and
+    /// refuse. Assessment only; daemon enforcement owed.
+    window_dialog: bool,
+    window_demo: bool,
+    window_preset_idx: usize,
+    window_pending_record: bool,
+    window_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -681,6 +690,11 @@ impl App {
             kit_escrow_idx: 0,
             kit_pending_record: false,
             kit_note: String::new(),
+            window_dialog: false,
+            window_demo: false,
+            window_preset_idx: 0,
+            window_pending_record: false,
+            window_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1574,6 +1588,62 @@ impl App {
             }
             return;
         }
+        if self.window_dialog {
+            let d = service_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "window-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.window_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "window-summary",
+                HitMeta::button(self.window_lines().join("; "))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            let rects = verify_button_rects(d);
+            for (rect, id, label) in [
+                (
+                    rects[0],
+                    "window-cycle",
+                    tr(
+                        &self.locale,
+                        "window.cycle",
+                        &[("preset", self.window_preset_label())],
+                    ),
+                ),
+                (
+                    rects[1],
+                    "window-record",
+                    tr(
+                        &self.locale,
+                        if self.window_pending_record {
+                            "window.record_confirm"
+                        } else {
+                            "window.record"
+                        },
+                        &[],
+                    ),
+                ),
+                (
+                    rects[2],
+                    "window-close",
+                    tr(&self.locale, "action.close", &[]),
+                ),
+            ] {
+                let meta = HitMeta::button(label);
+                let meta = if id == "window-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
         if self.service_dialog {
             let d = service_dialog_rect(w, h);
             self.hits.push_semantic(
@@ -1962,6 +2032,11 @@ impl App {
             HitMeta::button(tr(&self.locale, "action.recovery_kit", &[])),
         );
         self.hits.push_semantic(
+            l.window_btn,
+            "window-open",
+            HitMeta::button(tr(&self.locale, "action.transfer_window", &[])),
+        );
+        self.hits.push_semantic(
             l.service_btn,
             "service-open",
             HitMeta::button(tr(&self.locale, "action.service", &[])).access_key('p'),
@@ -2199,6 +2274,17 @@ impl App {
                 self.kit_pending_record = false;
             }
             "kit-record" => self.kit_record_action(),
+            "window-open" => self.open_window(),
+            "window-close" => {
+                self.window_dialog = false;
+                self.window_pending_record = false;
+                self.pending_focus = Some("window-open".into());
+            }
+            "window-cycle" => {
+                self.window_preset_idx = (self.window_preset_idx + 1) % 4;
+                self.window_pending_record = false;
+            }
+            "window-record" => self.window_record_action(),
             "service-open" => self.open_service(),
             "service-close" => {
                 self.service_dialog = false;
@@ -2466,6 +2552,23 @@ impl App {
             match key {
                 Key::Escape => {
                     self.activate("kit-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.window_dialog {
+            match key {
+                Key::Escape => {
+                    self.activate("window-close");
                     return true;
                 }
                 Key::Tab => {
@@ -3785,6 +3888,119 @@ impl App {
         }
     }
 
+    fn window_preset_label(&self) -> &'static str {
+        [
+            "night 512 KiB/s",
+            "unlimited any hour",
+            "night, metered pause",
+            "day 256 KiB/s",
+        ][self.window_preset_idx % 4]
+    }
+
+    fn window_preset_spec(&self) -> &'static str {
+        [
+            "rate=512,metered_rate=64,start=22:00,end=06:00,metered=throttle,battery=pause",
+            "rate=0,metered=allow,battery=run",
+            "rate=1024,start=23:00,end=07:00,metered=pause,battery=pause",
+            "rate=256,metered_rate=64,start=09:00,end=17:00,metered=throttle,battery=run",
+        ][self.window_preset_idx % 4]
+    }
+
+    fn open_window(&mut self) {
+        self.window_dialog = true;
+        self.window_pending_record = false;
+        self.window_demo = !self.real;
+        self.window_note = String::new();
+        self.status = tr(&self.locale, "status.window_open", &[]);
+        self.pending_focus = Some("window-cycle".into());
+    }
+
+    fn window_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "window.note", &[])];
+        let job = self.selected_job();
+        let preset = TransferWindow::parse_spec(&job.id, self.window_preset_spec(), now_unix())
+            .expect("window preset is valid");
+        if self.window_demo {
+            lines.push(tr(&self.locale, "status.window_demo", &[]));
+            lines.extend(preset.lines());
+        } else {
+            match load_window(&job.job_dir()) {
+                Ok(Some(recorded)) => {
+                    lines.push(format!("Recorded: {}", recorded.summary()));
+                    lines.push(format!("Preset to record: {}", preset.summary()));
+                }
+                Ok(None) => {
+                    lines.push(format!(
+                        "No transfer window recorded for job {} yet.",
+                        job.id
+                    ));
+                    lines.extend(preset.lines());
+                }
+                Err(e) => lines.push(format!(
+                    "Transfer-window file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        // Assessment at noon and at 23:00 so both sides of
+        // a night window are visible in one dialog.
+        for minute in [720u32, 23 * 60] {
+            if let Ok(assessment) = preset.assess(minute, false, false, 100 * 1024 * 1024) {
+                lines.push(format!(
+                    "At {}: {}",
+                    clock_label(minute),
+                    assessment.summary()
+                ));
+            }
+        }
+        if !self.window_note.is_empty() {
+            lines.push(self.window_note.clone());
+        }
+        lines
+    }
+
+    fn window_record_action(&mut self) {
+        if self.window_demo {
+            self.status = tr(&self.locale, "status.window_demo", &[]);
+            return;
+        }
+        let job = self.selected_job();
+        if let Err(e) = load_window(&job.job_dir()) {
+            self.window_note = format!("Transfer-window file refused ({e}); not overwriting it.");
+            self.status = self.window_note.clone();
+            return;
+        }
+        let window =
+            match TransferWindow::parse_spec(&job.id, self.window_preset_spec(), now_unix()) {
+                Ok(window) => window,
+                Err(e) => {
+                    self.window_note = format!("Transfer window refused: {e}");
+                    self.status = self.window_note.clone();
+                    return;
+                }
+            };
+        if !self.window_pending_record {
+            self.window_pending_record = true;
+            self.window_note = format!(
+                "Review: record {} for job {}, then confirm. Assessment only; the daemon does not enforce it yet.",
+                window.summary(),
+                job.id
+            );
+            self.status = self.window_note.clone();
+            return;
+        }
+        self.window_pending_record = false;
+        match save_window(&job.job_dir(), &window) {
+            Ok(_) => {
+                self.window_note = format!("Recorded {}", window.summary());
+                self.status = self.window_note.clone();
+            }
+            Err(e) => {
+                self.window_note = format!("Transfer window refused: {e}");
+                self.status = self.window_note.clone();
+            }
+        }
+    }
+
     fn open_service(&mut self) {
         self.service_dialog = true;
         self.status = tr(&self.locale, "status.service_open", &[]);
@@ -4435,6 +4651,7 @@ struct Layout {
     service_btn: Rect,
     verify_sched_btn: Rect,
     kit_btn: Rect,
+    window_btn: Rect,
     new_job_btn: Rect,
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
@@ -4467,19 +4684,20 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
         health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
         bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
-        // Second button row, eleven actions (Leap-34
-        // added Recovery kit): widths fit 340..1156.
-        new_job_btn: Rect::new(340.0, 448.0, 56.0, 36.0),
-        edit_job_btn: Rect::new(402.0, 448.0, 56.0, 36.0),
-        toggle_job_btn: Rect::new(464.0, 448.0, 64.0, 36.0),
-        repair_btn: Rect::new(534.0, 448.0, 68.0, 36.0),
-        timeline_btn: Rect::new(608.0, 448.0, 64.0, 36.0),
-        shared_btn: Rect::new(678.0, 448.0, 68.0, 36.0),
-        rotate_btn: Rect::new(752.0, 448.0, 60.0, 36.0),
-        orch_btn: Rect::new(818.0, 448.0, 84.0, 36.0),
-        service_btn: Rect::new(908.0, 448.0, 68.0, 36.0),
-        verify_sched_btn: Rect::new(982.0, 448.0, 76.0, 36.0),
-        kit_btn: Rect::new(1064.0, 448.0, 92.0, 36.0),
+        // Second button row, twelve actions (Leap-35
+        // added Window): widths fit 340..1156.
+        new_job_btn: Rect::new(340.0, 448.0, 48.0, 36.0),
+        edit_job_btn: Rect::new(394.0, 448.0, 48.0, 36.0),
+        toggle_job_btn: Rect::new(448.0, 448.0, 56.0, 36.0),
+        repair_btn: Rect::new(510.0, 448.0, 60.0, 36.0),
+        timeline_btn: Rect::new(576.0, 448.0, 56.0, 36.0),
+        shared_btn: Rect::new(638.0, 448.0, 60.0, 36.0),
+        rotate_btn: Rect::new(704.0, 448.0, 52.0, 36.0),
+        orch_btn: Rect::new(762.0, 448.0, 72.0, 36.0),
+        service_btn: Rect::new(840.0, 448.0, 60.0, 36.0),
+        verify_sched_btn: Rect::new(906.0, 448.0, 64.0, 36.0),
+        kit_btn: Rect::new(976.0, 448.0, 84.0, 36.0),
+        window_btn: Rect::new(1066.0, 448.0, 90.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -4937,6 +5155,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app,
         text,
         &mut p,
+        l.window_btn,
+        &tr(&app.locale, "action.transfer_window", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
         l.service_btn,
         &tr(&app.locale, "action.service", &[]),
         false,
@@ -5090,6 +5316,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.kit_dialog {
         draw_kit_dialog(app, text, &mut p, w, h);
+    }
+    if app.window_dialog {
+        draw_window_dialog(app, text, &mut p, w, h);
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
@@ -5969,6 +6198,94 @@ fn draw_kit_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             *rect,
             &text.fit(&labels[i], 13.5, rect.width() - 12.0),
             i == 1 && app.kit_pending_record,
+        );
+    }
+}
+
+fn draw_window_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = service_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme, Glass included.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.window_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    draw_wrapped_note(
+        text,
+        p,
+        &tr(&app.locale, "window.note", &[]),
+        d.x() + 24.0,
+        d.y() + 72.0,
+        d.width() - 48.0,
+        12.0,
+        pal.muted,
+        3,
+    );
+    let mut ly = d.y() + 150.0;
+    for line in app.window_lines().iter().skip(1).take(12) {
+        let mut rest = line.as_str();
+        for _ in 0..3 {
+            if rest.is_empty() || ly > d.bottom() - 70.0 {
+                break;
+            }
+            let fitted = text.fit(rest, 13.0, d.width() - 48.0);
+            let shown = wrap_prefix(rest, fitted.trim_end_matches("..."));
+            text.draw(p, shown, d.x() + 24.0, ly, 13.0, pal.text);
+            ly += 22.0;
+            if shown.len() >= rest.len() {
+                break;
+            }
+            rest = rest[shown.len()..].trim_start();
+        }
+    }
+    let rects = verify_button_rects(d);
+    let labels = [
+        tr(
+            &app.locale,
+            "window.cycle",
+            &[("preset", app.window_preset_label())],
+        ),
+        tr(
+            &app.locale,
+            if app.window_pending_record {
+                "window.record_confirm"
+            } else {
+                "window.record"
+            },
+            &[],
+        ),
+        tr(&app.locale, "action.close", &[]),
+    ];
+    for (i, rect) in rects.iter().enumerate() {
+        button(
+            app,
+            text,
+            p,
+            *rect,
+            &text.fit(&labels[i], 13.5, rect.width() - 12.0),
+            i == 1 && app.window_pending_record,
         );
     }
 }
@@ -6968,6 +7285,7 @@ enum RenderState {
     Service,
     VerifySchedule,
     RecoveryKit,
+    TransferWindow,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -6992,6 +7310,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "service" => Some(RenderState::Service),
         "verify-schedule" => Some(RenderState::VerifySchedule),
         "recovery-kit" => Some(RenderState::RecoveryKit),
+        "transfer-window" => Some(RenderState::TransferWindow),
         _ => None,
     }
 }
@@ -7189,6 +7508,12 @@ fn apply_render_state(app: &mut App, state: RenderState) {
             // preview; real mode shows the selected job's
             // recorded kit plan. Nothing records for a shot.
             app.open_kit();
+        }
+        RenderState::TransferWindow => {
+            // Demo mode shows the labelled in-memory
+            // preview; real mode shows the selected job's
+            // recorded policy. Nothing records for a shot.
+            app.open_window();
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -8599,6 +8924,86 @@ fn main() {
         }
         return;
     }
+    if let Some(job_id) = &args.transfer_window {
+        // Leap-35: bandwidth + schedule-window assessment
+        // over the jobs file; assessment only.
+        let Some(jobs_file) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file (pass --jobs <path>)");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(jobs_file) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!(
+                    "crabby-backup: cannot load jobs file {}: {e}",
+                    jobs_file.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let Some(job) = jobs.iter().find(|j| &j.id == job_id) else {
+            eprintln!(
+                "crabby-backup: no backup job with id {job_id:?} in {}",
+                jobs_file.display()
+            );
+            std::process::exit(2);
+        };
+        let window = match &args.window_spec {
+            Some(spec) => match TransferWindow::parse_spec(job_id, spec, now_unix()) {
+                Ok(window) => window,
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            },
+            None => match load_window(&job.job_dir()) {
+                Ok(Some(window)) => window,
+                Ok(None) => {
+                    eprintln!(
+                        "crabby-backup: no transfer window recorded for job {job_id}; pass --window-spec"
+                    );
+                    std::process::exit(2);
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            },
+        };
+        if args.window_record {
+            match save_window(&job.job_dir(), &window) {
+                Ok(path) => println!("recorded transfer window at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let minute = match &args.window_at {
+            Some(at) => parse_clock(at).unwrap_or(720),
+            None => ((now_unix() % 86_400) / 60) as u32,
+        };
+        for line in window.lines() {
+            println!("{line}");
+        }
+        match window.assess(
+            minute,
+            args.window_metered,
+            args.window_battery,
+            args.window_bytes.unwrap_or(0),
+        ) {
+            Ok(assessment) => {
+                for line in assessment.lines() {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if let Some(jobs_path) = &args.orchestration_plan {
         // Leap-22: print the wave plan for jobs due now;
         // runs nothing, writes nothing.
@@ -9849,6 +10254,36 @@ mod gui_wiring_tests {
         assert_eq!(
             parse_render_state("verify-schedule"),
             Some(RenderState::VerifySchedule)
+        );
+    }
+
+    #[test]
+    fn leap35_transfer_window_dialog_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "window-open"));
+        app.activate("window-open");
+        assert!(app.window_dialog);
+        assert!(app.window_demo);
+        let lines = app.window_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("transfer window")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("At 12:00")), "{lines:?}");
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"window-dialog"), "{ids:?}");
+        assert!(!ids.contains(&"kit-open"), "modal: {ids:?}");
+        app.activate("window-cycle");
+        assert_eq!(app.window_preset_idx, 1);
+        app.activate("window-record");
+        assert!(app.status.contains("Demo"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.window_dialog);
+        assert_eq!(
+            parse_render_state("transfer-window"),
+            Some(RenderState::TransferWindow)
         );
     }
 

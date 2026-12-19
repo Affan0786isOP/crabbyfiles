@@ -2340,6 +2340,59 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-35 tracked/window/sharing/bundles (2026-12-19, chief/bos-next20)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 280 lib + 23 bin passed;
+      crabby-office 245 lib + 3 bin passed; crabby-store
+      217 lib + 34 bin passed; crabby-agent catalog pin
+      802 measured (794 base 69178b98 + 8 Leap-35 verbs).
+      Light/Dark/Glass renders visually read:
+      office-tracked-changes, backup-transfer-window,
+      store-sharing, store-bundles trios (duplicate demo
+      line in the window dialog fixed and recaptured;
+      Glass modals opaque, no overlap/truncation);
+      gallery recount exact: header == refs == disk ==
+      TOC == 2247 (Backup 81, Office 90, Store 78).
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      6 Leap-35 p1 BOS verbs are present on both sides
+      (office tracked changes are in the main catalog).
+      CLI smoke: office --tracked-changes redline +
+      all-accept final blocks + --save-sidecar 0600,
+      unknown chg-99 refusal (exit 2); backup add-job,
+      --transfer-window --window-record assessment at
+      12:00 paused/next-allow 22:00, transfer-window.txt
+      0600, metered-faster-than-normal refusal; store
+      --sharing-record/--sharing-plan two-step +
+      duplicate-member refusal, sharing.txt 0600;
+      --bundle-record/--bundle-quote (USD 10.00 complete,
+      USD 4.98 saving)/--bundle-plan --confirm,
+      above-parts bundle refusal, bundles.txt 0600
+- [ ] Office tracked changes: Word/LibreOffice revision
+      interop (w:ins/w:del, formatting runs, range
+      comments), real revision source in the GUI (demo
+      revision today); live-host bus grant/confirmation
+      for office.writer_tracked_changes_*; Excel/Word
+      interop generally; real pointer/screen reader/
+      high-DPI, native-speaker review of es/fr/de
+- [ ] Backup transfer windows: daemon enforcement of
+      throttle/allowed hours during real runs, OS
+      metered/battery detection, stated-zone daemon tick;
+      real backup targets/restores on Windows/macOS/
+      Linux; live-host bus grant/confirmation for
+      set_transfer_window; real pointer/screen reader/
+      high-DPI, native review
+- [ ] Store sharing + bundles: production Store server/
+      signing, family account backend for real grants,
+      checkout/payment for bundle completion; live-host
+      bus grant/confirmation for sharing_plan/bundle_plan;
+      real pointer/screen reader/high-DPI, native review
+
 ## Backup + Office + Store Leap-34 mail-merge/kit/storage/gift (2026-12-19, chief/bos-next19)
 - [x] Offline evidence (2026-12-19, cargo --offline -j2,
       debuginfo=0): crabby-backup 275 lib + 22 bin passed;

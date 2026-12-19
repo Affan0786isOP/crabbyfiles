@@ -7,6 +7,63 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-35 (2026-12-19)
+- **Office tracked changes + redline**: two drafts align
+  into pending insert/delete/replace/format changes with
+  authors; accept/reject one, all, or by author (already
+  resolved, unknown id, or nothing pending in scope all
+  refuse; rejecting everything reproduces the original
+  exactly) from one shared model
+  (`src/tracked_changes.rs`, strict atomic 0600 sidecar).
+  Writer Review > Changes modal (labelled demo revision,
+  accept/reject-all, en/es/fr/de; demo applies nothing),
+  CLI `--tracked-changes <base> --revised <file> --author
+  <name> [--resolve scope] [--save-sidecar <dir>]`, bus
+  `office.writer_tracked_changes_preview` (sensitive
+  read) + `office.writer_tracked_changes_apply`
+  (sensitive, confirmation-gated). Word/LibreOffice
+  revision interop (w:ins/w:del) is not implemented.
+- **Backup bandwidth + schedule windows**: per-job
+  throttle (KiB/s), allowed hours (may wrap midnight),
+  metered policy (allow/pause/throttle) and battery
+  pause, with a pure assessment (allowed/paused with
+  reasons, effective rate, ETA, next allowed hour) from
+  one shared model (`src/transfer_window.rs`, strict
+  atomic 0600 in the job directory). GUI Window dialog
+  (preset cycle + two-step record, en/es/fr/de), CLI
+  `--transfer-window <job-id> [--window-spec ...]
+  [--window-at HH:MM] [--window-metered]
+  [--window-battery] [--window-bytes n]
+  [--window-record]`, bus `backup.transfer_window_assess`
+  (sensitive read) + `backup.set_transfer_window`
+  (confirmation-gated). Assessment only: the daemon does
+  not yet enforce throttling or windows during a run.
+- **Store library/family sharing**: owned / shared-out
+  (family members, cap 6) / shared-in / borrowed /
+  revoked records with legal transitions only (revoked
+  is terminal; borrowed apps cannot be shared out) and a
+  share plan naming the exact app and member (strict
+  atomic 0600 `sharing.txt`). Detail > Sharing dialog
+  en/es/fr/de, CLI `--sharing/--sharing-record/
+  --sharing-plan [--confirm]`, bus `store.sharing_list`
+  (sensitive read) + `store.sharing_plan`
+  (confirmation-gated). Local records only: no store
+  account or family backend exists, so nobody is invited
+  or granted access.
+- **Store app bundles**: recorded bundles (items with
+  individual prices, bundle price below the parts sum)
+  with complete-my-bundle quotes (owned credit, exact
+  missing apps, saving vs buying separately, negative
+  saving reported) and recorded plans (strict atomic
+  0600 `bundles.txt`). Detail > Bundles dialog
+  en/es/fr/de, CLI `--bundles/--bundle-record/
+  --bundle-quote/--bundle-plan [--confirm]`, bus
+  `store.bundle_quote` (sensitive read) +
+  `store.bundle_plan` (confirmation-gated). Quote/plan
+  only: no checkout or payment backend exists, so plans
+  buy nothing. Agent catalog 794 -> 802 measured;
+  gallery 2235 -> 2247.
+
 ### Backup + Office + Store Leap-34 (2026-12-19)
 - **Office mail merge**: template `{{field}}` placeholders
   merged against a CSV/contacts data source with explicit

@@ -22,6 +22,7 @@ use crate::sheet::{
     SheetClipboard,
 };
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
+use crate::tracked_changes::TrackedChanges;
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +179,11 @@ pub struct OfficeApp {
     /// while the modal is up. Read-only; nothing is sent,
     /// printed or written.
     pub merge_panel: Option<MergePanel>,
+    /// Writer tracked changes (Leap-35): redline panel
+    /// with accept/reject-all over the shared model.
+    /// Demo apps show a labelled fixture and refuse to
+    /// apply; pending text stays original until accepted.
+    pub tracked_panel: Option<TrackedChanges>,
 }
 
 /// State behind the mail-merge modal.
@@ -268,6 +274,7 @@ impl OfficeApp {
             rules_panel: None,
             chart_panel: None,
             merge_panel: None,
+            tracked_panel: None,
         }
     }
 
@@ -655,6 +662,8 @@ impl OfficeApp {
     pub fn escape(&mut self) {
         if self.pending_confirm.take().is_some() {
             self.status = self.locale.t("cancelled.edits").into();
+        } else if self.tracked_panel.take().is_some() {
+            self.status = "Tracked changes closed. Document unchanged.".into();
         } else if self.merge_panel.take().is_some() {
             self.status = "Mail merge closed. Document and sheet unchanged.".into();
         } else if self.chart_panel.take().is_some() {
@@ -1487,6 +1496,83 @@ impl OfficeApp {
         }
     }
 
+    /// Writer Review > Tracked changes (Leap-35): redline
+    /// the document against a labelled demo revision so
+    /// the review flow is visible; real revisions arrive
+    /// via the CLI/agent redline over the same model.
+    pub fn begin_tracked_changes(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("tracked.none").into();
+            return;
+        }
+        let base: Vec<String> = self.doc.blocks.iter().map(|b| b.plain_text()).collect();
+        if base.iter().all(|b| b.trim().is_empty()) {
+            self.status = self.locale.t("tracked.none").into();
+            return;
+        }
+        let mut revised = base.clone();
+        if let Some(first) = revised.iter_mut().find(|b| !b.trim().is_empty()) {
+            first.push_str(" (revised)");
+        }
+        revised.push("Review note: confirm figures before sending.".into());
+        self.begin_tracked_changes_with(revised, "Ada");
+        self.status = format!(
+            "Tracked changes (demo revision): {} (Esc closes).",
+            self.tracked_panel
+                .as_ref()
+                .map(|d| d.summary())
+                .unwrap_or_default()
+        );
+    }
+
+    pub fn begin_tracked_changes_with(&mut self, revised: Vec<String>, author: &str) {
+        let base: Vec<String> = self.doc.blocks.iter().map(|b| b.plain_text()).collect();
+        match TrackedChanges::redline(&self.doc.title, author, base, &revised, 0) {
+            Ok(doc) => {
+                self.status = format!("Tracked changes: {} (Esc closes).", doc.summary());
+                self.tracked_panel = Some(doc);
+            }
+            Err(e) => self.status = format!("Tracked changes refused: {e}"),
+        }
+    }
+
+    /// Accept/reject all pending changes. Demo fixtures
+    /// refuse and persist/apply nothing; a real document
+    /// gets the final blocks (pending kept original).
+    pub fn resolve_tracked_all(&mut self, accept: bool) {
+        if self.demo {
+            self.status =
+                "Demo tracked-changes preview (in-memory only): applying is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(panel) = &mut self.tracked_panel else {
+            return;
+        };
+        match panel.resolve_scope(None, accept) {
+            Ok(count) => {
+                let final_blocks = panel.final_blocks();
+                self.doc.blocks = final_blocks
+                    .iter()
+                    .map(|text| {
+                        crate::writer::Block::Para(crate::writer::Paragraph::new(text.clone()))
+                    })
+                    .collect();
+                if self.doc.blocks.is_empty() {
+                    self.doc.blocks.push(crate::writer::Block::Para(
+                        crate::writer::Paragraph::new(""),
+                    ));
+                }
+                self.dirty = true;
+                self.status = format!(
+                    "{} {count} tracked change(s); document updated.",
+                    if accept { "Accepted" } else { "Rejected" }
+                );
+            }
+            Err(e) => self.status = format!("Tracked changes refused: {e}"),
+        }
+    }
+
     /// Writer Insert > Contents: insert a generated table of
     /// contents after the current paragraph (one undo step).
     /// No headings is an honest no-op, never an empty shell.
@@ -2264,6 +2350,14 @@ impl OfficeApp {
         if self.merge_panel.is_some() && !matches!(id, "act:merge-close" | "act:merge-next") {
             return;
         }
+        if self.tracked_panel.is_some()
+            && !matches!(
+                id,
+                "act:tracked-close" | "act:tracked-accept-all" | "act:tracked-reject-all"
+            )
+        {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -2784,6 +2878,10 @@ impl OfficeApp {
             (AppMode::Writer, "mail-merge") => self.begin_mail_merge(),
             (_, "merge-close") => self.escape(),
             (_, "merge-next") => self.next_merge_record(),
+            (AppMode::Writer, "tracked-changes") => self.begin_tracked_changes(),
+            (_, "tracked-close") => self.escape(),
+            (_, "tracked-accept-all") => self.resolve_tracked_all(true),
+            (_, "tracked-reject-all") => self.resolve_tracked_all(false),
             (_, "rules-close") => self.escape(),
             (_, "rules-delete") => self.delete_selected_rule(),
             (_, "dv-pick-close") => self.escape(),
@@ -2998,6 +3096,7 @@ impl OfficeApp {
             || self.rules_panel.is_some()
             || self.chart_panel.is_some()
             || self.merge_panel.is_some()
+            || self.tracked_panel.is_some()
         {
             return;
         }
@@ -3089,6 +3188,7 @@ impl OfficeApp {
             || self.rules_panel.is_some()
             || self.chart_panel.is_some()
             || self.merge_panel.is_some()
+            || self.tracked_panel.is_some()
         {
             return;
         }
@@ -3550,6 +3650,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:refresh-fields", "Refresh", "contents"),
                     b("act:print-pdf", "Print/PDF", "export"),
                     b("act:mail-merge", "Mail merge", "merge"),
+                    b("act:tracked-changes", "Changes", "merge"),
                     b("act:undo", "Undo", "undo"),
                 ],
             },
@@ -7979,6 +8080,89 @@ fn draw_merge_overlay(
     );
 }
 
+/// Tracked-changes modal (Leap-35): redline lines from
+/// the shared model. Opaque card in Glass; accept/reject
+/// all resolve pending changes, close leaves the document
+/// unchanged.
+fn draw_tracked_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some(panel) = app.tracked_panel.clone() else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 760.0f32.min(w - 48.0);
+    let card_h = 560.0f32.min(h - 100.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &text.fit(app.locale.t("tracked.title"), 17.0, inner_w),
+        x,
+        card.y() + 36.0,
+        pal,
+    );
+    let mut ly = card.y() + 64.0;
+    for line in text.wrap(app.locale.t("tracked.note"), 12.0, inner_w, 3) {
+        text.draw(p, &line, x, ly, 12.0, pal.muted);
+        ly += 18.0;
+    }
+    ly += 8.0;
+    for line in panel.lines(14) {
+        if ly > card.bottom() - 70.0 {
+            break;
+        }
+        for wrapped in text.wrap(&line, 13.0, inner_w, 3) {
+            if ly > card.bottom() - 70.0 {
+                break;
+            }
+            text.draw(p, &wrapped, x, ly, 13.0, pal.ink);
+            ly += 20.0;
+        }
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "tracked-summary",
+        HitMeta::button(format!(
+            "{}: {}",
+            app.locale.t("tracked.title"),
+            panel.lines(50).join("; ")
+        ))
+        .role(ui::Role::Label)
+        .disabled(true),
+    );
+    let accept = app.locale.t("tracked.accept_all").to_string();
+    let reject = app.locale.t("tracked.reject_all").to_string();
+    draw_overlay_buttons(
+        app,
+        text,
+        p,
+        card,
+        pal,
+        &[
+            ("act:tracked-accept-all", &accept),
+            ("act:tracked-reject-all", &reject),
+            ("act:tracked-close", "Close"),
+        ],
+    );
+}
+
 fn draw_print_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -8177,6 +8361,7 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_info_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_chart_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_merge_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_tracked_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -8241,6 +8426,30 @@ mod tests {
         assert_eq!(app.dirty, dirty_before);
         app.escape();
         assert!(app.chart_panel.is_none());
+    }
+
+    #[test]
+    fn leap35_tracked_panel_demo_refuses_and_real_applies() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.doc = crate::writer::Document::from_plain_text(
+            "Report",
+            "Quarterly report\nRevenue grew.\nOutlook is stable.",
+        );
+        let before = app.doc.plain_text();
+        app.activate("act:tracked-changes");
+        let panel = app.tracked_panel.clone().expect("tracked panel");
+        assert!(panel.pending_count() >= 2);
+        app.activate("act:tracked-accept-all");
+        assert_eq!(app.doc.plain_text(), before, "demo applies nothing");
+        app.activate("act:tracked-close");
+        assert!(app.tracked_panel.is_none());
+        // Real (non-demo) app applies the final blocks.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        real.doc = crate::writer::Document::from_plain_text("Report", "Alpha\nBeta");
+        real.begin_tracked_changes_with(vec!["Alpha".into(), "Beta revised".into()], "Ada");
+        real.resolve_tracked_all(true);
+        assert!(real.doc.plain_text().contains("Beta revised"));
+        assert!(real.dirty);
     }
 
     #[test]

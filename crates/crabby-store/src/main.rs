@@ -266,6 +266,20 @@ struct App {
     gift_blocked: Option<String>,
     gift_demo: bool,
     gift_plan_armed: bool,
+    /// Sharing dialog (Leap-35): owned/shared/borrowed
+    /// records + share plan; local only, no backend.
+    sharing_dialog: bool,
+    sharing: Sharing,
+    sharing_blocked: Option<String>,
+    sharing_demo: bool,
+    sharing_plan_armed: bool,
+    /// Bundles dialog (Leap-35): recorded bundles +
+    /// complete-my-bundle quote/plan; no checkout.
+    bundles_dialog: bool,
+    bundles: Bundles,
+    bundles_blocked: Option<String>,
+    bundles_demo: bool,
+    bundles_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -521,6 +535,14 @@ impl App {
             Ok(g) => (g.unwrap_or_default(), None),
             Err(e) => (GiftPlans::default(), Some(e)),
         };
+        let (sharing, sharing_blocked) = match load_sharing(&home) {
+            Ok(s) => (s.unwrap_or_default(), None),
+            Err(e) => (Sharing::default(), Some(e)),
+        };
+        let (bundles, bundles_blocked) = match load_bundles(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (Bundles::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -598,6 +620,16 @@ impl App {
             gift_blocked,
             gift_demo: false,
             gift_plan_armed: false,
+            sharing_dialog: false,
+            sharing,
+            sharing_blocked,
+            sharing_demo: false,
+            sharing_plan_armed: false,
+            bundles_dialog: false,
+            bundles,
+            bundles_blocked,
+            bundles_demo: false,
+            bundles_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -1220,6 +1252,82 @@ impl App {
             );
             return;
         }
+        if self.sharing_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "sharing-dialog",
+                HitMeta::button(self.t("sharing_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "sharing-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("sharing_title"),
+                    self.sharing_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "sharing-record",
+                HitMeta::button(self.t("sharing_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "sharing-plan",
+                HitMeta::button(self.t("sharing_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "sharing-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.bundles_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "bundles-dialog",
+                HitMeta::button(self.t("bundles_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "bundles-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("bundles_title"),
+                    self.bundles_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "bundles-quote",
+                HitMeta::button(self.t("bundles_quote")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "bundles-plan",
+                HitMeta::button(self.t("bundles_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "bundles-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1628,6 +1736,20 @@ impl App {
                             HitMeta::button(self.t("gift_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_sharing {
+                        self.hits.push_semantic(
+                            btn,
+                            "sharing-open",
+                            HitMeta::button(self.t("sharing_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_bundles {
+                        self.hits.push_semantic(
+                            btn,
+                            "bundles-open",
+                            HitMeta::button(self.t("bundles_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -1983,6 +2105,22 @@ impl App {
             }
             "gift-validate" => self.gift_validate_gui(),
             "gift-plan" => self.gift_plan_gui(),
+            "sharing-open" => self.open_sharing_dialog(),
+            "sharing-close" => {
+                self.sharing_dialog = false;
+                self.sharing_plan_armed = false;
+                self.pending_focus = Some("sharing-open".into());
+            }
+            "sharing-record" => self.sharing_record_gui(),
+            "sharing-plan" => self.sharing_plan_gui(),
+            "bundles-open" => self.open_bundles_dialog(),
+            "bundles-close" => {
+                self.bundles_dialog = false;
+                self.bundles_plan_armed = false;
+                self.pending_focus = Some("bundles-open".into());
+            }
+            "bundles-quote" => self.bundles_quote_gui(),
+            "bundles-plan" => self.bundles_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -2090,6 +2228,10 @@ impl App {
                     self.activate("storage-close");
                 } else if self.gift_dialog {
                     self.activate("gift-close");
+                } else if self.sharing_dialog {
+                    self.activate("sharing-close");
+                } else if self.bundles_dialog {
+                    self.activate("bundles-close");
                 } else if self.wishlist_dialog {
                     self.activate("wishlist-close");
                 } else if self.batch_dialog {
@@ -3387,6 +3529,224 @@ impl App {
         self.open_gift_dialog();
         self.status =
             "Demo gift preview (in-memory only): recording is disabled and nothing persists".into();
+    }
+
+    fn open_sharing_dialog(&mut self) {
+        self.sharing_dialog = true;
+        self.sharing_plan_armed = false;
+        self.status = self.t("sharing_status").to_string();
+        self.pending_focus = Some("sharing-record".into());
+    }
+
+    fn sharing_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("sharing_note").to_string()];
+        if let Some(blocked) = &self.sharing_blocked {
+            lines.push(format!(
+                "Sharing file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.sharing.lines(8));
+        if self.sharing_plan_armed {
+            if let Ok(plan) = self.sharing.share_plan(&self.selected, "Family member") {
+                lines.extend(plan);
+            }
+        }
+        lines
+    }
+
+    fn sharing_record_gui(&mut self) {
+        if self.sharing_demo {
+            self.status =
+                "Demo sharing preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.sharing_blocked {
+            self.status = format!("Sharing file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        match self
+            .sharing
+            .record(
+                &self.selected.clone(),
+                "You",
+                ShareState::Owned,
+                Vec::new(),
+                now,
+            )
+            .and_then(|line| save_sharing(&self.home, &self.sharing).map(|_| line))
+        {
+            Ok(line) => self.status = format!("Recorded {line} (local record only)"),
+            Err(e) => self.status = format!("Sharing refused: {e}"),
+        }
+    }
+
+    fn sharing_plan_gui(&mut self) {
+        if self.sharing_demo {
+            self.status =
+                "Demo sharing preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.sharing_blocked {
+            self.status = format!("Sharing file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        if !self.sharing_plan_armed {
+            match self.sharing.share_plan(&self.selected, "Family member") {
+                Ok(_) => {
+                    self.sharing_plan_armed = true;
+                    self.status =
+                        "Review the share plan, then confirm to record it locally. Nobody is invited or granted access."
+                            .into();
+                }
+                Err(e) => self.status = format!("Sharing refused: {e}"),
+            }
+            return;
+        }
+        self.sharing_plan_armed = false;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = self.sharing.get(&self.selected).cloned();
+        let result = entry
+            .ok_or_else(|| "no sharing record for selected app".to_string())
+            .and_then(|entry| {
+                let mut members = entry.members.clone();
+                members.push("Family member".into());
+                self.sharing.record(
+                    &self.selected.clone(),
+                    &entry.owner_label,
+                    ShareState::SharedOut,
+                    members,
+                    now,
+                )
+            })
+            .and_then(|line| save_sharing(&self.home, &self.sharing).map(|_| line));
+        match result {
+            Ok(line) => {
+                self.status =
+                    format!("Recorded share plan {line} (local only; nobody granted access)")
+            }
+            Err(e) => self.status = format!("Sharing refused: {e}"),
+        }
+    }
+
+    fn seed_sharing_demo(&mut self) {
+        self.persisted = false;
+        self.sharing_demo = true;
+        self.sharing = Sharing::demo();
+        self.view = View::Detail;
+        self.open_sharing_dialog();
+        self.sharing_plan_armed = false;
+        self.status =
+            "Demo sharing preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_bundles_dialog(&mut self) {
+        self.bundles_dialog = true;
+        self.bundles_plan_armed = false;
+        self.status = self.t("bundles_status").to_string();
+        self.pending_focus = Some("bundles-quote".into());
+    }
+
+    fn bundles_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("bundles_note").to_string()];
+        if let Some(blocked) = &self.bundles_blocked {
+            lines.push(format!(
+                "Bundles file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.bundles.lines(8));
+        if let Some(first) = self.bundles.bundles.first() {
+            if let Ok(quote) = first.quote(&[self.selected.clone()]) {
+                lines.extend(quote.lines());
+            }
+        }
+        lines
+    }
+
+    fn bundles_quote_gui(&mut self) {
+        match self.bundles.bundles.first() {
+            Some(bundle) => match bundle.quote(&[self.selected.clone()]) {
+                Ok(quote) => {
+                    self.status = format!(
+                        "Quote {}: complete for {} (quote only; nothing bought)",
+                        bundle.id,
+                        bundle_money(quote.complete_price_cents, &quote.currency)
+                    )
+                }
+                Err(e) => self.status = format!("Bundles refused: {e}"),
+            },
+            None => {
+                self.status =
+                    "No bundles recorded yet: record one with crabby-store --bundle-record <spec>"
+                        .into()
+            }
+        }
+    }
+
+    fn bundles_plan_gui(&mut self) {
+        if self.bundles_demo {
+            self.status =
+                "Demo bundles preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.bundles_blocked {
+            self.status = format!("Bundles file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(bundle_id) = self.bundles.bundles.first().map(|b| b.id.clone()) else {
+            self.status =
+                "No bundles recorded yet: record one with crabby-store --bundle-record <spec>"
+                    .into();
+            return;
+        };
+        if !self.bundles_plan_armed {
+            self.bundles_plan_armed = true;
+            self.status =
+                "Review the complete-my-bundle quote, then confirm to record the plan locally. Nothing is bought."
+                    .into();
+            return;
+        }
+        self.bundles_plan_armed = false;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        match self
+            .bundles
+            .record_plan(&bundle_id, &[self.selected.clone()], now)
+            .and_then(|quote| save_bundles(&self.home, &self.bundles).map(|_| quote))
+        {
+            Ok(quote) => {
+                self.status = format!(
+                    "Recorded complete-my-bundle plan for {} ({}; nothing bought)",
+                    bundle_id,
+                    bundle_money(quote.complete_price_cents, &quote.currency)
+                )
+            }
+            Err(e) => self.status = format!("Bundles refused: {e}"),
+        }
+    }
+
+    fn seed_bundles_demo(&mut self) {
+        self.persisted = false;
+        self.bundles_demo = true;
+        self.bundles = Bundles::demo();
+        self.selected = "com.crabbyfiles.notes".into();
+        self.view = View::Detail;
+        self.open_bundles_dialog();
+        self.status =
+            "Demo bundles preview (in-memory only): recording is disabled and nothing persists"
+                .into();
     }
 
     fn open_batch_dialog(&mut self) {
@@ -5395,6 +5755,8 @@ struct Layout {
     detail_queue: Option<Rect>,
     detail_storage: Option<Rect>,
     detail_gift: Option<Rect>,
+    detail_sharing: Option<Rect>,
+    detail_bundles: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -5448,6 +5810,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_queue = None;
     let mut detail_storage = None;
     let mut detail_gift = None;
+    let mut detail_sharing = None;
+    let mut detail_bundles = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -5471,6 +5835,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_queue = Some(Rect::new(cx + 290.0, top_h() + 204.0, 190.0, 38.0));
         detail_storage = Some(Rect::new(cx + 492.0, top_h() + 204.0, 150.0, 38.0));
         detail_gift = Some(Rect::new(cx + 654.0, top_h() + 204.0, 150.0, 38.0));
+        detail_sharing = Some(Rect::new(cx + 128.0, top_h() + 250.0, 150.0, 38.0));
+        detail_bundles = Some(Rect::new(cx + 290.0, top_h() + 250.0, 150.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -5550,6 +5916,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_queue,
         detail_storage,
         detail_gift,
+        detail_sharing,
+        detail_bundles,
         check_updates,
         updates_btn,
         channel_btn,
@@ -5844,6 +6212,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.gift_dialog {
         draw_gift_dialog(app, text, &mut p, w, h);
+    }
+    if app.sharing_dialog {
+        draw_sharing_dialog(app, text, &mut p, w, h);
+    }
+    if app.bundles_dialog {
+        draw_bundles_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -6332,6 +6706,42 @@ fn draw_gift_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         [
             (app.t("gift_validate"), false),
             (app.t("gift_plan"), app.gift_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_sharing_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "sharing_title",
+        "sharing_note",
+        &app.sharing_lines(),
+        [
+            (app.t("sharing_record"), false),
+            (app.t("sharing_plan"), app.sharing_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_bundles_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "bundles_title",
+        "bundles_note",
+        &app.bundles_lines(),
+        [
+            (app.t("bundles_quote"), false),
+            (app.t("bundles_plan"), app.bundles_plan_armed),
             (app.t("host_close"), false),
         ],
     );
@@ -7328,6 +7738,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_gift {
         draw_button(p, text, app, btn, app.t("gift_open"), false);
     }
+    if let Some(btn) = lay.detail_sharing {
+        draw_button(p, text, app, btn, app.t("sharing_open"), false);
+    }
+    if let Some(btn) = lay.detail_bundles {
+        draw_button(p, text, app, btn, app.t("bundles_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -7550,7 +7966,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -7599,6 +8015,32 @@ Usage:
                [--home <dir>]  (record a redeem plan,
                masked code only, awaiting a backend)
   crabby-store --gift-plans [--home <dir>]
+  crabby-store --sharing [--home <dir>]
+               (Leap-35 library/family sharing records:
+               owned/shared-out/shared-in/borrowed;
+               local only, no family backend)
+  crabby-store --sharing-record <app-id>
+               --owner <label> --state owned|shared-out|
+               shared-in|borrowed|revoked
+               [--members Ada,Bo] [--home <dir>]
+  crabby-store --sharing-plan <app-id> --member <label>
+               [--confirm] [--home <dir>]
+               (two-step share plan naming exact app
+               and member; --confirm records it locally,
+               nobody is invited or granted access)
+  crabby-store --bundles [--home <dir>]
+               (Leap-35 recorded app bundles + plans;
+               local only, no checkout or payment)
+  crabby-store --bundle-record <id|title|USD|cents|
+               app:cents,app:cents> [--home <dir>]
+  crabby-store --bundle-quote <bundle-id>
+               [--owned app,app] [--home <dir>]
+               (complete-my-bundle quote: owned credit,
+               exact missing apps, saving)
+  crabby-store --bundle-plan <bundle-id>
+               [--owned app,app] [--confirm]
+               [--home <dir>]  (two-step; --confirm
+               records the plan, buys nothing)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -9083,6 +9525,115 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--sharing") || has("--sharing-record") || has("--sharing-plan") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut sharing = load_sharing(&home)?.unwrap_or_default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Some(app_id) = arg_value(args, "--sharing-record") {
+                let owner =
+                    arg_value(args, "--owner").ok_or("--sharing-record needs --owner <label>")?;
+                let state = ShareState::parse(
+                    arg_value(args, "--state").ok_or("--sharing-record needs --state <state>")?,
+                )?;
+                let members: Vec<String> = arg_value(args, "--members")
+                    .unwrap_or("")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .collect();
+                let line = sharing.record(app_id, owner, state, members, now)?;
+                save_sharing(&home, &sharing)?;
+                println!("recorded {line}");
+            }
+            if let Some(app_id) = arg_value(args, "--sharing-plan") {
+                let member =
+                    arg_value(args, "--member").ok_or("--sharing-plan needs --member <label>")?;
+                for line in sharing.share_plan(app_id, member)? {
+                    println!("{line}");
+                }
+                if !has("--confirm") {
+                    println!("plan only: re-run with --confirm to record it locally");
+                    return Ok(());
+                }
+                let entry = sharing.get(app_id).expect("share plan checked").clone();
+                let mut members = entry.members.clone();
+                members.push(member.to_string());
+                sharing.record(
+                    app_id,
+                    &entry.owner_label,
+                    ShareState::SharedOut,
+                    members,
+                    now,
+                )?;
+                save_sharing(&home, &sharing)?;
+                println!("recorded share plan locally; nobody was invited or granted access");
+            }
+            for line in sharing.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--bundles")
+            || has("--bundle-record")
+            || has("--bundle-quote")
+            || has("--bundle-plan")
+        {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut bundles = load_bundles(&home)?.unwrap_or_default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Some(spec) = arg_value(args, "--bundle-record") {
+                let line = bundles.record_bundle(Bundle::parse_spec(spec)?)?;
+                save_bundles(&home, &bundles)?;
+                println!("recorded {line}");
+            }
+            let owned: Vec<String> = arg_value(args, "--owned")
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            if let Some(bundle_id) = arg_value(args, "--bundle-quote") {
+                let bundle = bundles
+                    .get(bundle_id)
+                    .ok_or_else(|| format!("no bundle {bundle_id:?} recorded"))?;
+                for line in bundle.quote(&owned)?.lines() {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+            if let Some(bundle_id) = arg_value(args, "--bundle-plan") {
+                let bundle = bundles
+                    .get(bundle_id)
+                    .ok_or_else(|| format!("no bundle {bundle_id:?} recorded"))?
+                    .clone();
+                for line in bundle.quote(&owned)?.lines() {
+                    println!("{line}");
+                }
+                if !has("--confirm") {
+                    println!("plan only: re-run with --confirm to record it locally");
+                    return Ok(());
+                }
+                bundles.record_plan(bundle_id, &owned, now)?;
+                save_bundles(&home, &bundles)?;
+                println!("recorded complete-my-bundle plan locally; nothing was bought");
+            }
+            for line in bundles.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -9649,6 +10200,13 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--gift-validate",
         "--gift-plan",
         "--gift-plans",
+        "--sharing",
+        "--sharing-record",
+        "--sharing-plan",
+        "--bundles",
+        "--bundle-record",
+        "--bundle-quote",
+        "--bundle-plan",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -9732,6 +10290,8 @@ fn main() {
                     Some("queue") => View::Detail,
                     Some("storage") => View::Detail,
                     Some("gift") => View::Detail,
+                    Some("sharing") => View::Detail,
+                    Some("bundles") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -9905,6 +10465,16 @@ fn main() {
         // Labeled demo fixture with the gift dialog up;
         // recording refuses, nothing persists.
         app.seed_gift_demo();
+    }
+    if args.iter().any(|a| a == "sharing") {
+        // Labeled demo fixture with the sharing dialog up;
+        // recording refuses, nothing persists.
+        app.seed_sharing_demo();
+    }
+    if args.iter().any(|a| a == "bundles") {
+        // Labeled demo fixture with the bundles dialog up;
+        // recording refuses, nothing persists or is bought.
+        app.seed_bundles_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -11729,6 +12299,55 @@ mod gui_wiring_tests {
         assert!(app.status.contains("well-formed"), "{}", app.status);
         app.activate("gift-close");
         assert!(!app.gift_dialog);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap35_sharing_and_bundles_dialogs_demo_refusal_and_persistence() {
+        let (mut app, dir) = a11y_app("leap35-sharing-bundles");
+        app.seed_sharing_demo();
+        assert!(app.sharing_dialog);
+        assert_eq!(app.sharing.entries.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"sharing-dialog"), "{ids:?}");
+        assert!(ids.contains(&"sharing-plan"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        app.activate("sharing-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!sharing_path(&dir).exists());
+        app.activate("sharing-close");
+        assert!(!app.sharing_dialog);
+        // Real record + two-step share plan persist locally.
+        app.sharing_demo = false;
+        app.sharing = Sharing::default();
+        app.sharing_record_gui();
+        assert!(app.status.contains("Recorded"), "{}", app.status);
+        app.sharing_plan_gui();
+        assert!(app.sharing_plan_armed);
+        app.sharing_plan_gui();
+        assert!(
+            app.status.contains("nobody granted access"),
+            "{}",
+            app.status
+        );
+        let loaded = load_sharing(&dir).unwrap().unwrap();
+        assert_eq!(loaded.entries[0].state, ShareState::SharedOut);
+
+        app.seed_bundles_demo();
+        assert!(app.bundles_dialog);
+        assert_eq!(app.bundles.bundles.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"bundles-dialog"), "{ids:?}");
+        assert!(ids.contains(&"bundles-quote"), "{ids:?}");
+        app.activate("bundles-plan");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!bundles_path(&dir).exists());
+        app.activate("bundles-quote");
+        assert!(app.status.contains("nothing bought"), "{}", app.status);
+        app.activate("bundles-close");
+        assert!(!app.bundles_dialog);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

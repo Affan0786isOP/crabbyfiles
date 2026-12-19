@@ -427,6 +427,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-34: recovery-kit plan names job,
                 // target path and key fingerprint.
                 | "recovery_kit_plan"
+                // Leap-35: transfer-window assessment
+                // names job + schedule/bandwidth policy.
+                | "transfer_window_assess"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -445,6 +448,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // validation takes a code argument (masked
                 // in every output, never logged).
                 | "storage_usage_list" | "gift_code_validate"
+                // Leap-35: sharing names members/apps;
+                // bundle quote names owned apps/prices.
+                | "sharing_list" | "bundle_quote"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10369,6 +10375,25 @@ impl SemanticApp for BackupApp {
                         ("escrow", "string", false),
                     ],
                 ),
+                // Leap-35 bandwidth + schedule window
+                // (assessment only; daemon enforcement
+                // still owed).
+                verb(
+                    "transfer_window_assess",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("spec", "string", false),
+                        ("minute", "integer", false),
+                        ("metered", "boolean", false),
+                        ("battery", "boolean", false),
+                        ("bytes", "integer", false),
+                    ],
+                ),
+                destructive(
+                    "set_transfer_window",
+                    &[("job_id", "string", true), ("spec", "string", true)],
+                ),
                 verb(
                     "orchestration_plan",
                     false,
@@ -10731,6 +10756,11 @@ impl SemanticApp for BackupApp {
                 "Record recovery-kit plan for backup job {} with escrow {:?} in its job directory (key fingerprint + escrow only; passphrase and key material are never stored, printed or transmitted; no escrow service contacted)",
                 arg_str(args, "job_id").unwrap_or("?"),
                 opt_str(args, "escrow").unwrap_or("print")
+            ),
+            "set_transfer_window" => format!(
+                "Record bandwidth + schedule-window policy for backup job {} from spec {:?} (throttle, allowed hours, metered/battery policy; assessment only, the daemon does not enforce it during a run yet)",
+                arg_str(args, "job_id").unwrap_or("?"),
+                arg_str(args, "spec").unwrap_or("?")
             ),
             other => format!("backup.{other}"),
         })
@@ -12313,6 +12343,41 @@ impl SemanticApp for BackupApp {
                     "record again to replace the plan; no secret material was stored",
                 )
             }
+            "transfer_window_assess" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let spec = opt_str(args, "spec").unwrap_or("").to_string();
+                let minute = opt_u64(args, "minute").unwrap_or(720) as u32;
+                let metered = opt_bool(args, "metered", false);
+                let battery = opt_bool(args, "battery", false);
+                let bytes = opt_u64(args, "bytes").unwrap_or(0);
+                let lines = self
+                    .api
+                    .transfer_window_assess(&job_id, &spec, minute, metered, battery, bytes, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("assessment only; daemon enforcement still owed"),
+                    ),
+                ]))
+            }
+            "set_transfer_window" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let spec = arg_str(args, "spec")?.to_string();
+                let summary = self
+                    .api
+                    .set_transfer_window(&job_id, &spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "record again to replace the policy; daemon enforcement is still owed",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -13470,6 +13535,23 @@ impl SemanticApp for StoreApp {
                     "gift_redeem_plan",
                     &[("code", "string", true), ("denomination", "string", true)],
                 ),
+                // Leap-35 sharing + bundles (local records
+                // / quotes only; no family backend, no
+                // checkout or payment).
+                verb("sharing_list", false, &[]),
+                destructive(
+                    "sharing_plan",
+                    &[("app_id", "string", true), ("member", "string", true)],
+                ),
+                verb(
+                    "bundle_quote",
+                    false,
+                    &[("bundle_id", "string", true), ("owned", "string", false)],
+                ),
+                destructive(
+                    "bundle_plan",
+                    &[("bundle_id", "string", true), ("owned", "string", false)],
+                ),
                 // Leap-32 batch bus registration: the six
                 // facade batch verbs. Artifacts are
                 // app_id=/absolute/path file references,
@@ -13616,6 +13698,15 @@ impl SemanticApp for StoreApp {
             "gift_redeem_plan" => format!(
                 "Record a gift redeem plan for a {:?} card in the local store home (masked code only; the code is never stored or logged; nothing is redeemed or credited without a store backend)",
                 arg_str(args, "denomination").unwrap_or("?")
+            ),
+            "sharing_plan" => format!(
+                "Record a family share plan giving {:?} access to {} in the local store home (local record only; no family backend exists, nobody is invited, granted access or notified)",
+                arg_str(args, "member").unwrap_or("?"),
+                arg_str(args, "app_id").unwrap_or("?")
+            ),
+            "bundle_plan" => format!(
+                "Record a complete-my-bundle plan for bundle {} in the local store home (exact missing apps and price named in the plan; no checkout or payment exists, nothing is bought)",
+                arg_str(args, "bundle_id").unwrap_or("?")
             ),
             "install_batch" | "install_batch_on_disk" => {
                 let requested = batch_requested_arg(args).unwrap_or_default();
@@ -14996,6 +15087,56 @@ impl SemanticApp for StoreApp {
                 ok_mutated(
                     Json::obj(vec![("summary", Json::s(&summary))]),
                     "cancel the plan to withdraw; nothing was redeemed or credited",
+                )
+            }
+            "sharing_list" => {
+                let lines = self.api.sharing_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("local records only; no family backend")),
+                ]))
+            }
+            "sharing_plan" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let member = arg_str(args, "member")?.to_string();
+                let lines = self
+                    .api
+                    .sharing_plan(&app_id, &member, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "record revoked/owned to withdraw; nobody was granted real access",
+                )
+            }
+            "bundle_quote" => {
+                let bundle_id = arg_str(args, "bundle_id")?.to_string();
+                let owned = opt_str(args, "owned").unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .bundle_quote(&bundle_id, &owned, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("bundle_id", Json::s(&bundle_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("quote only; no checkout or payment")),
+                ]))
+            }
+            "bundle_plan" => {
+                let bundle_id = arg_str(args, "bundle_id")?.to_string();
+                let owned = opt_str(args, "owned").unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .bundle_plan(&bundle_id, &owned, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("bundle_id", Json::s(&bundle_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "plan only; nothing was bought and no payment backend exists",
                 )
             }
             "reclaim_library" => {

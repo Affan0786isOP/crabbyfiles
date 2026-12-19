@@ -732,6 +732,18 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     ("gift_status", "Gift code open. Format check only; Esc closes.", "Código de regalo abierto. Solo formato; Esc cierra.", "Code cadeau ouvert. Format uniquement ; Échap ferme.", "Geschenkcode offen. Nur Formatprüfung; Esc schließt."),
     ("gift_validate", "Validate demo code", "Validar código demo", "Valider le code démo", "Demo-Code prüfen"),
     ("gift_plan", "Record redeem plan...", "Registrar plan de canje...", "Enregistrer le plan d'échange...", "Einlöseplan aufzeichnen..."),
+    ("sharing_open", "Sharing...", "Compartir...", "Partage...", "Freigabe..."),
+    ("sharing_title", "Library / family sharing", "Biblioteca / familia", "Bibliothèque / famille", "Bibliothek / Familie"),
+    ("sharing_note", "Local records of owned, shared-out, shared-in and borrowed apps. No store account or family backend exists, so nobody is invited or granted access.", "Registros locales de apps propias, compartidas, recibidas y prestadas. No hay cuenta ni backend familiar: nadie es invitado ni recibe acceso.", "Enregistrements locaux des applis possédées, partagées, reçues et empruntées. Aucun compte ni backend familial : personne n'est invité ni autorisé.", "Lokale Aufzeichnungen eigener, geteilter, erhaltener und geliehener Apps. Kein Store-Konto oder Familien-Backend: niemand wird eingeladen oder erhält Zugriff."),
+    ("sharing_status", "Sharing open. Local records only; Esc closes.", "Compartir abierto. Solo registros locales; Esc cierra.", "Partage ouvert. Enregistrements locaux uniquement ; Échap ferme.", "Freigabe offen. Nur lokale Aufzeichnungen; Esc schließt."),
+    ("sharing_plan", "Plan share selected...", "Planificar compartir...", "Planifier le partage...", "Freigabe planen..."),
+    ("sharing_record", "Record owned", "Registrar como propia", "Marquer comme possédée", "Als eigen aufzeichnen"),
+    ("bundles_open", "Bundles...", "Paquetes...", "Lots...", "Bundles..."),
+    ("bundles_title", "App bundles", "Paquetes de apps", "Lots d'applis", "App-Bundles"),
+    ("bundles_note", "Recorded bundle prices with complete-my-bundle quotes: owned apps credit their price. No checkout or payment exists; plans buy nothing.", "Precios de paquetes registrados con cotización para completar: las apps propias acreditan su precio. No hay pago: los planes no compran nada.", "Prix de lots enregistrés avec devis pour compléter : les applis possédées créditent leur prix. Aucun paiement : les plans n'achètent rien.", "Aufgezeichnete Bundle-Preise mit Vervollständigungs-Angeboten: eigene Apps werden angerechnet. Kein Checkout: Pläne kaufen nichts."),
+    ("bundles_status", "Bundles open. Quotes only; Esc closes.", "Paquetes abiertos. Solo cotizaciones; Esc cierra.", "Lots ouverts. Devis uniquement ; Échap ferme.", "Bundles offen. Nur Angebote; Esc schließt."),
+    ("bundles_quote", "Quote demo bundle", "Cotizar paquete demo", "Devis du lot démo", "Demo-Bundle-Angebot"),
+    ("bundles_plan", "Record complete plan...", "Registrar plan...", "Enregistrer le plan...", "Vervollständigungsplan..."),
     ("artifact_open_status", "Artifact picker open. Verify first; nothing installs until you confirm.", "Selector abierto. Verifica primero; nada se instala hasta confirmar.", "Sélecteur ouvert. Vérifiez d'abord ; rien ne s'installe avant confirmation.", "Artefakt-Auswahl offen. Zuerst prüfen; nichts installiert sich vor Bestätigung."),
 ];
 

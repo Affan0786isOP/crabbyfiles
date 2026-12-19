@@ -51,6 +51,7 @@ pub mod regress;
 pub mod sheet;
 pub mod slides;
 pub mod spill;
+pub mod tracked_changes;
 pub mod ui;
 pub mod writer;
 
@@ -95,6 +96,10 @@ pub use sheet::{
 };
 pub use slides::{Deck, Shape, ShapeKind, Slide, SlideTiming};
 pub use spill::{is_spill_function, ArrayGrid, MAX_SPILL_CELLS};
+pub use tracked_changes::{
+    load_tracked, save_tracked, tracked_path, ChangeState, TrackedChange, TrackedChanges,
+    TrackedKind,
+};
 pub use writer::{
     model_text_width_pt, Block, Document, DocumentStats, FieldKind, PageGeometry, PageSpan,
     Pagination, Paragraph, Run, Table,

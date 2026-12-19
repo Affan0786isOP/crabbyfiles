@@ -84,6 +84,15 @@ struct Args {
     merge_source: Option<String>,
     merge_map: Option<String>,
     merge_record: Option<usize>,
+    /// `--tracked-changes <base.txt> --revised <revised.txt>
+    /// --author <name> [--resolve scope] [--save-sidecar
+    /// <dir>]`: redline two drafts (one block per line);
+    /// --resolve applies the scope and prints final blocks.
+    tracked_changes: Option<String>,
+    revised: Option<String>,
+    author: Option<String>,
+    resolve: Option<String>,
+    save_sidecar: Option<String>,
     help: bool,
     version: bool,
 }
@@ -115,6 +124,11 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         merge_source: None,
         merge_map: None,
         merge_record: None,
+        tracked_changes: None,
+        revised: None,
+        author: None,
+        resolve: None,
+        save_sidecar: None,
         help: false,
         version: false,
     };
@@ -176,6 +190,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
                         .map_err(|_| format!("--record needs a record number, got {v:?}"))?,
                 );
             }
+            "--tracked-changes" => {
+                a.tracked_changes = Some(value("--tracked-changes", inline, &mut it)?)
+            }
+            "--revised" => a.revised = Some(value("--revised", inline, &mut it)?),
+            "--author" => a.author = Some(value("--author", inline, &mut it)?),
+            "--resolve" => a.resolve = Some(value("--resolve", inline, &mut it)?),
+            "--save-sidecar" => a.save_sidecar = Some(value("--save-sidecar", inline, &mut it)?),
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
             }
@@ -206,6 +227,16 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && (a.merge_source.is_some() || a.merge_map.is_some() || a.merge_record.is_some())
     {
         return Err("--source/--map/--record need --mail-merge <template>".into());
+    }
+    if a.tracked_changes.is_none()
+        && (a.revised.is_some()
+            || a.author.is_some()
+            || a.resolve.is_some()
+            || a.save_sidecar.is_some())
+    {
+        return Err(
+            "--revised/--author/--resolve/--save-sidecar need --tracked-changes <base>".into(),
+        );
     }
     if a.lint.is_none() && (a.lint_policy.is_some() || a.lint_limit.is_some()) {
         return Err("--lint-policy/--lint-limit need --lint <file>".into());
@@ -280,6 +311,17 @@ Usage: crabby-office [--app writer|sheets|slides]
                   preview and merge-to-documents plan
                   with missing values named. Sends,
                   prints and writes nothing
+  --tracked-changes <base.txt>
+                  Tracked-changes redline: --revised
+                  <file> (one block per line) and
+                  --author <name> required; prints
+                  pending insert/delete/replace changes.
+                  --resolve all-accept|all-reject|
+                  author-accept|author-reject|
+                  chg-N:accept|chg-N:reject also prints
+                  final blocks (pending keeps original).
+                  --save-sidecar <dir> records the
+                  sidecar (0600). Writes nothing else
   --help          This text
   --version       Print version and exit
 
@@ -650,6 +692,75 @@ fn run_mail_merge(args: &Args) -> i32 {
     }
 }
 
+/// Leap-35: headless `--tracked-changes` redline over the
+/// shared tracked-changes model. Exit 0, 2 refused.
+fn run_tracked_changes(args: &Args) -> i32 {
+    let Some(base_path) = &args.tracked_changes else {
+        return 2;
+    };
+    let (Some(revised_path), Some(author)) = (&args.revised, &args.author) else {
+        eprintln!("crabby-office: --tracked-changes needs --revised <file> and --author <name>");
+        return 2;
+    };
+    let read_blocks = |path: &str| -> Result<Vec<String>, String> {
+        Ok(read_lint_text(path, 4 * 1024 * 1024)?
+            .lines()
+            .map(|l| l.to_string())
+            .collect())
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let base = read_blocks(base_path)?;
+        let revised = read_blocks(revised_path)?;
+        let mut doc = crabby_office::tracked_changes::TrackedChanges::redline(
+            base_path, author, base, &revised, 0,
+        )?;
+        let mut lines = doc.lines(200);
+        if let Some(scope) = &args.resolve {
+            let resolved = match scope.as_str() {
+                "all-accept" => doc.resolve_scope(None, true)?,
+                "all-reject" => doc.resolve_scope(None, false)?,
+                "author-accept" => doc.resolve_scope(Some(author), true)?,
+                "author-reject" => doc.resolve_scope(Some(author), false)?,
+                other => {
+                    let (id, verb) = other
+                        .rsplit_once(':')
+                        .ok_or_else(|| format!("unknown --resolve scope {other:?}"))?;
+                    doc.resolve(
+                        id,
+                        match verb {
+                            "accept" => true,
+                            "reject" => false,
+                            _ => return Err(format!("unknown --resolve scope {other:?}")),
+                        },
+                    )?;
+                    1
+                }
+            };
+            lines.push(format!("resolved {resolved} change(s) ({scope})"));
+            lines.push("final blocks:".into());
+            lines.extend(doc.final_blocks());
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::tracked_changes::save_tracked(std::path::Path::new(dir), &doc)?;
+            lines.push(format!("recorded tracked changes at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: tracked changes refused: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -675,6 +786,9 @@ fn main() {
     }
     if args.mail_merge.is_some() {
         std::process::exit(run_mail_merge(&args));
+    }
+    if args.tracked_changes.is_some() {
+        std::process::exit(run_tracked_changes(&args));
     }
     if args.print_preview.is_some() || args.export_pdf.is_some() {
         std::process::exit(run_print_model(&args));
@@ -1019,6 +1133,27 @@ fn main() {
             }
         }
         app.begin_mail_merge();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("tracked-changes") {
+        // Screenshot QA (Leap-35): Writer document plus a
+        // labelled demo revision redline (pending replace
+        // + insert; demo applies nothing).
+        app.mode = AppMode::Writer;
+        app.ribbon_tab = 4;
+        app.doc = crabby_office::writer::Document::from_plain_text(
+            "Quarterly report",
+            "Quarterly report\nRevenue grew this quarter.\nCosts stayed flat.\nOutlook is stable.",
+        );
+        app.begin_tracked_changes_with(
+            vec![
+                "Quarterly report".into(),
+                "Revenue grew 12 percent this quarter.".into(),
+                "Costs stayed flat.".into(),
+                "Hiring resumes in spring.".into(),
+                "Outlook is stable.".into(),
+            ],
+            "Ada",
+        );
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

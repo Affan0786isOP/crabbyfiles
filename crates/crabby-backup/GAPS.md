@@ -373,3 +373,9 @@ Honest limits / not yet:
   cannot do first recording (fingerprint entry is
   CLI/agent so secret-shaped input stays out of the
   window). Passphrase/key material is never handled here.
+
+- Leap-35 transfer windows record and assess a per-job
+  bandwidth/schedule policy (throttle, allowed hours,
+  metered/battery), but the daemon does not yet enforce
+  throttling or windows during a run, and metered/battery
+  state is caller-supplied, not detected from the OS.

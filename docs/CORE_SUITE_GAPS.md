@@ -8,6 +8,46 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-35, chief/bos-next20)
+
+- Office: tracked changes + redline (insert/delete/
+  replace/format, authors, accept/reject one/all/by
+  author, final-text derivation, 0600 sidecar) behind
+  Writer Review > Changes modal (en/es/fr/de), CLI
+  `--tracked-changes/--revised/--author/--resolve/
+  --save-sidecar`, bus
+  `office.writer_tracked_changes_preview` sensitive read
+  + `office.writer_tracked_changes_apply` sensitive
+  confirmation-gated. No Word/LibreOffice revision
+  interop yet.
+- Backup: bandwidth + schedule windows (throttle,
+  allowed hours wrapping midnight, metered/battery
+  policy, assessment with ETA/next allowed hour) behind
+  GUI Window dialog, CLI `--transfer-window/
+  --window-spec/--window-at/--window-metered/
+  --window-battery/--window-bytes/--window-record`, bus
+  `backup.transfer_window_assess` sensitive read +
+  `backup.set_transfer_window` confirmation-gated.
+  Assessment only; daemon enforcement still owed.
+- Store: library/family sharing states (owned/shared-
+  out/shared-in/borrowed/revoked, member cap, share
+  plan) behind Detail > Sharing dialog, CLI
+  `--sharing/--sharing-record/--sharing-plan`, bus
+  `store.sharing_list` sensitive read +
+  `store.sharing_plan` confirmation-gated. Local records
+  only; no family backend.
+- Store: app bundles + complete-my-bundle quote/plan
+  (owned credit, exact missing apps, saving) behind
+  Detail > Bundles dialog, CLI `--bundles/
+  --bundle-record/--bundle-quote/--bundle-plan`, bus
+  `store.bundle_quote` sensitive read +
+  `store.bundle_plan` confirmation-gated. No checkout/
+  payment backend; plans buy nothing. Catalog
+  794 -> 802 measured. Still open: revision interop,
+  daemon throttle/window enforcement, family backend,
+  bundle checkout, production server/signing, real-host
+  proof.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-34, chief/bos-next19)
 
 - Office: mail merge (template fields, CSV/contacts

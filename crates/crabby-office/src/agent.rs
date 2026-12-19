@@ -250,6 +250,23 @@ pub enum OfficeAction {
         source_csv: String,
         mapping: String,
     },
+    /// Leap-35 tracked changes (read): redline the current
+    /// document against `revised` (one block per line) as
+    /// pending changes by `author`. Mutates nothing.
+    TrackedChangesPreview {
+        author: String,
+        revised: String,
+    },
+    /// Leap-35 tracked changes (write): redline, resolve
+    /// `scope` (all-accept|all-reject|author-accept|
+    /// author-reject|chg-N:accept|chg-N:reject), then
+    /// replace the document blocks with the final text.
+    /// Pending changes keep the original text.
+    TrackedChangesApply {
+        author: String,
+        revised: String,
+        scope: String,
+    },
 }
 
 impl OfficeAction {
@@ -271,6 +288,7 @@ impl OfficeAction {
                 | Self::SheetDvApply { .. }
                 | Self::SheetDvClear { .. }
                 | Self::SheetPivotMaterialise { .. }
+                | Self::TrackedChangesApply { .. }
         )
     }
 
@@ -311,6 +329,8 @@ impl OfficeAction {
             Self::SheetPivotMaterialise { .. } => "sheets.pivot_materialise",
             Self::SheetChart { .. } => "sheets.chart",
             Self::MailMergePreview { .. } => "writer.mail_merge_preview",
+            Self::TrackedChangesPreview { .. } => "writer.tracked_changes_preview",
+            Self::TrackedChangesApply { .. } => "writer.tracked_changes_apply",
         }
     }
 }
@@ -729,6 +749,74 @@ impl OfficeAgent {
                     },
                     report.summary(),
                     report.lines(50).join("\n")
+                ))
+            }
+            OfficeAction::TrackedChangesPreview { author, revised } => {
+                bounded(author)?;
+                bounded(revised)?;
+                let base: Vec<String> = models.doc.blocks.iter().map(|b| b.plain_text()).collect();
+                let revised_blocks: Vec<String> = revised.lines().map(|l| l.to_string()).collect();
+                let doc = crate::tracked_changes::TrackedChanges::redline(
+                    &models.doc.title,
+                    author,
+                    base,
+                    &revised_blocks,
+                    0,
+                )?;
+                Ok(format!("{}\n{}", doc.summary(), doc.lines(50).join("\n")))
+            }
+            OfficeAction::TrackedChangesApply {
+                author,
+                revised,
+                scope,
+            } => {
+                bounded(author)?;
+                bounded(revised)?;
+                bounded(scope)?;
+                let base: Vec<String> = models.doc.blocks.iter().map(|b| b.plain_text()).collect();
+                let revised_blocks: Vec<String> = revised.lines().map(|l| l.to_string()).collect();
+                let mut doc = crate::tracked_changes::TrackedChanges::redline(
+                    &models.doc.title,
+                    author,
+                    base,
+                    &revised_blocks,
+                    0,
+                )?;
+                let resolved = match scope.as_str() {
+                    "all-accept" => doc.resolve_scope(None, true)?,
+                    "all-reject" => doc.resolve_scope(None, false)?,
+                    "author-accept" => doc.resolve_scope(Some(author), true)?,
+                    "author-reject" => doc.resolve_scope(Some(author), false)?,
+                    other => {
+                        let (id, verb) = other
+                            .rsplit_once(':')
+                            .ok_or_else(|| format!("unknown tracked-changes scope {other:?}"))?;
+                        let accept = match verb {
+                            "accept" => true,
+                            "reject" => false,
+                            _ => return Err(format!("unknown tracked-changes scope {other:?}")),
+                        };
+                        doc.resolve(id, accept)?;
+                        1
+                    }
+                };
+                let final_blocks = doc.final_blocks();
+                models.doc.blocks = final_blocks
+                    .iter()
+                    .map(|text| {
+                        crate::writer::Block::Para(crate::writer::Paragraph::new(text.clone()))
+                    })
+                    .collect();
+                if models.doc.blocks.is_empty() {
+                    models.doc.blocks.push(crate::writer::Block::Para(
+                        crate::writer::Paragraph::new(""),
+                    ));
+                }
+                models.doc.dirty = true;
+                Ok(format!(
+                    "resolved {resolved} tracked change(s) ({scope}); {}; document now {} block(s), pending changes kept the original text",
+                    doc.summary(),
+                    final_blocks.len()
                 ))
             }
             OfficeAction::MailMergePreview {
