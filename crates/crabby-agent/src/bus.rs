@@ -1297,10 +1297,7 @@ impl Registry {
                 // intercepts this action and reports the
                 // session-effective view instead, so an agent
                 // never sees registry grants it cannot use.
-                let include_actions = args
-                    .get("include_actions")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(true);
+                let include_actions = opt_bool(args, "include_actions", true)?;
                 let result = introspection_json(
                     "registry",
                     actor,
@@ -1345,11 +1342,7 @@ impl Registry {
                     return Err(err);
                 }
                 let see_all = self.grants.iter().any(|g| g == "*");
-                let limit = args
-                    .get("limit")
-                    .and_then(Json::as_u64)
-                    .unwrap_or(100)
-                    .min(1000) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(100).min(1000) as usize;
                 let entries: Vec<Json> = self
                     .audit
                     .iter()
@@ -1977,33 +1970,175 @@ pub fn schema(props: &[(&str, &str, bool)]) -> Json {
 }
 
 /// Adapter argument helpers with typed invalid-input errors.
+///
+/// Fail-closed typing rule for every helper below: an absent key
+/// (or an explicit JSON `null`, which undo payloads use for
+/// "no value", e.g. a cleared hotkey) means "not supplied" and
+/// the caller's default applies. A present value of the wrong
+/// JSON type is always `InvalidInput`, never the default:
+/// defaulting `enabled: "yes"`, `action: 123`, or
+/// `private_mode: "on"` silently flips the option the caller
+/// asked for (a firewall rule planned as allow, private mode
+/// off, cookies not cleared), which is exactly the failure
+/// these helpers exist to prevent. Error reasons name the key
+/// and the JSON kind received, never the value itself, so a
+/// mistyped secret-bearing argument is not echoed into audit.
+fn json_kind(value: &Json) -> &'static str {
+    match value {
+        Json::Null => "null",
+        Json::Bool(_) => "boolean",
+        Json::Num(_) => "number",
+        Json::Str(_) => "string",
+        Json::Arr(_) => "array",
+        Json::Obj(_) => "object",
+    }
+}
+
+fn wrong_type(key: &str, expected: &str, value: &Json) -> BusError {
+    BusError::InvalidInput {
+        reason: format!(
+            "argument {key:?} must be {expected}, got {}",
+            json_kind(value)
+        ),
+    }
+}
+
+fn missing(key: &str, expected: &str) -> BusError {
+    BusError::InvalidInput {
+        reason: format!("missing {expected} argument {key:?}"),
+    }
+}
+
+/// The supplied value, or `None` when absent/`null`.
+fn supplied<'a>(args: &'a Json, key: &str) -> Option<&'a Json> {
+    args.get(key).filter(|v| !v.is_null())
+}
+
 pub fn arg_str<'a>(args: &'a Json, key: &str) -> Result<&'a str, BusError> {
-    args.get(key)
-        .and_then(Json::as_str)
-        .ok_or_else(|| BusError::InvalidInput {
-            reason: format!("missing string argument {key:?}"),
-        })
+    match supplied(args, key) {
+        None => Err(missing(key, "string")),
+        Some(v) => v.as_str().ok_or_else(|| wrong_type(key, "a string", v)),
+    }
 }
-pub fn opt_str<'a>(args: &'a Json, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Json::as_str)
+
+/// Required boolean argument. A missing or non-boolean value
+/// is `InvalidInput`, never a default: defaulting `pinned`
+/// to false turned a malformed `clipboard.pin` call into a
+/// silent unpin, and defaulting firewall `enabled` to false
+/// would plan disabling the firewall.
+pub fn arg_bool(args: &Json, key: &str) -> Result<bool, BusError> {
+    match supplied(args, key) {
+        None => Err(missing(key, "boolean")),
+        Some(v) => v.as_bool().ok_or_else(|| wrong_type(key, "a boolean", v)),
+    }
 }
-pub fn opt_bool(args: &Json, key: &str, default: bool) -> bool {
-    args.get(key).and_then(Json::as_bool).unwrap_or(default)
-}
-pub fn opt_u64(args: &Json, key: &str) -> Option<u64> {
-    args.get(key).and_then(Json::as_u64)
-}
+
 pub fn arg_u64(args: &Json, key: &str) -> Result<u64, BusError> {
-    opt_u64(args, key).ok_or_else(|| BusError::InvalidInput {
-        reason: format!("missing integer argument {key:?}"),
-    })
+    match supplied(args, key) {
+        None => Err(missing(key, "integer")),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| wrong_type(key, "a non-negative integer", v)),
+    }
 }
+
 pub fn arg_f64(args: &Json, key: &str) -> Result<f64, BusError> {
-    args.get(key)
-        .and_then(Json::as_f64)
-        .ok_or_else(|| BusError::InvalidInput {
-            reason: format!("missing number argument {key:?}"),
-        })
+    match supplied(args, key) {
+        None => Err(missing(key, "number")),
+        Some(v) => v.as_f64().ok_or_else(|| wrong_type(key, "a number", v)),
+    }
+}
+
+pub fn opt_str<'a>(args: &'a Json, key: &str) -> Result<Option<&'a str>, BusError> {
+    match supplied(args, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| wrong_type(key, "a string", v)),
+    }
+}
+
+pub fn opt_bool(args: &Json, key: &str, default: bool) -> Result<bool, BusError> {
+    match supplied(args, key) {
+        None => Ok(default),
+        Some(v) => v.as_bool().ok_or_else(|| wrong_type(key, "a boolean", v)),
+    }
+}
+
+/// Optional boolean with no default: `None` stays distinguishable
+/// from both `true` and `false` (e.g. migration flags where
+/// "unknown" must not collapse into either answer).
+pub fn opt_bool_opt(args: &Json, key: &str) -> Result<Option<bool>, BusError> {
+    match supplied(args, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| wrong_type(key, "a boolean", v)),
+    }
+}
+
+pub fn opt_u64(args: &Json, key: &str) -> Result<Option<u64>, BusError> {
+    match supplied(args, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| wrong_type(key, "a non-negative integer", v)),
+    }
+}
+
+pub fn opt_i64(args: &Json, key: &str) -> Result<Option<i64>, BusError> {
+    match supplied(args, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| wrong_type(key, "an integer", v)),
+    }
+}
+
+pub fn opt_f64(args: &Json, key: &str) -> Result<Option<f64>, BusError> {
+    match supplied(args, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| wrong_type(key, "a number", v)),
+    }
+}
+
+/// Optional array argument. A present non-array (e.g. a single
+/// object or a string) is an error, never an empty list:
+/// dropping a smart-folder `criteria` array or digest
+/// `app_rules` widens what matches / what is shown.
+pub fn opt_arr<'a>(args: &'a Json, key: &str) -> Result<Option<&'a [Json]>, BusError> {
+    match supplied(args, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_arr()
+            .map(Some)
+            .ok_or_else(|| wrong_type(key, "an array", v)),
+    }
+}
+
+/// Optional string-array argument; absent/`null` is empty, a
+/// present non-array or non-string element is an error (never
+/// silently dropped, which would widen/narrow the caller's
+/// stated scope without telling them).
+pub fn opt_str_arr(args: &Json, key: &str) -> Result<Vec<String>, BusError> {
+    match opt_arr(args, key)? {
+        None => Ok(Vec::new()),
+        Some(items) => items
+            .iter()
+            .map(|i| {
+                i.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| wrong_type(key, "an array of strings", i))
+            })
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -2206,5 +2341,83 @@ mod tests {
         assert!(!entry.detail.contains('\u{202e}'));
         assert!(entry.detail.contains("[truncated:"));
         assert!(entry.detail.chars().count() < 2200);
+    }
+
+    #[test]
+    fn wrong_typed_optional_args_fail_closed_not_default() {
+        // A present-but-wrong-typed optional argument must be
+        // refused, never silently replaced by its default:
+        // "no" for include_actions used to include actions, and
+        // "5" for the audit limit used to mean 100.
+        let mut reg = Registry::new();
+        reg.grant("*");
+        for (action, args) in [
+            (
+                "bus.session",
+                Json::obj(vec![("include_actions", Json::s("no"))]),
+            ),
+            ("bus.audit", Json::obj(vec![("limit", Json::s("5"))])),
+            ("bus.audit", Json::obj(vec![("limit", Json::Num(-1.0))])),
+        ] {
+            let err = reg
+                .call("agent", action, &args, CallOptions::default(), 1)
+                .unwrap_err();
+            assert_eq!(err.code(), "invalid_input", "{action} {args:?}");
+        }
+        // Absent and explicit null still mean "use the default".
+        for args in [
+            Json::obj(vec![]),
+            Json::obj(vec![("include_actions", Json::Null)]),
+        ] {
+            reg.call("agent", "bus.session", &args, CallOptions::default(), 1)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn opt_helpers_refuse_wrong_types_and_keep_absent_defaults() {
+        let args = Json::obj(vec![
+            ("flag", Json::s("yes")),
+            ("name", Json::Num(3.0)),
+            ("count", Json::Num(-1.0)),
+            ("ratio", Json::s("1.5")),
+            ("items", Json::s("a,b")),
+            ("tags", Json::Arr(vec![Json::s("a"), Json::Num(1.0)])),
+            ("nothing", Json::Null),
+        ]);
+        for err in [
+            opt_bool(&args, "flag", false).unwrap_err(),
+            opt_bool_opt(&args, "flag").unwrap_err(),
+            opt_str(&args, "name").unwrap_err(),
+            opt_u64(&args, "count").unwrap_err(),
+            opt_i64(&args, "ratio").unwrap_err(),
+            opt_f64(&args, "ratio").unwrap_err(),
+            opt_arr(&args, "items").unwrap_err(),
+            opt_str_arr(&args, "tags").unwrap_err(),
+            arg_bool(&args, "flag").unwrap_err(),
+            arg_str(&args, "name").unwrap_err(),
+        ] {
+            assert_eq!(err.code(), "invalid_input", "{err}");
+            // The offending value is never echoed.
+            assert!(!err.to_string().contains("yes"), "{err}");
+        }
+        // Absent and explicit null keep the caller's default.
+        for key in ["absent", "nothing"] {
+            assert!(opt_bool(&args, key, true).unwrap());
+            assert_eq!(opt_bool_opt(&args, key).unwrap(), None);
+            assert_eq!(opt_str(&args, key).unwrap(), None);
+            assert_eq!(opt_u64(&args, key).unwrap(), None);
+            assert_eq!(opt_arr(&args, key).unwrap(), None);
+            assert!(opt_str_arr(&args, key).unwrap().is_empty());
+        }
+        // Correct types pass through unchanged.
+        let ok = Json::obj(vec![
+            ("flag", Json::Bool(true)),
+            ("name", Json::s("x")),
+            ("count", Json::Num(2.0)),
+        ]);
+        assert!(opt_bool(&ok, "flag", false).unwrap());
+        assert_eq!(opt_str(&ok, "name").unwrap(), Some("x"));
+        assert_eq!(opt_u64(&ok, "count").unwrap(), Some(2));
     }
 }

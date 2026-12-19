@@ -43,8 +43,9 @@
 use std::path::PathBuf;
 
 use crate::bus::{
-    arg_f64, arg_str, arg_u64, classify, opt_bool, opt_str, opt_u64, schema, ActionDescriptor,
-    BusError, CallOutcome, SemanticApp, UndoToken,
+    arg_bool, arg_f64, arg_str, arg_u64, classify, opt_arr, opt_bool, opt_bool_opt, opt_f64,
+    opt_i64, opt_str, opt_str_arr, opt_u64, schema, ActionDescriptor, BusError, CallOutcome,
+    SemanticApp, UndoToken,
 };
 use crate::json::Json;
 
@@ -436,10 +437,6 @@ fn arg_i64(args: &Json, key: &str) -> Result<i64, BusError> {
         })
 }
 
-fn opt_i64(args: &Json, key: &str) -> Option<i64> {
-    args.get(key).and_then(Json::as_i64)
-}
-
 fn str_arr(args: &Json, key: &str) -> Result<Vec<String>, BusError> {
     match args.get(key) {
         Some(Json::Arr(items)) => items
@@ -458,16 +455,23 @@ fn str_arr(args: &Json, key: &str) -> Result<Vec<String>, BusError> {
     }
 }
 
-fn opt_u64_arr(args: &Json, key: &str) -> Option<Vec<usize>> {
-    match args.get(key) {
-        Some(Json::Arr(items)) => {
-            let mut out = Vec::new();
-            for i in items {
-                out.push(i.as_u64()? as usize);
-            }
-            Some(out)
-        }
-        _ => None,
+/// Optional integer-array argument: absent/`null` is `None`;
+/// a present non-array or non-integer element is an error,
+/// never an empty/shortened id list.
+fn opt_u64_arr(args: &Json, key: &str) -> Result<Option<Vec<usize>>, BusError> {
+    match opt_arr(args, key)? {
+        None => Ok(None),
+        Some(items) => items
+            .iter()
+            .map(|i| {
+                i.as_u64()
+                    .map(|n| n as usize)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: format!("{key} must be an array of non-negative integers"),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
     }
 }
 
@@ -1061,7 +1065,7 @@ impl SemanticApp for BrowserApp {
             "list_bookmarks" => {
                 let items: Vec<Json> = self
                     .api
-                    .list_bookmarks(opt_str(args, "query").unwrap_or(""))
+                    .list_bookmarks(opt_str(args, "query")?.unwrap_or(""))
                     .map_err(classify)?
                     .iter()
                     .map(|b| {
@@ -1079,7 +1083,7 @@ impl SemanticApp for BrowserApp {
             "list_reading_list" => {
                 let items: Vec<Json> = self
                     .api
-                    .list_reading_list(opt_str(args, "query").unwrap_or(""))
+                    .list_reading_list(opt_str(args, "query")?.unwrap_or(""))
                     .map_err(classify)?
                     .iter()
                     .map(|i| {
@@ -1154,7 +1158,7 @@ impl SemanticApp for BrowserApp {
                 ok_read(Json::obj(vec![("history", Json::Arr(items))]))
             }
             "top_sites" => {
-                let limit = opt_u64(args, "limit").unwrap_or(20) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(20) as usize;
                 let items: Vec<Json> = self
                     .api
                     .top_sites(limit, now)
@@ -1168,7 +1172,7 @@ impl SemanticApp for BrowserApp {
                 // Bookmarks + reading list always; history
                 // contributes only under the host history
                 // opt-in inside the facade (default off).
-                let limit = opt_u64(args, "limit").unwrap_or(10) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(10) as usize;
                 let items: Vec<Json> = self
                     .api
                     .suggestions(arg_str(args, "query")?, limit, now)
@@ -1335,15 +1339,15 @@ impl SemanticApp for BrowserApp {
             }
             "create_tab_group" => {
                 let indices =
-                    opt_u64_arr(args, "indices").ok_or_else(|| BusError::InvalidInput {
+                    opt_u64_arr(args, "indices")?.ok_or_else(|| BusError::InvalidInput {
                         reason: "missing integer-array argument \"indices\"".into(),
                     })?;
                 let group = self
                     .api
                     .create_tab_group(
                         &indices,
-                        opt_str(args, "name").unwrap_or(""),
-                        opt_str(args, "color"),
+                        opt_str(args, "name")?.unwrap_or(""),
+                        opt_str(args, "color")?,
                         confirmed,
                         now,
                     )
@@ -1589,7 +1593,7 @@ impl SemanticApp for BrowserApp {
                     .add_bookmark(
                         arg_str(args, "title")?,
                         &url,
-                        opt_str(args, "folder").unwrap_or(""),
+                        opt_str(args, "folder")?.unwrap_or(""),
                         confirmed,
                         now,
                     )
@@ -1614,7 +1618,7 @@ impl SemanticApp for BrowserApp {
             }
             "save_reading_item" => {
                 let url = arg_str(args, "url")?.to_string();
-                let tags: Vec<&str> = opt_str(args, "tags")
+                let tags: Vec<&str> = opt_str(args, "tags")?
                     .unwrap_or("")
                     .split(',')
                     .map(str::trim)
@@ -1623,7 +1627,7 @@ impl SemanticApp for BrowserApp {
                 let id = self
                     .api
                     .save_reading_item(
-                        opt_str(args, "title").unwrap_or(""),
+                        opt_str(args, "title")?.unwrap_or(""),
                         &url,
                         &tags,
                         confirmed,
@@ -1641,7 +1645,7 @@ impl SemanticApp for BrowserApp {
             }
             "set_reading_item_read" => {
                 let id = arg_u64(args, "id")?;
-                let read = opt_bool(args, "read", true);
+                let read = arg_bool(args, "read")?;
                 self.api
                     .set_reading_item_read(id, read, confirmed, now)
                     .map_err(classify)?;
@@ -1703,7 +1707,7 @@ impl SemanticApp for BrowserApp {
                     .iter()
                     .find(|i| i.id == id)
                     .map(|i| (i.title.clone(), i.tags.join(","), i.note.clone()));
-                let tags_owned: Option<Vec<String>> = opt_str(args, "tags").map(|t| {
+                let tags_owned: Option<Vec<String>> = opt_str(args, "tags")?.map(|t| {
                     t.split(',')
                         .map(str::trim)
                         .filter(|t| !t.is_empty())
@@ -1716,9 +1720,9 @@ impl SemanticApp for BrowserApp {
                 self.api
                     .update_reading_item(
                         id,
-                        opt_str(args, "title"),
+                        opt_str(args, "title")?,
                         tag_refs.as_deref(),
-                        opt_str(args, "note"),
+                        opt_str(args, "note")?,
                         confirmed,
                         now,
                     )
@@ -1849,14 +1853,14 @@ impl SemanticApp for BrowserApp {
                 // Service workers default on with storage (a
                 // cleared site must not keep a worker); an
                 // explicit service_workers arg overrides.
-                let storage = opt_bool(args, "storage", false);
+                let storage = opt_bool(args, "storage", false)?;
                 let selection = crabby_browser::ClearSelection {
-                    history: opt_bool(args, "history", false),
-                    downloads: opt_bool(args, "downloads", false),
-                    cookies: opt_bool(args, "cookies", false),
-                    cache: opt_bool(args, "cache", false),
+                    history: opt_bool(args, "history", false)?,
+                    downloads: opt_bool(args, "downloads", false)?,
+                    cookies: opt_bool(args, "cookies", false)?,
+                    cache: opt_bool(args, "cache", false)?,
                     storage,
-                    service_workers: opt_bool(args, "service_workers", storage),
+                    service_workers: opt_bool(args, "service_workers", storage)?,
                 };
                 let report = self
                     .api
@@ -1914,7 +1918,7 @@ impl SemanticApp for BrowserApp {
             "list_site_permissions" => {
                 let items: Vec<Json> = self
                     .api
-                    .list_site_permissions(opt_str(args, "query").unwrap_or(""), now)
+                    .list_site_permissions(opt_str(args, "query")?.unwrap_or(""), now)
                     .map_err(classify)?
                     .iter()
                     .map(site_permission_json)
@@ -1947,7 +1951,7 @@ impl SemanticApp for BrowserApp {
                         &origin,
                         &kind,
                         arg_str(args, "decision")?,
-                        opt_u64(args, "ttl_secs"),
+                        opt_u64(args, "ttl_secs")?,
                         confirmed,
                         now,
                     )
@@ -2049,7 +2053,7 @@ impl SemanticApp for BrowserApp {
             "restore_session_snapshot" => {
                 let summary = self
                     .api
-                    .restore_session_snapshot(opt_u64(args, "snapshot_id"), confirmed, now)
+                    .restore_session_snapshot(opt_u64(args, "snapshot_id")?, confirmed, now)
                     .map_err(classify)?;
                 ok_mutated(
                     Json::obj(vec![
@@ -2226,8 +2230,8 @@ impl SemanticApp for BrowserApp {
                 let v = self
                     .api
                     .plan_library_export(
-                        opt_str(args, "format").unwrap_or("json"),
-                        opt_bool(args, "include_history", false),
+                        opt_str(args, "format")?.unwrap_or("json"),
+                        opt_bool(args, "include_history", false)?,
                         now,
                     )
                     .map_err(classify)?;
@@ -2257,8 +2261,8 @@ impl SemanticApp for BrowserApp {
                     .plan_site_permission(
                         arg_str(args, "origin")?,
                         arg_str(args, "kind")?,
-                        opt_str(args, "top_level_origin"),
-                        opt_bool(args, "user_gesture", false),
+                        opt_str(args, "top_level_origin")?,
+                        opt_bool(args, "user_gesture", false)?,
                         now,
                     )
                     .map_err(classify)?;
@@ -2303,9 +2307,9 @@ impl SemanticApp for BrowserApp {
                 let v = self
                     .api
                     .plan_download_queue(
-                        opt_u64(args, "max_concurrent").unwrap_or(4) as usize,
-                        opt_u64(args, "max_per_host").unwrap_or(2) as usize,
-                        opt_u64(args, "bandwidth_cap_bps"),
+                        opt_u64(args, "max_concurrent")?.unwrap_or(4) as usize,
+                        opt_u64(args, "max_per_host")?.unwrap_or(2) as usize,
+                        opt_u64(args, "bandwidth_cap_bps")?,
                         now,
                     )
                     .map_err(classify)?;
@@ -2389,7 +2393,7 @@ impl SemanticApp for BrowserApp {
                 let v = self
                     .api
                     .plan_site_data_cleanup(
-                        opt_str(args, "trigger").unwrap_or("periodic"),
+                        opt_str(args, "trigger")?.unwrap_or("periodic"),
                         now,
                     )
                     .map_err(classify)?;
@@ -2545,14 +2549,10 @@ impl SemanticApp for BrowserApp {
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
         let payload = &token.payload;
-        let str_arg = |key: &str| {
-            payload
-                .get(key)
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_string()
+        let str_arg = |key: &str| -> Result<String, BusError> {
+            Ok(opt_str(payload, key)?.unwrap_or("").to_string())
         };
-        match payload.get("op").and_then(Json::as_str) {
+        match opt_str(payload, "op")? {
             Some("close_tab_id") => {
                 let id = arg_u64(payload, "id")?;
                 let index = self
@@ -2600,7 +2600,7 @@ impl SemanticApp for BrowserApp {
             }
             Some("go_back") => {
                 let id = arg_u64(payload, "id")?;
-                let url = str_arg("url");
+                let url = str_arg("url")?;
                 let tab = self
                     .api
                     .session
@@ -2628,7 +2628,7 @@ impl SemanticApp for BrowserApp {
                 Ok(Json::obj(vec![("url", Json::s(back))]))
             }
             Some("restore_closed") => {
-                let title = str_arg("title");
+                let title = str_arg("title")?;
                 if self.api.session.recently_closed_titles().first() != Some(&title) {
                     return Err(BusError::Failed {
                         reason: "a different tab was closed since; restore it first".into(),
@@ -2644,7 +2644,7 @@ impl SemanticApp for BrowserApp {
                 Ok(Json::obj(vec![("index", Json::Num(index as f64))]))
             }
             Some("remove_bookmark_url") => {
-                let url = str_arg("url");
+                let url = str_arg("url")?;
                 let id = self
                     .api
                     .bookmarks
@@ -2661,14 +2661,14 @@ impl SemanticApp for BrowserApp {
             Some("restore_bookmark") => {
                 self.api
                     .add_bookmark(
-                        &str_arg("title"),
-                        &str_arg("url"),
-                        &str_arg("folder"),
+                        &str_arg("title")?,
+                        &str_arg("url")?,
+                        &str_arg("folder")?,
                         true,
                         now,
                     )
                     .map_err(classify)?;
-                Ok(Json::obj(vec![("url", Json::s(str_arg("url")))]))
+                Ok(Json::obj(vec![("url", Json::s(str_arg("url")?))]))
             }
             Some("remove_reading_item_id") => {
                 let id = arg_u64(payload, "id")?;
@@ -2679,7 +2679,7 @@ impl SemanticApp for BrowserApp {
             }
             Some("set_reading_item_read_id") => {
                 let id = arg_u64(payload, "id")?;
-                let read = opt_bool(payload, "read", false);
+                let read = opt_bool(payload, "read", false)?;
                 self.api
                     .set_reading_item_read(id, read, true, now)
                     .map_err(classify)?;
@@ -2689,7 +2689,7 @@ impl SemanticApp for BrowserApp {
                 ]))
             }
             Some("restore_reading_item") => {
-                let tags_owned = str_arg("tags");
+                let tags_owned = str_arg("tags")?;
                 let tags: Vec<&str> = tags_owned
                     .split(',')
                     .map(str::trim)
@@ -2697,13 +2697,13 @@ impl SemanticApp for BrowserApp {
                     .collect();
                 let id = self
                     .api
-                    .save_reading_item(&str_arg("title"), &str_arg("url"), &tags, true, now)
+                    .save_reading_item(&str_arg("title")?, &str_arg("url")?, &tags, true, now)
                     .map_err(classify)?;
                 Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
             }
             Some("restore_reading_item_fields") => {
                 let id = arg_u64(payload, "id")?;
-                let tags_owned = str_arg("tags");
+                let tags_owned = str_arg("tags")?;
                 let tags: Vec<&str> = tags_owned
                     .split(',')
                     .map(str::trim)
@@ -2712,9 +2712,9 @@ impl SemanticApp for BrowserApp {
                 self.api
                     .update_reading_item(
                         id,
-                        Some(&str_arg("title")),
+                        Some(&str_arg("title")?),
                         Some(&tags),
-                        Some(&str_arg("note")),
+                        Some(&str_arg("note")?),
                         true,
                         now,
                     )
@@ -2722,7 +2722,7 @@ impl SemanticApp for BrowserApp {
                 Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
             }
             Some("restore_history_entry") => {
-                let url = str_arg("url");
+                let url = str_arg("url")?;
                 if self.api.history.entries().iter().any(|e| e.url == url) {
                     return Err(BusError::Failed {
                         reason: format!("history entry {url} already exists"),
@@ -2734,7 +2734,7 @@ impl SemanticApp for BrowserApp {
                     index,
                     crabby_browser::HistoryEntry {
                         url: url.clone(),
-                        title: str_arg("title"),
+                        title: str_arg("title")?,
                         last_visited: arg_u64(payload, "last_visited")?,
                         visit_count: arg_u64(payload, "visit_count")? as u32,
                     },
@@ -2748,7 +2748,7 @@ impl SemanticApp for BrowserApp {
                 Ok(Json::obj(vec![("freed", Json::Num(freed as f64))]))
             }
             Some("ungroup_tab_groups") => {
-                let ids = opt_u64_arr(payload, "ids").unwrap_or_default();
+                let ids = opt_u64_arr(payload, "ids")?.unwrap_or_default();
                 let mut freed = 0usize;
                 for id in ids {
                     // A group already dissolved since is not a
@@ -2766,7 +2766,7 @@ impl SemanticApp for BrowserApp {
                 let id = arg_u64(payload, "id")?;
                 let group = self
                     .api
-                    .rename_tab_group(id, &str_arg("name"), true, now)
+                    .rename_tab_group(id, &str_arg("name")?, true, now)
                     .map_err(classify)?;
                 Ok(Json::obj(vec![("group", tab_group_json(&group))]))
             }
@@ -2774,7 +2774,7 @@ impl SemanticApp for BrowserApp {
                 let id = arg_u64(payload, "id")?;
                 let group = self
                     .api
-                    .set_tab_group_color(id, &str_arg("color"), true, now)
+                    .set_tab_group_color(id, &str_arg("color")?, true, now)
                     .map_err(classify)?;
                 Ok(Json::obj(vec![("group", tab_group_json(&group))]))
             }
@@ -2813,18 +2813,18 @@ impl SemanticApp for BrowserApp {
                 } else {
                     // Prior group was pruned as empty: recreate
                     // it around this tab (fresh id).
-                    let color = str_arg("color");
+                    let color = str_arg("color")?;
                     let created = self
                         .api
                         .create_tab_group(
                             &[index],
-                            &str_arg("name"),
+                            &str_arg("name")?,
                             Some(color.as_str()),
                             true,
                             now,
                         )
                         .map_err(classify)?;
-                    if opt_bool(payload, "collapsed", false) {
+                    if opt_bool(payload, "collapsed", false)? {
                         self.api
                             .toggle_tab_group_collapsed(created.id, true, now)
                             .map_err(classify)?
@@ -2835,7 +2835,7 @@ impl SemanticApp for BrowserApp {
                 Ok(Json::obj(vec![("group", tab_group_json(&group))]))
             }
             Some("recreate_tab_group") => {
-                let tab_ids = opt_u64_arr(payload, "tab_ids").unwrap_or_default();
+                let tab_ids = opt_u64_arr(payload, "tab_ids")?.unwrap_or_default();
                 let indices: Vec<usize> = tab_ids
                     .iter()
                     .filter_map(|tab_id| {
@@ -2851,12 +2851,12 @@ impl SemanticApp for BrowserApp {
                         reason: "none of the group's tabs still exist".into(),
                     });
                 }
-                let color = str_arg("color");
+                let color = str_arg("color")?;
                 let group = self
                     .api
-                    .create_tab_group(&indices, &str_arg("name"), Some(color.as_str()), true, now)
+                    .create_tab_group(&indices, &str_arg("name")?, Some(color.as_str()), true, now)
                     .map_err(classify)?;
-                let group = if opt_bool(payload, "collapsed", false) {
+                let group = if opt_bool(payload, "collapsed", false)? {
                     self.api
                         .toggle_tab_group_collapsed(group.id, true, now)
                         .map_err(classify)?
@@ -2866,13 +2866,13 @@ impl SemanticApp for BrowserApp {
                 Ok(Json::obj(vec![("group", tab_group_json(&group))]))
             }
             Some("restore_site_permission") => {
-                let ttl = payload.get("ttl_secs").and_then(Json::as_u64);
+                let ttl = opt_u64(payload, "ttl_secs")?;
                 let view = self
                     .api
                     .set_site_permission(
-                        &str_arg("origin"),
-                        &str_arg("kind"),
-                        &str_arg("decision"),
+                        &str_arg("origin")?,
+                        &str_arg("kind")?,
+                        &str_arg("decision")?,
                         ttl,
                         true,
                         now,
@@ -2883,7 +2883,7 @@ impl SemanticApp for BrowserApp {
             Some("reset_site_permission") => {
                 let removed = self
                     .api
-                    .reset_site_permission(&str_arg("origin"), &str_arg("kind"), true, now)
+                    .reset_site_permission(&str_arg("origin")?, &str_arg("kind")?, true, now)
                     .map_err(classify)?;
                 Ok(Json::obj(vec![("removed", Json::Bool(removed))]))
             }
@@ -3042,7 +3042,7 @@ fn deferral_args(
             weekday: u8::try_from(arg_i64(args, "weekday")?)
                 .map_err(|_| bad("weekday out of range (0=Mon..6=Sun)".into()))?,
             secs_of_day: secs_of_day()?,
-            strict: opt_bool(args, "strict", false),
+            strict: opt_bool(args, "strict", false)?,
         },
         "in_days" => DeferPreset::InDaysAt {
             days: arg_i64(args, "days")?,
@@ -3055,8 +3055,8 @@ fn deferral_args(
             )))
         }
     };
-    let transitions = match args.get("transitions") {
-        Some(Json::Arr(rows)) => rows
+    let transitions = match opt_arr(args, "transitions")? {
+        Some(rows) => rows
             .iter()
             .map(|row| {
                 let get = |key: &str| {
@@ -3071,11 +3071,11 @@ fn deferral_args(
                 })
             })
             .collect::<Result<Vec<_>, BusError>>()?,
-        _ => Vec::new(),
+        None => Vec::new(),
     };
-    let clock = ZoneClock::new(opt_i64(args, "offset_secs").unwrap_or(0), transitions)
+    let clock = ZoneClock::new(opt_i64(args, "offset_secs")?.unwrap_or(0), transitions)
         .map_err(|e| bad(e.to_string()))?;
-    let mut policy = match opt_str(args, "policy").unwrap_or("default") {
+    let mut policy = match opt_str(args, "policy")?.unwrap_or("default") {
         "default" => DeferPolicy::default(),
         "workday" => DeferPolicy::workday(),
         other => {
@@ -3084,10 +3084,10 @@ fn deferral_args(
             )))
         }
     };
-    if let Some(n) = opt_i64(args, "min_lead_secs") {
+    if let Some(n) = opt_i64(args, "min_lead_secs")? {
         policy.min_lead_secs = n;
     }
-    if let Some(n) = opt_i64(args, "max_ahead_secs") {
+    if let Some(n) = opt_i64(args, "max_ahead_secs")? {
         policy.max_ahead_secs = n;
     }
     Ok((kind, preset, clock, policy))
@@ -3528,8 +3528,8 @@ impl SemanticApp for MailApp {
                     .api
                     .search_messages(
                         arg_str(args, "text")?,
-                        opt_str(args, "folder_id"),
-                        opt_bool(args, "unread_only", false),
+                        opt_str(args, "folder_id")?,
+                        opt_bool(args, "unread_only", false)?,
                         now,
                     )
                     .map_err(classify)?
@@ -3577,7 +3577,7 @@ impl SemanticApp for MailApp {
             }
             "mark_read" => {
                 let id = arg_str(args, "id")?.to_string();
-                let read = opt_bool(args, "read", true);
+                let read = arg_bool(args, "read")?;
                 let previous = self
                     .api
                     .store
@@ -3602,7 +3602,7 @@ impl SemanticApp for MailApp {
             }
             "set_flagged" => {
                 let id = arg_str(args, "id")?.to_string();
-                let flagged = opt_bool(args, "flagged", true);
+                let flagged = arg_bool(args, "flagged")?;
                 let previous = self
                     .api
                     .store
@@ -3973,7 +3973,7 @@ impl SemanticApp for MailApp {
             "filter_rules_validate" => {
                 let diagnostics = self
                     .api
-                    .filter_rules_validate(opt_str(args, "rules_json"), now)
+                    .filter_rules_validate(opt_str(args, "rules_json")?, now)
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
                     (
@@ -4003,7 +4003,7 @@ impl SemanticApp for MailApp {
             "filter_rules_dry_run" => {
                 let evaluation = self
                     .api
-                    .filter_rules_dry_run(opt_str(args, "rules_json"), arg_str(args, "id")?, now)
+                    .filter_rules_dry_run(opt_str(args, "rules_json")?, arg_str(args, "id")?, now)
                     .map_err(classify)?;
                 ok_read(filter_evaluation_json(&evaluation))
             }
@@ -4011,7 +4011,7 @@ impl SemanticApp for MailApp {
                 let report = self
                     .api
                     .filter_rules_apply(
-                        opt_str(args, "rules_json"),
+                        opt_str(args, "rules_json")?,
                         arg_str(args, "id")?,
                         confirmed,
                         now,
@@ -4063,8 +4063,8 @@ impl SemanticApp for MailApp {
                     .api
                     .vacation_plan(
                         arg_str(args, "id")?,
-                        opt_u64(args, "days").map(|d| d.min(u32::MAX as u64) as u32),
-                        opt_str(args, "subject"),
+                        opt_u64(args, "days")?.map(|d| d.min(u32::MAX as u64) as u32),
+                        opt_str(args, "subject")?,
                         arg_str(args, "text")?,
                         now,
                     )
@@ -4100,8 +4100,8 @@ impl SemanticApp for MailApp {
                     .api
                     .queue_vacation_reply(
                         arg_str(args, "id")?,
-                        opt_u64(args, "days").map(|d| d.min(u32::MAX as u64) as u32),
-                        opt_str(args, "subject"),
+                        opt_u64(args, "days")?.map(|d| d.min(u32::MAX as u64) as u32),
+                        opt_str(args, "subject")?,
                         arg_str(args, "text")?,
                         confirmed,
                         now,
@@ -4285,30 +4285,27 @@ impl SemanticApp for MailApp {
             }
             "plan_conversation_threads" => {
                 let mut config = crabby_mail::ThreadingConfig::default();
-                if let Some(v) = args.get("subject_fallback").and_then(Json::as_bool) {
+                if let Some(v) = opt_bool_opt(args, "subject_fallback")? {
                     config.subject_fallback = v;
                 }
-                if let Some(v) = args
-                    .get("require_participant_overlap")
-                    .and_then(Json::as_bool)
-                {
+                if let Some(v) = opt_bool_opt(args, "require_participant_overlap")? {
                     config.require_participant_overlap = v;
                 }
-                if let Some(n) = opt_u64(args, "max_messages") {
+                if let Some(n) = opt_u64(args, "max_messages")? {
                     config.max_messages = n as usize;
                 }
-                if let Some(n) = opt_u64(args, "max_thread_size") {
+                if let Some(n) = opt_u64(args, "max_thread_size")? {
                     config.max_thread_size = n as usize;
                 }
-                if let Some(n) = opt_u64(args, "max_depth") {
+                if let Some(n) = opt_u64(args, "max_depth")? {
                     config.max_depth = n as usize;
                 }
-                if let Some(n) = opt_u64(args, "max_references") {
+                if let Some(n) = opt_u64(args, "max_references")? {
                     config.max_references = n as usize;
                 }
                 let plan = self
                     .api
-                    .plan_conversation_threads(opt_str(args, "folder_id"), &config, now)
+                    .plan_conversation_threads(opt_str(args, "folder_id")?, &config, now)
                     .map_err(classify)?;
                 let r = &plan.report;
                 ok_read(Json::obj(vec![
@@ -4400,25 +4397,15 @@ impl SemanticApp for MailApp {
                 ]))
             }
             "retention_plan" => {
-                let policies = match args.get("policies") {
-                    Some(Json::Arr(rows)) => rows
+                let policies = match opt_arr(args, "policies")? {
+                    Some(rows) => rows
                         .iter()
                         .map(|row| {
-                            let text =
-                                |key: &str| row.get(key).and_then(Json::as_str).map(str::to_string);
-                            let strs = |key: &str| -> Vec<String> {
-                                row.get(key)
-                                    .and_then(Json::as_arr)
-                                    .map(|items| {
-                                        items
-                                            .iter()
-                                            .filter_map(Json::as_str)
-                                            .map(str::to_string)
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
+                            let text = |key: &str| -> Result<Option<String>, BusError> {
+                                Ok(opt_str(row, key)?.map(str::to_string))
                             };
-                            let action = match text("action").as_deref().unwrap_or("review") {
+                            let strs = |key: &str| opt_str_arr(row, key);
+                            let action = match text("action")?.as_deref().unwrap_or("review") {
                                 "archive" => crabby_mail::RetentionAction::Archive,
                                 "trash" => crabby_mail::RetentionAction::Trash,
                                 "review" => crabby_mail::RetentionAction::Review,
@@ -4432,18 +4419,17 @@ impl SemanticApp for MailApp {
                                 }
                             };
                             let mut policy = crabby_mail::RetentionPolicy::new(
-                                text("id").unwrap_or_default(),
-                                text("name").unwrap_or_default(),
+                                text("id")?.unwrap_or_default(),
+                                text("name")?.unwrap_or_default(),
                                 action,
-                                opt_u64(row, "min_age_days").unwrap_or(0) as u32,
+                                opt_u64(row, "min_age_days")?.unwrap_or(0) as u32,
                             );
-                            policy.enabled =
-                                row.get("enabled").and_then(Json::as_bool).unwrap_or(true);
-                            if let Some(n) = row.get("priority").and_then(Json::as_i64) {
+                            policy.enabled = opt_bool_opt(row, "enabled")?.unwrap_or(true);
+                            if let Some(n) = opt_i64(row, "priority")? {
                                 policy.priority = n as i32;
                             }
-                            let folder_ids = strs("folder_ids");
-                            let folder_kinds = strs("folder_kinds");
+                            let folder_ids = strs("folder_ids")?;
+                            let folder_kinds = strs("folder_kinds")?;
                             if !folder_ids.is_empty() {
                                 policy.scope = crabby_mail::RetentionScope::FolderIds(folder_ids);
                             } else if !folder_kinds.is_empty() {
@@ -4467,36 +4453,37 @@ impl SemanticApp for MailApp {
                                 }
                                 policy.scope = crabby_mail::RetentionScope::FolderKinds(kinds);
                             }
-                            let set_bool = |key: &str, slot: &mut bool| {
-                                if let Some(v) = row.get(key).and_then(Json::as_bool) {
+                            let set_bool = |key: &str, slot: &mut bool| -> Result<(), BusError> {
+                                if let Some(v) = opt_bool_opt(row, key)? {
                                     *slot = v;
                                 }
+                                Ok(())
                             };
-                            set_bool("protect_flagged", &mut policy.protect_flagged);
-                            set_bool("protect_unread", &mut policy.protect_unread);
-                            set_bool("protect_answered", &mut policy.protect_answered);
-                            set_bool("only_automated_or_list", &mut policy.only_automated_or_list);
-                            policy.protected_labels = strs("protected_labels");
-                            policy.protected_sender_domains = strs("protected_sender_domains");
-                            policy.min_size_bytes = opt_u64(row, "min_size_bytes");
-                            if let Some(n) = opt_u64(row, "keep_newest_per_sender") {
+                            set_bool("protect_flagged", &mut policy.protect_flagged)?;
+                            set_bool("protect_unread", &mut policy.protect_unread)?;
+                            set_bool("protect_answered", &mut policy.protect_answered)?;
+                            set_bool("only_automated_or_list", &mut policy.only_automated_or_list)?;
+                            policy.protected_labels = strs("protected_labels")?;
+                            policy.protected_sender_domains = strs("protected_sender_domains")?;
+                            policy.min_size_bytes = opt_u64(row, "min_size_bytes")?;
+                            if let Some(n) = opt_u64(row, "keep_newest_per_sender")? {
                                 policy.keep_newest_per_sender = n as usize;
                             }
                             Ok(policy)
                         })
                         .collect::<Result<Vec<_>, BusError>>()?,
-                    _ => Vec::new(),
+                    None => Vec::new(),
                 };
                 let mut config = crabby_mail::RetentionConfig {
                     now_unix: now,
                     ..crabby_mail::RetentionConfig::default()
                 };
-                config.quota_bytes = opt_u64(args, "quota_bytes");
-                config.target_bytes = opt_u64(args, "target_bytes");
-                if let Some(n) = opt_u64(args, "max_items") {
+                config.quota_bytes = opt_u64(args, "quota_bytes")?;
+                config.target_bytes = opt_u64(args, "target_bytes")?;
+                if let Some(n) = opt_u64(args, "max_items")? {
                     config.max_items = n as usize;
                 }
-                config.include_kept = opt_bool(args, "include_kept", false);
+                config.include_kept = opt_bool(args, "include_kept", false)?;
                 let plan = self
                     .api
                     .retention_plan(&policies, &config, now)
@@ -4648,8 +4635,8 @@ impl SemanticApp for MailApp {
                 let report = self
                     .api
                     .storage_report(
-                        opt_i64(args, "at_unix").unwrap_or(now),
-                        opt_u64(args, "top_n").unwrap_or(10) as usize,
+                        opt_i64(args, "at_unix")?.unwrap_or(now),
+                        opt_u64(args, "top_n")?.unwrap_or(10) as usize,
                         now,
                     )
                     .map_err(classify)?;
@@ -4820,26 +4807,28 @@ impl SemanticApp for MailApp {
             }
             "plan_outbox_drain" => {
                 let mut policy = crabby_mail::OutboxPolicy::default();
-                if let Some(n) = opt_u64(args, "max_attempts") {
+                if let Some(n) = opt_u64(args, "max_attempts")? {
                     policy.max_attempts = n.min(u64::from(u32::MAX)) as u32;
                 }
-                let set_i64 = |key: &str, slot: &mut i64| {
-                    if let Some(n) = opt_i64(args, key) {
+                let set_i64 = |key: &str, slot: &mut i64| -> Result<(), BusError> {
+                    if let Some(n) = opt_i64(args, key)? {
                         *slot = n;
                     }
+                    Ok(())
                 };
-                set_i64("max_age_secs", &mut policy.max_age_secs);
-                set_i64("base_backoff_secs", &mut policy.base_backoff_secs);
-                set_i64("max_backoff_secs", &mut policy.max_backoff_secs);
-                set_i64("spread_secs", &mut policy.spread_secs);
-                let set_usize = |key: &str, slot: &mut usize| {
-                    if let Some(n) = opt_u64(args, key) {
+                set_i64("max_age_secs", &mut policy.max_age_secs)?;
+                set_i64("base_backoff_secs", &mut policy.base_backoff_secs)?;
+                set_i64("max_backoff_secs", &mut policy.max_backoff_secs)?;
+                set_i64("spread_secs", &mut policy.spread_secs)?;
+                let set_usize = |key: &str, slot: &mut usize| -> Result<(), BusError> {
+                    if let Some(n) = opt_u64(args, key)? {
                         *slot = n as usize;
                     }
+                    Ok(())
                 };
-                set_usize("account_batch_cap", &mut policy.account_batch_cap);
-                set_usize("domain_batch_cap", &mut policy.domain_batch_cap);
-                set_usize("batch_cap", &mut policy.batch_cap);
+                set_usize("account_batch_cap", &mut policy.account_batch_cap)?;
+                set_usize("domain_batch_cap", &mut policy.domain_batch_cap)?;
+                set_usize("batch_cap", &mut policy.batch_cap)?;
                 let plan = self.api.plan_outbox_drain(&policy, now).map_err(classify)?;
                 ok_read(Json::obj(vec![
                     ("summary", Json::s(plan.summary())),
@@ -4929,8 +4918,8 @@ impl SemanticApp for MailApp {
                         arg_str(args, "local_vcards")?,
                         arg_str(args, "state_text")?,
                         arg_str(args, "listing_xml")?,
-                        opt_bool(args, "allow_deletes", false),
-                        opt_bool(args, "full_listing", false),
+                        opt_bool(args, "allow_deletes", false)?,
+                        opt_bool(args, "full_listing", false)?,
                         now,
                     )
                     .map_err(classify)?;
@@ -4968,19 +4957,10 @@ impl SemanticApp for MailApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        let id = token
-            .payload
-            .get("id")
-            .and_then(Json::as_str)
-            .unwrap_or("")
-            .to_string();
-        match token.payload.get("op").and_then(Json::as_str) {
+        let id = opt_str(&token.payload, "id")?.unwrap_or("").to_string();
+        match opt_str(&token.payload, "op")? {
             Some("mark_read") => {
-                let read = token
-                    .payload
-                    .get("read")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false);
+                let read = opt_bool_opt(&token.payload, "read")?.unwrap_or(false);
                 self.api.mark_read(&id, read, true, now).map_err(classify)?;
                 Ok(Json::obj(vec![
                     ("id", Json::s(id)),
@@ -4988,11 +4968,7 @@ impl SemanticApp for MailApp {
                 ]))
             }
             Some("set_flagged") => {
-                let flagged = token
-                    .payload
-                    .get("flagged")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false);
+                let flagged = opt_bool_opt(&token.payload, "flagged")?.unwrap_or(false);
                 self.api
                     .set_flagged(&id, flagged, true, now)
                     .map_err(classify)?;
@@ -5002,10 +4978,7 @@ impl SemanticApp for MailApp {
                 ]))
             }
             Some("move_back") => {
-                let folder_id = token
-                    .payload
-                    .get("folder_id")
-                    .and_then(Json::as_str)
+                let folder_id = opt_str(&token.payload, "folder_id")?
                     .unwrap_or("")
                     .to_string();
                 if !self.api.store.move_message(&id, &folder_id) {
@@ -5039,25 +5012,14 @@ impl SemanticApp for MailApp {
                 self.api.outbox.retain(|e| e.draft_id != id);
                 let outbox_id = format!("outbox-{id}");
                 self.api.store.messages.retain(|m| m.id != outbox_id);
-                let account_id = token
-                    .payload
-                    .get("account_id")
-                    .and_then(Json::as_str)
+                let account_id = opt_str(&token.payload, "account_id")?
                     .unwrap_or("")
                     .to_string();
-                let to = str_arr(&token.payload, "to").unwrap_or_default();
-                let subject = token
-                    .payload
-                    .get("subject")
-                    .and_then(Json::as_str)
+                let to = opt_str_arr(&token.payload, "to")?;
+                let subject = opt_str(&token.payload, "subject")?
                     .unwrap_or("")
                     .to_string();
-                let body = token
-                    .payload
-                    .get("body")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let body = opt_str(&token.payload, "body")?.unwrap_or("").to_string();
                 let new_id = self
                     .api
                     .create_draft(&account_id, to, &subject, &body, true, now)
@@ -5068,38 +5030,19 @@ impl SemanticApp for MailApp {
                 ]))
             }
             Some("unqueue_vacation_trigger") => {
-                let items = token
-                    .payload
-                    .get("items")
-                    .and_then(Json::as_arr)
+                let items = opt_arr(&token.payload, "items")?
                     .map(|a| a.to_vec())
                     .unwrap_or_default();
                 let mut unqueued: Vec<Json> = Vec::new();
                 for item in &items {
-                    let item_id = item
-                        .get("id")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let item_id = opt_str(item, "id")?.unwrap_or("").to_string();
                     self.api.outbox.retain(|e| e.draft_id != item_id);
                     let outbox_id = format!("outbox-{item_id}");
                     self.api.store.messages.retain(|m| m.id != outbox_id);
-                    let account_id = item
-                        .get("account_id")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let to = str_arr(item, "to").unwrap_or_default();
-                    let subject = item
-                        .get("subject")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let body = item
-                        .get("body")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let account_id = opt_str(item, "account_id")?.unwrap_or("").to_string();
+                    let to = opt_str_arr(item, "to")?;
+                    let subject = opt_str(item, "subject")?.unwrap_or("").to_string();
+                    let body = opt_str(item, "body")?.unwrap_or("").to_string();
                     let new_id = self
                         .api
                         .create_draft(&account_id, to, &subject, &body, true, now)
@@ -5113,11 +5056,7 @@ impl SemanticApp for MailApp {
             }
             Some("cancel_deferral") => {
                 let kind = defer_kind(&token.payload)?;
-                let target_id = token
-                    .payload
-                    .get("target_id")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
+                let target_id = opt_str(&token.payload, "target_id")?.unwrap_or("");
                 let cancelled = self
                     .api
                     .cancel_deferral(kind, target_id, true, now)
@@ -5205,27 +5144,28 @@ fn dt_json(dt: crabby_calendar::DateTime) -> Json {
 /// Leap-11 conflict-planner config: planner defaults plus the
 /// optional JSON overrides. Invalid values are reported by the
 /// planner itself (audit warnings / suggestion refusal).
-fn conflict_config(args: &Json) -> crabby_calendar::ConflictPlannerConfig {
+fn conflict_config(args: &Json) -> Result<crabby_calendar::ConflictPlannerConfig, BusError> {
     let mut config = crabby_calendar::ConflictPlannerConfig::default();
-    if let Some(v) = args.get("include_all_day").and_then(Json::as_bool) {
+    if let Some(v) = opt_bool_opt(args, "include_all_day")? {
         config.include_all_day = v;
     }
-    if let Some(v) = args.get("include_tentative").and_then(Json::as_bool) {
+    if let Some(v) = opt_bool_opt(args, "include_tentative")? {
         config.include_tentative = v;
     }
-    let set_u32 = |key: &str, slot: &mut u32| {
-        if let Some(n) = opt_u64(args, key) {
+    let set_u32 = |key: &str, slot: &mut u32| -> Result<(), BusError> {
+        if let Some(n) = opt_u64(args, key)? {
             *slot = n.min(u64::from(u32::MAX)) as u32;
         }
+        Ok(())
     };
-    set_u32("buffer_minutes", &mut config.buffer_minutes);
-    set_u32("granularity_minutes", &mut config.granularity_minutes);
-    set_u32("search_days", &mut config.search_days);
-    set_u32("min_duration_minutes", &mut config.min_duration_minutes);
-    if let Some(n) = opt_u64(args, "max_alternatives") {
+    set_u32("buffer_minutes", &mut config.buffer_minutes)?;
+    set_u32("granularity_minutes", &mut config.granularity_minutes)?;
+    set_u32("search_days", &mut config.search_days)?;
+    set_u32("min_duration_minutes", &mut config.min_duration_minutes)?;
+    if let Some(n) = opt_u64(args, "max_alternatives")? {
         config.max_alternatives = n as usize;
     }
-    config
+    Ok(config)
 }
 
 fn dt_arg(args: &Json, key: &str) -> Result<crabby_calendar::DateTime, BusError> {
@@ -5254,31 +5194,29 @@ fn hold_json(h: &crabby_calendar::TentativeHold) -> Json {
 /// refuses malformed entries instead of defaulting them.
 fn attendee_arg(item: &Json) -> Result<crabby_calendar::AttendeeAvailability, BusError> {
     let bad = |reason: String| BusError::InvalidInput { reason };
-    let address = item
-        .get("address")
-        .and_then(Json::as_str)
+    let address = opt_str(item, "address")?
         .ok_or_else(|| bad("each attendee needs a string address".into()))?;
-    let zone = match item.get("zone").and_then(Json::as_str) {
+    let zone = match opt_str(item, "zone")? {
         Some(id) => crabby_calendar::TimeZone::named(id),
         None => crabby_calendar::TimeZone::utc(),
     };
     let mut attendee = crabby_calendar::AttendeeAvailability::new(address, zone);
-    if let Some(name) = item.get("display_name").and_then(Json::as_str) {
+    if let Some(name) = opt_str(item, "display_name")? {
         attendee.display_name = name.to_string();
     }
-    if let Some(required) = item.get("required").and_then(Json::as_bool) {
+    if let Some(required) = opt_bool_opt(item, "required")? {
         attendee.required = required;
     }
     let mut hours = crabby_calendar::WorkingHours::default();
-    if let Some(n) = item.get("working_start_minute").and_then(Json::as_u64) {
+    if let Some(n) = opt_u64(item, "working_start_minute")? {
         hours.start_minute =
             u32::try_from(n).map_err(|_| bad("working_start_minute out of range".into()))?;
     }
-    if let Some(n) = item.get("working_end_minute").and_then(Json::as_u64) {
+    if let Some(n) = opt_u64(item, "working_end_minute")? {
         hours.end_minute =
             u32::try_from(n).map_err(|_| bad("working_end_minute out of range".into()))?;
     }
-    if let Some(days) = item.get("weekdays").and_then(Json::as_arr) {
+    if let Some(days) = opt_arr(item, "weekdays")? {
         if days.len() != 7 {
             return Err(bad("weekdays must be 7 booleans, Monday first".into()));
         }
@@ -5289,17 +5227,13 @@ fn attendee_arg(item: &Json) -> Result<crabby_calendar::AttendeeAvailability, Bu
         }
     }
     attendee.working_hours = hours;
-    if let Some(busy) = item.get("busy").and_then(Json::as_arr) {
+    if let Some(busy) = opt_arr(item, "busy")? {
         for period in busy {
-            let start = period
-                .get("start_unix")
-                .and_then(Json::as_i64)
+            let start = opt_i64(period, "start_unix")?
                 .ok_or_else(|| bad("each busy period needs integer start_unix".into()))?;
-            let end = period
-                .get("end_unix")
-                .and_then(Json::as_i64)
+            let end = opt_i64(period, "end_unix")?
                 .ok_or_else(|| bad("each busy period needs integer end_unix".into()))?;
-            let fbtype = match period.get("fbtype").and_then(Json::as_str) {
+            let fbtype = match opt_str(period, "fbtype")? {
                 Some(name) => crabby_calendar::FbType::from_ics_name(name)
                     .ok_or_else(|| bad(format!("unknown fbtype {name:?}")))?,
                 None => crabby_calendar::FbType::Busy,
@@ -5673,7 +5607,7 @@ impl SemanticApp for CalendarApp {
                 ok_read(Json::obj(vec![("calendars", Json::Arr(items))]))
             }
             "health" => {
-                let from = match opt_i64(args, "from_unix") {
+                let from = match opt_i64(args, "from_unix")? {
                     Some(secs) => crabby_calendar::DateTime::from_epoch_seconds_utc(secs),
                     None => crabby_calendar::DateTime::from_epoch_seconds_utc(now),
                 };
@@ -5752,7 +5686,7 @@ impl SemanticApp for CalendarApp {
                 ok_read(Json::obj(vec![("busy", Json::Arr(items))]))
             }
             "search_events" => {
-                let from = match opt_i64(args, "from_unix") {
+                let from = match opt_i64(args, "from_unix")? {
                     Some(secs) => crabby_calendar::DateTime::from_epoch_seconds_utc(secs),
                     None => crabby_calendar::DateTime::from_epoch_seconds_utc(now),
                 };
@@ -5783,7 +5717,7 @@ impl SemanticApp for CalendarApp {
             "search_journal" => {
                 let items: Vec<Json> = self
                     .api
-                    .search_journal(opt_str(args, "query").unwrap_or(""), now)
+                    .search_journal(opt_str(args, "query")?.unwrap_or(""), now)
                     .map_err(classify)?
                     .iter()
                     .map(|j| {
@@ -5868,7 +5802,7 @@ impl SemanticApp for CalendarApp {
                 ]))
             }
             "find_meeting_slots" => {
-                let attendees = match args.get("attendees").and_then(Json::as_arr) {
+                let attendees = match opt_arr(args, "attendees")? {
                     Some(items) => items
                         .iter()
                         .map(attendee_arg)
@@ -5889,7 +5823,7 @@ impl SemanticApp for CalendarApp {
                     })?,
                 );
                 let opt_u32 = |key: &str| -> Result<Option<u32>, BusError> {
-                    match opt_i64(args, key) {
+                    match opt_i64(args, key)? {
                         Some(n) => u32::try_from(n)
                             .map(Some)
                             .map_err(|_| BusError::InvalidInput {
@@ -5907,13 +5841,13 @@ impl SemanticApp for CalendarApp {
                 if let Some(n) = opt_u32("buffer_after_minutes")? {
                     request.buffer_after_minutes = n;
                 }
-                if let Some(n) = opt_i64(args, "max_results") {
+                if let Some(n) = opt_i64(args, "max_results")? {
                     request.max_results =
                         usize::try_from(n).map_err(|_| BusError::InvalidInput {
                             reason: "max_results must not be negative".into(),
                         })?;
                 }
-                request.include_conflicting = opt_bool(args, "include_conflicting", false);
+                request.include_conflicting = opt_bool(args, "include_conflicting", false)?;
                 let slots = self
                     .api
                     .find_meeting_slots(attendees, request, now)
@@ -6002,7 +5936,7 @@ impl SemanticApp for CalendarApp {
                 ]))
             }
             "list_tentative_holds" => {
-                let at = match opt_i64(args, "at_unix") {
+                let at = match opt_i64(args, "at_unix")? {
                     Some(secs) => crabby_calendar::DateTime::from_epoch_seconds_utc(secs),
                     None => crabby_calendar::DateTime::from_epoch_seconds_utc(now),
                 };
@@ -6017,7 +5951,7 @@ impl SemanticApp for CalendarApp {
                     None => Vec::new(),
                     Some(_) => str_arr(args, "attendees")?,
                 };
-                let created = match opt_i64(args, "created_unix") {
+                let created = match opt_i64(args, "created_unix")? {
                     Some(secs) => crabby_calendar::DateTime::from_epoch_seconds_utc(secs),
                     None => crabby_calendar::DateTime::from_epoch_seconds_utc(now),
                 };
@@ -6060,7 +5994,7 @@ impl SemanticApp for CalendarApp {
                     .audit_conflicts(
                         dt_arg(args, "start_unix")?,
                         dt_arg(args, "end_unix")?,
-                        &conflict_config(args),
+                        &conflict_config(args)?,
                         now,
                     )
                     .map_err(classify)?;
@@ -6209,7 +6143,7 @@ impl SemanticApp for CalendarApp {
                     .calendar_day_loads(
                         dt_arg(args, "start_unix")?,
                         dt_arg(args, "end_unix")?,
-                        &conflict_config(args),
+                        &conflict_config(args)?,
                         now,
                     )
                     .map_err(classify)?;
@@ -6242,7 +6176,7 @@ impl SemanticApp for CalendarApp {
                 ok_read(Json::obj(vec![("days", Json::Arr(items))]))
             }
             "suggest_conflict_resolutions" => {
-                let not_before = match opt_i64(args, "not_before_unix") {
+                let not_before = match opt_i64(args, "not_before_unix")? {
                     Some(secs) => crabby_calendar::DateTime::from_epoch_seconds_utc(secs),
                     None => crabby_calendar::DateTime::from_epoch_seconds_utc(now),
                 };
@@ -6254,7 +6188,7 @@ impl SemanticApp for CalendarApp {
                         dt_arg(args, "start_unix")?,
                         dt_arg(args, "end_unix")?,
                         not_before,
-                        &conflict_config(args),
+                        &conflict_config(args)?,
                         now,
                     )
                     .map_err(classify)?;
@@ -6296,9 +6230,9 @@ impl SemanticApp for CalendarApp {
                 ]))
             }
             "plan_availability" => {
-                let start = opt_i64(args, "start_unix").unwrap_or(now);
-                let end = opt_i64(args, "end_unix").unwrap_or(start + 7 * 86_400);
-                let zone = match opt_str(args, "zone") {
+                let start = opt_i64(args, "start_unix")?.unwrap_or(now);
+                let end = opt_i64(args, "end_unix")?.unwrap_or(start + 7 * 86_400);
+                let zone = match opt_str(args, "zone")? {
                     Some(id) => crabby_calendar::TimeZone::named(id),
                     None => crabby_calendar::TimeZone::utc(),
                 };
@@ -6307,26 +6241,27 @@ impl SemanticApp for CalendarApp {
                     crabby_calendar::DateTime::from_epoch_seconds_utc(end),
                     zone,
                 );
-                let set_u32 = |key: &str, slot: &mut u32| {
-                    if let Some(n) = opt_u64(args, key) {
+                let set_u32 = |key: &str, slot: &mut u32| -> Result<(), BusError> {
+                    if let Some(n) = opt_u64(args, key)? {
                         *slot = n.min(u64::from(u32::MAX)) as u32;
                     }
+                    Ok(())
                 };
-                set_u32("duration_minutes", &mut config.duration_minutes);
-                set_u32("min_slot_minutes", &mut config.min_slot_minutes);
-                set_u32("buffer_before_minutes", &mut config.buffer_before_minutes);
-                set_u32("buffer_after_minutes", &mut config.buffer_after_minutes);
-                set_u32("granularity_minutes", &mut config.granularity_minutes);
-                if let Some(n) = opt_u64(args, "max_slots") {
+                set_u32("duration_minutes", &mut config.duration_minutes)?;
+                set_u32("min_slot_minutes", &mut config.min_slot_minutes)?;
+                set_u32("buffer_before_minutes", &mut config.buffer_before_minutes)?;
+                set_u32("buffer_after_minutes", &mut config.buffer_after_minutes)?;
+                set_u32("granularity_minutes", &mut config.granularity_minutes)?;
+                if let Some(n) = opt_u64(args, "max_slots")? {
                     config.max_slots = n as usize;
                 }
-                if let Some(v) = args.get("tentative_blocks").and_then(Json::as_bool) {
+                if let Some(v) = opt_bool_opt(args, "tentative_blocks")? {
                     config.tentative_blocks = v;
                 }
-                if let Some(v) = args.get("all_day_blocks").and_then(Json::as_bool) {
+                if let Some(v) = opt_bool_opt(args, "all_day_blocks")? {
                     config.all_day_blocks = v;
                 }
-                config.rank = match opt_str(args, "rank").unwrap_or("earliest") {
+                config.rank = match opt_str(args, "rank")?.unwrap_or("earliest") {
                     "earliest" => crabby_calendar::SlotRank::Earliest,
                     "best_fit" => crabby_calendar::SlotRank::BestFit,
                     "least_fragmentation" => crabby_calendar::SlotRank::LeastFragmentation,
@@ -6339,16 +6274,16 @@ impl SemanticApp for CalendarApp {
                         })
                     }
                 };
-                if args.get("window_start_minute").is_some()
-                    || args.get("window_end_minute").is_some()
-                    || args.get("weekdays_only").is_some()
+                if opt_u64(args, "window_start_minute")?.is_some()
+                    || opt_u64(args, "window_end_minute")?.is_some()
+                    || opt_bool_opt(args, "weekdays_only")?.is_some()
                 {
                     let start_minute =
-                        opt_u64(args, "window_start_minute").unwrap_or(9 * 60) as u32;
-                    let end_minute = opt_u64(args, "window_end_minute").unwrap_or(17 * 60) as u32;
+                        opt_u64(args, "window_start_minute")?.unwrap_or(9 * 60) as u32;
+                    let end_minute = opt_u64(args, "window_end_minute")?.unwrap_or(17 * 60) as u32;
                     let mut window =
                         crabby_calendar::DailyWindow::weekdays(start_minute, end_minute);
-                    if !opt_bool(args, "weekdays_only", true) {
+                    if !opt_bool(args, "weekdays_only", true)? {
                         window.weekdays = [true; 7];
                     }
                     config.windows = vec![window];
@@ -6471,41 +6406,42 @@ impl SemanticApp for CalendarApp {
                 ]))
             }
             "plan_transitions" => {
-                let start = opt_i64(args, "start_unix").unwrap_or(now);
-                let end = opt_i64(args, "end_unix").unwrap_or(start + 7 * 86_400);
+                let start = opt_i64(args, "start_unix")?.unwrap_or(now);
+                let end = opt_i64(args, "end_unix")?.unwrap_or(start + 7 * 86_400);
                 let mut config = crabby_calendar::TransitionConfig::default();
-                let set_u32 = |key: &str, slot: &mut u32| {
-                    if let Some(n) = opt_u64(args, key) {
+                let set_u32 = |key: &str, slot: &mut u32| -> Result<(), BusError> {
+                    if let Some(n) = opt_u64(args, key)? {
                         *slot = n.min(u64::from(u32::MAX)) as u32;
                     }
+                    Ok(())
                 };
-                set_u32("default_prep_minutes", &mut config.default_prep_minutes);
-                set_u32("same_location_minutes", &mut config.same_location_minutes);
+                set_u32("default_prep_minutes", &mut config.default_prep_minutes)?;
+                set_u32("same_location_minutes", &mut config.same_location_minutes)?;
                 set_u32(
                     "virtual_transition_minutes",
                     &mut config.virtual_transition_minutes,
-                );
-                set_u32("default_travel_minutes", &mut config.default_travel_minutes);
-                if let Some(n) = opt_u64(args, "unknown_location_minutes") {
+                )?;
+                set_u32("default_travel_minutes", &mut config.default_travel_minutes)?;
+                if let Some(n) = opt_u64(args, "unknown_location_minutes")? {
                     config.unknown_location_minutes = Some(n.min(u64::from(u32::MAX)) as u32);
                 }
-                config.home_location = opt_str(args, "home_location").map(str::to_string);
-                if let Some(v) = args.get("include_home_legs").and_then(Json::as_bool) {
+                config.home_location = opt_str(args, "home_location")?.map(str::to_string);
+                if let Some(v) = opt_bool_opt(args, "include_home_legs")? {
                     config.include_home_legs = v;
                 }
-                if let Some(v) = args.get("include_tentative").and_then(Json::as_bool) {
+                if let Some(v) = opt_bool_opt(args, "include_tentative")? {
                     config.include_tentative = v;
                 }
-                if let Some(n) = opt_i64(args, "tight_slack_minutes") {
+                if let Some(n) = opt_i64(args, "tight_slack_minutes")? {
                     config.tight_slack_minutes = n;
                 }
-                if let Some(n) = opt_i64(args, "max_gap_minutes") {
+                if let Some(n) = opt_i64(args, "max_gap_minutes")? {
                     config.max_gap_minutes = n;
                 }
-                if let Some(Json::Arr(rows)) = args.get("overrides") {
+                if let Some(rows) = opt_arr(args, "overrides")? {
                     for row in rows {
-                        let from = row.get("from_location").and_then(Json::as_str);
-                        let to = row.get("to_location").and_then(Json::as_str);
+                        let from = opt_str(row, "from_location")?;
+                        let to = opt_str(row, "to_location")?;
                         let (Some(from), Some(to)) = (from, to) else {
                             return Err(BusError::InvalidInput {
                                 reason: "each override needs from_location and \
@@ -6516,9 +6452,9 @@ impl SemanticApp for CalendarApp {
                         let mut over = crabby_calendar::TravelOverride::new(
                             from,
                             to,
-                            opt_u64(row, "minutes").unwrap_or(0) as u32,
+                            opt_u64(row, "minutes")?.unwrap_or(0) as u32,
                         );
-                        if let Some(mode) = opt_str(row, "mode") {
+                        if let Some(mode) = opt_str(row, "mode")? {
                             over.mode = mode.to_string();
                         }
                         config.overrides.push(over);
@@ -6721,22 +6657,28 @@ impl SemanticApp for CalendarApp {
             }
             "plan_series_split" | "split_series" => {
                 let edit = crabby_calendar::OccurrenceEdit {
-                    title: opt_str(args, "title").map(str::to_string),
-                    location: opt_str(args, "location").map(str::to_string),
-                    description: opt_str(args, "description").map(str::to_string),
-                    start: opt_i64(args, "start_unix")
+                    title: opt_str(args, "title")?.map(str::to_string),
+                    location: opt_str(args, "location")?.map(str::to_string),
+                    description: opt_str(args, "description")?.map(str::to_string),
+                    start: opt_i64(args, "start_unix")?
                         .map(crabby_calendar::DateTime::from_epoch_seconds_utc),
-                    end: opt_i64(args, "end_unix")
+                    end: opt_i64(args, "end_unix")?
                         .map(crabby_calendar::DateTime::from_epoch_seconds_utc),
-                    reminders: match args.get("reminder_minutes") {
-                        Some(Json::Arr(items)) => Some(
+                    reminders: match opt_arr(args, "reminder_minutes")? {
+                        Some(items) => Some(
                             items
                                 .iter()
-                                .filter_map(Json::as_i64)
-                                .map(crabby_calendar::Reminder::display)
-                                .collect(),
+                                .map(|i| {
+                                    i.as_i64()
+                                        .map(crabby_calendar::Reminder::display)
+                                        .ok_or_else(|| BusError::InvalidInput {
+                                            reason: "reminder_minutes must be an array of integers"
+                                                .into(),
+                                        })
+                                })
+                                .collect::<Result<Vec<_>, BusError>>()?,
                         ),
-                        _ => None,
+                        None => None,
                     },
                 };
                 let event_id = arg_str(args, "event_id")?.to_string();
@@ -6823,7 +6765,7 @@ impl SemanticApp for CalendarApp {
             }
             "presence_day_brief" => {
                 let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
-                    opt_i64(args, "date_unix").unwrap_or(now),
+                    opt_i64(args, "date_unix")?.unwrap_or(now),
                 )
                 .date;
                 let brief = self.api.presence_day_brief(date, now).map_err(classify)?;
@@ -6868,11 +6810,11 @@ impl SemanticApp for CalendarApp {
             }
             "presence_focus_audit" => {
                 let from = crabby_calendar::DateTime::from_epoch_seconds_utc(
-                    opt_i64(args, "from_unix").unwrap_or(now),
+                    opt_i64(args, "from_unix")?.unwrap_or(now),
                 )
                 .date;
                 let to = crabby_calendar::DateTime::from_epoch_seconds_utc(
-                    opt_i64(args, "to_unix").unwrap_or(now + 7 * 86_400),
+                    opt_i64(args, "to_unix")?.unwrap_or(now + 7 * 86_400),
                 )
                 .date;
                 let audit = self
@@ -6920,7 +6862,7 @@ impl SemanticApp for CalendarApp {
             }
             "presence_next_up" => {
                 let at = crabby_calendar::DateTime::from_epoch_seconds_utc(
-                    opt_i64(args, "at_unix").unwrap_or(now),
+                    opt_i64(args, "at_unix")?.unwrap_or(now),
                 );
                 let next = self.api.presence_next_up(at, now).map_err(classify)?;
                 ok_read(Json::obj(vec![(
@@ -6940,11 +6882,11 @@ impl SemanticApp for CalendarApp {
                 )]))
             }
             "upcoming_reminders" => {
-                let from = match opt_i64(args, "from_unix") {
+                let from = match opt_i64(args, "from_unix")? {
                     Some(secs) => crabby_calendar::DateTime::from_epoch_seconds_utc(secs),
                     None => crabby_calendar::DateTime::from_epoch_seconds_utc(now),
                 };
-                let limit = match opt_i64(args, "limit") {
+                let limit = match opt_i64(args, "limit")? {
                     Some(n) if n < 0 => {
                         return Err(BusError::InvalidInput {
                             reason: "limit must not be negative".into(),
@@ -7013,7 +6955,7 @@ impl SemanticApp for CalendarApp {
                 )]))
             }
             "export_ics" => {
-                let stamp = match opt_i64(args, "dtstamp_unix") {
+                let stamp = match opt_i64(args, "dtstamp_unix")? {
                     Some(secs) => crabby_calendar::DateTime::from_epoch_seconds_utc(secs),
                     None => crabby_calendar::DateTime::from_epoch_seconds_utc(now),
                 };
@@ -7035,8 +6977,8 @@ impl SemanticApp for CalendarApp {
                     .api
                     .create_calendar(
                         arg_str(args, "name")?,
-                        opt_str(args, "color_hex"),
-                        opt_i64(args, "default_reminder_minutes"),
+                        opt_str(args, "color_hex")?,
+                        opt_i64(args, "default_reminder_minutes")?,
                         confirmed,
                         now,
                     )
@@ -7072,8 +7014,8 @@ impl SemanticApp for CalendarApp {
                         arg_str(args, "title")?,
                         dt_arg(args, "start_unix")?,
                         dt_arg(args, "end_unix")?,
-                        opt_str(args, "location").unwrap_or(""),
-                        opt_str(args, "description").unwrap_or(""),
+                        opt_str(args, "location")?.unwrap_or(""),
+                        opt_str(args, "description")?.unwrap_or(""),
                         confirmed,
                         now,
                     )
@@ -7090,12 +7032,12 @@ impl SemanticApp for CalendarApp {
                 self.api
                     .update_event(
                         &id,
-                        opt_str(args, "title"),
-                        opt_str(args, "location"),
-                        opt_str(args, "description"),
-                        opt_i64(args, "start_unix")
+                        opt_str(args, "title")?,
+                        opt_str(args, "location")?,
+                        opt_str(args, "description")?,
+                        opt_i64(args, "start_unix")?
                             .map(crabby_calendar::DateTime::from_epoch_seconds_utc),
-                        opt_i64(args, "end_unix")
+                        opt_i64(args, "end_unix")?
                             .map(crabby_calendar::DateTime::from_epoch_seconds_utc),
                         confirmed,
                         now,
@@ -7193,10 +7135,10 @@ impl SemanticApp for CalendarApp {
 
             "preview_availability" => {
                 let from = crabby_calendar::DateTime::from_epoch_seconds_utc(
-                    opt_i64(args, "from_unix").unwrap_or(now),
+                    opt_i64(args, "from_unix")?.unwrap_or(now),
                 );
                 let to = crabby_calendar::DateTime::from_epoch_seconds_utc(
-                    opt_i64(args, "to_unix").unwrap_or(now + 7 * 86_400),
+                    opt_i64(args, "to_unix")?.unwrap_or(now + 7 * 86_400),
                 );
                 let docs = self
                     .api
@@ -7243,7 +7185,7 @@ impl SemanticApp for CalendarApp {
                 ok_read(Json::obj(vec![("documents", Json::Arr(items))]))
             }
             "apply_itip_message" => {
-                let stamp = opt_i64(args, "dtstamp_unix")
+                let stamp = opt_i64(args, "dtstamp_unix")?
                     .map(crabby_calendar::DateTime::from_epoch_seconds_utc)
                     .unwrap_or_else(|| crabby_calendar::DateTime::from_epoch_seconds_utc(now));
                 let outcomes = self
@@ -7290,7 +7232,7 @@ impl SemanticApp for CalendarApp {
                 )
             }
             "build_itip_message" => {
-                let stamp = opt_i64(args, "dtstamp_unix")
+                let stamp = opt_i64(args, "dtstamp_unix")?
                     .map(crabby_calendar::DateTime::from_epoch_seconds_utc)
                     .unwrap_or_else(|| crabby_calendar::DateTime::from_epoch_seconds_utc(now));
                 let inv = self
@@ -7299,9 +7241,9 @@ impl SemanticApp for CalendarApp {
                         arg_str(args, "id")?,
                         arg_str(args, "method")?,
                         arg_str(args, "proposer")?,
-                        opt_i64(args, "counter_start_unix")
+                        opt_i64(args, "counter_start_unix")?
                             .map(crabby_calendar::DateTime::from_epoch_seconds_utc),
-                        opt_i64(args, "counter_end_unix")
+                        opt_i64(args, "counter_end_unix")?
                             .map(crabby_calendar::DateTime::from_epoch_seconds_utc),
                         stamp,
                         confirmed,
@@ -7321,7 +7263,7 @@ impl SemanticApp for CalendarApp {
             }
             "send_invitation" => {
                 let id = arg_str(args, "id")?.to_string();
-                let dtstamp = opt_i64(args, "dtstamp_unix")
+                let dtstamp = opt_i64(args, "dtstamp_unix")?
                     .map(crabby_calendar::DateTime::from_epoch_seconds_utc)
                     .unwrap_or_else(|| crabby_calendar::DateTime::from_epoch_seconds_utc(now));
                 let inv = self
@@ -7355,14 +7297,9 @@ impl SemanticApp for CalendarApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("delete_event") => {
-                let id = token
-                    .payload
-                    .get("id")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let id = opt_str(&token.payload, "id")?.unwrap_or("").to_string();
                 self.api.delete_event(&id, true, now).map_err(classify)?;
                 Ok(Json::obj(vec![("deleted", Json::s(id))]))
             }
@@ -7395,12 +7332,7 @@ impl SemanticApp for CalendarApp {
                 Ok(Json::obj(vec![("restored", Json::s(id))]))
             }
             Some("release_hold") => {
-                let id = token
-                    .payload
-                    .get("id")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let id = opt_str(&token.payload, "id")?.unwrap_or("").to_string();
                 let hold = self
                     .api
                     .release_tentative_hold(&id, true, now)
@@ -7719,7 +7651,7 @@ impl SemanticApp for NotesApp {
             "list_notes" => {
                 let items: Vec<Json> = self
                     .api
-                    .list_notes(opt_str(args, "view").unwrap_or("all"))
+                    .list_notes(opt_str(args, "view")?.unwrap_or("all"))
                     .map_err(classify)?
                     .iter()
                     .map(note_summary_json)
@@ -7788,8 +7720,8 @@ impl SemanticApp for NotesApp {
                     .api
                     .create_note(
                         arg_str(args, "title")?,
-                        opt_str(args, "body").unwrap_or(""),
-                        opt_u64(args, "notebook_id"),
+                        opt_str(args, "body")?.unwrap_or(""),
+                        opt_u64(args, "notebook_id")?,
                         confirmed,
                         now,
                     )
@@ -7815,8 +7747,8 @@ impl SemanticApp for NotesApp {
                 self.api
                     .update_note(
                         id,
-                        opt_str(args, "title"),
-                        opt_str(args, "body"),
+                        opt_str(args, "title")?,
+                        opt_str(args, "body")?,
                         confirmed,
                         now,
                     )
@@ -7894,7 +7826,7 @@ impl SemanticApp for NotesApp {
             }
             "set_pinned" => {
                 let id = arg_u64(args, "id")?;
-                let pinned = opt_bool(args, "pinned", true);
+                let pinned = arg_bool(args, "pinned")?;
                 let previous = self
                     .api
                     .store
@@ -7924,7 +7856,7 @@ impl SemanticApp for NotesApp {
             }
             "set_archived" => {
                 let id = arg_u64(args, "id")?;
-                let archived = opt_bool(args, "archived", true);
+                let archived = arg_bool(args, "archived")?;
                 let previous = self
                     .api
                     .store
@@ -8119,7 +8051,7 @@ impl SemanticApp for NotesApp {
                 let id = arg_u64(args, "id")?;
                 let revision_id = self
                     .api
-                    .snapshot_revision(id, opt_str(args, "label"), confirmed, now)
+                    .snapshot_revision(id, opt_str(args, "label")?, confirmed, now)
                     .map_err(classify)?;
                 ok_mutated(
                     Json::obj(vec![
@@ -8170,7 +8102,7 @@ impl SemanticApp for NotesApp {
             "set_revision_pinned" => {
                 let id = arg_u64(args, "id")?;
                 let revision_id = arg_u64(args, "revision_id")?;
-                let pinned = opt_bool(args, "pinned", true);
+                let pinned = arg_bool(args, "pinned")?;
                 let previous = self
                     .api
                     .store
@@ -8328,7 +8260,7 @@ impl SemanticApp for NotesApp {
                 let previous = self.api.store.note(id).map(|n| n.notebook_id);
                 // Absent notebook_id means Unfiled.
                 self.api
-                    .move_note(id, opt_u64(args, "notebook_id"), confirmed, now)
+                    .move_note(id, opt_u64(args, "notebook_id")?, confirmed, now)
                     .map_err(classify)?;
                 match previous {
                     Some(prev) => ok_undoable(
@@ -8366,8 +8298,8 @@ impl SemanticApp for NotesApp {
                     .api
                     .create_from_template(
                         arg_str(args, "template")?,
-                        opt_u64(args, "notebook_id"),
-                        opt_str(args, "date").unwrap_or(""),
+                        opt_u64(args, "notebook_id")?,
+                        opt_str(args, "date")?.unwrap_or(""),
                         confirmed,
                         now,
                     )
@@ -8466,11 +8398,11 @@ impl SemanticApp for NotesApp {
             "set_recurring_reminder" => {
                 let id = arg_u64(args, "id")?;
                 let previous = self.api.store.note(id).and_then(|n| n.reminder);
-                let interval = opt_u64(args, "interval").unwrap_or(1);
+                let interval = opt_u64(args, "interval")?.unwrap_or(1);
                 let interval = u16::try_from(interval).map_err(|_| BusError::InvalidInput {
                     reason: format!("interval {interval} out of range"),
                 })?;
-                let remaining = match opt_u64(args, "remaining") {
+                let remaining = match opt_u64(args, "remaining")? {
                     Some(n) => Some(u32::try_from(n).map_err(|_| BusError::InvalidInput {
                         reason: format!("remaining {n} out of range"),
                     })?),
@@ -8483,7 +8415,7 @@ impl SemanticApp for NotesApp {
                         arg_str(args, "freq")?,
                         interval,
                         remaining,
-                        opt_i64(args, "until"),
+                        opt_i64(args, "until")?,
                         confirmed,
                         now,
                     )
@@ -8528,8 +8460,8 @@ impl SemanticApp for NotesApp {
                 let (notebooks, notes, truncated) = self
                     .api
                     .export_notes(
-                        opt_u64(args, "notebook_id"),
-                        opt_bool(args, "include_trashed", false),
+                        opt_u64(args, "notebook_id")?,
+                        opt_bool(args, "include_trashed", false)?,
                         now,
                     )
                     .map_err(classify)?;
@@ -8592,13 +8524,9 @@ impl SemanticApp for NotesApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        let id = token.payload.get("id").and_then(Json::as_u64).unwrap_or(0);
-        let value = token
-            .payload
-            .get("value")
-            .and_then(Json::as_bool)
-            .unwrap_or(false);
-        match token.payload.get("op").and_then(Json::as_str) {
+        let id = opt_u64(&token.payload, "id")?.unwrap_or(0);
+        let value = opt_bool_opt(&token.payload, "value")?.unwrap_or(false);
+        match opt_str(&token.payload, "op")? {
             Some("set_pinned") => {
                 self.api
                     .set_pinned(id, value, true, now)
@@ -8616,79 +8544,52 @@ impl SemanticApp for NotesApp {
                 self.api.trash_note(id, true, now).map_err(classify)?;
             }
             Some("update_note") => {
-                let title = token.payload.get("title").and_then(Json::as_str);
-                let body = token.payload.get("body").and_then(Json::as_str);
+                let title = opt_str(&token.payload, "title")?;
+                let body = opt_str(&token.payload, "body")?;
                 self.api
                     .update_note(id, title, body, true, now)
                     .map_err(classify)?;
             }
             Some("add_tag") => {
-                let tag = token
-                    .payload
-                    .get("tag")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
+                let tag = opt_str(&token.payload, "tag")?.unwrap_or("");
                 self.api.add_tag(id, tag, true, now).map_err(classify)?;
             }
             Some("remove_tag") => {
-                let tag = token
-                    .payload
-                    .get("tag")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
+                let tag = opt_str(&token.payload, "tag")?.unwrap_or("");
                 self.api.remove_tag(id, tag, true, now).map_err(classify)?;
             }
             Some("rename_notebook") => {
-                let name = token
-                    .payload
-                    .get("name")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
+                let name = opt_str(&token.payload, "name")?.unwrap_or("");
                 self.api
                     .rename_notebook(id, name, true, now)
                     .map_err(classify)?;
             }
             Some("set_revision_pinned") => {
-                let revision_id = token
-                    .payload
-                    .get("revision_id")
-                    .and_then(Json::as_u64)
-                    .unwrap_or(0);
+                let revision_id = opt_u64(&token.payload, "revision_id")?.unwrap_or(0);
                 self.api
                     .set_revision_pinned(id, revision_id, value, true, now)
                     .map_err(classify)?;
             }
             Some("rename_tag") => {
-                let old = token
-                    .payload
-                    .get("old")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
-                let new = token
-                    .payload
-                    .get("new")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
+                let old = opt_str(&token.payload, "old")?.unwrap_or("");
+                let new = opt_str(&token.payload, "new")?.unwrap_or("");
                 self.api.rename_tag(old, new, true, now).map_err(classify)?;
             }
             Some("restore_tag") => {
-                let tag = token
-                    .payload
-                    .get("tag")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
-                if let Some(Json::Arr(ids)) = token.payload.get("ids") {
+                let tag = opt_str(&token.payload, "tag")?.unwrap_or("");
+                if let Some(ids) = opt_arr(&token.payload, "ids")? {
                     for item in ids {
-                        if let Some(note_id) = item.as_u64() {
-                            // Best effort per note: a note deleted
-                            // since is skipped, the rest restore.
-                            let _ = self.api.add_tag(note_id, tag, true, now);
-                        }
+                        let note_id = item.as_u64().ok_or_else(|| BusError::InvalidInput {
+                            reason: "undo ids must be an array of integers".into(),
+                        })?;
+                        // Best effort per note: a note deleted
+                        // since is skipped, the rest restore.
+                        let _ = self.api.add_tag(note_id, tag, true, now);
                     }
                 }
             }
             Some("move_note") => {
-                let notebook_id = token.payload.get("notebook_id").and_then(Json::as_u64);
+                let notebook_id = opt_u64(&token.payload, "notebook_id")?;
                 self.api
                     .move_note(id, notebook_id, true, now)
                     .map_err(classify)?;
@@ -8697,23 +8598,16 @@ impl SemanticApp for NotesApp {
                 // Exact inverse of set/clear/set-done/recurring:
                 // restore the snapshotted reminder (or its
                 // absence), recurrence rule included.
-                match token.payload.get("at").and_then(Json::as_i64) {
+                match opt_i64(&token.payload, "at")? {
                     Some(at) => {
-                        let freq = token.payload.get("freq").and_then(Json::as_str);
+                        let freq = opt_str(&token.payload, "freq")?;
                         match freq {
                             Some(freq) => {
-                                let interval = token
-                                    .payload
-                                    .get("interval")
-                                    .and_then(Json::as_u64)
-                                    .unwrap_or(1)
-                                    as u16;
-                                let remaining = token
-                                    .payload
-                                    .get("remaining")
-                                    .and_then(Json::as_u64)
-                                    .map(|n| n as u32);
-                                let until = token.payload.get("until").and_then(Json::as_i64);
+                                let interval =
+                                    opt_u64(&token.payload, "interval")?.unwrap_or(1) as u16;
+                                let remaining =
+                                    opt_u64(&token.payload, "remaining")?.map(|n| n as u32);
+                                let until = opt_i64(&token.payload, "until")?;
                                 self.api
                                     .set_recurring_reminder(
                                         id, at, freq, interval, remaining, until, true, now,
@@ -8724,9 +8618,7 @@ impl SemanticApp for NotesApp {
                                 // anchor (e.g. the 31st across a
                                 // short month) so the undo is
                                 // exact, not a re-anchored rule.
-                                if let Some(anchor) =
-                                    token.payload.get("anchor_day").and_then(Json::as_u64)
-                                {
+                                if let Some(anchor) = opt_u64(&token.payload, "anchor_day")? {
                                     if let Some(reminder) = self
                                         .api
                                         .store
@@ -8743,11 +8635,7 @@ impl SemanticApp for NotesApp {
                             }
                             None => {
                                 self.api.set_reminder(id, at, true, now).map_err(classify)?;
-                                let done = token
-                                    .payload
-                                    .get("done")
-                                    .and_then(Json::as_bool)
-                                    .unwrap_or(false);
+                                let done = opt_bool_opt(&token.payload, "done")?.unwrap_or(false);
                                 if done {
                                     self.api
                                         .set_reminder_done(id, true, true, now)
@@ -8913,10 +8801,10 @@ impl SemanticApp for MediaApp {
     ) -> Result<CallOutcome, BusError> {
         match action {
             "search" => {
-                let limit = opt_u64(args, "limit").unwrap_or(50) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(50) as usize;
                 let items: Vec<Json> = self
                     .api
-                    .search(opt_str(args, "text").unwrap_or(""), limit)
+                    .search(opt_str(args, "text")?.unwrap_or(""), limit)
                     .map_err(classify)?
                     .iter()
                     .map(|t| {
@@ -8952,7 +8840,7 @@ impl SemanticApp for MediaApp {
                 ]))
             }
             "queue" => {
-                let limit = opt_u64(args, "limit").unwrap_or(50) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(50) as usize;
                 let items: Vec<Json> = self
                     .api
                     .queue(limit)
@@ -9028,7 +8916,7 @@ impl SemanticApp for MediaApp {
                 self.api
                     .enqueue(
                         arg_u64(args, "id")?,
-                        opt_bool(args, "play_next", false),
+                        opt_bool(args, "play_next", false)?,
                         now,
                     )
                     .map_err(classify)?;
@@ -9181,8 +9069,8 @@ impl SemanticApp for MediaApp {
                 }
             }
             "ab_loop" => {
-                let a = args.get("a_secs").and_then(Json::as_f64);
-                let b = args.get("b_secs").and_then(Json::as_f64);
+                let a = opt_f64(args, "a_secs")?;
+                let b = opt_f64(args, "b_secs")?;
                 let set = self.api.set_ab_loop(a, b, now).map_err(classify)?;
                 ok_undoable(
                     Json::obj(vec![("set", Json::Bool(set))]),
@@ -9196,7 +9084,7 @@ impl SemanticApp for MediaApp {
                     .add_bookmark(
                         arg_u64(args, "id")?,
                         arg_f64(args, "position_secs")?,
-                        opt_str(args, "label").unwrap_or(""),
+                        opt_str(args, "label")?.unwrap_or(""),
                         now,
                     )
                     .map_err(classify)?;
@@ -9216,7 +9104,7 @@ impl SemanticApp for MediaApp {
                 )
             }
             "import_playlist" | "export_playlist" => {
-                let format = match opt_str(args, "format").unwrap_or("m3u") {
+                let format = match opt_str(args, "format")?.unwrap_or("m3u") {
                     "m3u" | "m3u8" => crabby_media::PlaylistFormat::M3u,
                     "pls" => crabby_media::PlaylistFormat::Pls,
                     other => {
@@ -9244,7 +9132,7 @@ impl SemanticApp for MediaApp {
                         &name,
                         arg_str(args, "text")?,
                         format,
-                        &PathBuf::from(opt_str(args, "base_dir").unwrap_or(".")),
+                        &PathBuf::from(opt_str(args, "base_dir")?.unwrap_or(".")),
                         confirmed,
                         now,
                     )
@@ -9303,20 +9191,10 @@ impl SemanticApp for MediaApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("restore_setting") => {
-                let key = token
-                    .payload
-                    .get("key")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let value = token
-                    .payload
-                    .get("value")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let key = opt_str(&token.payload, "key")?.unwrap_or("").to_string();
+                let value = opt_str(&token.payload, "value")?.unwrap_or("").to_string();
                 self.api.set_setting(&key, &value, _now).map_err(classify)?;
                 Ok(Json::obj(vec![("key", Json::s(key))]))
             }
@@ -9325,12 +9203,12 @@ impl SemanticApp for MediaApp {
                 Ok(Json::obj(vec![("set", Json::Bool(false))]))
             }
             Some("restore_queue") => {
-                let queue: Vec<u64> = opt_u64_arr(&token.payload, "queue")
+                let queue: Vec<u64> = opt_u64_arr(&token.payload, "queue")?
                     .unwrap_or_default()
                     .into_iter()
                     .map(|i| i as u64)
                     .collect();
-                let current = token.payload.get("current_id").and_then(Json::as_u64);
+                let current = opt_u64(&token.payload, "current_id")?;
                 let len = queue.len();
                 self.api
                     .player
@@ -9342,13 +9220,8 @@ impl SemanticApp for MediaApp {
                 Ok(Json::obj(vec![("state", Json::s("playing"))]))
             }
             Some("restore_playlist") => {
-                let name = token
-                    .payload
-                    .get("name")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let track_ids: Vec<u64> = opt_u64_arr(&token.payload, "track_ids")
+                let name = opt_str(&token.payload, "name")?.unwrap_or("").to_string();
+                let track_ids: Vec<u64> = opt_u64_arr(&token.payload, "track_ids")?
                     .unwrap_or_default()
                     .into_iter()
                     .map(|i| i as u64)
@@ -9365,18 +9238,9 @@ impl SemanticApp for MediaApp {
                 Ok(Json::obj(vec![("name", Json::s(name))]))
             }
             Some("remove_imported_playlist") => {
-                let name = token
-                    .payload
-                    .get("name")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let index = token
-                    .payload
-                    .get("index")
-                    .and_then(Json::as_u64)
-                    .unwrap_or(u64::MAX) as usize;
-                let track_ids: Vec<u64> = opt_u64_arr(&token.payload, "track_ids")
+                let name = opt_str(&token.payload, "name")?.unwrap_or("").to_string();
+                let index = opt_u64(&token.payload, "index")?.unwrap_or(u64::MAX) as usize;
+                let track_ids: Vec<u64> = opt_u64_arr(&token.payload, "track_ids")?
                     .unwrap_or_default()
                     .into_iter()
                     .map(|i| i as u64)
@@ -9893,7 +9757,7 @@ impl SemanticApp for PdfApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("goto_page") => {
                 let page = arg_u64(&token.payload, "page")? as usize;
                 self.api.goto_page(page, now).map_err(classify)?;
@@ -10049,7 +9913,7 @@ impl SemanticApp for ArchiveApp {
             "list" => {
                 let items: Vec<Json> = self
                     .api
-                    .list(opt_str(args, "query").unwrap_or(""))
+                    .list(opt_str(args, "query")?.unwrap_or(""))
                     .map_err(classify)?
                     .iter()
                     .map(|e| {
@@ -10175,8 +10039,9 @@ impl SemanticApp for ArchiveApp {
                 ok_read(Json::obj(pairs))
             }
             "preview" => {
-                let max_bytes =
-                    opt_i64(args, "max_bytes").unwrap_or(4096).clamp(0, 1 << 20) as usize;
+                let max_bytes = opt_i64(args, "max_bytes")?
+                    .unwrap_or(4096)
+                    .clamp(0, 1 << 20) as usize;
                 let preview = self
                     .api
                     .preview(arg_u64(args, "index")? as usize, max_bytes, now)
@@ -10210,7 +10075,7 @@ impl SemanticApp for ArchiveApp {
                 let overwrite = if action == "extract_replace" {
                     crabby_archive::Overwrite::Replace
                 } else {
-                    match opt_str(args, "overwrite").unwrap_or("skip") {
+                    match opt_str(args, "overwrite")?.unwrap_or("skip") {
                         "skip" => crabby_archive::Overwrite::Skip,
                         "fail" => crabby_archive::Overwrite::Fail,
                         // Replace is its own verb so the grant
@@ -10224,7 +10089,7 @@ impl SemanticApp for ArchiveApp {
                         }
                     }
                 };
-                let indices = opt_u64_arr(args, "indices");
+                let indices = opt_u64_arr(args, "indices")?;
                 let dest = PathBuf::from(arg_str(args, "dest")?);
                 let report = self
                     .api
@@ -10278,7 +10143,7 @@ impl SemanticApp for ArchiveApp {
                 }
             }
             "create_archive" => {
-                let format = match opt_str(args, "format").unwrap_or("zip") {
+                let format = match opt_str(args, "format")?.unwrap_or("zip") {
                     "zip" => crabby_archive::CreateFormat::Zip,
                     "tar" => crabby_archive::CreateFormat::Tar,
                     "tar_gz" | "targz" => crabby_archive::CreateFormat::TarGz,
@@ -10292,7 +10157,7 @@ impl SemanticApp for ArchiveApp {
                         })
                     }
                 };
-                let level = match opt_str(args, "level").unwrap_or("normal") {
+                let level = match opt_str(args, "level")?.unwrap_or("normal") {
                     "store" => crabby_archive::CompressionLevel::Store,
                     "fast" => crabby_archive::CompressionLevel::Fast,
                     "normal" => crabby_archive::CompressionLevel::Normal,
@@ -10342,7 +10207,7 @@ impl SemanticApp for ArchiveApp {
                 }
             }
             "edit" => {
-                let format = match opt_str(args, "format").unwrap_or("zip") {
+                let format = match opt_str(args, "format")?.unwrap_or("zip") {
                     "zip" => crabby_archive::CreateFormat::Zip,
                     "tar" => crabby_archive::CreateFormat::Tar,
                     "tar_gz" | "targz" => crabby_archive::CreateFormat::TarGz,
@@ -10356,7 +10221,7 @@ impl SemanticApp for ArchiveApp {
                         })
                     }
                 };
-                let level = match opt_str(args, "level").unwrap_or("normal") {
+                let level = match opt_str(args, "level")?.unwrap_or("normal") {
                     "store" => crabby_archive::CompressionLevel::Store,
                     "fast" => crabby_archive::CompressionLevel::Fast,
                     "normal" => crabby_archive::CompressionLevel::Normal,
@@ -10384,12 +10249,11 @@ impl SemanticApp for ArchiveApp {
                 let mut ops = Vec::new();
                 for row in &rows {
                     let index = |row: &Json| -> Result<usize, BusError> {
-                        row.get("index")
-                            .and_then(Json::as_u64)
-                            .map(|n| n as usize)
-                            .ok_or_else(|| BusError::InvalidInput {
+                        opt_u64(row, "index")?.map(|n| n as usize).ok_or_else(|| {
+                            BusError::InvalidInput {
                                 reason: "each edit op needs an integer index".into(),
-                            })
+                            }
+                        })
                     };
                     let text = |row: &Json, key: &str| -> Result<String, BusError> {
                         row.get(key)
@@ -10399,7 +10263,7 @@ impl SemanticApp for ArchiveApp {
                                 reason: format!("edit op needs a string {key:?}"),
                             })
                     };
-                    ops.push(match row.get("op").and_then(Json::as_str) {
+                    ops.push(match opt_str(row, "op")? {
                         Some("rename") => crabby_archive::agent::AgentEditOp::Rename {
                             index: index(row)?,
                             new_name: text(row, "new_name")?,
@@ -10458,7 +10322,7 @@ impl SemanticApp for ArchiveApp {
                 )
             }
             "convert" => {
-                let format = match opt_str(args, "format").unwrap_or("zip") {
+                let format = match opt_str(args, "format")?.unwrap_or("zip") {
                     "zip" => crabby_archive::CreateFormat::Zip,
                     "tar" => crabby_archive::CreateFormat::Tar,
                     "tar_gz" | "targz" => crabby_archive::CreateFormat::TarGz,
@@ -10472,7 +10336,7 @@ impl SemanticApp for ArchiveApp {
                         })
                     }
                 };
-                let level = match opt_str(args, "level").unwrap_or("normal") {
+                let level = match opt_str(args, "level")?.unwrap_or("normal") {
                     "store" => crabby_archive::CompressionLevel::Store,
                     "fast" => crabby_archive::CompressionLevel::Fast,
                     "normal" => crabby_archive::CompressionLevel::Normal,
@@ -10485,7 +10349,7 @@ impl SemanticApp for ArchiveApp {
                         })
                     }
                 };
-                let indices = opt_u64_arr(args, "indices");
+                let indices = opt_u64_arr(args, "indices")?;
                 let out = PathBuf::from(arg_str(args, "out")?);
                 let report = self
                     .api
@@ -10522,16 +10386,10 @@ impl SemanticApp for ArchiveApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("delete_extracted") => {
-                let dest = PathBuf::from(
-                    token
-                        .payload
-                        .get("dest")
-                        .and_then(Json::as_str)
-                        .unwrap_or(""),
-                );
-                let written = str_arr(&token.payload, "written").unwrap_or_default();
+                let dest = PathBuf::from(opt_str(&token.payload, "dest")?.unwrap_or(""));
+                let written = opt_str_arr(&token.payload, "written")?;
                 let mut deleted = 0;
                 for path in &written {
                     let path = PathBuf::from(path);
@@ -10557,13 +10415,7 @@ impl SemanticApp for ArchiveApp {
                 Ok(Json::obj(vec![("deleted", Json::Num(deleted as f64))]))
             }
             Some("delete_created_archive") => {
-                let out = PathBuf::from(
-                    token
-                        .payload
-                        .get("out")
-                        .and_then(Json::as_str)
-                        .unwrap_or(""),
-                );
+                let out = PathBuf::from(opt_str(&token.payload, "out")?.unwrap_or(""));
                 if out.is_file() {
                     std::fs::remove_file(&out).map_err(|e| BusError::Failed {
                         reason: format!("delete {}: {e}", out.display()),
@@ -11190,7 +11042,7 @@ impl SemanticApp for BackupApp {
                 ]))
             }
             "restore_dry_run" => {
-                let policy = match opt_str(args, "policy").unwrap_or("skip_existing") {
+                let policy = match opt_str(args, "policy")?.unwrap_or("skip_existing") {
                     "skip_existing" => crabby_backup::ConflictPolicy::SkipExisting,
                     "keep_both" => crabby_backup::ConflictPolicy::KeepBoth,
                     "fail_on_conflict" => crabby_backup::ConflictPolicy::FailOnConflict,
@@ -11336,7 +11188,7 @@ impl SemanticApp for BackupApp {
                     .api
                     .retention_dry_run(
                         arg_str(args, "job_id")?,
-                        opt_str(args, "policy_text"),
+                        opt_str(args, "policy_text")?,
                         &pinned_ids,
                         now,
                     )
@@ -11449,7 +11301,7 @@ impl SemanticApp for BackupApp {
                     .api
                     .restore_point_verify_plan(
                         arg_str(args, "job_id")?,
-                        opt_str(args, "policy_text"),
+                        opt_str(args, "policy_text")?,
                         now,
                     )
                     .map_err(classify)?;
@@ -11647,7 +11499,7 @@ impl SemanticApp for BackupApp {
                     .api
                     .restore_coverage_plan(
                         arg_str(args, "job_id")?,
-                        opt_str(args, "policy_text"),
+                        opt_str(args, "policy_text")?,
                         now,
                     )
                     .map_err(classify)?;
@@ -11841,7 +11693,11 @@ impl SemanticApp for BackupApp {
             "restore_drill_plan" => {
                 let plan = self
                     .api
-                    .restore_drill_plan(arg_str(args, "job_id")?, opt_str(args, "policy_text"), now)
+                    .restore_drill_plan(
+                        arg_str(args, "job_id")?,
+                        opt_str(args, "policy_text")?,
+                        now,
+                    )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
                     ("summary", Json::s(plan.summary())),
@@ -11945,12 +11801,12 @@ impl SemanticApp for BackupApp {
                 ok_read(Json::obj(vec![("versions", Json::Arr(items))]))
             }
             "deleted_files" => {
-                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(100) as usize;
                 let deleted = self
                     .api
                     .deleted_files(
                         arg_str(args, "job_id")?,
-                        opt_u64(args, "at_unix"),
+                        opt_u64(args, "at_unix")?,
                         limit,
                         now,
                     )
@@ -11973,13 +11829,13 @@ impl SemanticApp for BackupApp {
                 ok_read(Json::obj(vec![("deleted", Json::Arr(items))]))
             }
             "timeline_search" => {
-                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(100) as usize;
                 let files = self
                     .api
                     .timeline_search(
                         arg_str(args, "job_id")?,
                         arg_str(args, "query")?,
-                        opt_u64(args, "at_unix"),
+                        opt_u64(args, "at_unix")?,
                         limit,
                         now,
                     )
@@ -11998,8 +11854,8 @@ impl SemanticApp for BackupApp {
                 ok_read(Json::obj(vec![("files", Json::Arr(items))]))
             }
             "most_changed" => {
-                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
-                let min_versions = opt_u64(args, "min_versions").unwrap_or(2) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(100) as usize;
+                let min_versions = opt_u64(args, "min_versions")?.unwrap_or(2) as usize;
                 let hotspots = self
                     .api
                     .most_changed(arg_str(args, "job_id")?, min_versions, limit, now)
@@ -12063,7 +11919,7 @@ impl SemanticApp for BackupApp {
                 ]))
             }
             "churn" => {
-                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(100) as usize;
                 let churn = self
                     .api
                     .churn(
@@ -12130,7 +11986,7 @@ impl SemanticApp for BackupApp {
                 ]))
             }
             "point_in_time" => {
-                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(100) as usize;
                 let view = self
                     .api
                     .point_in_time(
@@ -12283,7 +12139,7 @@ impl SemanticApp for BackupApp {
                 )
             }
             "plan_restore" => {
-                let policy = match opt_str(args, "policy").unwrap_or("skip_existing") {
+                let policy = match opt_str(args, "policy")?.unwrap_or("skip_existing") {
                     "skip_existing" => crabby_backup::ConflictPolicy::SkipExisting,
                     "keep_both" => crabby_backup::ConflictPolicy::KeepBoth,
                     "fail_on_conflict" => crabby_backup::ConflictPolicy::FailOnConflict,
@@ -12407,7 +12263,7 @@ impl SemanticApp for BackupApp {
                 // default on this bus) before validating.
                 let draft = crabby_backup::JobDraft {
                     name: arg_str(args, "name")?.to_string(),
-                    sources: opt_str(args, "source")
+                    sources: opt_str(args, "source")?
                         .map(|src| vec![PathBuf::from(src)])
                         .unwrap_or_default(),
                     destination: PathBuf::from(arg_str(args, "destination")?),
@@ -12430,7 +12286,7 @@ impl SemanticApp for BackupApp {
                     .api
                     .set_job_enabled(
                         arg_str(args, "job_id")?,
-                        opt_bool(args, "enabled", true),
+                        arg_bool(args, "enabled")?,
                         confirmed,
                         now,
                     )
@@ -12469,21 +12325,12 @@ impl SemanticApp for BackupApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("delete_snapshot") => {
-                let snapshot_id = token
-                    .payload
-                    .get("snapshot_id")
-                    .and_then(Json::as_str)
+                let snapshot_id = opt_str(&token.payload, "snapshot_id")?
                     .unwrap_or("")
                     .to_string();
-                let dir = PathBuf::from(
-                    token
-                        .payload
-                        .get("snapshot_dir")
-                        .and_then(Json::as_str)
-                        .unwrap_or(""),
-                );
+                let dir = PathBuf::from(opt_str(&token.payload, "snapshot_dir")?.unwrap_or(""));
                 // Guard: only a directory whose name carries the
                 // snapshot id this token was issued for.
                 let name_ok = dir
@@ -12516,29 +12363,25 @@ impl SemanticApp for BackupApp {
 
 fn relations_arg(args: &Json) -> Result<Vec<crabby_store::AppRelations>, BusError> {
     let mut relations: Vec<crabby_store::AppRelations> = Vec::new();
-    if let Some(rows) = args.get("relations").and_then(Json::as_arr) {
+    if let Some(rows) = opt_arr(args, "relations")? {
         for row in rows {
-            let app_id = row
-                .get("app_id")
-                .and_then(Json::as_str)
+            let app_id = opt_str(row, "app_id")?
                 .ok_or_else(|| BusError::InvalidInput {
                     reason: "each relation needs a string app_id".into(),
                 })?
                 .to_string();
             let mut depends_on = Vec::new();
-            if let Some(deps) = row.get("depends_on").and_then(Json::as_arr) {
+            if let Some(deps) = opt_arr(row, "depends_on")? {
                 for dep in deps {
                     let (dep_id, min_version) = match dep {
                         Json::Str(id) => (id.clone(), None),
                         other => {
-                            let id = other
-                                .get("app_id")
-                                .and_then(Json::as_str)
+                            let id = opt_str(other, "app_id")?
                                 .ok_or_else(|| BusError::InvalidInput {
                                     reason: "each dependency needs a string app_id".into(),
                                 })?
                                 .to_string();
-                            let min = match other.get("min_version").and_then(Json::as_str) {
+                            let min = match opt_str(other, "min_version")? {
                                 Some(raw) => {
                                     Some(crabby_store::Version::parse(raw).ok_or_else(|| {
                                         BusError::InvalidInput {
@@ -12613,17 +12456,13 @@ fn channel_offers_arg(args: &Json) -> Result<Vec<crabby_store::ChannelOffer>, Bu
         Some(Json::Arr(rows)) => rows
             .iter()
             .map(|row| {
-                let channel = row
-                    .get("channel")
-                    .and_then(Json::as_str)
+                let channel = opt_str(row, "channel")?
                     .ok_or_else(|| bad("each offer needs a string channel".into()))?;
-                let version = row
-                    .get("version")
-                    .and_then(Json::as_str)
+                let version = opt_str(row, "version")?
                     .ok_or_else(|| bad("each offer needs a string version".into()))?;
                 let version = crabby_store::Version::parse(version)
                     .ok_or_else(|| bad(format!("invalid offer version {version:?}")))?;
-                let rollout_percent = match row.get("rollout_percent").and_then(Json::as_u64) {
+                let rollout_percent = match opt_u64(row, "rollout_percent")? {
                     Some(n) => u8::try_from(n.min(100)).unwrap_or(100),
                     None => 100,
                 };
@@ -12631,10 +12470,7 @@ fn channel_offers_arg(args: &Json) -> Result<Vec<crabby_store::ChannelOffer>, Bu
                     channel: crabby_store::Channel::parse(channel),
                     version,
                     rollout_percent,
-                    security_critical: row
-                        .get("security_critical")
-                        .and_then(Json::as_bool)
-                        .unwrap_or(false),
+                    security_critical: opt_bool_opt(row, "security_critical")?.unwrap_or(false),
                 })
             })
             .collect(),
@@ -12924,7 +12760,7 @@ impl SemanticApp for StoreApp {
             "search" => {
                 let items: Vec<Json> = self
                     .api
-                    .search(opt_str(args, "query").unwrap_or(""))
+                    .search(opt_str(args, "query")?.unwrap_or(""))
                     .map_err(classify)?
                     .iter()
                     .map(|a| {
@@ -13090,7 +12926,7 @@ impl SemanticApp for StoreApp {
                 ok_read(Json::obj(vec![("installed", Json::Arr(items))]))
             }
             "history" => {
-                let limit = opt_u64(args, "limit").unwrap_or(50) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(50) as usize;
                 let items: Vec<Json> = self
                     .api
                     .history(limit)
@@ -13121,7 +12957,7 @@ impl SemanticApp for StoreApp {
                 ok_read(Json::obj(vec![("history", Json::Arr(items))]))
             }
             "schedule_plan" => {
-                let mode = match opt_str(args, "mode").unwrap_or("notify") {
+                let mode = match opt_str(args, "mode")?.unwrap_or("notify") {
                     "manual" => crabby_store::AutoUpdateMode::Manual,
                     "notify" => crabby_store::AutoUpdateMode::Notify,
                     "download" => crabby_store::AutoUpdateMode::DownloadOnly,
@@ -13136,15 +12972,15 @@ impl SemanticApp for StoreApp {
                 };
                 let policy = crabby_store::AutoUpdatePolicy {
                     mode,
-                    allow_metered: opt_bool(args, "allow_metered", false),
+                    allow_metered: opt_bool(args, "allow_metered", false)?,
                     ..crabby_store::AutoUpdatePolicy::default()
                 };
                 let conditions = crabby_store::DeviceConditions {
-                    metered_connection: opt_bool(args, "metered_connection", false),
-                    on_battery: opt_bool(args, "on_battery", false),
-                    battery_percent: opt_u64(args, "battery_percent").map(|n| n.min(100) as u8),
-                    charging: opt_bool(args, "charging", false),
-                    user_active: opt_bool(args, "user_active", false),
+                    metered_connection: opt_bool(args, "metered_connection", false)?,
+                    on_battery: opt_bool(args, "on_battery", false)?,
+                    battery_percent: opt_u64(args, "battery_percent")?.map(|n| n.min(100) as u8),
+                    charging: opt_bool(args, "charging", false)?,
+                    user_active: opt_bool(args, "user_active", false)?,
                     free_disk_bytes: None,
                 };
                 // Pending set = current update offers. The offer
@@ -13174,8 +13010,8 @@ impl SemanticApp for StoreApp {
                         &pending,
                         &conditions,
                         now,
-                        opt_i64(args, "utc_offset_minutes").unwrap_or(0) as i32,
-                        opt_u64(args, "throughput_bytes_per_sec"),
+                        opt_i64(args, "utc_offset_minutes")?.unwrap_or(0) as i32,
+                        opt_u64(args, "throughput_bytes_per_sec")?,
                     )
                     .map_err(classify)?;
                 let decisions: Vec<Json> = plan
@@ -13283,7 +13119,7 @@ impl SemanticApp for StoreApp {
                 ]))
             }
             "import_preview" => {
-                let policy = match opt_str(args, "policy").unwrap_or("merge-newer") {
+                let policy = match opt_str(args, "policy")?.unwrap_or("merge-newer") {
                     name => crabby_store::ImportPolicy::parse(name).ok_or_else(|| {
                         BusError::InvalidInput {
                             reason: format!(
@@ -13405,7 +13241,7 @@ impl SemanticApp for StoreApp {
                 // state. Empty install_id inherits the facade's
                 // host-configured device id.
                 let app_id = arg_str(args, "app_id")?.to_string();
-                let state = match opt_str(args, "entitlement_state") {
+                let state = match opt_str(args, "entitlement_state")? {
                     Some(raw) => crabby_store::EntitlementState::parse(raw).ok_or_else(|| {
                         BusError::InvalidInput {
                             reason: format!(
@@ -13417,7 +13253,7 @@ impl SemanticApp for StoreApp {
                     None => crabby_store::EntitlementState::None,
                 };
                 let mut entitlement = crabby_store::Entitlement::new(&app_id, state);
-                if let Some(raw) = opt_str(args, "entitled_max_version") {
+                if let Some(raw) = opt_str(args, "entitled_max_version")? {
                     entitlement.entitled_max_version =
                         Some(crabby_store::Version::parse(raw).ok_or_else(|| {
                             BusError::InvalidInput {
@@ -13425,19 +13261,19 @@ impl SemanticApp for StoreApp {
                             }
                         })?);
                 }
-                entitlement.ends_unix = opt_i64(args, "entitlement_ends_unix");
-                entitlement.last_validated_unix = opt_i64(args, "last_validated_unix");
+                entitlement.ends_unix = opt_i64(args, "entitlement_ends_unix")?;
+                entitlement.last_validated_unix = opt_i64(args, "last_validated_unix")?;
                 let mut policy = crabby_store::EntitlementPolicy::default();
-                if let Some(n) = opt_u64(args, "offline_grace_days") {
+                if let Some(n) = opt_u64(args, "offline_grace_days")? {
                     policy.offline_grace_days = n.min(u64::from(u32::MAX)) as u32;
                 }
-                if let Some(v) = args.get("trial_includes_nightly").and_then(Json::as_bool) {
+                if let Some(v) = opt_bool_opt(args, "trial_includes_nightly")? {
                     policy.trial_includes_nightly = v;
                 }
-                if let Some(n) = opt_u64(args, "expiry_warning_days") {
+                if let Some(n) = opt_u64(args, "expiry_warning_days")? {
                     policy.expiry_warning_days = n.min(u64::from(u32::MAX)) as u32;
                 }
-                let installed = match opt_str(args, "installed_version") {
+                let installed = match opt_str(args, "installed_version")? {
                     Some(raw) => Some(crabby_store::Version::parse(raw).ok_or_else(|| {
                         BusError::InvalidInput {
                             reason: format!("invalid installed_version {raw:?}"),
@@ -13447,10 +13283,10 @@ impl SemanticApp for StoreApp {
                 };
                 let input = crabby_store::UpdateAccessInput {
                     app_id,
-                    install_id: opt_str(args, "install_id").unwrap_or("").to_string(),
+                    install_id: opt_str(args, "install_id")?.unwrap_or("").to_string(),
                     installed,
                     device_channel: crabby_store::Channel::parse(
-                        opt_str(args, "channel").unwrap_or("stable"),
+                        opt_str(args, "channel")?.unwrap_or("stable"),
                     ),
                     offers: channel_offers_arg(args)?,
                     entitlement,
@@ -13477,43 +13313,46 @@ impl SemanticApp for StoreApp {
             }
             "rollout_wave_plan" => {
                 let mut schedule = crabby_store::RolloutSchedule::default();
-                if let Some(Json::Arr(rows)) = args.get("waves") {
+                if let Some(rows) = opt_arr(args, "waves")? {
                     schedule.waves = rows
                         .iter()
-                        .map(|row| crabby_store::RolloutWaveSpec {
-                            percent: opt_u64(row, "percent").unwrap_or(100).min(100) as u8,
-                            soak_secs: opt_u64(row, "soak_secs").unwrap_or(0),
-                            min_sample: opt_u64(row, "min_sample").unwrap_or(0),
+                        .map(|row| {
+                            Ok(crabby_store::RolloutWaveSpec {
+                                percent: opt_u64(row, "percent")?.unwrap_or(100).min(100) as u8,
+                                soak_secs: opt_u64(row, "soak_secs")?.unwrap_or(0),
+                                min_sample: opt_u64(row, "min_sample")?.unwrap_or(0),
+                            })
                         })
-                        .collect();
+                        .collect::<Result<Vec<_>, BusError>>()?;
                 }
-                let set_u32 = |key: &str, slot: &mut u32| {
-                    if let Some(n) = opt_u64(args, key) {
+                let set_u32 = |key: &str, slot: &mut u32| -> Result<(), BusError> {
+                    if let Some(n) = opt_u64(args, key)? {
                         *slot = n.min(u64::from(u32::MAX)) as u32;
                     }
+                    Ok(())
                 };
-                set_u32("halt_failure_permille", &mut schedule.halt_failure_permille);
+                set_u32("halt_failure_permille", &mut schedule.halt_failure_permille)?;
                 set_u32(
                     "rollback_failure_permille",
                     &mut schedule.rollback_failure_permille,
-                );
+                )?;
                 set_u32(
                     "rollback_rolled_back_permille",
                     &mut schedule.rollback_rolled_back_permille,
-                );
+                )?;
                 let outcomes = crabby_store::WaveOutcomes {
-                    offered: opt_u64(args, "offered").unwrap_or(0),
-                    installed: opt_u64(args, "installed").unwrap_or(0),
-                    failed: opt_u64(args, "failed").unwrap_or(0),
-                    rolled_back: opt_u64(args, "rolled_back").unwrap_or(0),
+                    offered: opt_u64(args, "offered")?.unwrap_or(0),
+                    installed: opt_u64(args, "installed")?.unwrap_or(0),
+                    failed: opt_u64(args, "failed")?.unwrap_or(0),
+                    rolled_back: opt_u64(args, "rolled_back")?.unwrap_or(0),
                 };
                 let (plan, device) = self
                     .api
                     .rollout_wave_plan(
                         arg_str(args, "app_id")?,
                         &schedule,
-                        opt_u64(args, "current_wave").unwrap_or(0) as usize,
-                        opt_u64(args, "wave_started_unix").unwrap_or(0),
+                        opt_u64(args, "current_wave")?.unwrap_or(0) as usize,
+                        opt_u64(args, "wave_started_unix")?.unwrap_or(0),
                         &outcomes,
                         now,
                     )
@@ -13588,23 +13427,23 @@ impl SemanticApp for StoreApp {
             }
             "channel_promotion_plan" => {
                 let mut gate = crabby_store::PromotionGate::default();
-                if let Some(n) = opt_u64(args, "min_soak_secs") {
+                if let Some(n) = opt_u64(args, "min_soak_secs")? {
                     gate.min_soak_secs = n;
                 }
-                if let Some(n) = opt_u64(args, "min_installs") {
+                if let Some(n) = opt_u64(args, "min_installs")? {
                     gate.min_installs = n;
                 }
-                if let Some(n) = opt_u64(args, "max_failure_permille") {
+                if let Some(n) = opt_u64(args, "max_failure_permille")? {
                     gate.max_failure_permille = n.min(u64::from(u32::MAX)) as u32;
                 }
-                if let Some(n) = opt_u64(args, "max_open_critical") {
+                if let Some(n) = opt_u64(args, "max_open_critical")? {
                     gate.max_open_critical = n;
                 }
                 let facts = crabby_store::PromotionFacts {
-                    beta_started_unix: opt_u64(args, "beta_started_unix").unwrap_or(0),
-                    installs: opt_u64(args, "installs").unwrap_or(0),
-                    failures: opt_u64(args, "failures").unwrap_or(0),
-                    open_critical: opt_u64(args, "open_critical").unwrap_or(0),
+                    beta_started_unix: opt_u64(args, "beta_started_unix")?.unwrap_or(0),
+                    installs: opt_u64(args, "installs")?.unwrap_or(0),
+                    failures: opt_u64(args, "failures")?.unwrap_or(0),
+                    open_critical: opt_u64(args, "open_critical")?.unwrap_or(0),
                 };
                 let plan = self
                     .api
@@ -13633,7 +13472,7 @@ impl SemanticApp for StoreApp {
                 let requested = str_arr(args, "requested")?;
                 let relations = relations_arg(args)?;
                 let mut policy = crabby_store::BundlePolicy::default();
-                policy.purpose = match opt_str(args, "purpose").unwrap_or("fresh_machine") {
+                policy.purpose = match opt_str(args, "purpose")?.unwrap_or("fresh_machine") {
                     "fresh_machine" => crabby_store::BundlePurpose::FreshMachine,
                     "update_this_machine" => crabby_store::BundlePurpose::UpdateThisMachine,
                     other => {
@@ -13645,15 +13484,15 @@ impl SemanticApp for StoreApp {
                         })
                     }
                 };
-                policy.volume_capacity_bytes = opt_u64(args, "volume_capacity_bytes");
-                if let Some(n) = opt_u64(args, "volume_overhead_bytes") {
+                policy.volume_capacity_bytes = opt_u64(args, "volume_capacity_bytes")?;
+                if let Some(n) = opt_u64(args, "volume_overhead_bytes")? {
                     policy.volume_overhead_bytes = n;
                 }
-                if let Some(n) = opt_u64(args, "max_manifest_age_days") {
+                if let Some(n) = opt_u64(args, "max_manifest_age_days")? {
                     policy.max_manifest_age_days = n.min(u64::from(u32::MAX)) as u32;
                 }
-                policy.target_free_bytes = opt_u64(args, "target_free_bytes");
-                policy.bundle_on_target = opt_bool(args, "bundle_on_target", true);
+                policy.target_free_bytes = opt_u64(args, "target_free_bytes")?;
+                policy.bundle_on_target = opt_bool(args, "bundle_on_target", true)?;
                 let plan = self
                     .api
                     .offline_bundle_plan(&requested, &relations, &policy, now)
@@ -13773,14 +13612,14 @@ impl SemanticApp for StoreApp {
             }
             "update_plan" => {
                 let mut policy = crabby_store::UpdatePolicy::default();
-                if let Some(channel) = opt_str(args, "channel") {
+                if let Some(channel) = opt_str(args, "channel")? {
                     policy.channel = crabby_store::Channel::parse(channel);
                 }
-                if let Some(pct) = opt_u64(args, "rollout_percent") {
+                if let Some(pct) = opt_u64(args, "rollout_percent")? {
                     policy.rollout_percent = u8::try_from(pct.min(100)).unwrap_or(100);
                 }
-                policy.hold_until_unix = opt_i64(args, "hold_until_unix");
-                if let Some(device_id) = opt_str(args, "device_id") {
+                policy.hold_until_unix = opt_i64(args, "hold_until_unix")?;
+                if let Some(device_id) = opt_str(args, "device_id")? {
                     policy.device_id = device_id.to_string();
                 }
                 policy.pinned = version_map_arg(args, "pinned")?;
@@ -13920,11 +13759,12 @@ impl SemanticApp for StoreApp {
             }
             "rollback_preview" => {
                 let migration = crabby_store::MigrationFlags {
-                    schema_migrated_forward: opt_bool(args, "schema_migrated_forward", false),
-                    backup_taken: opt_bool(args, "backup_taken", false),
-                    downgrade_migration_supported: args
-                        .get("downgrade_migration_supported")
-                        .and_then(Json::as_bool),
+                    schema_migrated_forward: opt_bool(args, "schema_migrated_forward", false)?,
+                    backup_taken: opt_bool(args, "backup_taken", false)?,
+                    downgrade_migration_supported: opt_bool_opt(
+                        args,
+                        "downgrade_migration_supported",
+                    )?,
                 };
                 let plan = self
                     .api
@@ -13932,8 +13772,8 @@ impl SemanticApp for StoreApp {
                         arg_str(args, "app_id")?,
                         arg_str(args, "target_version")?,
                         migration,
-                        opt_bool(args, "user_confirmed", false),
-                        opt_bool(args, "data_risk_acknowledged", false),
+                        opt_bool(args, "user_confirmed", false)?,
+                        opt_bool(args, "data_risk_acknowledged", false)?,
                         now,
                     )
                     .map_err(classify)?;
@@ -14021,14 +13861,9 @@ impl SemanticApp for StoreApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("uninstall") => {
-                let app_id = token
-                    .payload
-                    .get("app_id")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let app_id = opt_str(&token.payload, "app_id")?.unwrap_or("").to_string();
                 let state = self.api.uninstall(&app_id, true, now).map_err(classify)?;
                 Ok(Json::obj(vec![
                     ("app_id", Json::s(app_id)),
@@ -14353,5 +14188,52 @@ mod pdf_leap3_bus_tests {
         assert_eq!(done.result.get("removed").and_then(Json::as_u64), Some(1));
         assert!(out.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod wrong_type_arg_tests {
+    use super::*;
+
+    #[test]
+    fn browser_and_store_wrong_typed_options_fail_closed() {
+        // cookies:"yes" used to clear nothing while reporting
+        // success; the caller must be told instead.
+        let mut browser = BrowserApp::new(
+            crabby_browser::Session::new(),
+            crabby_browser::History::new(),
+            crabby_browser::Bookmarks::new(),
+            crabby_browser::Downloads::new(),
+            crabby_browser::PrivacySettings::default(),
+            true,
+        );
+        let err = browser
+            .call(
+                "clear_data",
+                &Json::obj(vec![("cookies", Json::s("yes"))]),
+                true,
+                1,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), "invalid_input");
+
+        // A wrong-typed migration flag must not collapse into
+        // "unknown"/false in a rollback plan.
+        let mut store = StoreApp::new(None, "stable");
+        let err = store
+            .call(
+                "rollback_preview",
+                &Json::obj(vec![
+                    ("app_id", Json::s("x")),
+                    ("target_version", Json::s("1.0.0")),
+                    ("downgrade_migration_supported", Json::s("yes")),
+                ]),
+                false,
+                1,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), "invalid_input");
     }
 }
