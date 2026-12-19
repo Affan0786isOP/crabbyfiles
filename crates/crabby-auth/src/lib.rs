@@ -247,14 +247,18 @@ impl LockoutPolicy {
     /// Lockout duration after `failures` consecutive failures
     /// (0 while within the free allowance).
     pub fn delay_after(&self, failures: u32) -> i64 {
-        if failures <= self.free_attempts {
+        // An absurd free allowance is a hostile/buggy policy
+        // too: clamp it (as base/max are clamped below) so it
+        // cannot disable lockout entirely.
+        let free_attempts = self.free_attempts.min(100);
+        if failures <= free_attempts {
             return 0;
         }
         // A hostile/buggy policy (non-positive or inverted bounds)
         // must fail closed with a real delay, never with zero or a
         // negative "lockout" that lets guessing continue.
         let cap = self.max_secs.clamp(1, 86_400);
-        let n = failures - self.free_attempts - 1;
+        let n = failures - free_attempts - 1;
         let mut delay = self.base_secs.clamp(1, cap);
         for _ in 0..n.min(30) {
             delay = delay.saturating_mul(2);
@@ -386,6 +390,13 @@ impl Authenticator for DemoAuthenticator {
     fn verify(&mut self, ctx: &AuthContext<'_>) -> AuthOutcome {
         if self.reject_all
             || ctx.user_id.trim().is_empty()
+            || ctx
+                .user_id
+                .chars()
+                .any(|c| c.is_control() || is_format_spoof(c))
+            || ctx.session_id.is_some_and(|s| {
+                s.trim().is_empty() || s.chars().any(|c| c.is_control() || is_format_spoof(c))
+            })
             || ctx.entry_len < ctx.kind.min_len()
             || ctx.entry_len > ctx.kind.max_len()
         {
@@ -545,6 +556,35 @@ mod tests {
             NotificationPrivacy::safe_default(),
             NotificationPrivacy::HideBody
         );
+    }
+
+    #[test]
+    fn hostile_free_attempts_and_demo_spoof_ids_fail_closed() {
+        // An absurd free allowance must not disable lockout.
+        let p = LockoutPolicy {
+            free_attempts: u32::MAX,
+            base_secs: 5,
+            max_secs: 300,
+        };
+        assert!(p.delay_after(1_000) > 0);
+        // Demo must not accept spoofing/control identity text.
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        for ctx in [
+            AuthContext {
+                user_id: "evil\u{202e}",
+                session_id: None,
+                kind: CredentialKind::Password,
+                entry_len: 8,
+            },
+            AuthContext {
+                user_id: "user",
+                session_id: Some("sess\u{1b}[2J"),
+                kind: CredentialKind::Password,
+                entry_len: 8,
+            },
+        ] {
+            assert_eq!(demo.verify(&ctx), AuthOutcome::Rejected);
+        }
     }
 
     #[test]

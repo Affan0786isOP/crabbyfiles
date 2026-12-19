@@ -230,13 +230,26 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// A remembered value is only kept when it is a plausible
-/// identifier: non-empty, bounded, no control characters.
+/// identifier: non-empty, bounded, no control or invisible
+/// format characters (bidi overrides, zero-width, word joiner
+/// and friends are name-spoofing kit, not identifier text).
 fn clean_value(raw: &str) -> Option<String> {
     let value = unesc(raw);
-    if value.is_empty()
-        || value.chars().count() > MAX_VALUE_CHARS
-        || value.chars().any(|c| c.is_control())
-    {
+    let hostile = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{061C}'
+                    | '\u{2060}'
+                    | '\u{180E}'
+                    | '\u{00AD}'
+                    | '\u{FEFF}'
+            )
+    };
+    if value.is_empty() || value.chars().count() > MAX_VALUE_CHARS || value.chars().any(hostile) {
         None
     } else {
         Some(value)
@@ -278,17 +291,19 @@ impl GreeterPrefs {
     pub fn serialize(&self) -> String {
         let a = &self.accessibility;
         let mut out = String::from("crabby-greeter\t1\n");
-        if let Some(u) = &self.last_user {
-            out.push_str(&format!("user\t{}\n", esc(u)));
-        }
-        if let Some(s) = &self.last_session {
-            out.push_str(&format!("session\t{}\n", esc(s)));
-        }
-        if let Some(l) = &self.locale_code {
-            out.push_str(&format!("locale\t{}\n", esc(l)));
-        }
-        if let Some(k) = &self.keyboard_code {
-            out.push_str(&format!("keyboard\t{}\n", esc(k)));
+        // Fields are public, so a directly-assigned oversize or
+        // control-laden value must not produce an oversize or
+        // line-injecting file: only values that would survive
+        // `deserialize` are written at all.
+        for (key, value) in [
+            ("user", &self.last_user),
+            ("session", &self.last_session),
+            ("locale", &self.locale_code),
+            ("keyboard", &self.keyboard_code),
+        ] {
+            if let Some(v) = value.as_deref().and_then(|v| clean_value(&esc(v))) {
+                out.push_str(&format!("{key}\t{}\n", esc(&v)));
+            }
         }
         out.push_str(&format!(
             "a11y\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -318,24 +333,26 @@ impl GreeterPrefs {
             Some("crabby-greeter\t1") => {}
             _ => return prefs,
         }
-        let mut seen_a11y = false;
+        // First value wins per key even when that value is
+        // invalid: an appended line must not become the
+        // remembered choice just because the first line for
+        // the key was oversize or garbled.
+        let mut seen: Vec<&str> = Vec::new();
         for line in lines.take(64) {
             let parts: Vec<&str> = line.split('\t').collect();
-            match parts.first().copied() {
-                Some("user") if parts.len() == 2 && prefs.last_user.is_none() => {
-                    prefs.last_user = clean_value(parts[1])
-                }
-                Some("session") if parts.len() == 2 && prefs.last_session.is_none() => {
-                    prefs.last_session = clean_value(parts[1])
-                }
-                Some("locale") if parts.len() == 2 && prefs.locale_code.is_none() => {
-                    prefs.locale_code = clean_value(parts[1])
-                }
-                Some("keyboard") if parts.len() == 2 && prefs.keyboard_code.is_none() => {
-                    prefs.keyboard_code = clean_value(parts[1])
-                }
-                Some("a11y") if parts.len() == 8 && !seen_a11y => {
-                    seen_a11y = true;
+            let Some(key) = parts.first().copied() else {
+                continue;
+            };
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            match key {
+                "user" if parts.len() == 2 => prefs.last_user = clean_value(parts[1]),
+                "session" if parts.len() == 2 => prefs.last_session = clean_value(parts[1]),
+                "locale" if parts.len() == 2 => prefs.locale_code = clean_value(parts[1]),
+                "keyboard" if parts.len() == 2 => prefs.keyboard_code = clean_value(parts[1]),
+                "a11y" if parts.len() == 8 => {
                     if parts[1..].iter().all(|p| matches!(*p, "0" | "1")) {
                         let b = |i: usize| parts[i] == "1";
                         prefs.accessibility = AccessibilitySettings {
@@ -570,6 +587,42 @@ mod hostile_tests {
         prefs.save_to(&plain).unwrap();
         assert_eq!(GreeterPrefs::load_from(&plain), prefs);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn duplicate_invalid_first_value_still_wins_and_format_chars_rejected() {
+        // First value wins per key even when it is invalid: a
+        // later appended line must not become the remembered
+        // user just because the first line was oversize/garbled.
+        let long = "x".repeat(500);
+        let prefs = GreeterPrefs::deserialize(&format!(
+            "crabby-greeter\t1\nuser\t{long}\nuser\tghost\nlocale\tbad%0A\nlocale\tde_DE.UTF-8\n"
+        ));
+        assert_eq!(prefs.last_user, None);
+        assert_eq!(prefs.locale_code, None);
+        // Bidi/zero-width format characters are not plausible
+        // identifiers and are rejected whole.
+        let prefs = GreeterPrefs::deserialize(
+            "crabby-greeter\t1\nuser\tro\u{202e}shan\nsession\tcrabby\u{200b}shell\n",
+        );
+        assert_eq!(prefs.last_user, None);
+        assert_eq!(prefs.last_session, None);
+    }
+
+    #[test]
+    fn serialize_never_writes_oversize_or_control_values() {
+        // Fields are public: a directly-assigned hostile value
+        // must not produce an oversize or line-injecting file.
+        let mut prefs = GreeterPrefs::default();
+        prefs.last_user = Some("x".repeat(100_000));
+        prefs.last_session = Some("a\ruser\tghost".into());
+        prefs.locale_code = Some("de_DE.UTF-8".into());
+        let text = prefs.serialize();
+        assert!(text.len() < 1024, "serialize bounded: {}", text.len());
+        let back = GreeterPrefs::deserialize(&text);
+        assert_eq!(back.last_user, None);
+        assert_eq!(back.last_session, None);
+        assert_eq!(back.locale_code.as_deref(), Some("de_DE.UTF-8"));
     }
 
     #[test]

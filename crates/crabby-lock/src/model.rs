@@ -62,7 +62,7 @@ impl UserAccount {
 
 // ---------- notifications preview ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LockNotification {
     pub id: u64,
     pub app: String,
@@ -72,6 +72,22 @@ pub struct LockNotification {
     /// Sensitive notifications never show a body, even under
     /// [`NotificationPrivacy::ShowAll`] (e.g. one-time codes).
     pub sensitive: bool,
+}
+
+/// Debug never carries notification content: title/body can
+/// hold one-time codes, and a stray `{:?}` log line must not
+/// become the leak the privacy filter exists to prevent.
+impl std::fmt::Debug for LockNotification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockNotification")
+            .field("id", &self.id)
+            .field("app", &self.app)
+            .field("title", &"<redacted>")
+            .field("body", &"<redacted>")
+            .field("at_unix", &self.at_unix)
+            .field("sensitive", &self.sensitive)
+            .finish()
+    }
 }
 
 /// What the lock screen may render for one notification after the
@@ -300,7 +316,7 @@ pub enum NetworkKind {
     AirplaneMode,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NetworkStatus {
     pub kind: NetworkKind,
     /// SSID for Wi-Fi. Shown on the lock screen only because the
@@ -309,6 +325,18 @@ pub struct NetworkStatus {
     /// 0..=4 bars for Wi-Fi.
     pub signal_bars: u8,
     pub vpn_active: bool,
+}
+
+/// Debug never carries the SSID (see the field note).
+impl std::fmt::Debug for NetworkStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkStatus")
+            .field("kind", &self.kind)
+            .field("ssid", &self.ssid.as_ref().map(|_| "<redacted>"))
+            .field("signal_bars", &self.signal_bars)
+            .field("vpn_active", &self.vpn_active)
+            .finish()
+    }
 }
 
 impl NetworkStatus {
@@ -627,6 +655,8 @@ impl LockController {
 
     pub fn submit(&mut self, auth: &mut dyn Authenticator, now_unix: i64) -> SubmitResult {
         let Some(user_id) = self.current_user().map(|u| u.id.clone()) else {
+            // Nothing may stay entered with nobody to submit to.
+            self.entry.clear();
             return SubmitResult::NoUserSelected;
         };
         if self.phase == LockPhase::UnlockedDemo {
@@ -644,7 +674,9 @@ impl LockController {
         let remaining = self.lockout_state(&user_id).remaining_secs(now_unix);
         if remaining > 0 {
             // Refused before verification: does not extend lockout
-            // and does not consume an attempt.
+            // and does not consume an attempt. A credential typed
+            // during lockout must not sit in the field either.
+            self.entry.clear();
             self.announcement = format!(
                 "Too many attempts. Try again in {}.",
                 crate::time::format_countdown(remaining)
@@ -1589,5 +1621,58 @@ mod family_gate_tests {
             c.submit(&mut PanicAuth, 0),
             SubmitResult::FamilyBlocked { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod hostile_submit_tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_leaks_notification_content_or_ssid() {
+        let n = LockNotification {
+            id: 7,
+            app: "Messages".into(),
+            title: "Your code is 123456".into(),
+            body: "secret-body-123456".into(),
+            at_unix: 0,
+            sensitive: true,
+        };
+        let dbg = format!("{n:?}");
+        assert!(!dbg.contains("123456"), "sensitive content in Debug: {dbg}");
+        let net = NetworkStatus {
+            kind: NetworkKind::Wifi,
+            ssid: Some("HomeNetSecret".into()),
+            signal_bars: 3,
+            vpn_active: false,
+        };
+        assert!(!format!("{net:?}").contains("HomeNetSecret"));
+    }
+
+    #[test]
+    fn locked_out_and_no_user_submits_clear_entry() {
+        let users = vec![UserAccount::new("a", "A", "signed in", true)];
+        let mut c = LockController::new(users, CredentialKind::Pin);
+        let mut reject = DemoAuthenticator::new(true, "demo");
+        for i in 0..4 {
+            for d in "1234".chars() {
+                c.entry.push(d);
+            }
+            c.submit(&mut reject, 1_000 + i);
+        }
+        for d in "1234".chars() {
+            c.entry.push(d);
+        }
+        assert!(matches!(
+            c.submit(&mut reject, 1_004),
+            SubmitResult::LockedOut { .. }
+        ));
+        assert_eq!(c.entry.len(), 0, "locked-out submit clears the entry");
+        let mut empty = LockController::new(vec![], CredentialKind::Pin);
+        for d in "1234".chars() {
+            empty.entry.push(d);
+        }
+        assert_eq!(empty.submit(&mut reject, 1_000), SubmitResult::NoUserSelected);
+        assert_eq!(empty.entry.len(), 0);
     }
 }
