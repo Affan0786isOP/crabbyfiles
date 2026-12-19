@@ -434,5 +434,37 @@ launchctl, each runtime-restricted to its unprivileged settings verbs
 before spawn. GNOME legs read back and verify; Windows/macOS legs
 trust tool exit code per precedent; legs with no honest stock command
 are refused by name in a Partial/Refused outcome. MockRunner/fixture
-evidence only; no real Windows/Mac/GNOME run yet, and registry wiring
-of the new entry points is integrator work.
+evidence only; no real Windows/Mac/GNOME run yet.
+
+## Round-2 registry wiring (all twenty host surfaces)
+
+The twelve round-2 executors are now wired through the same
+single `settings_registry::host_apply_outcome` entry point as
+round 1: `HOST_MODULES` covers notifications, power, devices,
+gaming, accounts, personalization, sound, display, system &
+update, explorer options, speech and advanced (environment) in
+addition to the original eight. Every confirmed write on those
+pages stores its override, reconstructs the surface model from
+all persisted overrides (native-id to model-key mapping, choice
+labels slugified to model spellings, on/off and percent
+translated against the model line, parser-rejected values dropped
+from reconstruction rather than poisoning the page), overlays
+core Settings values where the core page owns the preference
+(power plan/timeouts, bluetooth/default printer, game mode/
+capture, auto-login/wake sign-in, reduce-motion/taskbar clock,
+volume/mute/system sounds, update channel/auto-check), reads
+applet backend state for explorer options / speech / advanced
+(the environment variable set lives there; the Advanced page
+rows carry only editor toggles), and runs the executor. The
+status line carries the Applied/Partial/Refused/Unavailable
+outcome with per-leg reasons. Each page gains the localized
+"Apply to host now" button; explorer/speech/advanced writes
+report both the applet backend sync and the host outcome.
+Specific rows that already had a backend leg (game mode, sound
+mono/spatial/EQ/mic enhancements, power profile, bluetooth
+discoverable) keep that leg and do not double-apply through the
+whole-surface executor. Batch profile/bundle apply gains one
+confirmation-gated `host.<module>` step per changed round-2
+surface (extension keys and the mapped core keys); the agent
+system-writes gate covers the new host rows automatically.
+MockRunner/fixture evidence only; real-host proof stays owed.

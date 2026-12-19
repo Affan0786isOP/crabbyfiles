@@ -1582,6 +1582,16 @@ pub fn host_module_for_config_key(key: &str) -> Option<&'static str> {
         "storage.sense" | "storage.cleanup_schedule" => "storage",
         "accessibility.high_contrast" | "accessibility.text_scale_pct" => "accessibility",
         "time.time_format" | "time.date_format" | "time.first_day" => "time_language",
+        // Round-2 surfaces: core keys the builders overlay.
+        "power.plan" | "power.battery_saver" | "power.screen_off_min" | "power.sleep_min" => {
+            "power"
+        }
+        "bluetooth.enabled" | "bluetooth.discoverable" | "printers.default" => "devices",
+        "gaming.game_mode" | "gaming.capture" => "gaming",
+        "accounts.auto_login" => "accounts",
+        "personalization.taskbar_clock" => "personalization",
+        "sound.volume_pct" | "sound.muted" | "sound.system_sounds" => "sound",
+        "update.channel" | "update.auto" => "system_update",
         _ => return None,
     })
 }
@@ -1596,6 +1606,18 @@ fn host_step_id(module: &str) -> &'static str {
         "search" => "host.search",
         "storage" => "host.storage",
         "apps" => "host.apps",
+        "notifications" => "host.notifications",
+        "power" => "host.power",
+        "devices" => "host.devices",
+        "gaming" => "host.gaming",
+        "accounts" => "host.accounts",
+        "personalization" => "host.personalization",
+        "sound" => "host.sound",
+        "display" => "host.display",
+        "system_update" => "host.system_update",
+        "explorer_options" => "host.explorer_options",
+        "speech" => "host.speech",
+        "advanced" => "host.advanced",
         _ => "host.unknown",
     }
 }
@@ -2667,6 +2689,22 @@ mod tests {
             Some("privacy_security")
         );
         assert_eq!(host_module_for_config_key("personalization.theme"), None);
+        // Round-2 surfaces: extension keys and mapped core keys.
+        assert_eq!(
+            host_module_for_config_key("ext.notifications.global.banners_enabled"),
+            Some("notifications")
+        );
+        assert_eq!(
+            host_module_for_config_key("ext.advanced.env.expand_preview"),
+            Some("advanced")
+        );
+        assert_eq!(host_module_for_config_key("power.plan"), Some("power"));
+        assert_eq!(
+            host_module_for_config_key("update.channel"),
+            Some("system_update")
+        );
+        assert_eq!(host_step_id("notifications"), "host.notifications");
+        assert_eq!(host_step_id("advanced"), "host.advanced");
         let cfg = foundation::Config::new();
         // Dry run: host steps planned + gated, nothing executes.
         let runner = MockRunner::new();

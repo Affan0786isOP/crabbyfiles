@@ -2315,3 +2315,16 @@ app, the testing still owed before the app can be called done.
 - [ ] Agent catalog bus dispatch for every verb counted in
       the 691 pin (facade-only verbs still owed dispatch
       tests where noted in `crates/crabby-agent/src/apps.rs`)
+
+## Settings round-2 registry wiring (2026-12-19, chief lane 5)
+- [ ] Real-host proof for the twelve round-2 surfaces:
+      GNOME gsettings/dbus writes + read-back from the
+      Settings GUI, Windows HKCU/ConsentStore legs, macOS
+      defaults legs (MockRunner/fixture only so far)
+- [ ] Visual pass on a real display: round-2 apply-button
+      rows + confirmation dialogs + Partial/Refused status
+      lines in Light/Dark/Glass; headless gallery captures
+      for the new host pages
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      (targeted settings_registry/settings_apply_engine
+      subsets run offline this cycle)

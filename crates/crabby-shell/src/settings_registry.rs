@@ -9,9 +9,12 @@
 //!
 //! Honesty: extension rows are stored preferences until a backend
 //! applies them — their descriptions say so, every write is
-//! confirmation-gated. The eight host-executor surfaces (input,
+//! confirmation-gated. The twenty host-executor surfaces (input,
 //! accessibility, time & language, multitasking, privacy, search,
-//! storage, apps) apply to the host on every confirmed write and
+//! storage, apps, plus the round-2 notifications, power, devices,
+//! gaming, accounts, personalization, sound, display, system &
+//! update, explorer options, speech and advanced/environment
+//! pages) apply to the host on every confirmed write and
 //! via their "Apply to host now" button, reporting the executor's
 //! Applied/Partial/Refused outcome per leg. Backend button/write
 //! rows are the
@@ -1698,6 +1701,21 @@ pub const HOST_MODULES: &[&str] = &[
     "search",
     "storage",
     "apps",
+    // Round-2 host executors, wired here so no surface is
+    // executor-only: every confirmed write and the page's
+    // "Apply to host now" button run them.
+    "notifications",
+    "power",
+    "devices",
+    "gaming",
+    "accounts",
+    "personalization",
+    "sound",
+    "display",
+    "system_update",
+    "explorer_options",
+    "speech",
+    "advanced",
 ];
 
 pub fn is_host_module(module: &str) -> bool {
@@ -1710,20 +1728,21 @@ pub fn host_apply_row_id(module: &str) -> String {
 }
 
 fn is_host_button_id(id: &str) -> bool {
-    matches!(
+    if matches!(
         id,
-        "ext.input.host.apply"
-            | "ext.accessibility.host.apply"
-            | "ext.time_language.host.apply"
-            | "ext.multitasking.host.apply"
-            | "ext.privacy_security.host.apply"
-            | "ext.search.host.apply"
-            | "ext.storage.host.apply"
-            | "ext.storage.host.cleanup_now"
+        "ext.storage.host.cleanup_now"
             | "ext.apps.host.apply_defaults"
             | "ext.apps.host.apply_startup"
             | "ext.apps.uninstall.run"
-    )
+    ) {
+        return true;
+    }
+    // Generic per-page apply button for every host module, so a
+    // newly wired surface can never render a dead button.
+    match id.strip_prefix("ext.").and_then(|r| r.split_once('.')) {
+        Some((module, "host.apply")) => is_host_module(module),
+        _ => false,
+    }
 }
 
 /// Flatten string leaves under a dotted prefix. `Config::keys`
@@ -1777,6 +1796,48 @@ fn module_overrides(cfg: &Config, module: &str) -> Vec<(String, String)> {
 fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
     let mut lines: Vec<String> = default_text.lines().map(|l| l.to_string()).collect();
     for (key, value) in overrides {
+        // Override spellings (on/off, NN%) translate against the
+        // model line they replace: boolean lines take true/false,
+        // numeric lines take the bare number. Anything else is
+        // passed through for the module parser to judge.
+        let value = match lines
+            .iter()
+            .find(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()))
+            .and_then(|l| l.split_once('=').map(|(_, v)| v.trim().to_string()))
+        {
+            Some(default) if matches!(default.as_str(), "true" | "false") => match value.as_str() {
+                "on" => "true".to_string(),
+                "off" => "false".to_string(),
+                _ => value.clone(),
+            },
+            Some(default) if default.parse::<i64>().is_ok() => {
+                value.trim_end_matches('%').to_string()
+            }
+            // Choice overrides store the row's option label
+            // ("Top left"); model text stores the slug
+            // ("top_left" / "top-left"). Slugify against the
+            // default line's own separator convention.
+            Some(default)
+                if !default.is_empty()
+                    && default.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')
+                    })
+                    && !value.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')
+                    }) =>
+            {
+                let sep = if default.contains('_') { '_' } else { '-' };
+                value
+                    .trim()
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { sep })
+                    .collect::<String>()
+                    .trim_matches(sep)
+                    .to_string()
+            }
+            _ => value.clone(),
+        };
         let new_line = format!("{key}={value}");
         match lines
             .iter_mut()
@@ -2165,6 +2226,398 @@ fn build_startup_apps() -> settings_apps::StartupApps {
     startup
 }
 
+// ---------- round-2 host surfaces: model reconstruction ----------
+//
+// Each builder reconstructs its surface model from the persisted
+// overrides (plus core Settings values where the core page owns
+// the same preference, plus applet backend state for the three
+// Control Panel applet pages), exactly like the round-1 builders
+// above. Overrides whose native row id has no model key, or whose
+// stored spelling the module parser rejects, are dropped from the
+// reconstruction (they stay stored preferences; the executor
+// outcome never claims them) instead of poisoning the whole page.
+
+/// Overrides with native row ids mapped to model text keys.
+/// `None` from the mapper = no model key for that row.
+fn mapped_overrides<F>(cfg: &Config, module: &str, map: F) -> Vec<(String, String)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    module_overrides(cfg, module)
+        .into_iter()
+        .filter_map(|(native, value)| map(&native).map(|key| (key, value)))
+        .collect()
+}
+
+/// Strip a native-id prefix (`power.profile.ac` -> `profile.ac`).
+fn strip_prefix_map(prefix: &'static str) -> impl Fn(&str) -> Option<String> {
+    move |native: &str| native.strip_prefix(prefix).map(str::to_string)
+}
+
+/// Build a model from its serialized defaults plus mapped
+/// overrides, greedily keeping only overrides the module parser
+/// accepts, so one stale/hand-edited value cannot discard the
+/// rest of the page. `parse` returns `None` on rejection; the
+/// defaults themselves must parse.
+fn build_from_text<T, F>(default_text: &str, mapped: &[(String, String)], parse: F) -> T
+where
+    F: Fn(&str) -> Option<T>,
+{
+    let known: Vec<&str> = default_text
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim()))
+        .collect();
+    let mut accepted: Vec<(String, String)> = Vec::new();
+    for (key, value) in mapped {
+        if !known.contains(&key.as_str()) {
+            continue;
+        }
+        let mut trial = accepted.clone();
+        trial.push((key.clone(), value.clone()));
+        if parse(&text_overlay(default_text, &trial)).is_some() {
+            accepted = trial;
+        }
+    }
+    parse(&text_overlay(default_text, &accepted))
+        .or_else(|| parse(default_text))
+        .expect("model defaults parse")
+}
+
+fn build_notifications(cfg: &Config) -> settings_notifications::NotificationsSettings {
+    let overrides = module_overrides(cfg, "notifications");
+    let mut s = build_from_text(
+        &settings_notifications::NotificationsSettings::default().to_config_text(),
+        &overrides,
+        |text| settings_notifications::NotificationsSettings::from_config_text(text).ok(),
+    );
+    // Semantic validation can reject a lone lock-screen-off
+    // override (default show-app-name still on); the executor
+    // fields the user explicitly set win over that, or the host
+    // would silently keep the default the user just turned off.
+    if let Some(v) = override_bool(&overrides, "global.enabled") {
+        s.global.enabled = v;
+    }
+    if let Some(v) = override_bool(&overrides, "global.banners_enabled") {
+        s.global.banners_enabled = v;
+    }
+    if let Some(v) = override_bool(&overrides, "global.sounds_enabled") {
+        s.global.sounds_enabled = v;
+    }
+    if let Some(v) = override_bool(&overrides, "lock.show_notifications") {
+        s.lock_screen.show_notifications = v;
+    }
+    s
+}
+
+fn build_power(cfg: &Config) -> settings_power::PowerSettings {
+    // Profile choice rows store labels ("Power saver"); the
+    // model text stores names ("saver").
+    let mapped: Vec<(String, String)> = mapped_overrides(cfg, "power", |native| match native {
+        // Row spellings that differ from the model keys.
+        "power.saver.threshold" => Some("saver.threshold_pct".into()),
+        "power.saver.brightness_cap" => Some("saver.brightness_cap_pct".into()),
+        "power.critical.low" => Some("critical.low_pct".into()),
+        "power.critical.critical" => Some("critical.critical_pct".into()),
+        "power.critical.action" => Some("critical.action".into()),
+        "power.charge_limit.limit" => Some("charge_limit.limit_pct".into()),
+        other => other.strip_prefix("power.").map(str::to_string),
+    })
+    .into_iter()
+    .map(|(key, value)| {
+        let value = if matches!(key.as_str(), "profile.ac" | "profile.battery") {
+            match value.as_str() {
+                "Power saver" | "power-saver" => "saver".to_string(),
+                "Balanced" => "balanced".to_string(),
+                "Performance" => "performance".to_string(),
+                _ => value,
+            }
+        } else {
+            value
+        };
+        (key, value)
+    })
+    .collect();
+    let mut s = build_from_text(
+        &settings_power::PowerSettings::default().to_text(),
+        &mapped,
+        |text| Some(settings_power::PowerSettings::parse(text)),
+    );
+    // Core Power page owns plan / battery saver / screen-off /
+    // sleep / lid; overlay when the core keys exist.
+    let core = settings::Settings::from_config(cfg);
+    if cfg.get_string("power.plan").is_some() {
+        // Core spells the saver plan "power-saver".
+        let name = if core.power_plan == "power-saver" {
+            "saver"
+        } else {
+            core.power_plan.as_str()
+        };
+        if let Some(profile) = settings_power::PowerProfile::from_name(name) {
+            s.profile.on_ac = profile;
+        }
+    }
+    if cfg.get_bool("power.battery_saver").is_some() {
+        s.saver.manual_override = if core.battery_saver {
+            settings_power::SaverOverride::ForceOn
+        } else {
+            settings_power::SaverOverride::Auto
+        };
+    }
+    // Core 0 minutes means "never": the model spells that None.
+    let mins = |v: u16| (v != 0).then(|| u32::from(v));
+    if cfg.get_int("power.screen_off_min").is_some() {
+        s.timeouts.on_ac.screen_off_min = mins(core.screen_off_min);
+        s.timeouts.on_battery.screen_off_min = mins(core.screen_off_min);
+    }
+    if cfg.get_int("power.sleep_min").is_some() {
+        s.timeouts.on_ac.sleep_min = mins(core.sleep_min);
+        s.timeouts.on_battery.sleep_min = mins(core.sleep_min);
+    }
+    s
+}
+
+fn build_devices(cfg: &Config) -> settings_devices::DevicesConfig {
+    let mut s = build_from_text(
+        &settings_devices::DevicesConfig::default().to_text(),
+        &mapped_overrides(cfg, "devices", |native| {
+            Some(
+                match native {
+                    "bluetooth.enabled" => "devices.bluetooth_enabled",
+                    "bluetooth.discoverable" => "devices.bluetooth_discoverable",
+                    "autoplay.enabled" => "devices.autoplay_enabled",
+                    "cameras.privacy_indicator" => "devices.camera_privacy_indicator",
+                    "printers.let_system_manage" => "devices.let_system_manage_printer",
+                    "pens.pressure" => "devices.pen_pressure_enabled",
+                    "pens.left_handed" => "devices.pen_left_handed",
+                    "usb.notifications" => "devices.show_usb_notifications",
+                    _ => return None,
+                }
+                .to_string(),
+            )
+        }),
+        |text| Some(settings_devices::DevicesConfig::parse(text)),
+    );
+    // Core Bluetooth / Printers rows are dispatched, so their
+    // persisted core values win over the advanced-page defaults.
+    let core = settings::Settings::from_config(cfg);
+    if cfg.get_bool("bluetooth.enabled").is_some() {
+        s.bluetooth_enabled = core.bluetooth_enabled;
+    }
+    if cfg.get_bool("bluetooth.discoverable").is_some() {
+        s.bluetooth_discoverable = core.bluetooth_discoverable;
+    }
+    if cfg.get_string("printers.default").is_some() && !core.default_printer.is_empty() {
+        s.default_printer_id = Some(core.default_printer.clone());
+    }
+    s
+}
+
+fn build_gaming(cfg: &Config) -> settings_gaming::GamingSettings {
+    let mut s = build_from_text(
+        &settings_gaming::GamingSettings::default().to_text(),
+        &mapped_overrides(cfg, "gaming", strip_prefix_map("gaming.")),
+        |text| Some(settings_gaming::GamingSettings::parse(text)),
+    );
+    let core = settings::Settings::from_config(cfg);
+    if cfg.get_bool("gaming.game_mode").is_some() {
+        s.game_mode.enabled = core.game_mode;
+    }
+    if cfg.get_bool("gaming.capture").is_some() {
+        s.captures.enabled = core.game_capture;
+    }
+    s
+}
+
+fn build_accounts(cfg: &Config) -> settings_accounts::AccountsSettings {
+    let mut s = build_from_text(
+        &settings_accounts::AccountsSettings::default().to_text(),
+        &mapped_overrides(cfg, "accounts", |native| match native {
+            "accounts.signin.require_on_wake" => Some("signin.require_signin_on_wake".into()),
+            other => other.strip_prefix("accounts.").map(str::to_string),
+        }),
+        |text| Some(settings_accounts::AccountsSettings::parse(text)),
+    );
+    // Core Users page owns auto-login / wake sign-in.
+    let core = settings::Settings::from_config(cfg);
+    if cfg.get_bool("accounts.auto_login").is_some() {
+        s.sign_in.auto_login = core.auto_login;
+    }
+    if cfg.get_bool("accounts.require_password_on_wake").is_some() {
+        s.sign_in.require_signin_on_wake = core.require_password_on_wake;
+    }
+    s
+}
+
+fn build_personalization(cfg: &Config) -> settings_personalization::PersonalizationSettings {
+    // No text form: the flat key/value export uses the native row
+    // ids themselves, and unparsable values are skipped by the
+    // importer, so overlay overrides onto the default pairs.
+    let defaults = settings_personalization::PersonalizationSettings::default();
+    let mut pairs: Vec<(String, String)> = defaults
+        .to_key_values()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    for (native, value) in module_overrides(cfg, "personalization") {
+        let value = match value.as_str() {
+            "on" => "true".to_string(),
+            "off" => "false".to_string(),
+            // Choice labels ("Center", "Top left") slugify to
+            // the importer's spelling; paths/names with no
+            // default pair pass through untouched below.
+            _ if pairs.iter().any(|(k, v)| {
+                *k == native
+                    && !v.is_empty()
+                    && v.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')
+                    })
+            }) =>
+            {
+                value
+                    .trim()
+                    .trim_end_matches('%')
+                    .to_ascii_lowercase()
+                    .replace(' ', "-")
+            }
+            _ => value.trim_end_matches('%').to_string(),
+        };
+        match pairs.iter_mut().find(|(k, _)| *k == native) {
+            Some(slot) => slot.1 = value,
+            None => pairs.push((native, value)),
+        }
+    }
+    let mut s = settings_personalization::PersonalizationSettings::from_key_values(
+        pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    // Core Accessibility / Personalization pages own these.
+    let core = settings::Settings::from_config(cfg);
+    if cfg.get_bool("accessibility.reduce_motion").is_some() {
+        s.effects.reduce_motion = core.reduce_motion;
+    }
+    if cfg.get_bool("personalization.taskbar_clock").is_some() {
+        s.taskbar.show_clock = core.show_taskbar_clock;
+    }
+    s
+}
+
+fn build_sound(cfg: &Config) -> settings_sound::SoundSettings {
+    let mut s = build_from_text(
+        &settings_sound::SoundSettings::default().to_config_text(),
+        &mapped_overrides(cfg, "sound", |native| {
+            Some(
+                match native {
+                    "sound.volume" => "master_volume_percent",
+                    "sound.muted" => "muted",
+                    "sound.allow_overamplification" => "allow_overamplification",
+                    "sound.balance" => "balance",
+                    "sound.input_volume" => "input_volume_percent",
+                    "sound.input_muted" => "input_muted",
+                    "sound.system_sounds" => "system_sounds.enabled",
+                    "sound.system_sounds_volume" => "system_sounds.volume_percent",
+                    "sound.mono_audio" => "system_sounds.mono_audio",
+                    "sound.visual_alerts" => "system_sounds.visual_alerts",
+                    "sound.mic_enabled" => "mic.enabled",
+                    "sound.mic_access_mode" => "mic.access_mode",
+                    "sound.mic_indicator" => "mic.show_capture_indicator",
+                    "sound.bass_boost" => "enhancements.bass_boost",
+                    "sound.loudness_equalization" => "enhancements.loudness_equalization",
+                    "sound.virtual_surround" => "enhancements.virtual_surround",
+                    "sound.noise_suppression" => "enhancements.noise_suppression",
+                    "sound.echo_cancellation" => "enhancements.echo_cancellation",
+                    "sound.auto_gain_control" => "enhancements.auto_gain_control",
+                    _ => return None,
+                }
+                .to_string(),
+            )
+        }),
+        |text| settings_sound::SoundSettings::from_config_text(text).ok(),
+    );
+    // Core Sound page owns volume / mute / system sounds.
+    let core = settings::Settings::from_config(cfg);
+    if cfg.get_int("sound.volume_pct").is_some() {
+        s.master_volume.percent = u16::from(core.volume_pct);
+    }
+    if cfg.get_bool("sound.muted").is_some() {
+        s.muted = core.muted;
+    }
+    if cfg.get_bool("sound.system_sounds").is_some() {
+        s.system_sounds.enabled = core.system_sounds;
+    }
+    s
+}
+
+fn build_display(cfg: &Config) -> settings_display::DisplaySettings {
+    build_from_text(
+        &settings_display::DisplaySettings::default().to_config_string(),
+        &module_overrides(cfg, "display"),
+        |text| settings_display::DisplaySettings::from_config_str(text).ok(),
+    )
+}
+
+fn build_system_update(cfg: &Config) -> settings_system_update::SystemUpdateSettings {
+    let mut s = build_from_text(
+        &settings_system_update::SystemUpdateSettings::default().to_config_text(),
+        &module_overrides(cfg, "system_update"),
+        |text| Some(settings_system_update::SystemUpdateSettings::from_config_text(text).0),
+    );
+    // Core Update page owns channel / auto-check (its ext rows
+    // dispatch to core, so no override carries them).
+    let core = settings::Settings::from_config(cfg);
+    if cfg.get_string("update.channel").is_some() {
+        if let Some(channel) = settings_system_update::UpdateChannel::from_key(&core.update_channel)
+        {
+            s.update.channel = channel;
+        }
+    }
+    if cfg.get_bool("update.auto").is_some() {
+        s.update.auto_check = core.auto_updates;
+    }
+    s
+}
+
+/// Applet backend state text (canonical model text incl. env
+/// variables / speech profiles / folder views) when it exists,
+/// else the model defaults. Overrides overlay on top.
+fn applet_base_text(module: &str, default_text: String) -> String {
+    settings_applet_backends::load_state_text(&settings_applet_backends::default_roots(), module)
+        .unwrap_or(default_text)
+}
+
+fn build_explorer_options(cfg: &Config) -> settings_explorer_options::ExplorerOptions {
+    let base = applet_base_text(
+        "explorer_options",
+        settings_explorer_options::ExplorerSettings::default().to_text(),
+    );
+    build_from_text(&base, &module_overrides(cfg, "explorer_options"), |text| {
+        settings_explorer_options::ExplorerSettings::from_text(text)
+            .ok()
+            .map(|(s, _)| s.options)
+    })
+}
+
+fn build_speech(cfg: &Config) -> settings_speech::SpeechSettings {
+    let base = applet_base_text(
+        "speech",
+        settings_speech::SpeechSettings::default().to_text(),
+    );
+    build_from_text(&base, &module_overrides(cfg, "speech"), |text| {
+        settings_speech::SpeechSettings::from_text(text)
+            .ok()
+            .map(|(s, _)| s)
+    })
+}
+
+fn build_env(cfg: &Config) -> settings_env::EnvSettings {
+    // The variable set lives in the applet backend state (the
+    // Advanced page rows only carry the editor toggles); the
+    // executor applies the user-scope variables from there and
+    // refuses the system scope by name.
+    let base = applet_base_text("advanced", settings_env::EnvSettings::default().to_text());
+    build_from_text(&base, &module_overrides(cfg, "advanced"), |text| {
+        Some(settings_env::EnvSettings::from_text(text))
+    })
+}
+
 /// Run one host surface's executor against the persisted state.
 /// `None` for non-host modules. This is the single entry point
 /// the GUI write path, the apply buttons, and the batch engine
@@ -2197,6 +2650,36 @@ pub fn host_apply_outcome(
         ),
         "storage" => settings_storage::apply_storage_with(runner, os, &build_storage(cfg)),
         "apps" => settings_apps::apply_default_apps_with(runner, os, &build_default_apps(cfg)),
+        "notifications" => settings_notifications::apply_notifications_host_with(
+            runner,
+            os,
+            &build_notifications(cfg),
+        ),
+        "power" => settings_power::apply_power_host_with(runner, os, &build_power(cfg)),
+        "devices" => settings_devices::apply_devices_host_with(runner, os, &build_devices(cfg)),
+        "gaming" => settings_gaming::apply_gaming_host_with(runner, os, &build_gaming(cfg)),
+        "accounts" => settings_accounts::apply_accounts_host_with(runner, os, &build_accounts(cfg)),
+        "personalization" => settings_personalization::apply_personalization_extras_host_with(
+            runner,
+            os,
+            &build_personalization(cfg),
+        ),
+        "sound" => settings_sound::apply_sound_host_with(runner, os, &build_sound(cfg)),
+        "display" => {
+            settings_display::apply_display_extras_host_with(runner, os, &build_display(cfg))
+        }
+        "system_update" => settings_system_update::apply_system_update_host_with(
+            runner,
+            os,
+            &build_system_update(cfg),
+        ),
+        "explorer_options" => settings_explorer_options::apply_explorer_options_host_with(
+            runner,
+            os,
+            &build_explorer_options(cfg),
+        ),
+        "speech" => settings_speech::apply_speech_host_with(runner, os, &build_speech(cfg)),
+        "advanced" => settings_env::apply_env_host_with(runner, os, &build_env(cfg)),
         _ => return None,
     })
 }
@@ -3077,16 +3560,23 @@ pub fn apply_write(
                             .map(|native| (native.to_string(), v))
                     })
                     .collect();
-            return Ok(
-                match settings_applet_backends::sync_module(
-                    &settings_applet_backends::default_roots(),
-                    module,
-                    &overrides,
-                ) {
-                    Ok(report) => format!("{} stored as {value}; {}", row.label, report.suffix()),
-                    Err(e) => format!("{} stored as {value} (backend sync failed: {e})", row.label),
-                },
-            );
+            let synced = match settings_applet_backends::sync_module(
+                &settings_applet_backends::default_roots(),
+                module,
+                &overrides,
+            ) {
+                Ok(report) => format!("{} stored as {value}; {}", row.label, report.suffix()),
+                Err(e) => format!("{} stored as {value} (backend sync failed: {e})", row.label),
+            };
+            // Explorer options / speech / advanced are also host
+            // surfaces: after the backend state syncs, apply it
+            // to the host and report both outcomes.
+            if is_host_module(module) {
+                if let Some(suffix) = host_write_suffix(module) {
+                    return Ok(format!("{synced}{suffix}"));
+                }
+            }
+            return Ok(synced);
         }
     }
     if row.id == "ext.devices.bluetooth.discoverable" {
@@ -3735,6 +4225,162 @@ mod tests {
             );
             assert!(!out.applied(), "{module} must not claim applied");
         }
+    }
+
+    #[test]
+    fn round2_builders_reconstruct_from_overrides_and_core() {
+        let mut cfg = Config::new();
+        let set = |cfg: &mut Config, k: &str, v: &str| {
+            cfg.set(k, ConfigValue::String(v.into()));
+        };
+        // Notifications: text-form page, toggle spellings.
+        set(&mut cfg, "ext.notifications.global.banners_enabled", "off");
+        set(&mut cfg, "ext.notifications.lock.show_notifications", "off");
+        let n = build_notifications(&cfg);
+        assert!(!n.global.banners_enabled);
+        assert!(!n.lock_screen.show_notifications);
+        // Power: choice label, percent stepper, core timeout.
+        set(&mut cfg, "ext.power.power.profile.battery", "Performance");
+        set(&mut cfg, "ext.power.power.saver.threshold", "25%");
+        cfg.set("power.screen_off_min", ConfigValue::Integer(5));
+        let p = build_power(&cfg);
+        assert_eq!(
+            p.profile.on_battery,
+            settings_power::PowerProfile::Performance
+        );
+        assert_eq!(p.saver.threshold_pct, 25);
+        assert_eq!(p.timeouts.on_ac.screen_off_min, Some(5));
+        // Devices / gaming / accounts native-id mapping + core.
+        set(&mut cfg, "ext.devices.autoplay.enabled", "off");
+        set(&mut cfg, "ext.gaming.gaming.captures.enabled", "off");
+        cfg.set("gaming.game_mode", ConfigValue::Bool(true));
+        set(&mut cfg, "ext.accounts.accounts.sync.enabled", "on");
+        cfg.set(
+            "accounts.require_password_on_wake",
+            ConfigValue::Bool(false),
+        );
+        assert!(!build_devices(&cfg).autoplay_enabled);
+        let g = build_gaming(&cfg);
+        assert!(!g.captures.enabled);
+        assert!(g.game_mode.enabled, "core game mode overlays");
+        let a = build_accounts(&cfg);
+        assert!(a.sync.enabled);
+        assert!(!a.sign_in.require_signin_on_wake, "core wake overlay");
+        // Personalization: choice label slug + core reduce motion.
+        set(
+            &mut cfg,
+            "ext.personalization.personalization.taskbar.alignment",
+            "Center",
+        );
+        set(
+            &mut cfg,
+            "ext.personalization.personalization.effects.transparency",
+            "off",
+        );
+        cfg.set("accessibility.reduce_motion", ConfigValue::Bool(true));
+        let pers = build_personalization(&cfg);
+        assert_eq!(
+            pers.taskbar.alignment,
+            settings_personalization::TaskbarAlignment::Center
+        );
+        assert!(!pers.effects.transparency);
+        assert!(pers.effects.reduce_motion, "core reduce-motion overlay");
+        // Sound / display / system update.
+        set(&mut cfg, "ext.sound.sound.mic_enabled", "off");
+        set(&mut cfg, "ext.sound.sound.system_sounds_volume", "30%");
+        set(&mut cfg, "ext.display.lock_on_sleep", "off");
+        set(
+            &mut cfg,
+            "ext.system_update.clipboard.history_enabled",
+            "off",
+        );
+        cfg.set("update.channel", ConfigValue::String("beta".into()));
+        let snd = build_sound(&cfg);
+        assert!(!snd.mic_privacy.microphone_enabled);
+        assert_eq!(snd.system_sounds.volume.percent, 30);
+        assert!(!build_display(&cfg).lock_on_sleep);
+        let upd = build_system_update(&cfg);
+        assert!(!upd.clipboard.history_enabled);
+        assert_eq!(
+            upd.update.channel,
+            settings_system_update::UpdateChannel::Beta
+        );
+        // Applet pages: overrides overlay the model defaults.
+        set(
+            &mut cfg,
+            "ext.explorer_options.explorer.show_hidden_files",
+            "on",
+        );
+        set(&mut cfg, "ext.speech.speech.dictation_enabled", "on");
+        set(&mut cfg, "ext.advanced.env.expand_preview", "off");
+        assert!(build_explorer_options(&cfg).show_hidden_files);
+        assert!(build_speech(&cfg).dictation_enabled);
+        assert!(!build_env(&cfg).expand_preview);
+        // A parser-rejected override is dropped, not fatal, and
+        // does not discard the rest of the page.
+        set(&mut cfg, "ext.sound.sound.mic_access_mode", "bogus-mode");
+        assert!(!build_sound(&cfg).mic_privacy.microphone_enabled);
+    }
+
+    #[test]
+    fn round2_host_outcome_runs_executor_legs() {
+        use crate::settings_backends::{CommandOutput, MockRunner};
+        use crate::settings_personalization::OsKind;
+        // Notifications banners off must reach the GNOME leg.
+        let mut cfg = Config::new();
+        cfg.set(
+            "ext.notifications.global.banners_enabled",
+            ConfigValue::String("off".into()),
+        );
+        let mock = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.notifications",
+                    "show-banners",
+                    "false",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.notifications",
+                    "show-banners",
+                ],
+                CommandOutput::ok("false\n"),
+            );
+        let out = host_apply_outcome("notifications", &cfg, &mock, OsKind::Linux).unwrap();
+        assert!(
+            mock.calls()
+                .iter()
+                .any(|c| c.join(" ").contains("show-banners false")),
+            "banners leg ran: {:?}",
+            mock.calls()
+        );
+        assert!(out.message.contains("banners"), "{}", out.message);
+        // Every round-2 module is a host module with a page.
+        for module in [
+            "notifications",
+            "power",
+            "devices",
+            "gaming",
+            "accounts",
+            "personalization",
+            "sound",
+            "display",
+            "system_update",
+            "explorer_options",
+            "speech",
+            "advanced",
+        ] {
+            assert!(is_host_module(module), "{module}");
+            assert!(page_for_module(module).is_some(), "{module} page");
+            assert!(is_host_button_id(&host_apply_row_id(module)), "{module}");
+        }
+        assert_eq!(HOST_MODULES.len(), 20);
     }
 
     #[test]

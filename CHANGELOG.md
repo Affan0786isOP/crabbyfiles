@@ -7,6 +7,28 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Settings round-2 host-executor registry wiring (2026-12-19)
+- **All twenty host surfaces wired end to end**: the twelve
+  round-2 executors (notifications, power, devices, gaming,
+  accounts, personalization, sound, display, system &
+  update, explorer options, speech, advanced/environment)
+  now run through the same single
+  `settings_registry::host_apply_outcome` entry point as
+  round 1 — every confirmed write and each page's localized
+  "Apply to host now" button. Model reconstruction from
+  persisted overrides (native-id to model-key mapping,
+  choice labels slugified, on/off and percent translated,
+  parser-rejected values dropped rather than poisoning the
+  page), core-value overlays (power, bluetooth/printer,
+  game mode/capture, auto-login, reduce-motion/taskbar
+  clock, volume/mute, update channel), applet-backend
+  state for explorer options/speech/advanced, no
+  double-apply for rows with their own backend leg, and
+  one confirmation-gated `host.<module>` batch step per
+  changed round-2 surface. MockRunner/fixture evidence
+  only; real-host proof owed. Salvaged from the 19:41
+  chief lane-5 bundle and landed on current main.
+
 ### Fold-in recount + Remy Leap-12 / compat union landing (2026-12-19)
 - **Shared-file truth recount (chief lane 5 integrator)**:
   gallery re-measured at **2,163 PNGs** on disk
