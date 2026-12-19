@@ -92,6 +92,7 @@ use crabby_compat::vm_firmware::{
 use crabby_compat::vm_resources::{
     assess_resources, probe_host_resources, render_resource_plan, render_resource_status,
 };
+use crabby_compat::vm_clone::{plan_vm_clone, render_vm_clone};
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, load_image_registry_file, parse_image_size,
     parse_qemu_snapshot_list, plan_clone_image, plan_create_image, plan_resize_image,
@@ -3277,6 +3278,34 @@ fn vm_resources_cli(args: &[String]) -> ExitCode {
         if slot.is_some() {
         *slot = Some(value.as_str());
         rest = tail;
+/// `vm clone <registry.txt> <name> <new-name> --disk FILE
+/// [--strip-unique] [--execute]` — clone a registered spec
+/// under a new name pointing at a new disk. Spec only: the
+/// disk image itself is never copied (that is `image clone`
+/// territory, against the image registry). Dry run unless
+/// `--execute`, which registers the clone spec and saves the
+/// registry; a missing registry is refused, never created.
+/// Arguments are validated strictly (exit 2) before the
+/// registry is read, same rule as `vm control`/`vm guest`.
+fn vm_clone_cli(args: &[String]) -> ExitCode {
+    let mut disk: Option<&str> = None;
+    let mut strip_unique = false;
+    let mut i = 2;
+        match args[i].as_str() {
+            "--disk" => {
+                if disk.is_some() {
+                let Some(v) = args
+                else {
+                disk = Some(v);
+            "--strip-unique" => {
+                if strip_unique {
+                strip_unique = true;
+    let (Some(registry_file), Some(name), Some(new_name)) =
+        (positional.first(), positional.get(1), positional.get(2))
+    if positional.len() > 3 {
+    let Some(disk) = disk else {
+        eprintln!("--disk FILE is required (the clone spec points at it; nothing is copied)");
+    let (mut registry, skipped, existed) = match load_vm_registry_file(&file) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("refused: {e}");
@@ -4012,7 +4041,6 @@ fn vm_resources_cli(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
     let fw = match firmware_from_spec(spec) {
         Ok(fw) => fw,
-    };
             let status = probe_firmware(fw);
             print_rendered(&render_firmware_plan(name, fw, &status));
             print_rendered(&render_firmware_status(name, fw, &status));
@@ -4037,6 +4065,26 @@ fn vm_resources_cli(args: &[String]) -> ExitCode {
             let fit = assess_resources(spec, &host).is_fit();
             print_report(render_resource_status(spec, &host));
             if fit {
+            "refused: no VM registry file at {}; register a VM first with \
+             vm registry add (clone never creates the registry)",
+    let Some(source) = registry.get(name).cloned() else {
+            "refused: no VM named {name:?} in {}; run vm registry list {} \
+             to see the registered VMs",
+    // Duplicate new name is refused before anything is
+    // planned or written, dry run included; registry.add
+    // would refuse it too, but only after a dry run had
+    // already printed a plan that cannot land.
+    if registry.get(new_name).is_some() {
+            "refused: a VM named {new_name:?} is already registered in {}; \
+             remove it first or pick another new name",
+    let plan = match plan_vm_clone(&source, new_name, std::path::Path::new(disk), strip_unique) {
+    if execute {
+        if let Err(e) = registry.add(plan.spec.clone()) {
+        if let Err(e) = save_vm_registry_file(&file, &registry) {
+    let text = render_vm_clone(name, &plan, execute);
+    print!("{text}");
+    if !text.ends_with('\n') {
+        println!();
 }
 
 fn vm_registry_cli(args: &[String]) -> ExitCode {
@@ -4697,6 +4745,7 @@ fn main() -> ExitCode {
         Some("vm") if args.get(1).map(String::as_str) == Some("firmware") => vm_firmware_cli(&args),
         Some("vm") if args.get(1).map(String::as_str) == Some("resources") => {
             vm_resources_cli(&args)
+        Some("vm") if args.get(1).map(String::as_str) == Some("clone") => vm_clone_cli(&args),
         Some("vm-plan") => {
             let Some((
                 guest,

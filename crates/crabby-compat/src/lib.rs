@@ -178,6 +178,7 @@ pub use vm_resources::{
     assess_resources, parse_meminfo, probe_host_resources, render_resource_plan,
     render_resource_status, Fit, HostResources, KvmState, ResourceAssessment,
 };
+pub use vm_clone::{plan_vm_clone, render_vm_clone, VmClonePlan};
 pub use vmimage::{
     execute_image_plan, image_command_plan, inspect_image, load_image_registry_file,
     parse_image_size, parse_qcow2_header, parse_qemu_snapshot_list, plan_clone_image,

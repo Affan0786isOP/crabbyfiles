@@ -63,6 +63,8 @@ gaming import <settings.txt> [--program <exe>] |
   reset-vars --template FILE --state stopped [--execute] |
   vm resources <registry.txt> <name> plan|status
   [--meminfo PATH] [--kvm-path PATH] |
+  vm clone <registry.txt> <name> <new-name> --disk FILE
+  [--strip-unique] [--execute] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -1475,6 +1477,32 @@ refuse to launch, and `assoc decide` stays decision-only.
   Evidence is fixture CLI tests (injected meminfo and a
   regular-file KVM stand-in, fit/unfit/strict-args);
   live QEMU proof on KVM hardware is still owed.
+  Cloning a registered spec has the same managed shape:
+  `vm clone <registry.txt> <name> <new-name> --disk FILE
+  [--strip-unique] [--execute]` copies the saved spec
+  under a new name pointing at the new disk, dry-run by
+  default; `--execute` registers the clone spec and saves
+  the registry, nothing more. Spec only: the disk image
+  itself is not copied, created, or verified — preparing
+  the clone's disk (for example via `image clone` against
+  the image registry, or a fresh install) is the
+  operator's step, and a clone registered against a disk
+  that does not exist will not boot until it does. A
+  duplicate new name, the source's own disk, an unknown
+  source name, and a missing registry file (never
+  created) are all refused; arguments are validated
+  strictly (exit 2) before the registry is read. Host
+  resources only one VM may own (the source's sockets
+  and the like) are not silently shared with the clone:
+  a source carrying them is refused unless
+  `--strip-unique` drops them from the clone spec, and
+  the render says what was stripped, so the clone is
+  re-registered with its own endpoints before it gets a
+  managed channel. Evidence is fixture CLI tests
+  (dry-run byte-for-byte, executed registration,
+  same-disk/duplicate/unknown/missing refusals,
+  strip-unique, strict args); no cloned VM has been
+  booted under live QEMU, and that proof is still owed.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is
