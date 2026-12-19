@@ -381,7 +381,20 @@ pub fn reconstruct(source: &Canvas, nnf: &Nnf) -> Option<Canvas> {
     }
     let (tw, th) = (nnf.target_width as usize, nnf.target_height as usize);
     let n = tw.checked_mul(th)?;
-    if n > MAX_PATCH_PIXELS || nnf.matches.len() != n {
+    if n == 0 || n > MAX_PATCH_PIXELS || nnf.matches.len() != n || nnf.distances.len() != n {
+        return None;
+    }
+    // The fields are public: a hand-forged field may carry
+    // match centres outside the source. Reject those rather
+    // than clamping — `sx as i32 + dx` overflows for sx near
+    // u32::MAX (debug panic, silently wrong sample in
+    // release), and an out-of-range centre is a corrupt
+    // field, not a vote to salvage.
+    if nnf
+        .matches
+        .iter()
+        .any(|&(sx, sy)| sx >= source.width || sy >= source.height)
+    {
         return None;
     }
     let (sw, sh) = (source.width as usize, source.height as usize);
@@ -492,9 +505,13 @@ pub fn exemplar_inpaint(canvas: &Canvas, hole: &[bool], patch_radius: u32) -> Op
     }
     let r = patch_radius.clamp(1, MAX_PATCH_RADIUS) as i32;
     let patch_area = (2 * r as usize + 1).pow(2);
-    // Each fill step searches all source centres; steps are
-    // roughly hole/patch_area but bounded by hole pixels.
-    let work = hole_count.checked_mul(n)?.checked_mul(patch_area)? / patch_area.max(1);
+    // Each fill step searches all source centres and
+    // compares a whole patch at each, and there can be up
+    // to hole_count steps (each fills at least one pixel).
+    // Charge hole * n * patch_area: dividing patch_area
+    // back out understated the work by up to 1089x at
+    // radius 16.
+    let work = hole_count.checked_mul(n)?.checked_mul(patch_area)?;
     if work > 1_073_741_824 {
         return None;
     }
@@ -809,5 +826,48 @@ mod tests {
         assert!(nnf.mean_distance() < 0.05);
         let wrong_source = texture(16, 16, 3);
         assert!(reconstruct(&wrong_source, &nnf).is_none());
+    }
+
+    #[test]
+    fn forged_nnf_refused_not_panicking() {
+        // Regression (Glint Leap-13 review): Nnf fields are
+        // public; match centres outside the source must be
+        // refused. sx near u32::MAX used to overflow
+        // `sx as i32 + dx` (debug panic / wrong sample).
+        let source = texture(32, 32, 9);
+        let base = patchmatch(&source, &source, 2, 3, 5).unwrap();
+        assert!(reconstruct(&source, &base).is_some());
+        for bad in [(u32::MAX, 0), (0, u32::MAX), (32, 0), (0, 32), (1000, 1000)] {
+            let mut nnf = base.clone();
+            nnf.matches[0] = bad;
+            assert!(reconstruct(&source, &nnf).is_none(), "match {bad:?}");
+        }
+        // Length-mismatched distances are a corrupt field too.
+        let mut nnf = base.clone();
+        nnf.distances.truncate(3);
+        assert!(reconstruct(&source, &nnf).is_none());
+        // Forged radius is clamped, not a hang or panic.
+        let mut nnf = base;
+        nnf.radius = u32::MAX;
+        assert!(reconstruct(&source, &nnf).is_some());
+    }
+
+    #[test]
+    fn exemplar_work_cap_includes_patch_area() {
+        // Regression (Glint Leap-13 review): the work
+        // estimate used to divide patch_area back out,
+        // understating by up to 1089x at radius 16. This
+        // hole passed the old estimate (1024 x 16384) but is
+        // ~18B patch comparisons at radius 16.
+        let c = texture(128, 128, 3);
+        let mut hole = vec![false; 128 * 128];
+        for y in 48..80 {
+            for x in 48..80 {
+                hole[y * 128 + x] = true;
+            }
+        }
+        assert!(exemplar_inpaint(&c, &hole, 16).is_none());
+        // The same hole at a small radius is within budget.
+        assert!(exemplar_inpaint(&c, &hole, 2).is_some());
     }
 }
