@@ -34,6 +34,18 @@ pub const MAX_HISTORY_SCAN_ENTRIES: usize = 512;
 /// the codecs. Without it, 512 entries at the 1 MiB input
 /// cap meant ~512 MiB of LZ+Huffman work per call.
 pub const MAX_HISTORY_SCAN_BYTES: usize = 4 << 20;
+/// Total input bytes one history report may feed through
+/// sensitivity detection (`Entry::is_sensitive`, i.e.
+/// `looks_sensitive` for flag-false entries: dozens of
+/// full-text passes plus a lowercase copy). Every entry
+/// reaching that check is charged its full length against
+/// this budget, whether it turns out sensitive or not;
+/// charging only included entries left flag-false
+/// secret-looking entries uncharged, so 4096 examined
+/// ~1 MiB entries meant ~4 GiB of scan input per call.
+/// An entry that would exceed the remaining budget is
+/// skipped unscanned and never included unchecked.
+pub const MAX_HISTORY_SENSITIVITY_SCAN_BYTES: usize = MAX_HISTORY_SCAN_BYTES;
 /// Entries examined (including sensitive/oversized skips)
 /// per history report, so a huge history cannot make the
 /// scan itself unbounded.
@@ -714,6 +726,12 @@ pub fn compress_entry(entry: &Entry) -> Result<(Vec<u8>, CompressReport), String
 /// Aggregate compression potential over the non-sensitive
 /// history. Sensitive entries are excluded and never
 /// counted; oversized entries are skipped, not truncated.
+/// Total codec input and total sensitivity-scan input are
+/// each capped (see `MAX_HISTORY_SCAN_BYTES` and
+/// `MAX_HISTORY_SENSITIVITY_SCAN_BYTES`); entries past a
+/// cap are skipped, never included unchecked, so the
+/// report may cover only a prefix-sized subset of a large
+/// history.
 pub fn history_compression_report(history: &History) -> HistoryCompressionReport {
     let mut scanned = 0usize;
     let mut original = 0usize;
@@ -721,19 +739,43 @@ pub fn history_compression_report(history: &History) -> HistoryCompressionReport
     let mut savings: Vec<(usize, u64)> = Vec::new();
     let mut mode_counts: Vec<(CompressMode, usize)> = Vec::new();
     let mut examined = 0usize;
+    let mut sensitivity_scan_bytes = 0usize;
     for entry in history.entries.iter() {
         if scanned >= MAX_HISTORY_SCAN_ENTRIES || examined >= MAX_HISTORY_EXAMINED_ENTRIES {
             break;
         }
         examined += 1;
-        // Length first: oversized entries are skipped
+        // A set flag excludes the entry in O(1):
+        // `is_sensitive` short-circuits before any text
+        // scan, so flag-true entries are charged nothing.
+        if entry.sensitive {
+            continue;
+        }
+        // Length next: oversized entries are skipped
         // without paying a sensitivity scan over them, and
-        // the cumulative byte budget bounds total codec
-        // work. Sensitive entries stay excluded throughout.
+        // the cumulative codec byte budget bounds total
+        // codec work. Sensitive entries stay excluded
+        // throughout.
         if entry.text.len() > MAX_COMPRESS_INPUT_BYTES
             || original.saturating_add(entry.text.len()) > MAX_HISTORY_SCAN_BYTES
-            || entry.is_sensitive()
         {
+            continue;
+        }
+        // Charge the sensitivity scan before running it,
+        // whatever its outcome: a flag-false secret-looking
+        // entry costs a full `looks_sensitive` pass and
+        // then is excluded, so charging only included
+        // entries left that work unbounded. An entry over
+        // the remaining budget is skipped unscanned (a
+        // later, smaller entry may still fit) and is never
+        // included unchecked.
+        if sensitivity_scan_bytes.saturating_add(entry.text.len())
+            > MAX_HISTORY_SENSITIVITY_SCAN_BYTES
+        {
+            continue;
+        }
+        sensitivity_scan_bytes += entry.text.len();
+        if entry.is_sensitive() {
             continue;
         }
         let Ok((bytes, report)) = compress_bytes(entry.text.as_bytes()) else {
@@ -782,6 +824,21 @@ mod tests {
             sensitive,
             copy_count: 1,
         }
+    }
+
+    /// Flag-false but secret-looking entry of exactly `len`
+    /// bytes: only a full `looks_sensitive` scan over the
+    /// text can exclude it, so it must be charged for that
+    /// scan work.
+    fn secret_looking_entry(id: u64, len: usize) -> Entry {
+        let prefix = "api_key = abc123secret ";
+        assert!(len > prefix.len());
+        let text = format!("{prefix}{}", "x".repeat(len - prefix.len()));
+        assert_eq!(text.len(), len);
+        let mut e = entry(&text, false);
+        e.id = id;
+        assert!(!e.sensitive);
+        e
     }
 
     fn roundtrip(data: &[u8]) -> CompressReport {
@@ -1007,6 +1064,61 @@ mod tests {
         let report = history_compression_report(&history);
         assert_eq!(report.scanned, 1);
         assert_eq!(report.best_entry_ids, vec![7]);
+    }
+
+    #[test]
+    fn history_report_flag_false_sensitive_entries_consume_scan_budget() {
+        // Regression: flag-false secret-looking entries were
+        // excluded only after a full sensitivity scan, yet
+        // charged nothing, so thousands of ~1 MiB entries
+        // meant gigabytes of scan input per report. The
+        // first entries must exhaust the scan budget; the
+        // plain tail entry then cannot be checked, so it is
+        // skipped rather than included unchecked (on the old
+        // code it was scanned and included: scanned == 1).
+        let mut history = History::new(100);
+        let secrets = MAX_HISTORY_SENSITIVITY_SCAN_BYTES / MAX_COMPRESS_INPUT_BYTES + 2;
+        for i in 0..secrets {
+            history
+                .entries
+                .push(secret_looking_entry(i as u64 + 1, MAX_COMPRESS_INPUT_BYTES));
+        }
+        let mut plain = entry(&"repeat me ".repeat(100), false);
+        plain.id = 999;
+        history.entries.push(plain);
+        let report = history_compression_report(&history);
+        assert_eq!(report.scanned, 0, "{report:?}");
+        assert_eq!(report.original_bytes, 0, "{report:?}");
+        assert!(report.best_entry_ids.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn history_report_skips_over_scan_budget_entry_but_checks_smaller_later() {
+        // Skip, not stop: an entry that would exceed the
+        // remaining scan budget is skipped unscanned (and
+        // never included), while a later entry that fits the
+        // remaining budget is still sensitivity-checked and
+        // may be included.
+        let mut history = History::new(100);
+        for i in 0..3u64 {
+            history
+                .entries
+                .push(secret_looking_entry(i + 1, MAX_COMPRESS_INPUT_BYTES));
+        }
+        history
+            .entries
+            .push(secret_looking_entry(4, MAX_COMPRESS_INPUT_BYTES / 2));
+        // 3.5 MiB charged; this 1 MiB entry exceeds the
+        // 4 MiB scan budget and must be skipped unscanned.
+        history
+            .entries
+            .push(secret_looking_entry(5, MAX_COMPRESS_INPUT_BYTES));
+        let mut plain = entry(&"repeat me ".repeat(100), false);
+        plain.id = 999;
+        history.entries.push(plain);
+        let report = history_compression_report(&history);
+        assert_eq!(report.scanned, 1, "{report:?}");
+        assert_eq!(report.best_entry_ids, vec![999], "{report:?}");
     }
 
     #[test]
