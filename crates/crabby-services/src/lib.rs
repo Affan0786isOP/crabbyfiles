@@ -507,7 +507,7 @@ pub fn parse_launchctl_list(text: &str) -> Vec<Service> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in text.lines().take(8192) {
         let mut it = line.split_whitespace();
-        let (Some(pid), Some(_status), Some(label)) = (it.next(), it.next(), it.next()) else {
+        let (Some(pid), Some(status), Some(label)) = (it.next(), it.next(), it.next()) else {
             continue;
         };
         if pid == "PID" || validate_service_id(label).is_err() || !seen.insert(label.into()) {
@@ -521,6 +521,11 @@ pub fn parse_launchctl_list(text: &str) -> Vec<Service> {
             .filter(|p| *p != 0 && *p <= i32::MAX as u32);
         svc.state = if svc.main_pid.is_some() {
             ServiceState::Running
+        } else if status.parse::<i64>().is_ok_and(|s| s != 0) {
+            // launchctl Status is the last exit status: a crashed
+            // or signalled job is Failed, not merely Stopped, or
+            // health reports no failures for it.
+            ServiceState::Failed
         } else {
             ServiceState::Stopped
         };
@@ -1359,6 +1364,11 @@ pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, Strin
         if out.timed_out {
             return Err("systemctl timed out after 10s".into());
         }
+        if out.truncated {
+            return Err(
+                "systemctl show output exceeded the capture cap; refusing partial detail".into(),
+            );
+        }
         if !out.status.success() {
             if let Some(d) = unitfiles::unit_file_detail(id) {
                 return Ok(d);
@@ -1875,7 +1885,9 @@ pub(crate) struct BoundedOutput {
 #[allow(dead_code)]
 impl BoundedOutput {
     pub fn success(&self) -> bool {
-        !self.timed_out && self.status.success()
+        // Truncated output is a partial listing/detail, never a
+        // complete one (a failed unit may be past the cut).
+        !self.timed_out && !self.truncated && self.status.success()
     }
     pub fn stdout_text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
@@ -2053,7 +2065,9 @@ mod chunk3_guard_tests {
         )
         .unwrap();
         assert!(!out.timed_out, "stderr spew false-timed-out");
-        assert!(out.success());
+        // Process succeeded but output was truncated: not a
+        // complete result, so success() must say so.
+        assert!(out.status.success() && !out.success());
         assert!(out.stderr.len() <= 4096 && out.truncated);
         assert!(out.stdout_text().contains("done"));
     }
@@ -2719,5 +2733,17 @@ mod chunk3_audit_tests {
         assert_eq!(gate.audit_dropped(), 6);
         assert_eq!(gate.audit[0].seq, 7);
         assert!(gate.audit[0].outcome.chars().count() <= AUDIT_FIELD_CAP);
+    }
+
+    #[test]
+    fn proof5_launchctl_crashed_is_failed() {
+        let svcs = parse_launchctl_list(
+            "PID\tStatus\tLabel\n-\t1\tcom.example.crashed\n-\t0\tcom.example.clean\n123\t0\tcom.example.running\n-\t-9\tcom.example.signalled\n",
+        );
+        let state = |id: &str| svcs.iter().find(|s| s.id == id).unwrap().state;
+        assert_eq!(state("com.example.crashed"), ServiceState::Failed);
+        assert_eq!(state("com.example.signalled"), ServiceState::Failed);
+        assert_eq!(state("com.example.clean"), ServiceState::Stopped);
+        assert_eq!(state("com.example.running"), ServiceState::Running);
     }
 }
