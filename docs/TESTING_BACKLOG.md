@@ -1064,7 +1064,24 @@ app, the testing still owed before the app can be called done.
       log a skip at rc0, idempotent already-ready, interrupted
       staging repaired config-untouched; fixture-tested in
       validate-distro.sh. Timeshift still needs the user's
-      backup-device choice; subvolume conversion + real
+      backup-device choice; subvolume conversion landed
+      below, real snapshot/rollback proof stays owed below
+- [x] `/.snapshots` btrfs subvolume creation/conversion
+      (2026-12-18, glint): --apply creates .snapshots as a
+      subvolume (0750) when the btrfs binary is present and
+      falls back to a plain dir + owed note (still rc0) on
+      create failure or absent btrfs; --convert-subvolume
+      converts an empty plain dir, reports an existing
+      subvolume at rc0, and refuses non-empty (snapshot data
+      never moved; manual conversion), absent btrfs, no
+      snapper config, symlink, missing/non-directory and
+      non-root, with create failure restoring a plain 0750
+      dir; --boot-apply converts a staged empty plain dir,
+      logs conversion still owed at rc0 for non-empty/absent
+      btrfs, and its repair path creates a subvolume;
+      --status names subvolume/plain/non-empty-plain.
+      Fixture evidence only (fake btrfs in
+      validate-distro.sh); first real snapper run + real
       snapshot/rollback proof stay owed below
 - [x] Helper security review (2026-12-18, glint): validation
       core, sandbox executor, GUI client and wizard bridge
@@ -1131,6 +1148,19 @@ app, the testing still owed before the app can be called done.
       running and saves per job start/done/failure to
       `Completed`. Fixture evidence only, offline; the
       real-execution item below stays owed
+- [x] Installer recovery surface (2026-12-18, glint):
+      `recovery_surface` probes a journal path seam
+      (`--recovery-journal` / `CRABBY_INSTALL_JOURNAL`, no
+      guessed default) and surfaces the classifier verdict
+      as a Welcome-step banner + read-only
+      `--recovery-notice PATH` (strict rc2 args, exit 1
+      only for corrupt); corrupt journals reported never
+      ignored, missing shows nothing, resume disabled
+      until identity re-probed verified, execution stays
+      gate-refused; Light/Dark/Glass renders (gallery
+      2139); installer 235 lib + 17 bin tests, offline.
+      Fixture evidence only; identity re-probe wiring and
+      real-execution item below stay owed
 - [ ] Helper writes the recovery journal during real
       execution + real recovery resume proof: journal
       placement (target vs live medium) settled, resume
@@ -1157,14 +1187,18 @@ app, the testing still owed before the app can be called done.
 - [ ] Update channel design + proof (gate 6): Debian +
       Crabby repo; signing/spending need Roshan
 - [ ] Real snapper snapshot + rollback proof on an installed
-      btrfs root: `crabby-snapshot-setup` staging
-      (status/plan/apply, live/non-btrfs/absent-snapper/
-      existing-config/symlink refusals, config + `/.snapshots`
-      creation) is fixture-tested in `validate-distro.sh`
-      only; convert `/.snapshots` to a real btrfs subvolume,
-      take a snapshot, roll back, and boot the rolled-back
-      system before claiming update rollback works
-      (timeshift backup-device-choice flow likewise unproven)
+      btrfs root: `crabby-snapshot-setup` staging and
+      `/.snapshots` subvolume creation/conversion
+      (status/plan/apply/boot-apply/convert-subvolume,
+      live/non-btrfs/absent-snapper/existing-config/symlink
+      refusals, non-empty plain dir left to manual
+      conversion) are fixture-tested with a fake `btrfs` in
+      `validate-distro.sh` only; on a real installed system,
+      run snapper for the first time against the converted
+      subvolume, take a snapshot, roll back, and boot the
+      rolled-back system before claiming update rollback
+      works (timeshift backup-device-choice flow likewise
+      unproven)
 - [x] Screen-reader/keyboard model over installer wizard
       steps with probed (non-demo) data states (2026-12-18,
       glint): `a11y.rs` per-step roles/labels/focus order/
@@ -1702,6 +1736,42 @@ app, the testing still owed before the app can be called done.
       Bedtime, fixed-offset control stays allowed.
       Fixture evidence only; live real-tzdata proof stays
       in the applet-backends live-session item below
+- [x] Session input-device activity, metadata-only opt-in
+      (2026-12-18, glint): `SysfsProbe::with_input_activity_dir`
+      builder + CLI `--activity-input-dir PATH` (e.g.
+      `/dev/input`, strict rc2: duplicate/missing/empty value,
+      conflicts with `--touch-activity` producer mode).
+      Activity is seam-file mtime OR input-dir activity:
+      bounded scan of `event<digits>` entries' mtime metadata
+      only — input devices are never opened and no input
+      events are read; a missing/unreadable directory counts
+      as no activity. Packaged unit default unchanged
+      (seam-only, `--dry-run`; input dir is a drop-in opt-in,
+      documented in unit comments). Fixture-only evidence;
+      live-session proof (real `/dev/input` mtimes advancing
+      on actual keyboard/mouse use) stays owed in the
+- [x] Session-services status seam round 11 (2026-12-18,
+      glint): counts-only `session_services_status` seam
+      published by the loop on start/each tick/finish when
+      `--status-file PATH` is given (state, tick/action/
+      family/audit/status-error counts, next wake, dry-run
+      and family-child flags, epoch stamps; no names, paths,
+      or command text), publishing errors counted in
+      `status_errors` (loop summary + done line) and never
+      fatal; CLI reader `--status --status-file PATH` prints
+      one summary line (conflicts with every loop flag except
+      `--status-file`, `--status-file` conflicts with
+      `--touch-activity`, repeated/empty/value-less rc2,
+      load/parse failure exit 1); packaged unit publishes
+      `%t/crabby-session/status.txt` under its
+      `RuntimeDirectory` (still `--dry-run` by default) with
+      test-packaging pins + mutation fixtures (dropping
+      `--status-file`/`RuntimeDirectory` or desyncing the
+      seam path caught). crabby-shell 1010 lib + 35 bin tests pass offline.
+      Fixture/model evidence only — a live UI consumer and
+      live-session proof (real systemd user session
+      publishing and being read back) stay owed in the
+      live-session item below
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade
@@ -1713,8 +1783,13 @@ app, the testing still owed before the app can be called done.
       `session_services` with real input-device activity
       and blank/lock/suspend on a live session (runner +
       CLI landed round 7, packaged dry-run unit + touch
-      producer round 8, activity is seam-file only;
-      `--tz-file` DST offset resolution is synthetic-TZif
+      producer round 8, activity is the seam file and/or
+      the opt-in `--activity-input-dir` `event<digits>`
+      mtime metadata (devices never opened, no events read;
+      missing/unreadable dir = no activity) with fixture
+      evidence only — real `/dev/input` mtimes advancing on
+      actual keyboard/mouse use in a live session is still
+      owed; `--tz-file` DST offset resolution is synthetic-TZif
       fixture evidence only — a real system tzdata file
       across a live DST transition, incl. tzdata-update/
       zone-change restart behavior, is still owed), family session
@@ -1737,6 +1812,15 @@ app, the testing still owed before the app can be called done.
       clipboard both ways with echo suppression, feed diff,
       host shutdown) + end-to-end against host-side
       `guest-agent serve`; compat 198 lib tests
+- [x] Host serve status seam (`guest-agent serve
+      --status-file PATH`, also via `vm guest serve`;
+      2026-12-18, glint): counts-only strict snapshot
+      (atomic 0600, symlink refusal) tracking
+      listening/serving/ended/failed + cumulative counts
+      across sessions, `guest-agent status` strict reader,
+      unwritable-seam/bind-failure/corrupt refusals;
+      fixture/socket CLI evidence. Shell/UI consumer and
+      live guest item below still owed
 - [ ] Live guest verification: agent inside a real QEMU guest
       over the virtio-serial chardev (windows/clipboard seams
       fed by a real enumerator/bridge), reconnect across VM

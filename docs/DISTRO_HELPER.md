@@ -278,8 +278,12 @@ real partitioning, or booting; the QEMU install harness
   (next section), sandbox execution writes the journal as
   it runs (`--journal`), and an interrupted journaled
   sandbox run can be resumed (`--journal <path> --resume`);
-  real-execution journaling, journal placement and
-  recovery proof are likewise gates 4–5 work.
+  the wizard surfaces a probed journal on its Welcome step
+  (`recovery_surface`, `--recovery-journal` /
+  `CRABBY_INSTALL_JOURNAL`, read-only `--recovery-notice`),
+  with resume disabled until identity is re-probed
+  verified; real-execution journaling, journal placement
+  and recovery proof are likewise gates 4–5 work.
 - Nothing here is a hardware claim: probing verdicts are
   fixture- and VM-proven only until gate 5.
 

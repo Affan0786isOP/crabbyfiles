@@ -14,7 +14,8 @@
 //!   between ticks; [`SystemClock`] is the real one.
 //! - [`InputProbe`] supplies the power source and whether
 //!   activity was seen; [`SysfsProbe`] is the filesystem one
-//!   (power-supply sysfs plus an activity seam file, below).
+//!   (power-supply sysfs plus an activity seam file and/or
+//!   opt-in input-directory metadata, below).
 //! - Execution stays behind
 //!   [`crate::idle_actuators::ActuatorExecutor`]; pass
 //!   `CommandExecutor` for real, [`DryRunExecutor`] to record
@@ -31,11 +32,22 @@
 //!
 //! Honest limits:
 //!
-//! - Activity is an *activity seam file* only: some other
-//!   component (input watcher, compositor, unlock hook) must
-//!   touch the file for activity to be seen. This module
-//!   captures no input devices, reads no `/dev/input`, and
-//!   does not observe logind idle hints; with no seam file
+//! - Activity comes from an *activity seam file* and/or an
+//!   opt-in input directory, both metadata-only. For the
+//!   seam, some other component (input watcher, compositor,
+//!   unlock hook) must touch the file for activity to be
+//!   seen. For the input directory (see
+//!   [`SysfsProbe::with_input_activity_dir`]), only the
+//!   modification times of `event<N>` entries are stat'ed:
+//!   devices are never opened or read, so there is no
+//!   keystroke or input-event surface here at all, and
+//!   logind idle hints are not observed either. Whether
+//!   real `/dev/input` device mtimes actually advance on
+//!   activity in a live session is unproven and still owed
+//!   — evidence so far is fixture files only — and
+//!   `/dev/input` is usually readable only by root or the
+//!   `input` group, so an unreadable directory simply
+//!   reports no input activity. With neither source
 //!   configured, no activity is ever reported and idle
 //!   deadlines fire from the first tick's anchor.
 //! - The sysfs AC check is a heuristic over
@@ -59,6 +71,17 @@
 //!   `/etc/localtime` on its own. Evidence so far is
 //!   synthetic TZif fixtures; proof against real system
 //!   tzdata in a live session is still owed.
+//! - When `status_file` is configured, each lifecycle
+//!   transition publishes a counts-only snapshot to the
+//!   session-services status seam
+//!   ([`crate::session_services_status`]): `starting`
+//!   before the first tick, `running` after each tick,
+//!   `finished` when the loop returns. Publishing is
+//!   best-effort — a failure counts into
+//!   [`LoopSummary::status_errors`] and the loop continues;
+//!   the seam is a snapshot for readers, not liveness
+//!   proof, and a crashed run leaves a stale `running`
+//!   file behind.
 //! - A family block is counted and reported, and each tick's
 //!   family decision is published to the family-gate seam
 //!   (`applets/family-gate.txt`) by the tick itself, unless
@@ -76,7 +99,9 @@
 use crate::family_session::SessionEvent;
 use crate::idle_actuators::{ActuatorExecutor, ActuatorPlan};
 use crate::session_services::{SessionServices, SessionTickReport, TickInput};
+use crate::session_services_status::{publish_status, SessionServicesState, SessionServicesStatus};
 use crate::tz_database::TzDatabase;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -90,6 +115,24 @@ const MAX_POWER_SUPPLIES: usize = 64;
 /// Real values are a few bytes plus a newline; anything
 /// longer is not a value this module will act on.
 const MAX_ATTRIBUTE_BYTES: u64 = 64;
+/// Most input devices (`event<N>` entries) whose metadata
+/// is examined per activity check, and so also the most
+/// per-device mtimes remembered between checks. Real
+/// machines have a handful of evdev nodes; matching names
+/// are collected, sorted, and only then capped, so which
+/// devices count is deterministic even in a directory with
+/// more than this many. Devices beyond the cap are not
+/// seen at all.
+const MAX_INPUT_DEVICES: usize = 256;
+/// Most raw directory entries scanned for `event<N>` names
+/// per activity check, before the sort-and-cap above. This
+/// bounds the name scan itself against a hostile or
+/// pathological directory while leaving room for the
+/// non-device entries a real `/dev/input` carries
+/// (`by-id`, `by-path`, `mouse<N>`, ...); only the
+/// [`MAX_INPUT_DEVICES`] cap bounds how many entries are
+/// actually stat'ed.
+const MAX_INPUT_DIR_ENTRIES: usize = 4_096;
 
 /// Loop tuning. `max_ticks: None` runs until stopped
 /// externally; `Some(0)` runs no ticks at all.
@@ -100,13 +143,23 @@ const MAX_ATTRIBUTE_BYTES: u64 = 64;
 /// [`TzDatabase::offset_at`] for the tick's epoch wins (so
 /// DST transitions in the loaded TZif data are followed);
 /// otherwise the fixed `tz_offset_secs` is used for every
-/// tick. See the module docs for the honest limits.
+/// tick. When `status_file` is set, the loop publishes a
+/// counts-only snapshot there at each lifecycle transition
+/// (see [`crate::session_services_status`]); its parent
+/// directory must already exist. `status_dry_run` and
+/// `status_family_child_configured` are the flags recorded
+/// in that snapshot — the caller states them because the
+/// executor and family config live outside the loop. See
+/// the module docs for the honest limits.
 #[derive(Clone, Debug)]
 pub struct LoopOptions {
     pub max_ticks: Option<u64>,
     pub wake_cap_secs: i64,
     pub tz_offset_secs: i64,
     pub tz_database: Option<Arc<TzDatabase>>,
+    pub status_file: Option<PathBuf>,
+    pub status_dry_run: bool,
+    pub status_family_child_configured: bool,
 }
 
 impl LoopOptions {
@@ -128,6 +181,9 @@ impl Default for LoopOptions {
             wake_cap_secs: 60,
             tz_offset_secs: 0,
             tz_database: None,
+            status_file: None,
+            status_dry_run: false,
+            status_family_child_configured: false,
         }
     }
 }
@@ -141,7 +197,10 @@ impl Default for LoopOptions {
 /// family-gate seam (unchanged snapshots are deduped by the
 /// tick and do not count) and `family_gate_errors` counts
 /// ticks whose gate publish failed; `audit_errors` counts
-/// failed policy-audit writes.
+/// failed policy-audit writes; `status_errors` counts
+/// failed status-seam publishes (always zero when no
+/// `status_file` is configured, and a failed publish only
+/// appears in the seam itself on the next successful one).
 /// `last_next_wake_delay_secs` is the final tick's reported
 /// delay, or `None` when no tick ran (or the final tick
 /// reported nothing pending and no cap applied — the loop
@@ -156,6 +215,7 @@ pub struct LoopSummary {
     pub family_gate_publishes: u64,
     pub family_gate_errors: u64,
     pub audit_errors: u64,
+    pub status_errors: u64,
     pub last_next_wake_delay_secs: Option<i64>,
 }
 
@@ -213,21 +273,38 @@ pub trait InputProbe {
 
 /// Filesystem [`InputProbe`]: AC from a power-supply sysfs
 /// root (see [`on_ac_from_sysfs`]), activity from a seam
-/// file's modification time.
+/// file's modification time and/or, when opted in via
+/// [`SysfsProbe::with_input_activity_dir`], from the
+/// modification times of `event<N>` entries in an input
+/// directory. Activity is the OR of the two sources, and
+/// both are consulted on every check so each one's
+/// change-detection state stays current even when the
+/// other already reports activity.
 ///
-/// Activity is reported when the seam file's mtime (epoch
-/// seconds) is after `since_secs`, or when the mtime has
-/// changed since the previous check — the second clause
-/// catches touches within the same wall-clock second as the
-/// previous tick, at the cost of one spurious activity
-/// report if the file is touched for unrelated reasons. The
-/// first check has no previous mtime, so only the
-/// `since_secs` comparison applies and a long-untouched seam
-/// file does not read as fresh activity at startup. Only
-/// metadata is read, never the file's contents, and the
-/// link itself is stat'ed (`symlink_metadata`), not followed
-/// to its target. A missing or unreadable seam file, or no
-/// seam file configured, reports no activity.
+/// Seam activity is reported when the seam file's mtime
+/// (epoch seconds) is after `since_secs`, or when the
+/// mtime has changed since the previous check — the second
+/// clause catches touches within the same wall-clock
+/// second as the previous tick, at the cost of one
+/// spurious activity report if the file is touched for
+/// unrelated reasons. The first check has no previous
+/// mtime, so only the `since_secs` comparison applies and
+/// a long-untouched seam file does not read as fresh
+/// activity at startup. Only metadata is read, never the
+/// file's contents, and the link itself is stat'ed
+/// (`symlink_metadata`), not followed to its target. A
+/// missing or unreadable seam file, or no seam file
+/// configured, reports no seam activity.
+///
+/// Input-directory activity is metadata-only in the same
+/// spirit, and stricter: entries are stat'ed with
+/// `symlink_metadata` and never opened or read, so no
+/// keystrokes or input events are ever observed — only
+/// whether an `event<N>` node's mtime moved. See
+/// [`SysfsProbe::with_input_activity_dir`] for the exact
+/// rules and the module docs for the honest limits (live
+/// `/dev/input` mtime behavior unproven, permissions
+/// usually root/`input`-group only).
 #[derive(Clone, Debug)]
 pub struct SysfsProbe {
     power_root: PathBuf,
@@ -236,27 +313,78 @@ pub struct SysfsProbe {
     /// means no check has happened yet, inner `None` means
     /// the file was missing/unreadable at that check.
     last_activity_mtime: Option<Option<SystemTime>>,
+    /// Opt-in input directory (`/dev/input`-shaped); `None`
+    /// (the default) disables input-directory activity.
+    input_activity_dir: Option<PathBuf>,
+    /// Per-device mtimes at the previous input check, keyed
+    /// by entry name and pruned to the devices present at
+    /// that check, so hotplug churn cannot grow it beyond
+    /// [`MAX_INPUT_DEVICES`]. `None` means no baseline yet:
+    /// no check has happened, the directory was
+    /// missing/unreadable at the last check, or the
+    /// directory was (re)configured since.
+    last_input_mtimes: Option<BTreeMap<String, SystemTime>>,
 }
 
 impl SysfsProbe {
     /// `power_root` is a `/sys/class/power_supply`-shaped
     /// directory; `activity_file` is the seam file another
     /// component touches on user activity, if any.
+    /// Input-directory activity is disabled until
+    /// [`SysfsProbe::with_input_activity_dir`] opts in.
     pub fn new(power_root: PathBuf, activity_file: Option<PathBuf>) -> SysfsProbe {
         SysfsProbe {
             power_root,
             activity_file,
             last_activity_mtime: None,
+            input_activity_dir: None,
+            last_input_mtimes: None,
         }
     }
-}
 
-impl InputProbe for SysfsProbe {
-    fn on_ac(&self) -> bool {
-        on_ac_from_sysfs(&self.power_root)
+    /// Opt in to (or, with `None`, back out of)
+    /// input-directory activity from `dir`, a
+    /// `/dev/input`-shaped directory. Disabled by default.
+    ///
+    /// Each check scans at most [`MAX_INPUT_DIR_ENTRIES`]
+    /// raw entries for names that are exactly `event`
+    /// followed by one or more ASCII digits (`event0`,
+    /// `event12`; not `event`, `eventX`, `mouse0`, or
+    /// `by-id`), sorts the matching names, and examines at
+    /// most [`MAX_INPUT_DEVICES`] of them, so the counted
+    /// set is deterministic. Examination is
+    /// `symlink_metadata` only — a device is never opened
+    /// or read, so there is no keystroke/event surface —
+    /// and symlinks and directories are skipped; regular
+    /// files and character devices count.
+    ///
+    /// Activity is reported when a counted entry's mtime
+    /// (epoch seconds) is after `since_secs`, or when its
+    /// mtime has advanced since the previous check (the
+    /// seam's change-detection clause, so a touch within
+    /// the same wall-clock second still counts). A newly
+    /// appearing device counts only through the
+    /// `since_secs` comparison — hotplug alone, with an old
+    /// mtime, is not activity — and a removal is never
+    /// activity. The first check has no baseline, so
+    /// pre-existing old mtimes report nothing. A missing
+    /// or unreadable directory (the usual case for an
+    /// unprivileged process facing `/dev/input`) reports
+    /// no input activity and resets the baseline, so a
+    /// directory that later appears is treated as a first
+    /// check rather than a burst of changes.
+    ///
+    /// (Re)configuring the directory resets the baseline
+    /// for the same reason.
+    pub fn with_input_activity_dir(mut self, dir: Option<PathBuf>) -> SysfsProbe {
+        self.input_activity_dir = dir;
+        self.last_input_mtimes = None;
+        self
     }
 
-    fn activity_since(&mut self, since_secs: i64) -> bool {
+    /// Seam-file half of [`InputProbe::activity_since`];
+    /// see the struct docs for the rules.
+    fn seam_activity_since(&mut self, since_secs: i64) -> bool {
         let Some(activity_file) = &self.activity_file else {
             return false;
         };
@@ -278,6 +406,124 @@ impl InputProbe for SysfsProbe {
         // after being absent). The first check has no
         // baseline, so it cannot report a change.
         matches!(previous, Some(previous) if previous != Some(mtime))
+    }
+
+    /// Input-directory half of
+    /// [`InputProbe::activity_since`]; see
+    /// [`SysfsProbe::with_input_activity_dir`] for the
+    /// rules. Metadata only: nothing here opens or reads a
+    /// device.
+    fn input_activity_since(&mut self, since_secs: i64) -> bool {
+        let Some(dir) = &self.input_activity_dir else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            // Missing or unreadable (e.g. /dev/input
+            // permissions): no activity, and no baseline,
+            // so a later appearance reads as a first check.
+            self.last_input_mtimes = None;
+            return false;
+        };
+        // Collect matching names first, then sort and cap,
+        // so the counted set does not depend on the order
+        // the filesystem happens to list entries in.
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries.take(MAX_INPUT_DIR_ENTRIES) {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if is_input_event_name(name) {
+                names.push(name.to_string());
+            }
+        }
+        names.sort_unstable();
+        names.truncate(MAX_INPUT_DEVICES);
+        let mut current: BTreeMap<String, SystemTime> = BTreeMap::new();
+        for name in names {
+            let Ok(metadata) = std::fs::symlink_metadata(dir.join(&name)) else {
+                continue;
+            };
+            if !is_counted_input_file_type(metadata.file_type()) {
+                continue;
+            }
+            let Ok(mtime) = metadata.modified() else {
+                continue;
+            };
+            current.insert(name, mtime);
+        }
+        let previous = self.last_input_mtimes.replace(current.clone());
+        current.iter().any(|(name, mtime)| {
+            if epoch_secs(*mtime) > since_secs {
+                return true;
+            }
+            // Advanced since the previous check. A name the
+            // previous check did not see (hotplug, or the
+            // first check) has no baseline to advance from,
+            // and names only in the previous map are
+            // removals, which are not activity; replacing
+            // the map above already pruned them.
+            matches!(
+                previous.as_ref().and_then(|map| map.get(name)),
+                Some(previous_mtime) if mtime > previous_mtime
+            )
+        })
+    }
+}
+
+/// Whether `name` is an evdev node name: exactly `event`
+/// followed by one or more ASCII digits. `event0` and
+/// `event12` match; `event`, `eventX`, `event1x`, `mouse0`,
+/// and `by-id` do not.
+fn is_input_event_name(name: &str) -> bool {
+    match name.strip_prefix("event") {
+        Some(rest) => !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// Whether an input-directory entry counts toward activity:
+/// regular files (fixtures) and character devices (real
+/// evdev nodes) do; symlinks, directories, and everything
+/// else (FIFOs, sockets, block devices) do not. The
+/// metadata inspected here comes from `symlink_metadata`,
+/// so a symlink to a device still reads as a symlink and
+/// is skipped rather than followed.
+fn is_counted_input_file_type(file_type: std::fs::FileType) -> bool {
+    if file_type.is_symlink() || file_type.is_dir() {
+        return false;
+    }
+    if file_type.is_file() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        file_type.is_char_device()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+impl InputProbe for SysfsProbe {
+    fn on_ac(&self) -> bool {
+        on_ac_from_sysfs(&self.power_root)
+    }
+
+    fn activity_since(&mut self, since_secs: i64) -> bool {
+        // Both sources are consulted on every call, in
+        // full, before combining: short-circuiting on the
+        // first `true` would leave the other source's
+        // change-detection baseline stale and report its
+        // already-seen touch again on the next check.
+        let seam = self.seam_activity_since(since_secs);
+        let input = self.input_activity_since(since_secs);
+        seam || input
     }
 }
 
@@ -399,6 +645,45 @@ impl ActuatorExecutor for DryRunExecutor {
     }
 }
 
+/// Publish one lifecycle snapshot to `options.status_file`
+/// (a no-op when unset), counting a failure into
+/// `summary.status_errors` instead of propagating it: the
+/// seam must never stop the loop. The snapshot carries the
+/// counts as they stand before this publish, so a failure
+/// here is recorded by the next successful publish.
+fn publish_loop_status(
+    options: &LoopOptions,
+    summary: &mut LoopSummary,
+    state: SessionServicesState,
+    started_epoch_secs: i64,
+    updated_epoch_secs: i64,
+    next_wake_delay_secs: Option<i64>,
+) {
+    let Some(status_file) = &options.status_file else {
+        return;
+    };
+    let status = SessionServicesStatus {
+        state,
+        started_epoch_secs,
+        updated_epoch_secs,
+        ticks: summary.ticks,
+        executed: summary.executed,
+        refusals: summary.refusals,
+        failures: summary.failures,
+        family_blocks: summary.family_blocks,
+        family_gate_publishes: summary.family_gate_publishes,
+        family_gate_errors: summary.family_gate_errors,
+        audit_errors: summary.audit_errors,
+        status_errors: summary.status_errors,
+        next_wake_delay_secs,
+        dry_run: options.status_dry_run,
+        family_child_configured: options.status_family_child_configured,
+    };
+    if publish_status(status_file, &status).is_err() {
+        summary.status_errors = summary.status_errors.saturating_add(1);
+    }
+}
+
 /// Run the session services loop: tick `services` through
 /// `executor`, observing time from `clock` and power/activity
 /// from `probe`, until `options.max_ticks` ticks have run
@@ -426,6 +711,20 @@ impl ActuatorExecutor for DryRunExecutor {
 /// 1 means a report asking to tick again immediately still
 /// yields a one-second sleep, so a stuck deadline cannot
 /// busy-spin the loop.
+///
+/// When `options.status_file` is set, a counts-only
+/// snapshot is published there (see
+/// [`crate::session_services_status`]): `starting` before
+/// the first tick (zero counts, started and updated both
+/// the clock's now), `running` after each tick (cumulative
+/// counts, updated at that tick's now, the report's next
+/// wake delay), and `finished` when the loop returns
+/// (updated at the last tick's now, or the start when no
+/// tick ran; no next wake). Publish failures increment
+/// [`LoopSummary::status_errors`] and never stop the loop;
+/// a failed publish cannot record itself in the file, so
+/// the next successful publish carries the count. With no
+/// `status_file`, behavior is exactly as before.
 pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
     services: &mut SessionServices,
     executor: &mut E,
@@ -437,6 +736,22 @@ pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
     let wake_cap_secs = options.wake_cap_secs.max(1);
     let mut summary = LoopSummary::default();
     let mut previous_now: Option<i64> = None;
+    // The status seam's start stamp; read only when a
+    // status file is configured, so an unconfigured loop
+    // observes the clock exactly as before.
+    let started_epoch_secs = if options.status_file.is_some() {
+        clock.now_secs()
+    } else {
+        0
+    };
+    publish_loop_status(
+        options,
+        &mut summary,
+        SessionServicesState::Starting,
+        started_epoch_secs,
+        started_epoch_secs,
+        None,
+    );
     loop {
         if let Some(max_ticks) = options.max_ticks {
             if summary.ticks >= max_ticks {
@@ -482,6 +797,14 @@ pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
             .audit_errors
             .saturating_add(report.audit_errors.len() as u64);
         summary.last_next_wake_delay_secs = report.next_wake_delay_secs;
+        publish_loop_status(
+            options,
+            &mut summary,
+            SessionServicesState::Running,
+            started_epoch_secs,
+            now_secs,
+            report.next_wake_delay_secs,
+        );
         on_report(&report);
         previous_now = Some(now_secs);
         if let Some(max_ticks) = options.max_ticks {
@@ -495,6 +818,14 @@ pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
             .clamp(1, wake_cap_secs);
         clock.sleep_secs(delay);
     }
+    publish_loop_status(
+        options,
+        &mut summary,
+        SessionServicesState::Finished,
+        started_epoch_secs,
+        previous_now.unwrap_or(started_epoch_secs),
+        None,
+    );
     summary
 }
 
@@ -504,6 +835,7 @@ mod tests {
     use crate::idle_actuators::SessionKind;
     use crate::idle_watcher::IdleAction;
     use crate::session_services::{FamilyConfig, SessionServicesConfig};
+    use crate::session_services_status::load_status;
     use crate::settings_applet_backends::BackendRoots;
     use crate::settings_power_plans::EffectiveTimeouts;
     use std::cell::{Cell, RefCell};
@@ -763,6 +1095,266 @@ mod tests {
         assert!(!none.on_ac());
     }
 
+    // --- input-directory activity --------------------------
+
+    /// A `since_secs` far past any fixture mtime, so only
+    /// change detection (never the mtime comparison) can
+    /// report activity.
+    const FUTURE_SINCE: i64 = 4_000_000_000;
+
+    fn mtime_secs_of(path: &Path) -> i64 {
+        epoch_secs(std::fs::symlink_metadata(path).unwrap().modified().unwrap())
+    }
+
+    fn input_probe(temp: &TempDir, dir: &Path) -> SysfsProbe {
+        SysfsProbe::new(temp.base.clone(), None).with_input_activity_dir(Some(dir.to_path_buf()))
+    }
+
+    #[test]
+    fn input_event_name_filter() {
+        for name in ["event0", "event12", "event007", "event255"] {
+            assert!(is_input_event_name(name), "{name} should match");
+        }
+        for name in [
+            "", "event", "eventX", "event1x", "event-1", "event 1", "mouse0", "by-id", "by-path",
+            "Event0", " event0", "event0 ",
+        ] {
+            assert!(!is_input_event_name(name), "{name:?} should not match");
+        }
+    }
+
+    #[test]
+    fn input_activity_ignores_non_event_names() {
+        let temp = TempDir::new("input-names");
+        let dir = temp.base.join("input");
+        std::fs::create_dir_all(dir.join("by-id")).unwrap();
+        for name in ["mouse0", "event", "eventX", "js0"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        // Fresh mtimes everywhere, but no counted name:
+        // nothing reports, even against `since` at the epoch.
+        let mut probe = input_probe(&temp, &dir);
+        assert!(!probe.activity_since(0));
+        assert!(!probe.activity_since(0));
+    }
+
+    #[test]
+    fn input_activity_mtime_after_before_since_and_first_check() {
+        let temp = TempDir::new("input-mtime");
+        let dir = temp.base.join("input");
+        std::fs::create_dir_all(&dir).unwrap();
+        let device = dir.join("event0");
+        std::fs::write(&device, "").unwrap();
+        let mtime_secs = mtime_secs_of(&device);
+
+        // First check, no baseline: only the `since`
+        // comparison applies, so a pre-existing device with
+        // an old mtime is not spurious startup activity.
+        let mut fresh = input_probe(&temp, &dir);
+        assert!(fresh.activity_since(mtime_secs - 1));
+        let mut fresh = input_probe(&temp, &dir);
+        assert!(!fresh.activity_since(mtime_secs));
+        assert!(!fresh.activity_since(FUTURE_SINCE));
+        // Unchanged on the next check: still quiet.
+        assert!(!fresh.activity_since(FUTURE_SINCE));
+    }
+
+    #[test]
+    fn input_activity_advance_hotplug_and_removal() {
+        let temp = TempDir::new("input-advance");
+        let dir = temp.base.join("input");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("event0"), "").unwrap();
+        let mut probe = input_probe(&temp, &dir);
+        assert!(!probe.activity_since(FUTURE_SINCE), "baseline check");
+
+        // Mtime advance counts via change detection even
+        // though `since` is in the future, then goes quiet.
+        std::thread::sleep(Duration::from_millis(2));
+        std::fs::write(dir.join("event0"), "touched").unwrap();
+        assert!(probe.activity_since(FUTURE_SINCE));
+        assert!(!probe.activity_since(FUTURE_SINCE));
+
+        // A newly appearing device with an mtime before
+        // `since` is hotplug, not activity; its later
+        // advance is activity.
+        std::fs::write(dir.join("event1"), "").unwrap();
+        assert!(!probe.activity_since(FUTURE_SINCE));
+        std::thread::sleep(Duration::from_millis(2));
+        std::fs::write(dir.join("event1"), "touched").unwrap();
+        assert!(probe.activity_since(FUTURE_SINCE));
+        assert!(!probe.activity_since(FUTURE_SINCE));
+
+        // Removal is not activity, and the removed name is
+        // pruned: re-adding it reads as a new device, not
+        // as an advance against the stale baseline.
+        std::fs::remove_file(dir.join("event1")).unwrap();
+        assert!(!probe.activity_since(FUTURE_SINCE));
+        std::fs::remove_file(dir.join("event0")).unwrap();
+        assert!(!probe.activity_since(FUTURE_SINCE));
+        std::fs::write(dir.join("event0"), "").unwrap();
+        assert!(!probe.activity_since(FUTURE_SINCE));
+
+        // But a new device whose mtime is after `since`
+        // does count, through the mtime comparison alone.
+        std::fs::remove_file(dir.join("event0")).unwrap();
+        assert!(!probe.activity_since(FUTURE_SINCE));
+        std::fs::write(dir.join("event2"), "").unwrap();
+        assert!(probe.activity_since(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_activity_skips_symlinks_and_directories() {
+        let temp = TempDir::new("input-skip");
+        let dir = temp.base.join("input");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A symlink named like a device (pointing at a fresh
+        // regular file) and a directory named like a device
+        // are both skipped, however fresh their mtimes.
+        let target = temp.base.join("target");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("event0")).unwrap();
+        std::fs::create_dir_all(dir.join("event9")).unwrap();
+        let mut probe = input_probe(&temp, &dir);
+        assert!(!probe.activity_since(0));
+        // Control: a real counted entry in the same
+        // directory does report.
+        std::fs::write(dir.join("event1"), "").unwrap();
+        assert!(probe.activity_since(0));
+    }
+
+    #[test]
+    fn input_activity_missing_dir_resets_baseline() {
+        let temp = TempDir::new("input-missing");
+        let dir = temp.base.join("input");
+        let mut probe = input_probe(&temp, &dir);
+        // Missing directory: no activity, repeatedly, no panic.
+        assert!(!probe.activity_since(0));
+        assert!(!probe.activity_since(0));
+
+        // When it appears, it is a first check: the
+        // pre-existing device is not a burst of changes.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("event0"), "").unwrap();
+        assert!(!probe.activity_since(FUTURE_SINCE));
+        std::thread::sleep(Duration::from_millis(2));
+        std::fs::write(dir.join("event0"), "touched").unwrap();
+        assert!(probe.activity_since(FUTURE_SINCE));
+
+        // Vanishing and reappearing resets the baseline
+        // again rather than comparing against the old one.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!probe.activity_since(0));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("event0"), "").unwrap();
+        assert!(!probe.activity_since(FUTURE_SINCE));
+
+        // A plain file where the directory should be is
+        // unreadable as a directory: no activity.
+        let file = temp.base.join("not-a-dir");
+        std::fs::write(&file, "").unwrap();
+        let mut probe = input_probe(&temp, &file);
+        assert!(!probe.activity_since(0));
+    }
+
+    #[test]
+    fn input_activity_cap_is_sorted_and_bounded() {
+        let temp = TempDir::new("input-cap");
+        let dir = temp.base.join("input");
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 0..300 {
+            std::fs::write(dir.join(format!("event{index}")), "").unwrap();
+        }
+        let mut probe = input_probe(&temp, &dir);
+        assert!(!probe.activity_since(FUTURE_SINCE), "baseline check");
+        assert_eq!(
+            probe.last_input_mtimes.as_ref().map(|map| map.len()),
+            Some(MAX_INPUT_DEVICES),
+            "remembered mtimes are capped too"
+        );
+        // Names sort lexicographically before the cap, so
+        // `event99` (the lexicographically last of
+        // event0..event299) is beyond it and its advance is
+        // not seen, while `event0` (first) is counted.
+        std::thread::sleep(Duration::from_millis(2));
+        std::fs::write(dir.join("event99"), "touched").unwrap();
+        assert!(!probe.activity_since(FUTURE_SINCE));
+        std::thread::sleep(Duration::from_millis(2));
+        std::fs::write(dir.join("event0"), "touched").unwrap();
+        assert!(probe.activity_since(FUTURE_SINCE));
+        assert!(!probe.activity_since(FUTURE_SINCE));
+    }
+
+    #[test]
+    fn seam_and_input_activity_or_with_both_consulted() {
+        let temp = TempDir::new("seam-plus-input");
+        let seam = temp.base.join("activity");
+        std::fs::write(&seam, "").unwrap();
+        let dir = temp.base.join("input");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("event0"), "").unwrap();
+        let mut probe = SysfsProbe::new(temp.base.clone(), Some(seam.clone()))
+            .with_input_activity_dir(Some(dir.clone()));
+        assert!(!probe.activity_since(FUTURE_SINCE), "baseline check");
+
+        // Either source alone reports.
+        std::thread::sleep(Duration::from_millis(2));
+        std::fs::write(&seam, "touched").unwrap();
+        assert!(probe.activity_since(FUTURE_SINCE), "seam only");
+        assert!(!probe.activity_since(FUTURE_SINCE));
+        std::thread::sleep(Duration::from_millis(2));
+        std::fs::write(dir.join("event0"), "touched").unwrap();
+        assert!(probe.activity_since(FUTURE_SINCE), "input only");
+        assert!(!probe.activity_since(FUTURE_SINCE));
+
+        // Both touched in the same interval: one report,
+        // then quiet. If either source were skipped when
+        // the other reported, its touch would still be
+        // pending against a stale baseline and the quiet
+        // check would spuriously report.
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(2));
+            std::fs::write(&seam, "touched again").unwrap();
+            std::fs::write(dir.join("event0"), "touched again").unwrap();
+            assert!(probe.activity_since(FUTURE_SINCE), "both touched");
+            assert!(
+                !probe.activity_since(FUTURE_SINCE),
+                "both baselines stayed current"
+            );
+        }
+    }
+
+    #[test]
+    fn input_activity_disabled_by_default_and_by_none() {
+        let temp = TempDir::new("input-disabled");
+        let dir = temp.base.join("input");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("event0"), "").unwrap();
+
+        // No builder call, and an explicit `None`: the
+        // fresh device in `dir` is never consulted.
+        let mut probe = SysfsProbe::new(temp.base.clone(), None);
+        assert!(!probe.activity_since(0));
+        let mut probe = probe.with_input_activity_dir(None);
+        assert!(!probe.activity_since(0));
+
+        // Enabling, then disabling, then re-enabling resets
+        // the baseline each time: a touch while disabled
+        // does not read as an advance after re-enabling.
+        let mut probe = probe.with_input_activity_dir(Some(dir.clone()));
+        assert!(!probe.activity_since(FUTURE_SINCE), "baseline check");
+        let mut probe = probe.with_input_activity_dir(None);
+        std::thread::sleep(Duration::from_millis(2));
+        std::fs::write(dir.join("event0"), "touched").unwrap();
+        assert!(!probe.activity_since(0), "disabled means disabled");
+        let mut probe = probe.with_input_activity_dir(Some(dir.clone()));
+        assert!(!probe.activity_since(FUTURE_SINCE), "fresh baseline");
+        std::thread::sleep(Duration::from_millis(2));
+        std::fs::write(dir.join("event0"), "touched again").unwrap();
+        assert!(probe.activity_since(FUTURE_SINCE));
+    }
+
     // --- dry-run executor ----------------------------------
 
     #[test]
@@ -843,6 +1435,9 @@ mod tests {
             wake_cap_secs,
             tz_offset_secs: 0,
             tz_database: None,
+            status_file: None,
+            status_dry_run: false,
+            status_family_child_configured: false,
         }
     }
 
@@ -853,6 +1448,9 @@ mod tests {
         assert_eq!(defaults.wake_cap_secs, 60);
         assert_eq!(defaults.tz_offset_secs, 0);
         assert!(defaults.tz_database.is_none());
+        assert!(defaults.status_file.is_none());
+        assert!(!defaults.status_dry_run);
+        assert!(!defaults.status_family_child_configured);
         // No database: the fixed offset answers for every epoch.
         assert_eq!(defaults.tz_offset_at(0), 0);
         assert_eq!(defaults.tz_offset_at(1_772_928_000), 0);
@@ -1308,5 +1906,251 @@ mod tests {
             .iter()
             .all(|decision| *decision
                 != Some(crate::settings_applet_consumers::FamilyDecision::Bedtime)));
+    }
+
+    // --- status seam -------------------------------------
+
+    /// Probe that snapshots the status file on every
+    /// activity check (which happens before each tick, so
+    /// the first snapshot is the `starting` publish) and
+    /// reports activity only on the first check.
+    struct StatusProbe {
+        status_file: PathBuf,
+        seen: Vec<Option<SessionServicesStatus>>,
+    }
+
+    impl InputProbe for StatusProbe {
+        fn on_ac(&self) -> bool {
+            true
+        }
+
+        fn activity_since(&mut self, _since_secs: i64) -> bool {
+            let first = self.seen.is_empty();
+            self.seen.push(load_status(&self.status_file).ok());
+            first
+        }
+    }
+
+    fn expected_status(
+        state: SessionServicesState,
+        updated_epoch_secs: i64,
+        ticks: u64,
+        executed: u64,
+        next_wake_delay_secs: Option<i64>,
+    ) -> SessionServicesStatus {
+        SessionServicesStatus {
+            state,
+            started_epoch_secs: 1_000,
+            updated_epoch_secs,
+            ticks,
+            executed,
+            refusals: 0,
+            failures: 0,
+            family_blocks: 0,
+            family_gate_publishes: 0,
+            family_gate_errors: 0,
+            audit_errors: 0,
+            status_errors: 0,
+            next_wake_delay_secs,
+            dry_run: true,
+            family_child_configured: true,
+        }
+    }
+
+    #[test]
+    fn loop_status_lifecycle_starting_running_finished() {
+        let temp = TempDir::new("status-lifecycle");
+        let status_file = temp.base.join("session-services-status.txt");
+        // Lock after 120s idle, as in the deadline test, so
+        // the counts move between ticks.
+        let mut svc = services(timeouts(0, 0, 0), 120, SessionKind::X11);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(1_000);
+        let mut probe = StatusProbe {
+            status_file: status_file.clone(),
+            seen: Vec::new(),
+        };
+        let mut opts = options(Some(2), 3_600);
+        opts.status_file = Some(status_file.clone());
+        opts.status_dry_run = true;
+        opts.status_family_child_configured = true;
+        // The running snapshot is published before the
+        // report callback, so the callback reads it back.
+        let mut running = Vec::new();
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &opts,
+            &mut |_| running.push(load_status(&status_file).unwrap()),
+        );
+        assert_eq!(summary.ticks, 2);
+        assert_eq!(summary.executed, 1);
+        assert_eq!(summary.status_errors, 0);
+        // Before tick one the seam said `starting` with zero
+        // counts; before tick two, tick one's `running`.
+        assert_eq!(
+            probe.seen,
+            vec![
+                Some(expected_status(
+                    SessionServicesState::Starting,
+                    1_000,
+                    0,
+                    0,
+                    None
+                )),
+                Some(expected_status(
+                    SessionServicesState::Running,
+                    1_000,
+                    1,
+                    0,
+                    Some(120)
+                )),
+            ]
+        );
+        assert_eq!(
+            running,
+            vec![
+                expected_status(SessionServicesState::Running, 1_000, 1, 0, Some(120)),
+                expected_status(SessionServicesState::Running, 1_120, 2, 1, Some(3_600)),
+            ]
+        );
+        assert_eq!(
+            load_status(&status_file).unwrap(),
+            expected_status(SessionServicesState::Finished, 1_120, 2, 1, None)
+        );
+    }
+
+    #[test]
+    fn loop_status_zero_ticks_still_finishes() {
+        let temp = TempDir::new("status-zero-ticks");
+        let status_file = temp.base.join("status.txt");
+        let mut svc = services(timeouts(0, 0, 0), 0, SessionKind::X11);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(500);
+        let mut probe = FakeProbe::new(true, &[]);
+        let mut opts = options(Some(0), 60);
+        opts.status_file = Some(status_file.clone());
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &opts,
+            &mut |_| {},
+        );
+        assert_eq!(summary, LoopSummary::default());
+        let finished = load_status(&status_file).unwrap();
+        assert_eq!(finished.state, SessionServicesState::Finished);
+        assert_eq!(finished.started_epoch_secs, 500);
+        // No tick ran, so updated is the start stamp.
+        assert_eq!(finished.updated_epoch_secs, 500);
+        assert_eq!(finished.ticks, 0);
+        assert_eq!(finished.next_wake_delay_secs, None);
+    }
+
+    #[test]
+    fn loop_status_errors_counted_and_loop_completes() {
+        // Missing parent: every publish fails (starting,
+        // two running, finished), the loop still completes,
+        // and the parent is never created.
+        let temp = TempDir::new("status-missing-parent");
+        let status_file = temp.base.join("nope").join("status.txt");
+        let mut svc = services(timeouts(0, 0, 0), 0, SessionKind::X11);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(0);
+        let mut probe = FakeProbe::new(true, &[]);
+        let mut opts = options(Some(2), 60);
+        opts.status_file = Some(status_file);
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &opts,
+            &mut |_| {},
+        );
+        assert_eq!(summary.ticks, 2);
+        assert_eq!(summary.status_errors, 4);
+        assert!(!temp.base.join("nope").exists());
+
+        // Symlinked status path: same counting, victim
+        // intact, loop completes.
+        #[cfg(unix)]
+        {
+            let temp = TempDir::new("status-symlink");
+            let victim = temp.base.join("victim.txt");
+            std::fs::write(&victim, "victim\n").unwrap();
+            let status_file = temp.base.join("status.txt");
+            std::os::unix::fs::symlink(&victim, &status_file).unwrap();
+            let mut svc = services(timeouts(0, 0, 0), 0, SessionKind::X11);
+            let mut executor = DryRunExecutor::default();
+            let clock = FakeClock::new(0);
+            let mut probe = FakeProbe::new(true, &[]);
+            let mut opts = options(Some(2), 60);
+            opts.status_file = Some(status_file);
+            let summary = run_loop(
+                &mut svc,
+                &mut executor,
+                &clock,
+                &mut probe,
+                &opts,
+                &mut |_| {},
+            );
+            assert_eq!(summary.ticks, 2);
+            assert_eq!(summary.status_errors, 4);
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
+        }
+    }
+
+    #[test]
+    fn loop_status_error_carried_by_next_successful_publish() {
+        // The parent appears only once the first tick is
+        // being prepared, so the `starting` publish fails
+        // and the first `running` publish must carry the
+        // failure in its status_errors count.
+        struct ParentCreatingProbe {
+            parent: PathBuf,
+        }
+        impl InputProbe for ParentCreatingProbe {
+            fn on_ac(&self) -> bool {
+                true
+            }
+            fn activity_since(&mut self, _since_secs: i64) -> bool {
+                std::fs::create_dir_all(&self.parent).unwrap();
+                false
+            }
+        }
+        let temp = TempDir::new("status-error-carried");
+        let parent = temp.base.join("appears");
+        let status_file = parent.join("status.txt");
+        let mut svc = services(timeouts(0, 0, 0), 0, SessionKind::X11);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(42);
+        let mut probe = ParentCreatingProbe {
+            parent: parent.clone(),
+        };
+        let mut opts = options(Some(1), 60);
+        opts.status_file = Some(status_file.clone());
+        let mut running = Vec::new();
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &opts,
+            &mut |_| running.push(load_status(&status_file).unwrap()),
+        );
+        assert_eq!(summary.ticks, 1);
+        assert_eq!(summary.status_errors, 1);
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].state, SessionServicesState::Running);
+        assert_eq!(running[0].status_errors, 1);
+        let finished = load_status(&status_file).unwrap();
+        assert_eq!(finished.state, SessionServicesState::Finished);
+        assert_eq!(finished.status_errors, 1);
+        assert_eq!(finished.started_epoch_secs, 42);
+        assert_eq!(finished.updated_epoch_secs, 42);
     }
 }

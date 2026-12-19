@@ -37,6 +37,7 @@ pub mod gaming;
 pub mod guest_agent;
 pub mod guest_agent_client;
 pub mod guest_agent_daemon;
+pub mod guest_serve_status;
 pub mod guest_transport;
 pub mod hyprland_window_control;
 pub mod launch;

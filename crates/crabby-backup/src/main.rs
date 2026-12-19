@@ -17,7 +17,7 @@
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
 //!     restore-empty|verified|restored|restore-conflict|
 //!     jobs-error|editor-new|editor-edit|editor-error|
-//!     backup-progress picks the rendered state,
+//!     backup-progress|bundle picks the rendered state,
 //!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
@@ -336,6 +336,10 @@ struct EditorState {
     /// (Leap-22): not editable in the window yet, but saving
     /// must never drop dependencies set in the jobs file.
     orchestration: JobOrchestration,
+    /// Auto-sign seed path carried through the edit
+    /// (Leap-25): not editable in the window yet, but saving
+    /// must never drop custody set in the jobs file.
+    signing_key_file: Option<PathBuf>,
 }
 
 impl EditorState {
@@ -353,6 +357,7 @@ impl EditorState {
             error: None,
             confirm_delete: false,
             orchestration: JobOrchestration::default(),
+            signing_key_file: None,
         }
     }
     fn from_job(job: &BackupJob) -> Self {
@@ -374,6 +379,7 @@ impl EditorState {
             error: None,
             confirm_delete: false,
             orchestration: draft.orchestration.clone(),
+            signing_key_file: draft.signing_key_file.clone(),
         }
     }
     fn field_mut(&mut self, id: &str) -> Option<&mut String> {
@@ -398,6 +404,7 @@ impl EditorState {
             enabled: self.enabled,
             excludes: parse_excludes_field(&self.excludes),
             orchestration: self.orchestration.clone(),
+            signing_key_file: self.signing_key_file.clone(),
         })
     }
 }
@@ -415,6 +422,15 @@ struct BackupTask {
     progress: BackupProgress,
     job_name: String,
     demo: bool,
+}
+
+/// Status suffix naming the auto-sign key (Leap-25), empty
+/// when the job does not auto-sign.
+fn signed_suffix(report: &RunReport) -> String {
+    match &report.signed_key_id {
+        Some(id) => format!("; manifest signed (key {id})"),
+        None => String::new(),
+    }
 }
 
 struct App {
@@ -439,6 +455,16 @@ struct App {
     /// selection change; execution re-plans fresh under the
     /// job lock and runs only the intersection.
     pending_repair: Option<(String, integrity::RepairPlan)>,
+    /// Snapshot-bundle dialog (Leap-25): export the latest
+    /// snapshot / inspect / two-step import, all through the
+    /// same engine calls as the CLI bundle flags.
+    bundle_dialog: bool,
+    bundle_path: String,
+    bundle_note: String,
+    /// Import plan awaiting the confirming second press:
+    /// (bundle path, plan). Cleared when the path text or the
+    /// selected job changes; execution re-inspects fresh.
+    bundle_pending_import: Option<(String, BundleImportPlan)>,
     /// Semantic hit registry rebuilt each frame (Tab order).
     hits: suite::Hits,
     a11y: SuiteA11y,
@@ -517,6 +543,10 @@ impl App {
             demo_snapshot: None,
             demo_summary: None,
             pending_repair: None,
+            bundle_dialog: false,
+            bundle_path: String::new(),
+            bundle_note: String::new(),
+            bundle_pending_import: None,
             hits: suite::Hits::default(),
             a11y,
             a11y_shared: ui::A11yShared::new(),
@@ -565,6 +595,7 @@ impl App {
         // A repair plan is bound to its job; changing the
         // selection discards it rather than confirming blind.
         self.pending_repair = None;
+        self.bundle_pending_import = None;
         self.ensure_selected_visible();
     }
 
@@ -883,7 +914,7 @@ impl App {
                             ("links", &report.symlinks.to_string()),
                             ("diff", &report.diff.summary()),
                         ],
-                    );
+                    ) + &signed_suffix(&report);
                     self.refresh_real();
                 }
             }
@@ -1030,6 +1061,67 @@ impl App {
                 "editor-save",
                 HitMeta::button(tr(&self.locale, "action.save", &[])),
             );
+            return;
+        }
+        if self.bundle_dialog {
+            let d = bundle_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "bundle-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.bundle_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 64.0),
+                "bundle-summary",
+                HitMeta::button(format!(
+                    "{} {}",
+                    self.bundle_snapshot_line(),
+                    tr(&self.locale, "bundle.trust_note", &[])
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            self.hits.push_semantic(
+                bundle_field_rect(d),
+                "bundle-path",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    tr(&self.locale, "bundle.path_label", &[]),
+                    self.bundle_path
+                ))
+                .role(ui::Role::TextField),
+            );
+            if !self.bundle_note.is_empty() {
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.y() + 220.0, d.width() - 48.0, 96.0),
+                    "bundle-note",
+                    HitMeta::button(self.bundle_note.clone())
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+            }
+            let rects = bundle_button_rects(d);
+            let import_key = if self.bundle_pending_import.is_some() {
+                "bundle.confirm_import"
+            } else {
+                "bundle.import_plan"
+            };
+            for (rect, id, key) in [
+                (rects[0], "bundle-export", "bundle.export"),
+                (rects[1], "bundle-inspect", "bundle.inspect"),
+                (rects[2], "bundle-import", import_key),
+                (rects[3], "bundle-close", "action.close"),
+            ] {
+                let meta = HitMeta::button(tr(&self.locale, key, &[]));
+                let meta = if id == "bundle-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
             return;
         }
         if self.health_dialog {
@@ -1257,6 +1349,11 @@ impl App {
                 .shortcut("H"),
         );
         self.hits.push_semantic(
+            l.bundle_btn,
+            "bundle-open",
+            HitMeta::button(tr(&self.locale, "action.bundle", &[])).access_key('u'),
+        );
+        self.hits.push_semantic(
             l.new_job_btn,
             "new-job",
             HitMeta::button(tr(&self.locale, "action.new_job", &[])).access_key('j'),
@@ -1419,6 +1516,15 @@ impl App {
                 self.health_dialog = false;
                 self.pending_focus = Some("health-open".into());
             }
+            "bundle-open" => self.open_bundle(),
+            "bundle-close" => {
+                self.bundle_dialog = false;
+                self.bundle_pending_import = None;
+                self.pending_focus = Some("bundle-open".into());
+            }
+            "bundle-export" => self.bundle_export(),
+            "bundle-inspect" => self.bundle_inspect(),
+            "bundle-import" => self.bundle_import(),
             _ => {
                 if let Some(name) = id.strip_prefix("theme:") {
                     let kind = match name {
@@ -1528,6 +1634,49 @@ impl App {
                 _ => {}
             }
         }
+        if self.bundle_dialog {
+            // Path-field editing wins over mnemonics, like the
+            // editor: typing "h" in a path must not open Health.
+            let in_field = self.a11y.focused_id() == Some("bundle-path");
+            match key {
+                Key::Escape => {
+                    self.activate("bundle-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                Key::Char(c)
+                    if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
+                {
+                    self.bundle_path.push(c);
+                    self.bundle_pending_import = None;
+                    return true;
+                }
+                Key::Space if in_field => {
+                    self.bundle_path.push(' ');
+                    self.bundle_pending_import = None;
+                    return true;
+                }
+                Key::Backspace if in_field => {
+                    self.bundle_path.pop();
+                    self.bundle_pending_import = None;
+                    return true;
+                }
+                Key::Enter if in_field => {
+                    // Safe default in the path field: inspect
+                    // (writes nothing), never import.
+                    self.bundle_inspect();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key {
             Key::Escape => {
                 if self.health_dialog {
@@ -1564,7 +1713,8 @@ impl App {
                 if c.eq_ignore_ascii_case(&'h')
                     && !modifiers.ctrl
                     && !modifiers.meta
-                    && !self.dialog =>
+                    && !self.dialog
+                    && !self.bundle_dialog =>
             {
                 if self.health_dialog {
                     self.activate("health-close");
@@ -1573,7 +1723,12 @@ impl App {
                 }
                 true
             }
-            Key::Down | Key::Up if !self.dialog && !self.health_dialog && self.editor.is_none() => {
+            Key::Down | Key::Up
+                if !self.dialog
+                    && !self.health_dialog
+                    && !self.bundle_dialog
+                    && self.editor.is_none() =>
+            {
                 let delta: isize = if key == Key::Down { 1 } else { -1 };
                 match self.focused_job() {
                     Some(i) => {
@@ -1631,7 +1786,10 @@ impl App {
                 true
             }
             Key::Home | Key::End
-                if !self.dialog && !self.health_dialog && self.editor.is_none() =>
+                if !self.dialog
+                    && !self.health_dialog
+                    && !self.bundle_dialog
+                    && self.editor.is_none() =>
             {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
                     self.select_job(if key == Key::Home {
@@ -1653,7 +1811,10 @@ impl App {
                 true
             }
             Key::PageDown | Key::PageUp
-                if !self.dialog && !self.health_dialog && self.editor.is_none() =>
+                if !self.dialog
+                    && !self.health_dialog
+                    && !self.bundle_dialog
+                    && self.editor.is_none() =>
             {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
                     self.page_selection(if key == Key::PageDown { 1 } else { -1 });
@@ -1746,7 +1907,10 @@ impl App {
                     }
                 }
                 ui::A11yCommand::SetText { action_id, text } => {
-                    if let Some(editor) = &mut self.editor {
+                    if action_id == "bundle-path" && self.bundle_dialog {
+                        self.bundle_path = text;
+                        self.bundle_pending_import = None;
+                    } else if let Some(editor) = &mut self.editor {
                         if let Some(field) = editor.field_mut(&action_id) {
                             *field = text;
                             editor.error = None;
@@ -1787,7 +1951,7 @@ impl App {
                         ("links", &report.symlinks.to_string()),
                         ("diff", &report.diff.summary()),
                     ],
-                );
+                ) + &signed_suffix(&report);
                 self.refresh_real();
             }
             Err(e) => {
@@ -2016,6 +2180,185 @@ impl App {
         }
     }
 
+    /// Job the bundle dialog acts on (selected real job, or
+    /// the temp demo job in demo mode).
+    fn bundle_job(&self) -> BackupJob {
+        if self.real {
+            self.selected_job()
+        } else {
+            Self::demo_job()
+        }
+    }
+
+    fn bundle_snapshot_line(&self) -> String {
+        let job = self.bundle_job();
+        match self.active_snapshot() {
+            Some(dir) => {
+                let id = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                tr(
+                    &self.locale,
+                    "bundle.snapshot_line",
+                    &[("snapshot", &id), ("job", &job.name)],
+                )
+            }
+            None => tr(&self.locale, "bundle.no_snapshot", &[]),
+        }
+    }
+
+    /// Trust policy for GUI bundle inspect/import: the
+    /// selected job's own auto-sign key is trusted (its seed
+    /// is already in this operator's custody); anything else
+    /// reports its honest untrusted verdict. A seed that
+    /// fails to load is named, never silently trusted.
+    fn bundle_policy(&self) -> (BundleTrustPolicy, Option<String>) {
+        let job = self.bundle_job();
+        let mut policy = BundleTrustPolicy::default();
+        let mut warning = None;
+        if let Some(seed_path) = &job.signing_key_file {
+            match load_signing_seed(seed_path) {
+                Ok(seed) => policy.trusted_keys.push(public_key_for_seed(&seed)),
+                Err(e) => {
+                    warning = Some(format!(
+                        "auto-sign key {} could not be loaded ({e}); no key is trusted here",
+                        seed_path.display()
+                    ));
+                }
+            }
+        }
+        (policy, warning)
+    }
+
+    fn bundle_set_note(&mut self, note: String) {
+        self.status = note.clone();
+        self.bundle_note = note;
+    }
+
+    fn open_bundle(&mut self) {
+        let job = self.bundle_job();
+        let snap_id = self
+            .active_snapshot()
+            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "snapshot".to_string());
+        self.bundle_path = job
+            .destination
+            .join(format!("{}-{snap_id}.crabbundle", job.id))
+            .display()
+            .to_string();
+        self.bundle_pending_import = None;
+        self.bundle_note = String::new();
+        self.bundle_dialog = true;
+        self.status = self.bundle_snapshot_line();
+        self.pending_focus = Some("bundle-path".into());
+    }
+
+    fn bundle_export(&mut self) {
+        let path = self.bundle_path.trim().to_string();
+        if path.is_empty() {
+            self.bundle_set_note("bundle export refused: the bundle file path is empty".into());
+            return;
+        }
+        let Some(snapshot) = self.active_snapshot() else {
+            self.bundle_set_note(tr(&self.locale, "bundle.no_snapshot", &[]));
+            return;
+        };
+        match export_bundle(&snapshot, std::path::Path::new(&path)) {
+            Ok(info) => self.bundle_set_note(format!(
+                "{}: {} -> {path}",
+                tr(&self.locale, "bundle.export", &[]),
+                info.summary()
+            )),
+            Err(e) => self.bundle_set_note(format!("bundle export failed: {e}")),
+        }
+    }
+
+    fn bundle_inspect(&mut self) {
+        let path = self.bundle_path.trim().to_string();
+        if path.is_empty() {
+            self.bundle_set_note("bundle inspect refused: the bundle file path is empty".into());
+            return;
+        }
+        let (policy, warning) = self.bundle_policy();
+        match inspect_bundle_with_trust(std::path::Path::new(&path), &policy) {
+            Ok((_manifest, info)) => {
+                let mut note = format!(
+                    "{}: {}",
+                    tr(&self.locale, "bundle.inspect", &[]),
+                    info.summary()
+                );
+                if let Some(w) = warning {
+                    note.push_str(&format!("; {w}"));
+                }
+                self.bundle_set_note(note);
+            }
+            Err(e) => self.bundle_set_note(format!("bundle inspect failed: {e}")),
+        }
+    }
+
+    /// Two-step import, like repair: first press plans and
+    /// writes nothing, second press executes exactly that
+    /// path/destination (execution re-inspects fresh under
+    /// the same trust policy).
+    fn bundle_import(&mut self) {
+        let path = self.bundle_path.trim().to_string();
+        if path.is_empty() {
+            self.bundle_set_note("bundle import refused: the bundle file path is empty".into());
+            return;
+        }
+        let job = self.bundle_job();
+        let (policy, warning) = self.bundle_policy();
+        if let Some((pending_path, _plan)) = self.bundle_pending_import.take() {
+            if pending_path == path {
+                match execute_bundle_import_with_trust(
+                    std::path::Path::new(&path),
+                    &job.destination,
+                    &policy,
+                ) {
+                    Ok(report) => {
+                        let mut note = format!(
+                            "imported snapshot {} ({} new chunk(s), {} reused, {} legacy file(s), {})",
+                            report.snapshot_id,
+                            report.new_chunks,
+                            report.reused_chunks,
+                            report.legacy_files,
+                            report.signature.label()
+                        );
+                        if let Some(w) = warning {
+                            note.push_str(&format!("; {w}"));
+                        }
+                        self.bundle_set_note(note);
+                        if self.real {
+                            self.refresh_real();
+                        }
+                    }
+                    Err(e) => self.bundle_set_note(format!("bundle import failed: {e}")),
+                }
+                return;
+            }
+            // Path changed since planning: dropped, re-plan.
+        }
+        match plan_bundle_import_with_trust(std::path::Path::new(&path), &job.destination, &policy)
+        {
+            Ok(plan) => {
+                let mut note = format!(
+                    "{}: {} - press Confirm import to land it",
+                    tr(&self.locale, "bundle.import", &[]),
+                    plan.summary()
+                );
+                if let Some(w) = warning {
+                    note.push_str(&format!("; {w}"));
+                }
+                if !plan.snapshot_exists {
+                    self.bundle_pending_import = Some((path, plan));
+                }
+                self.bundle_set_note(note);
+            }
+            Err(e) => self.bundle_set_note(format!("bundle import plan failed: {e}")),
+        }
+    }
+
     fn restore_plan_summary(&self) -> String {
         match self.active_snapshot() {
             None => tr(
@@ -2231,6 +2574,7 @@ struct Layout {
     restore_btn: Rect,
     backup_btn: Rect,
     health_btn: Rect,
+    bundle_btn: Rect,
     new_job_btn: Rect,
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
@@ -2258,10 +2602,11 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         next_jobs_btn: Rect::new(margin + 200.0, 476.0, 88.0, 30.0),
         detail,
         history: Rect::new(340.0, 496.0, w - 340.0 - margin, 200.0),
-        backup_btn: Rect::new(340.0, 404.0, 200.0, 36.0),
-        verify_btn: Rect::new(552.0, 404.0, 190.0, 36.0),
-        restore_btn: Rect::new(754.0, 404.0, 196.0, 36.0),
-        health_btn: Rect::new(962.0, 404.0, 194.0, 36.0),
+        backup_btn: Rect::new(340.0, 404.0, 176.0, 36.0),
+        verify_btn: Rect::new(528.0, 404.0, 148.0, 36.0),
+        restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
+        health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
+        bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
         new_job_btn: Rect::new(340.0, 448.0, 200.0, 36.0),
         edit_job_btn: Rect::new(552.0, 448.0, 190.0, 36.0),
         toggle_job_btn: Rect::new(754.0, 448.0, 196.0, 36.0),
@@ -2296,6 +2641,23 @@ fn health_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
 }
 fn health_close_rect(d: Rect) -> Rect {
     Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
+}
+fn bundle_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(700.0);
+    Rect::new((w - dw) / 2.0, (h - 400.0) / 2.0, dw, 400.0)
+}
+fn bundle_field_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.y() + 168.0, d.width() - 48.0, 38.0)
+}
+/// Export / Inspect / Import(plan or confirm) / Close.
+fn bundle_button_rects(d: Rect) -> [Rect; 4] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 176.0, 36.0),
+        Rect::new(d.x() + 212.0, y, 130.0, 36.0),
+        Rect::new(d.x() + 354.0, y, 160.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
 }
 fn policy_rows(w: f32, h: f32) -> [Rect; 5] {
     let d = dialog_rect(w, h);
@@ -2559,7 +2921,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         text,
         &mut p,
         l.health_btn,
-        &tr(&app.locale, "action.health", &[]),
+        &tr(&app.locale, "action.health_short", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
+        l.bundle_btn,
+        &tr(&app.locale, "action.bundle", &[]),
         false,
     );
     button(
@@ -2687,6 +3057,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.health_dialog {
         draw_health_dialog(app, text, &mut p, w, h);
+    }
+    if app.bundle_dialog {
+        draw_bundle_dialog(app, text, &mut p, w, h);
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
@@ -2946,10 +3319,21 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         (
             tr(&app.locale, "detail.integrity", &[]),
-            tr(
-                &app.locale,
-                "detail.integrity_value",
-                &[("links", &demo.links.to_string())],
+            format!(
+                "{}; {}",
+                tr(
+                    &app.locale,
+                    "detail.integrity_value",
+                    &[("links", &demo.links.to_string())],
+                ),
+                match &demo.job.signing_key_file {
+                    Some(path) => tr(
+                        &app.locale,
+                        "detail.signing_on",
+                        &[("path", &path.display().to_string())],
+                    ),
+                    None => tr(&app.locale, "detail.signing_off", &[]),
+                }
             ),
         ),
         (
@@ -3246,6 +3630,165 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
 }
 
+/// Longest prefix of `rest` no longer than `fitted`, cut at
+/// a word boundary when one exists (dialog note wrapping).
+fn wrap_prefix<'a>(rest: &'a str, fitted: &str) -> &'a str {
+    if fitted.len() >= rest.len() {
+        return rest;
+    }
+    let mut end = fitted.len().min(rest.len());
+    while end > 0 && !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    match rest[..end].rfind(' ') {
+        Some(space) if space > end / 2 => &rest[..space],
+        _ => &rest[..end],
+    }
+}
+
+fn draw_bundle_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = bundle_dialog_rect(w, h);
+    let dw = d.width();
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.bundle_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    text.draw(
+        p,
+        &text.fit(&app.bundle_snapshot_line(), 13.0, dw - 48.0),
+        d.x() + 24.0,
+        d.y() + 74.0,
+        13.0,
+        pal.text,
+    );
+    // Trust note wraps to two fitted lines.
+    let trust = tr(&app.locale, "bundle.trust_note", &[]);
+    let mut rest = trust.as_str();
+    for i in 0..2 {
+        if rest.is_empty() {
+            break;
+        }
+        let line = text.fit(rest, 12.0, dw - 48.0);
+        let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+        text.draw(
+            p,
+            shown,
+            d.x() + 24.0,
+            d.y() + 100.0 + i as f32 * 20.0,
+            12.0,
+            pal.muted,
+        );
+        if shown.len() >= rest.len() {
+            break;
+        }
+        rest = rest[shown.len()..].trim_start();
+    }
+    let field = bundle_field_rect(d);
+    text.draw(
+        p,
+        &tr(&app.locale, "bundle.path_label", &[]),
+        field.x(),
+        field.y() - 10.0,
+        12.0,
+        pal.muted,
+    );
+    let focused = app.a11y.focused_id() == Some("bundle-path");
+    p.rounded_rect(field, 8.0, pal.panel_alt);
+    p.border(
+        field,
+        8.0,
+        if focused { 2.0 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    // Show the tail of long paths so the caret end is visible.
+    let value = &app.bundle_path;
+    let shown = text.fit(value, 13.5, field.width() - 24.0);
+    let shown = if shown.ends_with("...") && value.len() > shown.len() {
+        let tail: String = value
+            .chars()
+            .skip(value.chars().count().saturating_sub(shown.chars().count()))
+            .collect();
+        format!("...{tail}")
+    } else {
+        shown
+    };
+    text.draw(
+        p,
+        &shown,
+        field.x() + 12.0,
+        field.center().y + 5.0,
+        13.5,
+        pal.text,
+    );
+    if focused {
+        let caret_x = field.x() + 12.0 + text.width(&shown, 13.5) + 2.0;
+        p.fill_rect(
+            Rect::new(caret_x.min(field.right() - 6.0), field.y() + 9.0, 2.0, 20.0),
+            CRAB,
+        );
+    }
+    if !app.bundle_note.is_empty() {
+        // Result note: up to four fitted lines above buttons.
+        let mut rest = app.bundle_note.as_str();
+        for i in 0..4 {
+            if rest.is_empty() {
+                break;
+            }
+            let line = text.fit(rest, 12.5, dw - 48.0);
+            let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+            text.draw(
+                p,
+                shown,
+                d.x() + 24.0,
+                d.y() + 238.0 + i as f32 * 20.0,
+                12.5,
+                pal.text,
+            );
+            if shown.len() >= rest.len() {
+                break;
+            }
+            rest = rest[shown.len()..].trim_start();
+        }
+    }
+    let rects = bundle_button_rects(d);
+    let import_key = if app.bundle_pending_import.is_some() {
+        "bundle.confirm_import"
+    } else {
+        "bundle.import_plan"
+    };
+    for (rect, key, primary) in [
+        (rects[0], "bundle.export", false),
+        (rects[1], "bundle.inspect", false),
+        (rects[2], import_key, app.bundle_pending_import.is_some()),
+        (rects[3], "action.close", false),
+    ] {
+        button(app, text, p, rect, &tr(&app.locale, key, &[]), primary);
+    }
+}
+
 fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let pal = &app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
@@ -3496,6 +4039,8 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             // Click outside a modal dialog dismisses it (legacy),
             // except the editor: unsaved edits need Cancel/Esc.
             if app.editor.is_some() {
+            } else if app.bundle_dialog {
+                app.activate("bundle-close");
             } else if app.health_dialog {
                 app.activate("health-close");
             } else if app.dialog {
@@ -3552,6 +4097,7 @@ enum RenderState {
     EditorEdit,
     EditorError,
     BackupProgress,
+    Bundle,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -3568,6 +4114,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "editor-edit" => Some(RenderState::EditorEdit),
         "editor-error" => Some(RenderState::EditorError),
         "backup-progress" => Some(RenderState::BackupProgress),
+        "bundle" => Some(RenderState::Bundle),
         _ => None,
     }
 }
@@ -3704,6 +4251,12 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 &[("name", &app.selected_job().name)],
             );
         }
+        RenderState::Bundle => {
+            if !app.real {
+                app.run_demo_backup();
+            }
+            app.open_bundle();
+        }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
             // file is reported in the status line and demo jobs
@@ -3778,6 +4331,21 @@ fn main() {
         .as_ref()
         .map(PathBuf::from)
         .or_else(default_jobs_path);
+    if let Some(path) = &args.generate_signing_key {
+        match generate_signing_key(std::path::Path::new(path)) {
+            Ok(public_key) => {
+                println!("wrote signing seed to {path} (keep it owner-only and outside the backup destination)");
+                println!("public key: {}", hex(&public_key));
+                println!("key id: {}", signing_key_id(&public_key));
+                println!("trust it with --trusted-key <public key>; auto-sign by adding a signing-key-file line for the seed to a job in the jobs file");
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let Some(name) = &args.add_job {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
@@ -3855,12 +4423,13 @@ fn main() {
         };
         match run_backup(job, now_unix()) {
             Ok(report) => println!(
-                "{}: snapshot {} ({} copied, {} deduplicated; {})",
+                "{}: snapshot {} ({} copied, {} deduplicated; {}){}",
                 job.id,
                 report.snapshot_id,
                 report.copied_files,
                 report.fully_deduped_files,
-                report.diff.summary()
+                report.diff.summary(),
+                signed_suffix(&report)
             ),
             Err(e) => {
                 eprintln!("crabby-backup: backup of {} failed: {e}", job.id);
@@ -5087,7 +5656,12 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
-                if key == Key::Escape && !app.dialog && !app.health_dialog && app.editor.is_none() {
+                if key == Key::Escape
+                    && !app.dialog
+                    && !app.health_dialog
+                    && !app.bundle_dialog
+                    && app.editor.is_none()
+                {
                     break;
                 }
                 if !app.handle_key(key, modifiers) {
@@ -5148,6 +5722,7 @@ mod gui_wiring_tests {
             parse_render_state("jobs-error"),
             Some(RenderState::JobsError)
         );
+        assert_eq!(parse_render_state("bundle"), Some(RenderState::Bundle));
         assert_eq!(parse_render_state("bogus"), None);
         assert_eq!(parse_render_state(""), None);
     }
@@ -5712,6 +6287,102 @@ mod gui_wiring_tests {
         assert!(app.status.contains("recreated 1 empty"), "{}", app.status);
         assert!(empty.is_dir());
         assert!(app.pending_repair.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_dialog_export_inspect_import_two_step_all_themes() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup-gui-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "alpha").unwrap();
+        // Auto-sign custody on the job: bundle verdict trusted.
+        let seed_path = dir.join("seed.txt");
+        generate_signing_key(&seed_path).unwrap();
+        let mut job = BackupJob::new("Docs", vec![src], dir.join("backups"));
+        job.signing_key_file = Some(seed_path);
+        let jobs_path = dir.join("jobs.txt");
+        save_jobs_file(&jobs_path, std::slice::from_ref(&job)).unwrap();
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let mut app = App::with_jobs_path(kind, Some(jobs_path.clone()));
+            drawn(&mut app);
+            assert!(
+                app.hits.entries().any(|(_, id, _)| id == "bundle-open"),
+                "bundle button registered"
+            );
+            if list_snapshots(&job).is_empty() {
+                app.run_backup_action();
+                assert!(
+                    app.status.contains("manifest signed (key"),
+                    "{}",
+                    app.status
+                );
+            }
+            app.activate("bundle-open");
+            assert!(app.bundle_dialog);
+            drawn(&mut app);
+            // Modal containment: background controls unregistered.
+            assert!(!app.hits.entries().any(|(_, id, _)| id == "backup-now"));
+            assert!(app.hits.entries().any(|(_, id, _)| id == "bundle-path"));
+            let bundle = dir.join(format!("gui-{kind:?}.crabbundle"));
+            app.bundle_path = bundle.display().to_string();
+            app.activate("bundle-export");
+            assert!(bundle.is_file(), "{}", app.status);
+            assert!(
+                app.status.contains("Export snapshot bundle"),
+                "{}",
+                app.status
+            );
+            // Re-export refuses overwrite honestly.
+            app.activate("bundle-export");
+            assert!(app.status.contains("failed"), "{}", app.status);
+            app.activate("bundle-inspect");
+            assert!(app.status.contains("Inspect bundle"), "{}", app.status);
+            assert!(app.status.contains("trusted"), "{}", app.status);
+            // Import into the same destination: snapshot exists,
+            // plan says so and stores no pending confirm.
+            app.activate("bundle-import");
+            assert!(app.status.contains("ALREADY EXISTS"), "{}", app.status);
+            assert!(app.bundle_pending_import.is_none());
+            // Typing in the path field (focused) edits, not mnemonics.
+            drawn(&mut app);
+            app.a11y.focus("bundle-path");
+            assert!(app.handle_key(Key::Char('h'), Modifiers::NONE));
+            assert!(app.bundle_path.ends_with('h'));
+            assert!(!app.health_dialog);
+            assert!(app.handle_key(Key::Backspace, Modifiers::NONE));
+            assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+            assert!(!app.bundle_dialog);
+        }
+        // Two-step import into a fresh destination job.
+        let mut app = App::with_jobs_path(ThemeKind::Light, Some(jobs_path));
+        let bundle = dir.join("gui-Light.crabbundle");
+        // Point the selected job at a fresh destination by
+        // editing its view (import lands under job.destination).
+        app.jobs[0].job.destination = dir.join("fresh-backups");
+        app.activate("bundle-open");
+        app.bundle_path = bundle.display().to_string();
+        app.activate("bundle-import");
+        assert!(app.bundle_pending_import.is_some(), "{}", app.status);
+        assert!(
+            !dir.join("fresh-backups").exists(),
+            "planning wrote nothing"
+        );
+        drawn(&mut app);
+        let label = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "bundle-import")
+            .map(|(_, _, meta)| meta.label.clone())
+            .expect("bundle-import semantic");
+        assert_eq!(label, "Confirm import");
+        app.activate("bundle-import");
+        assert!(app.status.contains("imported snapshot"), "{}", app.status);
+        assert!(app.bundle_pending_import.is_none());
+        let imported = BackupJob::new("Docs", vec![dir.join("docs")], dir.join("fresh-backups"));
+        assert_eq!(list_snapshots(&imported).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

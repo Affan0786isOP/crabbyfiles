@@ -7,6 +7,103 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Session input-device activity (2026-12-18)
+- **Opt-in, metadata-only input activity for
+  `crabby-shell session-services`**: new
+  `--activity-input-dir PATH` (e.g. `/dev/input`; strict
+  rc2 args — duplicate/missing/empty value, conflicts
+  with `--touch-activity`) lets the loop count an
+  advancing mtime on an `event<digits>` entry in that
+  directory as user activity, alongside or instead of
+  the `--activity-file` seam (`SysfsProbe::
+  with_input_activity_dir`). The scan is bounded and
+  metadata-only: input devices are never opened and no
+  input events are read, and a missing/unreadable
+  directory counts as no activity. The packaged unit
+  default is unchanged (seam-only, `--dry-run`; the
+  input dir is a drop-in opt-in). Fixture evidence only;
+  live-session proof against real `/dev/input` activity
+  still owed.
+### Snapshot subvolume conversion (2026-12-18)
+- **`/.snapshots` is created/converted as a btrfs
+  subvolume**: `crabby-snapshot-setup --apply` now creates
+  `/.snapshots` directly as a btrfs subvolume (0750) when the
+  `btrfs` binary is present, falling back to a plain
+  directory plus a conversion-owed note (apply still
+  succeeds) when creation fails or `btrfs` is absent. New
+  `--convert-subvolume` mode converts an empty plain
+  `/.snapshots` directory (an existing subvolume is reported
+  as such, exit 0) and refuses, writing nothing, a non-empty
+  plain directory (snapshot data is never moved; that
+  conversion stays manual), a symlink, a missing or
+  non-directory `/.snapshots`, no snapper config, absent
+  `btrfs`, a live/non-btrfs root, or a non-root caller; a
+  create failure after removing the empty directory restores
+  a plain 0750 directory. `--boot-apply` converts a staged
+  empty plain directory on an already-ready system and logs
+  the conversion still owed at exit 0 for a non-empty
+  directory or absent `btrfs`, never failing the boot; its
+  repair path creates a subvolume when `btrfs` is present.
+  `--status` names the state (subvolume, plain directory
+  with conversion owed, or non-empty plain directory needing
+  manual conversion) with ready/exit semantics unchanged,
+  and `--plan` is state-aware about subvolume
+  creation/conversion owed. Fixture evidence only (fake
+  `btrfs` in `validate-distro.sh`); a first real snapper run
+  and real snapshot/rollback proof on an installed system
+  remain owed.
+### Installer recovery surface (2026-12-18)
+- **Interrupted installs are surfaced in the wizard**: new
+  `recovery_surface` module probes an install journal
+  (`--recovery-journal PATH` or `CRABBY_INSTALL_JOURNAL`;
+  no default path is guessed) and shows a Welcome-step
+  banner with the classifier verdict (resume-available /
+  manual-intervention / identity-mismatch / not-started /
+  completed / corrupt-refused), jobs recorded done, target
+  and mode. A present-but-corrupt journal is reported,
+  never silently ignored; a missing one shows nothing.
+  Resume stays disabled until disk/manifest identity is
+  re-probed to a verified match, and execution remains
+  gate-refused. Read-only `--recovery-notice PATH` prints
+  the same notice (exit 1 only for a corrupt journal).
+  Light/Dark/Glass Welcome renders added (gallery 2139).
+
+### Session-services status seam (2026-12-18)
+- **Counts-only loop status, publishable and readable**:
+  `crabby-shell session-services --status-file PATH` now
+  publishes a counts-only status seam (state
+  starting/running/finished, tick/executed/refusal/failure/
+  family-block/family-gate/audit/status-error counts, next
+  wake, dry-run and family-child flags, epoch stamps; no
+  names, paths, or command text) on start, each tick, and
+  finish. Publishing errors are counted (`status-errors=` on
+  the done line) and never fatal. New reader mode
+  `session-services --status --status-file PATH` prints one
+  summary line (strict rc2 args: conflicts with every loop
+  flag except `--status-file`; load/parse failure exits 1).
+  The packaged systemd user unit publishes to
+  `%t/crabby-session/status.txt` under its runtime directory,
+  still defaulting to `--dry-run`. Fixture/model evidence
+  only; a live UI consumer and live-session proof are owed.
+
+### Guest-agent serve status seam (2026-12-18)
+- **Host serve publishes a counts-only status snapshot**:
+  `guest-agent serve --status-file PATH` (and the managed
+  `vm guest serve` bridge, same strict flag parser) rewrites
+  a strict fixed-key snapshot atomically at 0600 on listen,
+  each session start/end, and at the end —
+  listening/serving/ended/failed plus cumulative
+  session/message/file/window-control counts, never titles,
+  file names, clipboard, or error strings — so a shell/UI
+  consumer no longer has to wait for the final stdout
+  report. An unwritable seam refuses the serve up front
+  (bind failures still publish `failed`/`bind-error`);
+  later publish failures warn and fail the exit code
+  without killing a live session. New
+  `guest-agent status <status-file>` strictly parses and
+  prints the snapshot (last-reported state, not proof of
+  life). Fixture/socket evidence only; no live QEMU guest
+  or shell consumer verified.
 ### Sandbox resume execution (2026-12-18)
 - **Interrupted journaled sandbox runs can resume**: new
   `execute_sandbox_resume` and helper

@@ -210,6 +210,19 @@ pub const KEYS: &[&str] = &[
     "bundle.inspect",
     "bundle.import",
     "bundle.self_contained",
+    "action.bundle",
+    "action.health_short",
+    "dialog.bundle_title",
+    "bundle.path_label",
+    "bundle.import_plan",
+    "bundle.confirm_import",
+    "a11y.bundle_dialog",
+    "a11y.close_bundle",
+    "bundle.snapshot_line",
+    "bundle.no_snapshot",
+    "bundle.trust_note",
+    "detail.signing_on",
+    "detail.signing_off",
 ];
 
 fn catalog(language: &str, key: &str) -> Option<&'static str> {
@@ -508,6 +521,19 @@ const EN: &[(&str, &str)] = &[
     ("bundle.inspect", "Inspect bundle"),
     ("bundle.import", "Import bundle"),
     ("bundle.self_contained", "Self-contained snapshot bundle: manifest plus every referenced chunk, hash-verified on import."),
+    ("action.bundle", "Bundle..."),
+    ("action.health_short", "Health"),
+    ("dialog.bundle_title", "Snapshot bundle"),
+    ("bundle.path_label", "Bundle file path"),
+    ("bundle.import_plan", "Plan import"),
+    ("bundle.confirm_import", "Confirm import"),
+    ("a11y.bundle_dialog", "Snapshot bundle dialog"),
+    ("a11y.close_bundle", "Close snapshot bundle"),
+    ("bundle.snapshot_line", "Latest snapshot {snapshot} of job {job} exports to the path below."),
+    ("bundle.no_snapshot", "This job has no snapshot yet; export needs one, import still works."),
+    ("bundle.trust_note", "Signature verdicts show in results; untrusted is never shown as trusted. Import lands under the selected job destination."),
+    ("detail.signing_on", "auto-sign on ({path})"),
+    ("detail.signing_off", "auto-sign off"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -721,6 +747,19 @@ const ES: &[(&str, &str)] = &[
     ("bundle.inspect", "Inspeccionar paquete"),
     ("bundle.import", "Importar paquete"),
     ("bundle.self_contained", "Paquete de instantánea autónomo: manifiesto más cada fragmento referenciado, verificado por hash al importar."),
+    ("action.bundle", "Paquete..."),
+    ("action.health_short", "Estado"),
+    ("dialog.bundle_title", "Paquete de instantánea"),
+    ("bundle.path_label", "Ruta del archivo del paquete"),
+    ("bundle.import_plan", "Planificar importación"),
+    ("bundle.confirm_import", "Confirmar importación"),
+    ("a11y.bundle_dialog", "Diálogo de paquete de instantánea"),
+    ("a11y.close_bundle", "Cerrar paquete de instantánea"),
+    ("bundle.snapshot_line", "La última instantánea {snapshot} del trabajo {job} se exporta a la ruta siguiente."),
+    ("bundle.no_snapshot", "Este trabajo aún no tiene instantánea; exportar necesita una, importar sigue funcionando."),
+    ("bundle.trust_note", "Los veredictos de firma aparecen en los resultados; sin confianza nunca se muestra como confiable. La importación llega al destino del trabajo seleccionado."),
+    ("detail.signing_on", "firma automática activada ({path})"),
+    ("detail.signing_off", "firma automática desactivada"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -934,6 +973,19 @@ const DE: &[(&str, &str)] = &[
     ("bundle.inspect", "Bundle prüfen"),
     ("bundle.import", "Bundle importieren"),
     ("bundle.self_contained", "Eigenständiges Snapshot-Bundle: Manifest plus jeder referenzierte Chunk, beim Import hashgeprüft."),
+    ("action.bundle", "Paket..."),
+    ("action.health_short", "Zustand"),
+    ("dialog.bundle_title", "Snapshot-Paket"),
+    ("bundle.path_label", "Pfad der Paketdatei"),
+    ("bundle.import_plan", "Import planen"),
+    ("bundle.confirm_import", "Import bestätigen"),
+    ("a11y.bundle_dialog", "Snapshot-Paket-Dialog"),
+    ("a11y.close_bundle", "Snapshot-Paket schließen"),
+    ("bundle.snapshot_line", "Neuester Snapshot {snapshot} des Auftrags {job} wird in den Pfad unten exportiert."),
+    ("bundle.no_snapshot", "Dieser Auftrag hat noch keinen Snapshot; Export braucht einen, Import geht trotzdem."),
+    ("bundle.trust_note", "Signatururteile stehen in den Ergebnissen; nicht vertrauenswürdig wird nie als vertrauenswürdig gezeigt. Import landet im Ziel des gewählten Auftrags."),
+    ("detail.signing_on", "Auto-Signatur an ({path})"),
+    ("detail.signing_off", "Auto-Signatur aus"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1147,6 +1199,19 @@ const FR: &[(&str, &str)] = &[
     ("bundle.inspect", "Inspecter le paquet"),
     ("bundle.import", "Importer le paquet"),
     ("bundle.self_contained", "Paquet d'instantané autonome : manifeste plus chaque fragment référencé, vérifié par hachage à l'import."),
+    ("action.bundle", "Paquet..."),
+    ("action.health_short", "État"),
+    ("dialog.bundle_title", "Paquet d'instantané"),
+    ("bundle.path_label", "Chemin du fichier paquet"),
+    ("bundle.import_plan", "Planifier l'import"),
+    ("bundle.confirm_import", "Confirmer l'import"),
+    ("a11y.bundle_dialog", "Dialogue du paquet d'instantané"),
+    ("a11y.close_bundle", "Fermer le paquet d'instantané"),
+    ("bundle.snapshot_line", "Le dernier instantané {snapshot} de la tâche {job} s'exporte vers le chemin ci-dessous."),
+    ("bundle.no_snapshot", "Cette tâche n'a pas encore d'instantané ; l'export en exige un, l'import reste possible."),
+    ("bundle.trust_note", "Les verdicts de signature figurent dans les résultats ; non fiable n'est jamais affiché comme fiable. L'import arrive dans la destination de la tâche sélectionnée."),
+    ("detail.signing_on", "signature auto activée ({path})"),
+    ("detail.signing_off", "signature auto désactivée"),
 ];
 
 #[cfg(test)]

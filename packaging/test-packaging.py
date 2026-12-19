@@ -3069,6 +3069,13 @@ def _session_services_unit_problems(text):
         seam = "%t/crabby-session/activity.seam"
         if "--activity-file" not in argv or seam not in argv:
             problems.append("ExecStart missing activity seam path")
+        status = "%t/crabby-session/status.txt"
+        if "--status-file" not in argv or status not in argv:
+            problems.append("ExecStart missing status seam path")
+        elif argv.index("--status-file") + 1 >= len(argv) or \
+                argv[argv.index("--status-file") + 1] != status:
+            problems.append(
+                "--status-file must point at the runtime status seam")
     for needle in ("RuntimeDirectory=crabby-session",
                    "RuntimeDirectoryMode=0700",
                    "NoNewPrivileges=true",
@@ -3083,7 +3090,9 @@ def _session_services_unit_problems(text):
     # the comment tokens so the note cannot silently rot.
     for needle in ("--no-family-gate-publish",
                    "CRABBY_FAMILY_GATE_FILE",
-                   "applets/family-gate.txt"):
+                   "applets/family-gate.txt",
+                   "--status --status-file %t/crabby-session/status.txt",
+                   "counts-only status seam"):
         if needle not in text:
             problems.append(f"unit missing family-gate note {needle}")
     # ...but the packaged default itself must not opt out or
@@ -3120,6 +3129,19 @@ def test_session_services_unit(tmp):
     mutated = text.replace("--no-family-gate-publish", "--bogus")
     check(_session_services_unit_problems(mutated),
           "dropping the family-gate opt-out note is caught")
+    mutated = text.replace(
+        "activity.seam --status-file %t/crabby-session/status.txt",
+        "activity.seam", 1)
+    # The reader comment still names the seam, so only the
+    # ExecStart pin can catch this mutation.
+    check(_session_services_unit_problems(mutated),
+          "dropping --status-file from the unit is caught")
+    mutated = text.replace("status.txt", "other.txt")
+    check(_session_services_unit_problems(mutated),
+          "desyncing the status seam path is caught")
+    mutated = text.replace("RuntimeDirectory=crabby-session\n", "")
+    check(_session_services_unit_problems(mutated),
+          "dropping RuntimeDirectory from the unit is caught")
 
 
 def main():

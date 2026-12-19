@@ -216,9 +216,17 @@ seam is `%t/crabby-session/activity.seam`, produced by
 --activity-file <seam>` (guarded touch: symlink/non-regular
 refusal, 0600 create). Family child and timezone (fixed
 `--tz-offset-secs` or `--tz-file` TZif database) are
-drop-in choices. Input-device activity capture,
-family-block enforcement, and live proof (including DST
-behavior against real system tzdata) owed),
+drop-in choices. Input-device activity is opt-in via
+`--activity-input-dir PATH` (e.g. `/dev/input`): a bounded
+scan of `event<digits>` entries' mtime metadata counts as
+user activity alongside or instead of the seam file —
+input devices are never opened and no input events are
+read, and a missing/unreadable directory counts as no
+activity; the packaged unit default stays seam-only
+`--dry-run`. Family-block enforcement and live proof
+(including real `/dev/input` mtimes advancing on actual
+keyboard/mouse use, and DST behavior against real system
+tzdata) owed),
 with lid/button/
 processor settings reported not-applied (privileged helper);
 explorer-options is read through `explorer_view_defaults`
@@ -247,7 +255,29 @@ Publishing is no longer manual-only: `session-services
 --family-child NAME` auto-publishes the seam whenever the
 verdict changes (even under `--dry-run`, which only stops the
 idle actuators; `--no-family-gate-publish` opts out), while
-`family-gate --publish` remains the one-shot manual path; troubleshooting runs observe-only host
+`family-gate --publish` remains the one-shot manual path.
+Round 11 adds a counts-only session-services status seam:
+`session-services --status-file PATH` publishes the loop's
+state (`starting`/`running`/`finished`), tick, executed,
+refusal, failure, family-block, family-gate publish/error,
+audit-error, and status-error counts, next-wake delay,
+dry-run and family-child-configured flags, and start/update
+epoch stamps — no child names, paths, categories, or command
+text — on start, after each tick, and on finish, so other
+components can tell a live loop from a dead or finished one
+without scraping its stdout. Publishing errors are counted
+(`status_errors`, also appended to the loop's done line) and
+are never fatal to the loop. The reader mode,
+`session-services --status --status-file PATH`, loads the
+seam and prints one summary line; it conflicts with every
+loop flag except `--status-file` (strict rc2 args, as does
+`--status-file` with `--touch-activity`), and a load/parse
+failure exits 1. The packaged unit publishes to
+`%t/crabby-session/status.txt` under its existing
+`RuntimeDirectory=crabby-session`, still defaulting to
+`--dry-run`. A live UI consumer of the seam and live-session
+proof (a real systemd user session publishing and being
+read back) stay owed; troubleshooting runs observe-only host
 probes and writes a probe report. Remote, speech, phone/modem,
 storage spaces, and optimize stay state-only and say so in the
 apply status; round 4 adds guarded planning/probe models for

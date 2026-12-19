@@ -4076,3 +4076,268 @@ not a config line
         assert!(!PromptChoice::DenyAlways.allows());
     }
 }
+
+// ---------------------------------------------------------------------
+// Backend executor: apply privacy & security settings to the host
+// ---------------------------------------------------------------------
+//
+// Linux: GNOME privacy/screensaver/session/location gsettings
+// with read-back, including the locked-off telemetry leg
+// (`send-software-usage-stats false` is really written).
+// Windows: CapabilityAccessManager ConsentStore Allow/Deny for
+// camera/microphone/location + screensaver lock values; diagnostics
+// is HKLM and refused. macOS: screensaver lock defaults + recent
+// documents limit; camera/mic/location are TCC-protected and are
+// refused by name, never scripted around.
+
+use crate::settings_backends::{CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+pub fn apply_privacy_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &PrivacySecuritySettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            let priv_ = "org.gnome.desktop.privacy";
+            a.gsettings_bool(runner, "camera", priv_, "disable-camera", !s.camera);
+            a.gsettings_bool(
+                runner,
+                "microphone",
+                priv_,
+                "disable-microphone",
+                !s.microphone,
+            );
+            a.gsettings_bool(
+                runner,
+                "activity history",
+                priv_,
+                "remember-recent-files",
+                s.activity.enabled,
+            );
+            a.gsettings(
+                runner,
+                "recent files max age",
+                priv_,
+                "recent-files-max-age",
+                &s.activity.retention_days.to_string(),
+            );
+            a.gsettings_bool(
+                runner,
+                "technical problem reports",
+                priv_,
+                "report-technical-problems",
+                s.diagnostics.local_reports,
+            );
+            // Telemetry is locked off in the model; write that fact
+            // to the host too instead of merely claiming it.
+            a.gsettings_bool(
+                runner,
+                "software usage stats (telemetry locked off)",
+                priv_,
+                "send-software-usage-stats",
+                false,
+            );
+            a.gsettings_bool(
+                runner,
+                "location services",
+                "org.gnome.system.location",
+                "enabled",
+                s.location,
+            );
+            let saver = "org.gnome.desktop.screensaver";
+            a.gsettings_bool(
+                runner,
+                "screen lock",
+                saver,
+                "lock-enabled",
+                s.auto_lock_minutes > 0,
+            );
+            a.gsettings_bool(
+                runner,
+                "idle activation",
+                saver,
+                "idle-activation-enabled",
+                s.auto_lock_minutes > 0,
+            );
+            a.gsettings(
+                runner,
+                "idle delay",
+                "org.gnome.desktop.session",
+                "idle-delay",
+                &(u32::from(s.auto_lock_minutes) * 60).to_string(),
+            );
+            a.leg_refused(
+                "files permission",
+                "GNOME has no global files kill-switch; per-app portals decide",
+            );
+            a.leg_refused(
+                "require password on wake",
+                "GNOME lock always requires the password when lock is enabled",
+            );
+        }
+        OsKind::Windows => {
+            let consent = r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
+            for (label, sub, on) in [
+                ("camera", "webcam", s.camera),
+                ("microphone", "microphone", s.microphone),
+                ("location", "location", s.location),
+            ] {
+                let key = format!(r"{consent}\{sub}");
+                a.reg_string(
+                    runner,
+                    label,
+                    &key,
+                    "Value",
+                    if on { "Allow" } else { "Deny" },
+                );
+            }
+            let desk = r"HKCU\Control Panel\Desktop";
+            a.reg_string(
+                runner,
+                "screensaver timeout",
+                desk,
+                "ScreenSaveTimeOut",
+                &(u32::from(s.auto_lock_minutes) * 60).to_string(),
+            );
+            a.reg_string(
+                runner,
+                "require password on wake",
+                desk,
+                "ScreenSaverIsSecure",
+                if s.require_password_on_wake { "1" } else { "0" },
+            );
+            a.reg_dword(
+                runner,
+                "activity history (track programs)",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                "Start_TrackProgs",
+                u32::from(s.activity.enabled),
+            );
+            a.leg_refused(
+                "diagnostics / telemetry level",
+                "Windows diagnostic data level is HKLM/policy (administrator)",
+            );
+            a.leg_refused(
+                "files permission",
+                "Windows has no global files ConsentStore switch Crabby can verify",
+            );
+        }
+        OsKind::MacOs => {
+            let saver = "com.apple.screensaver";
+            a.defaults(
+                runner,
+                "screensaver idle time",
+                saver,
+                "idleTime",
+                "-int",
+                &(u32::from(s.auto_lock_minutes) * 60).to_string(),
+            );
+            a.defaults_bool(
+                runner,
+                "require password on wake",
+                saver,
+                "askForPassword",
+                s.require_password_on_wake,
+            );
+            a.defaults(
+                runner,
+                "password delay",
+                saver,
+                "askForPasswordDelay",
+                "-int",
+                "0",
+            );
+            a.defaults(
+                runner,
+                "recent documents limit",
+                "NSGlobalDomain",
+                "NSRecentDocumentsLimit",
+                "-int",
+                &if s.activity.enabled {
+                    s.activity.max_entries.min(50).to_string()
+                } else {
+                    "0".to_string()
+                },
+            );
+            a.leg_refused(
+                "camera / microphone / location",
+                "TCC-protected on macOS; only System Settings can change them",
+            );
+            a.leg_refused(
+                "diagnostics / telemetry",
+                "macOS analytics sharing is System-Settings controlled",
+            );
+            a.leg_refused(
+                "files permission",
+                "macOS files access is per-app TCC; no global switch",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused("privacy & security", "no host backend known for this OS");
+        }
+    }
+    a.finish("Privacy & security")
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn linux_privacy_writes_locked_off_telemetry() {
+        let s = PrivacySecuritySettings::default();
+        let probe = apply_privacy_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(probe.attempted.iter().any(|a| a
+            == &vec![
+                "gsettings",
+                "set",
+                "org.gnome.desktop.privacy",
+                "send-software-usage-stats",
+                "false"
+            ]));
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_privacy_with(&mock, OsKind::Linux, &s);
+        assert_eq!(out.status, HostStatus::Partial, "{}", out.message);
+        assert!(out.applied_legs >= 10, "{}", out.message);
+    }
+
+    #[test]
+    fn windows_consent_store_and_mac_tcc_refusals() {
+        let mut s = PrivacySecuritySettings::default();
+        s.camera = true;
+        let mock = MockRunner::new().on(
+            &["reg", "add",
+              r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam",
+              "/v", "Value", "/t", "REG_SZ", "/d", "Allow", "/f"],
+            CommandOutput::ok(""),
+        );
+        let out = apply_privacy_with(&mock, OsKind::Windows, &s);
+        assert_eq!(out.applied_legs, 1, "{}", out.message);
+        assert!(out.message.contains("diagnostics"), "{}", out.message);
+
+        let out = apply_privacy_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "defaults"));
+        assert!(out.message.contains("TCC-protected"), "{}", out.message);
+
+        let out = apply_privacy_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+    }
+}

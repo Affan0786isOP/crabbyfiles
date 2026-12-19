@@ -26,17 +26,23 @@
 //!   closed instead of silently bypassing the publisher's
 //!   staging. Fresh installs are not rollout-gated, matching
 //!   the GUI (the wave stages update offers).
-//! - Honest scope: this drives the install *state machine*
-//!   after real signature/hash verification. There is still
-//!   no network downloader or on-disk installer in P1, and
-//!   audit entries say so; wiring staged install must keep
-//!   this verification order (manifest -> artifact -> install).
+//! - Honest scope: the in-memory verbs drive the install
+//!   *state machine* after real signature/hash verification.
+//!   Leap-25 adds home-bound on-disk batch verbs
+//!   (`install_batch_on_disk`, `uninstall_batch_on_disk`, and
+//!   their journal-recovery companions) for hosts that supply
+//!   a store home via [`AgentApi::with_store_home`]: they run
+//!   the same journaled executors as the CLI, under the same
+//!   gate/confirmation/audit, and refuse without a home (and,
+//!   for installs, without a verified manifest). There is
+//!   still no network downloader in this facade; artifact
+//!   files are host-supplied paths the executor re-hashes.
 //!
 //! Library facade only, not a network service / MCP endpoint.
 //! A future MCP transport must authenticate the caller and map
 //! tools onto these methods, not bypass them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::channels::{Channel, UpdatePolicy, VersionHistory};
 use crate::deps::{
@@ -65,9 +71,10 @@ use crate::update_plan::{
 use crate::version_range::{ranged_relations_from_manifest, OptionalPolicy, RangedRelation};
 use crate::{
     apply_update_offers, assess_manifest_freshness, build_install_plan, builtin_catalog,
-    check_updates, generated_at_epoch, load_signed_manifest_file, merge_remote_catalog,
-    rollout_bucket, verify_artifact, Catalog, InstallState, Manifest, ManifestFreshness, Store,
-    StoreEvent, UpdateOffer,
+    check_updates, execute_install_batch, execute_uninstall_batch, generated_at_epoch,
+    load_signed_manifest_file, load_state, merge_remote_catalog, recover_install_batch,
+    recover_uninstalls, rollout_bucket, verify_artifact, Catalog, InstallBatchReport, InstallState,
+    Manifest, ManifestFreshness, Store, StoreEvent, UninstallExecReport, UpdateOffer,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -248,6 +255,10 @@ pub struct AgentApi {
     /// Host-supplied remote manifest config (Leap-18);
     /// `None` = no remote store configured (shipped state).
     remote_config: Option<RemoteConfig>,
+    /// Host-supplied store home for the on-disk batch verbs
+    /// (Leap-25); `None` = those verbs refuse, in-memory
+    /// verbs unaffected.
+    store_home: Option<PathBuf>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
@@ -268,6 +279,7 @@ impl AgentApi {
             device_id: String::new(),
             journal: Vec::new(),
             remote_config: None,
+            store_home: None,
             permissions,
             audit: Vec::new(),
         }
@@ -296,6 +308,39 @@ impl AgentApi {
     pub fn with_remote_config(mut self, config: Option<RemoteConfig>) -> Self {
         self.remote_config = config;
         self
+    }
+
+    /// Supply the store home the on-disk batch verbs operate
+    /// on (Leap-25): the same directory the GUI/CLI persist
+    /// state and journals in. Without it those verbs refuse;
+    /// nothing here creates the directory implicitly beyond
+    /// what the journaled executors themselves do.
+    pub fn with_store_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.store_home = Some(home.into());
+        self
+    }
+
+    /// Whether a store home is configured (approver display).
+    pub fn has_store_home(&self) -> bool {
+        self.store_home.is_some()
+    }
+
+    /// Re-read persisted installed state into the in-memory
+    /// state machine after an on-disk verb: disk is the truth
+    /// once the journaled executor has run. Transient states
+    /// (downloading etc.) do not survive a sync.
+    fn sync_installed_from_disk(&mut self) {
+        if let Some(home) = &self.store_home {
+            if let Ok(state) = load_state(home) {
+                let mut store = Store::new();
+                if let Some(state) = state {
+                    for (id, version) in &state.installed {
+                        store.set_installed(id, version.clone());
+                    }
+                }
+                self.store = store;
+            }
+        }
     }
 
     /// Remote configuration status (Leap-18). Read-only,
@@ -1467,6 +1512,15 @@ impl AgentApi {
             "allowed".to_string()
         };
         let control_allowed = self.permissions.can_control && self.pinned_key.is_some();
+        let disk_reason = if !self.permissions.can_control {
+            "permission denied: agent has read-only access".to_string()
+        } else if self.store_home.is_none() {
+            "refused: no store home configured by host".to_string()
+        } else if self.permissions.require_confirmation {
+            "allowed with explicit confirmation".to_string()
+        } else {
+            "allowed".to_string()
+        };
         let mk = |name, description, allowed, confirmation, reason: String| ActionInfo {
             name,
             description,
@@ -1655,6 +1709,46 @@ impl AgentApi {
                 } else {
                     "allowed".into()
                 },
+            ),
+            mk(
+                "install_batch_on_disk",
+                "Journaled on-disk batch install from host-supplied artifact files (needs store home + verified manifest)",
+                control_allowed && self.store_home.is_some() && self.verified_manifest.is_some(),
+                self.permissions.require_confirmation,
+                if !self.permissions.can_control {
+                    "permission denied: agent has read-only access".into()
+                } else if self.pinned_key.is_none() {
+                    "permission denied: no pinned signing key configured by host".into()
+                } else if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else if self.verified_manifest.is_none() {
+                    "refused: no verified manifest loaded".into()
+                } else if self.permissions.require_confirmation {
+                    "allowed with explicit confirmation".into()
+                } else {
+                    "allowed".into()
+                },
+            ),
+            mk(
+                "recover_install_batch_on_disk",
+                "Roll an interrupted on-disk install batch forward/back from its journal (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "uninstall_batch_on_disk",
+                "Journaled on-disk batch uninstall, dependents-first (needs store home; no signing key: it removes, never trusts new bytes)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "recover_uninstalls_on_disk",
+                "Finish an interrupted on-disk uninstall batch from its journal (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason,
             ),
             mk(
                 "uninstall",
@@ -2411,6 +2505,213 @@ impl AgentApi {
             "reinstall from a verified manifest to undo",
         );
         Ok(report)
+    }
+
+    /// Journaled on-disk batch install (Leap-25): the CLI
+    /// executor under this facade's gate/confirmation/audit.
+    /// Artifact *files* are host-supplied paths; the executor
+    /// re-hashes every one against the verified manifest
+    /// before anything lands, and a pending journal of any
+    /// kind refuses. Signed relations from the verified
+    /// manifest always apply; caller relations may add or
+    /// tighten, never weaken (same merge as the CLI).
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_batch_on_disk(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+        policy: &OptionalPolicy,
+        artifacts: &[(String, PathBuf)],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<InstallBatchReport, String> {
+        self.gate("install_batch_on_disk", confirmed, now)?;
+        let refuse = |api: &mut Self, detail: String| -> String {
+            api.log(
+                now,
+                "install_batch_on_disk",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            detail
+        };
+        let Some(home) = self.store_home.clone() else {
+            return Err(refuse(
+                self,
+                "refused: no store home configured by host".into(),
+            ));
+        };
+        let Some(manifest) = self.verified_manifest.clone() else {
+            return Err(refuse(self, "refused: no verified manifest loaded".into()));
+        };
+        if let ManifestFreshness::Expired { .. } =
+            assess_manifest_freshness(&manifest, now, None, i64::MAX / 2)
+        {
+            return Err(refuse(
+                self,
+                "refused: accepted manifest is past its publisher-signed expiry; load a fresh manifest".into(),
+            ));
+        }
+        let (relations, ranged) = self.uninstall_relations(relations, ranged);
+        match execute_install_batch(
+            &home, requested, &manifest, &relations, &ranged, policy, artifacts, now,
+        ) {
+            Ok(report) => {
+                self.sync_installed_from_disk();
+                self.log(
+                    now,
+                    "install_batch_on_disk",
+                    report.summary(),
+                    true,
+                    "uninstall the batch (on-disk verb) to undo",
+                );
+                Ok(report)
+            }
+            Err(e) => Err(refuse(self, format!("refused: {e}"))),
+        }
+    }
+
+    /// Recover an interrupted on-disk install batch from its
+    /// journal (Leap-25): recorded items roll forward,
+    /// unrecorded staged items roll back; drift refuses with
+    /// the journal kept. No journal is a clean no-op report.
+    pub fn recover_install_batch_on_disk(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<InstallBatchReport, String> {
+        self.gate("recover_install_batch_on_disk", confirmed, now)?;
+        let Some(home) = self.store_home.clone() else {
+            let detail = "refused: no store home configured by host".to_string();
+            self.log(
+                now,
+                "recover_install_batch_on_disk",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(detail);
+        };
+        match recover_install_batch(&home, now) {
+            Ok(report) => {
+                self.sync_installed_from_disk();
+                self.log(
+                    now,
+                    "recover_install_batch_on_disk",
+                    report.summary(),
+                    true,
+                    "journal already reconciled; no undo",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                let detail = format!("refused: {e}");
+                self.log(
+                    now,
+                    "recover_install_batch_on_disk",
+                    detail.clone(),
+                    false,
+                    "journal kept for a human decision",
+                );
+                Err(detail)
+            }
+        }
+    }
+
+    /// Journaled on-disk batch uninstall (Leap-25),
+    /// dependents-first under the uninstall plan; a blocked
+    /// plan removes nothing. Needs no signing key: it
+    /// removes, it never trusts new bytes. Signed relations
+    /// from any verified manifest still apply.
+    pub fn uninstall_batch_on_disk(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+        policy: &UninstallPolicy,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<UninstallExecReport, String> {
+        self.gate("uninstall_batch_on_disk", confirmed, now)?;
+        let refuse = |api: &mut Self, detail: String| -> String {
+            api.log(
+                now,
+                "uninstall_batch_on_disk",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            detail
+        };
+        let Some(home) = self.store_home.clone() else {
+            return Err(refuse(
+                self,
+                "refused: no store home configured by host".into(),
+            ));
+        };
+        let (relations, ranged) = self.uninstall_relations(relations, ranged);
+        match execute_uninstall_batch(&home, requested, &relations, &ranged, policy, now) {
+            Ok(report) => {
+                self.sync_installed_from_disk();
+                self.log(
+                    now,
+                    "uninstall_batch_on_disk",
+                    report.summary(),
+                    true,
+                    "reinstall from a verified manifest to undo",
+                );
+                Ok(report)
+            }
+            Err(e) => Err(refuse(self, format!("refused: {e}"))),
+        }
+    }
+
+    /// Finish an interrupted on-disk uninstall batch from
+    /// its journal (Leap-25); drift refuses with the journal
+    /// kept. No journal is a clean no-op report.
+    pub fn recover_uninstalls_on_disk(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<UninstallExecReport, String> {
+        self.gate("recover_uninstalls_on_disk", confirmed, now)?;
+        let Some(home) = self.store_home.clone() else {
+            let detail = "refused: no store home configured by host".to_string();
+            self.log(
+                now,
+                "recover_uninstalls_on_disk",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(detail);
+        };
+        match recover_uninstalls(&home, now) {
+            Ok(report) => {
+                self.sync_installed_from_disk();
+                self.log(
+                    now,
+                    "recover_uninstalls_on_disk",
+                    report.summary(),
+                    true,
+                    "journal already reconciled; no undo",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                let detail = format!("refused: {e}");
+                self.log(
+                    now,
+                    "recover_uninstalls_on_disk",
+                    detail.clone(),
+                    false,
+                    "journal kept for a human decision",
+                );
+                Err(detail)
+            }
+        }
     }
 
     pub fn uninstall(
@@ -3824,5 +4125,128 @@ mod tests {
                 "{name} audited"
             );
         }
+    }
+
+    #[test]
+    fn leap25_on_disk_batch_verbs_need_home_and_sync_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-ondisk-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = dir.join("home");
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let now = 1_797_379_200 + 300;
+        let requested = vec!["com.crabbyfiles.files".to_string()];
+        let artifact_path = dir.join("files.zip");
+        std::fs::write(&artifact_path, ARTIFACT).unwrap();
+        let artifacts = vec![("com.crabbyfiles.files".to_string(), artifact_path)];
+
+        // No home: every on-disk verb refuses, actions say why.
+        let mut api = AgentApi::new(Some(pubkey), "stable", perms);
+        let manifest = manifest_file(&dir, "2026-12-16T00:00:00Z", "stable");
+        api.load_manifest(&manifest, true, now).unwrap();
+        let err = api
+            .install_batch_on_disk(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &artifacts,
+                true,
+                now + 1,
+            )
+            .unwrap_err();
+        assert!(err.contains("no store home"), "{err}");
+        assert!(api.recover_install_batch_on_disk(true, now + 1).is_err());
+        assert!(api.recover_uninstalls_on_disk(true, now + 1).is_err());
+        let action = api
+            .actions()
+            .into_iter()
+            .find(|a| a.name == "install_batch_on_disk")
+            .unwrap();
+        assert!(!action.allowed && action.reason.contains("no store home"));
+
+        // With a home: unconfirmed refuses; confirmed installs
+        // on disk and syncs the in-memory state machine.
+        let mut api = AgentApi::new(Some(pubkey), "stable", perms).with_store_home(&home);
+        assert!(api.has_store_home());
+        api.load_manifest(&manifest, true, now).unwrap();
+        assert!(api
+            .install_batch_on_disk(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &artifacts,
+                false,
+                now + 2,
+            )
+            .is_err());
+        let report = api
+            .install_batch_on_disk(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &artifacts,
+                true,
+                now + 3,
+            )
+            .unwrap();
+        assert_eq!(report.installed.len(), 1, "{}", report.summary());
+        assert_eq!(
+            api.store
+                .state("com.crabbyfiles.files")
+                .installed_version()
+                .map(|v| v.to_string()),
+            Some("0.1.4".into())
+        );
+        assert!(load_state(&home).unwrap().unwrap().installed.len() == 1);
+        // Recovery with no journal: clean no-op reports.
+        assert!(api
+            .recover_install_batch_on_disk(true, now + 4)
+            .unwrap()
+            .installed
+            .is_empty());
+        assert!(api
+            .recover_uninstalls_on_disk(true, now + 4)
+            .unwrap()
+            .removed
+            .is_empty());
+        // On-disk uninstall removes and syncs.
+        let report = api
+            .uninstall_batch_on_disk(
+                &requested,
+                &[],
+                &[],
+                &UninstallPolicy::default(),
+                true,
+                now + 5,
+            )
+            .unwrap();
+        assert_eq!(report.removed.len(), 1, "{}", report.summary());
+        assert_eq!(
+            api.store.state("com.crabbyfiles.files"),
+            InstallState::NotInstalled
+        );
+        for name in [
+            "install_batch_on_disk",
+            "recover_install_batch_on_disk",
+            "uninstall_batch_on_disk",
+            "recover_uninstalls_on_disk",
+        ] {
+            assert!(
+                api.audit().iter().any(|e| e.action == name && e.ok),
+                "{name} audited ok"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

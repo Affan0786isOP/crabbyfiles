@@ -122,8 +122,12 @@ Honest limits / not yet:
   `chunks/`, or export a `.crabbundle` (one snapshot, not
   encrypted/compressed; signed when the snapshot carries a
   Leap-23 sidecar, Leap-24 below; parent chain link stays a
-  digest reference). Bundle GUI buttons are not wired yet;
-  Leap-6 wired the agent verbs (`inspect_bundle` /
+  digest reference). Leap-25 wired the bundle GUI: a
+  Bundle dialog (path field, Export latest snapshot /
+  Inspect / two-step Plan-import then Confirm-import,
+  Light/Dark/Glass, modal semantics; the selected job's
+  auto-sign key is the trusted key, anything else reports
+  its honest untrusted verdict). Leap-6 wired the agent verbs (`inspect_bundle` /
   `plan_bundle_import` read-only, `export_bundle` control +
   confirmation and never overwriting, two-step
   `execute_bundle_import` that re-plans and refuses a bundle
@@ -138,7 +142,7 @@ Honest limits / not yet:
   evaluation is a stated-zone rule engine (fixed/US/EU
   DST), not a tz database and not host-zone detection, and
   due assessment still runs on the UTC template.
-- **Signed manifests (Leap-23), explicit only.** Ed25519
+- **Signed manifests (Leap-23; auto-sign Leap-25).** Ed25519
   `manifest.sig` sidecars (`src/signing.rs`, CLI
   `--sign-manifest <job>:<snapshot>` / `--sign-all-manifests
   <job>` with `--signing-key-file <64-hex seed>`,
@@ -149,11 +153,21 @@ Honest limits / not yet:
   trusted / untrusted-key / unsigned / invalid (tampered
   manifest, spliced sidecar, forged signature) and checks
   the parent-digest chain. With no trusted key configured a
-  valid signature reports untrusted, never trusted. Still
-  owed: backups do not auto-sign (no daemon/GUI key custody
-  yet — signing is a deliberate CLI act, seed never passes
-  through the agent), no key generation/rotation UI, bus
-  registration owed. Leap-24 signed bundles: export carries
+  valid signature reports untrusted, never trusted.
+  Leap-25 auto-sign custody: a job with a
+  `signing-key-file <path>` jobs-file line signs every new
+  snapshot inside its `.partial-` folder before it lands
+  (atomic; a bad/unreadable key fails the backup before
+  any snapshot is created, never an unsigned landing);
+  `--generate-signing-key <path>` creates a fresh seed
+  (OS entropy, create-new refuse-overwrite, owner-only on
+  Unix; non-Unix refuses honestly) and prints the public
+  key/key id; the editor and GUI detail panel carry/show
+  custody without dropping it, and completion status names
+  the key id. The seed path lives in the jobs file — keep
+  the seed itself owner-only and outside the destination;
+  protecting it is the operator's job. Still owed: key
+  rotation UI, bus registration. Leap-24 signed bundles: export carries
   the exact `manifest.sig` bytes as an 'S' record (an invalid
   sidecar refuses export), inspect/plan/import verify it
   against the bundled manifest with trusted/untrusted/
@@ -166,7 +180,7 @@ Honest limits / not yet:
   next to the exact bundled manifest bytes. Unsigned bundles
   still import as unsigned; a signed bundle read by a
   pre-Leap-24 reader fails closed on the unknown record kind.
-  Bundle GUI buttons are still not wired.
+  Bundle GUI wired in Leap-25 (above).
   Snapshot folders are plain; encryption is the `.crabenc`
   export layer only (PBKDF2-HMAC-SHA256, not memory-hard;
   no recovery key).
