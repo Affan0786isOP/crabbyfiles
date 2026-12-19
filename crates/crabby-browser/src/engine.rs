@@ -118,6 +118,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::url::parse_absolute;
+use crate::web_security::{CspSet, ResourceKind};
 
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Cap for a downloaded navigation body held in memory before
@@ -539,6 +540,12 @@ pub struct Document {
     /// layout (`set_media_env`); headless callers get the
     /// desktop-light default.
     pub media_env: MediaEnv,
+    /// Enforced Content Security Policies (meta policies from
+    /// parse, header policies via
+    /// [`Document::apply_csp_headers`]). Every subresource
+    /// load, inline script/style, and form submission checks
+    /// this set; see [`crate::web_security`].
+    pub csp: CspSet,
 }
 
 impl Document {
@@ -557,6 +564,51 @@ impl Document {
         if dppx.is_finite() && dppx > 0.0 {
             self.media_env.resolution_dppx = dppx;
         }
+    }
+
+    /// Attach `Content-Security-Policy` response headers and
+    /// re-apply the parts of policy that act on already-parsed
+    /// content: a `<base href>` the policy forbids is undone,
+    /// inline `<style>` blocks the policy forbids are dropped
+    /// from the cascade, and inline event-handler/style
+    /// attributes the policy forbids are stripped. Call
+    /// before loading subresources or running scripts.
+    /// Returns the number of enforced header policies added.
+    pub fn apply_csp_headers(&mut self, headers: &[(String, String)]) -> usize {
+        let added = self.csp.add_from_headers(headers);
+        if added > 0 {
+            self.enforce_csp_on_dom();
+        }
+        added
+    }
+
+    /// Re-apply current CSP to parsed DOM/cascade (base URI,
+    /// inline style elements, inline handler/style attrs).
+    pub fn enforce_csp_on_dom(&mut self) {
+        if self.csp.is_empty() {
+            return;
+        }
+        if self.base_url != self.source_url
+            && !self.csp.allows_url(
+                ResourceKind::BaseUri,
+                &self.source_url.clone(),
+                &self.base_url.clone(),
+                None,
+            )
+        {
+            self.base_url = self.source_url.clone();
+            self.notes
+                .push("Content Security Policy blocked the page <base> URL".into());
+        }
+        // Rebuild inline sheets under policy (external sheets
+        // are (re)loaded by load_external_stylesheets, which
+        // checks each URL; sheets already fetched before a
+        // header policy arrived are dropped here and refetched
+        // under policy by that call).
+        let mut sheets = Vec::new();
+        collect_styles_csp(&self.root, &self.csp, &mut sheets);
+        self.stylesheets = sheets;
+        strip_csp_forbidden_attrs(&mut self.root, &self.csp);
     }
 
     /// All `@font-face` rules from inline + external sheets.
@@ -661,14 +713,17 @@ impl Document {
     /// Returns (loaded, failed). Call before running scripts.
     pub fn load_external_stylesheets(&mut self) -> (usize, usize) {
         enum SheetSource {
-            Inline(String, Option<String>),
-            External(String, Option<String>),
+            // (css, media, nonce)
+            Inline(String, Option<String>, Option<String>),
+            // (url, media, nonce, integrity)
+            External(String, Option<String>, Option<String>, Option<String>),
         }
         fn walk(el: &Element, base: &str, out: &mut Vec<SheetSource>) {
             if el.tag == "style" {
                 out.push(SheetSource::Inline(
                     el.text_content(),
                     el.attr("media").map(|m| m.to_string()),
+                    el.attr("nonce").map(|n| n.to_string()),
                 ));
             } else if el.tag == "link"
                 && el
@@ -681,6 +736,8 @@ impl Document {
                         out.push(SheetSource::External(
                             url,
                             el.attr("media").map(|m| m.to_string()),
+                            el.attr("nonce").map(|n| n.to_string()),
+                            el.attr("integrity").map(|i| i.to_string()),
                         ));
                     }
                 }
@@ -700,6 +757,7 @@ impl Document {
             mut sheet: StyleSheet,
             base: &str,
             source_url: &str,
+            csp: &CspSet,
             depth: usize,
             visited: &mut Vec<String>,
             sheets: &mut Vec<StyleSheet>,
@@ -717,6 +775,21 @@ impl Document {
                         continue;
                     }
                     visited.push(url.clone());
+                    // @import is a stylesheet load of the
+                    // document: CSP style-src + mixed content
+                    // apply exactly as for <link>.
+                    let url = match csp.check_load(
+                        ResourceKind::StyleElem,
+                        source_url,
+                        &url,
+                        None,
+                    ) {
+                        Ok(url) => url,
+                        Err(_) => {
+                            *failed += 1;
+                            continue;
+                        }
+                    };
                     match fetch_subresource_from(&url, source_url) {
                         Ok(fetched) if fetched.body.len() <= 512 * 1024 => {
                             let mut imported = parse_css(&fetched.body);
@@ -726,6 +799,7 @@ impl Document {
                                 imported,
                                 &fetched.final_url.clone(),
                                 source_url,
+                                csp,
                                 depth + 1,
                                 visited,
                                 sheets,
@@ -745,7 +819,7 @@ impl Document {
             .iter()
             .any(|s| matches!(s, SheetSource::External(..)));
         let has_imports = sources.iter().any(|s| match s {
-            SheetSource::Inline(css, _) => css.to_ascii_lowercase().contains("@import"),
+            SheetSource::Inline(css, ..) => css.to_ascii_lowercase().contains("@import"),
             SheetSource::External(..) => false,
         });
         if !has_external && !has_imports {
@@ -756,17 +830,27 @@ impl Document {
         let mut visited: Vec<String> = Vec::new();
         for source in sources {
             match source {
-                SheetSource::Inline(css, media) => {
+                SheetSource::Inline(css, media, nonce) => {
+                    if !self.csp.allows_inline(
+                        ResourceKind::StyleElem,
+                        nonce.as_deref(),
+                        &css,
+                    ) {
+                        failed += 1;
+                        continue;
+                    }
                     let mut sheet = parse_css(&css);
                     if let Some(media) = &media {
                         sheet.apply_media(&parse_media_query_list(media));
                     }
                     let base = self.base_url.clone();
                     let source_url = self.source_url.clone();
+                    let csp = self.csp.clone();
                     expand(
                         sheet,
                         &base,
                         &source_url,
+                        &csp,
                         0,
                         &mut visited,
                         &mut sheets,
@@ -774,13 +858,34 @@ impl Document {
                         &mut failed,
                     );
                 }
-                SheetSource::External(url, media) => {
+                SheetSource::External(url, media, nonce, integrity) => {
                     if loaded + failed >= 16 {
                         failed += 1;
                         continue;
                     }
+                    let url = match self.csp.check_load(
+                        ResourceKind::StyleElem,
+                        &self.source_url.clone(),
+                        &url,
+                        nonce.as_deref(),
+                    ) {
+                        Ok(url) => url,
+                        Err(_) => {
+                            failed += 1;
+                            continue;
+                        }
+                    };
                     match fetch_subresource_from(&url, &self.source_url.clone()) {
-                        Ok(fetched) if fetched.body.len() <= 512 * 1024 => {
+                        Ok(fetched)
+                            if fetched.body.len() <= 512 * 1024
+                                && integrity.as_deref().is_none_or(|i| {
+                                    crate::web_security::verify_integrity(
+                                        i,
+                                        &fetched.bytes,
+                                    )
+                                    .is_ok()
+                                }) =>
+                        {
                             let mut sheet = parse_css(&fetched.body);
                             // Relative @font-face sources resolve
                             // against the sheet URL (final URL
@@ -791,10 +896,12 @@ impl Document {
                             }
                             loaded += 1;
                             let source_url = self.source_url.clone();
+                            let csp = self.csp.clone();
                             expand(
                                 sheet,
                                 &fetched.final_url.clone(),
                                 &source_url,
+                                &csp,
                                 0,
                                 &mut visited,
                                 &mut sheets,
@@ -843,7 +950,23 @@ impl Document {
                 failed += 1;
                 continue;
             }
-            match fetch_binary(&url) {
+            // CSP img-src + mixed content (passive http images
+            // on https pages auto-upgrade; the upgraded URL is
+            // fetched, the authored URL stays the map key).
+            let fetch_url = match self.csp.check_load(
+                ResourceKind::Img,
+                &self.source_url.clone(),
+                &url,
+                None,
+            ) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.image_errors.insert(url, e);
+                    failed += 1;
+                    continue;
+                }
+            };
+            match fetch_binary_from(&fetch_url, Some(&self.source_url.clone())) {
                 Ok((_final, _mime, bytes)) => match render::decode_image(&bytes) {
                     Ok(img) if img.width <= 4096 && img.height <= 4096 => {
                         // Downscale huge decodes so layout/paint stay
@@ -963,6 +1086,18 @@ impl Document {
                     last_error = "only http/https/file/data font sources load".into();
                     continue;
                 }
+                let url = match self.csp.check_load(
+                    ResourceKind::Font,
+                    &self.source_url.clone(),
+                    &url,
+                    None,
+                ) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        last_error = e;
+                        continue;
+                    }
+                };
                 match fetch_binary_from(&url, Some(&self.source_url.clone())) {
                     Ok((final_url, _mime, bytes)) => {
                         if bytes.len() > MAX_WEBFONT_BYTES {
@@ -1393,7 +1528,19 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         let done = stack.pop().unwrap();
         stack.last_mut().unwrap().children.push(Node::Element(done));
     }
-    let root = stack.pop().unwrap();
+    let mut root = stack.pop().unwrap();
+
+    // <meta http-equiv="Content-Security-Policy"> policies.
+    // (Header policies arrive later via apply_csp_headers;
+    // both intersect.) Meta policy applies to the whole
+    // document in this engine -- scripts/styles are not run
+    // incrementally during parsing, so there is no
+    // before-the-meta execution window to preserve.
+    let mut csp = CspSet::default();
+    collect_meta_csp(&root, &mut csp);
+    if !csp.is_empty() {
+        strip_csp_forbidden_attrs(&mut root, &csp);
+    }
 
     let title = root
         .find_first("title")
@@ -1403,9 +1550,12 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         .find_first("base")
         .and_then(|b| b.attr("href"))
         .and_then(|href| resolve_url(source_url, href))
+        .filter(|candidate| {
+            csp.allows_url(ResourceKind::BaseUri, source_url, candidate, None)
+        })
         .unwrap_or_else(|| source_url.to_string());
     let mut stylesheets = Vec::new();
-    collect_styles(&root, &mut stylesheets);
+    collect_styles_csp(&root, &csp, &mut stylesheets);
     let script_count = root.count_tag("script");
     let image_count = root.count_tag("img");
     let external_css = count_external_css(&root);
@@ -1448,20 +1598,91 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         webfonts: Vec::new(),
         webfont_errors: Vec::new(),
         media_env: MediaEnv::default(),
+        csp,
+    }
+}
+
+/// Collect `<meta http-equiv="Content-Security-Policy">`
+/// policies in document order (capped by [`CspSet`]).
+fn collect_meta_csp(el: &Element, csp: &mut CspSet) {
+    if el.tag == "meta"
+        && el
+            .attr("http-equiv")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy"))
+    {
+        if let Some(content) = el.attr("content") {
+            csp.add_from_meta(content);
+        }
+    }
+    for child in &el.children {
+        if let Node::Element(e) = child {
+            collect_meta_csp(e, csp);
+        }
+    }
+}
+
+/// Strip inline attributes CSP forbids: `on*` event handlers
+/// (script-src-attr) and `style=` (style-src-attr), unless
+/// the element carries a matching nonce or the content hash
+/// matches (with 'unsafe-hashes'). Also strips
+/// `javascript:` hrefs when inline script is forbidden --
+/// clicking one is inline script execution.
+pub(crate) fn strip_csp_forbidden_attrs(el: &mut Element, csp: &CspSet) {
+    let nonce = el.attr("nonce").map(|n| n.to_string());
+    el.attrs.retain(|(name, value)| {
+        let lower = name.to_ascii_lowercase();
+        if lower.len() > 2 && lower.starts_with("on") {
+            return csp.allows_inline(
+                ResourceKind::ScriptAttr,
+                nonce.as_deref(),
+                value,
+            );
+        }
+        if lower == "style" {
+            return csp.allows_inline(
+                ResourceKind::StyleAttr,
+                nonce.as_deref(),
+                value,
+            );
+        }
+        if (lower == "href" || lower == "xlink:href")
+            && value
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("javascript:")
+        {
+            return csp.allows_inline(ResourceKind::ScriptAttr, None, "");
+        }
+        true
+    });
+    for child in &mut el.children {
+        if let Node::Element(e) = child {
+            strip_csp_forbidden_attrs(e, csp);
+        }
     }
 }
 
 pub(crate) fn collect_styles(el: &Element, out: &mut Vec<StyleSheet>) {
+    collect_styles_csp(el, &CspSet::default(), out);
+}
+
+/// [`collect_styles`] under CSP: inline `<style>` blocks the
+/// policy forbids (style-src-elem, nonce/hash honored) never
+/// enter the cascade.
+pub(crate) fn collect_styles_csp(el: &Element, csp: &CspSet, out: &mut Vec<StyleSheet>) {
     if el.tag == "style" {
-        let mut sheet = parse_css(&el.text_content());
-        if let Some(media) = el.attr("media") {
-            sheet.apply_media(&parse_media_query_list(media));
+        let css = el.text_content();
+        if csp.allows_inline(ResourceKind::StyleElem, el.attr("nonce"), &css) {
+            let mut sheet = parse_css(&css);
+            if let Some(media) = el.attr("media") {
+                sheet.apply_media(&parse_media_query_list(media));
+            }
+            out.push(sheet);
         }
-        out.push(sheet);
     }
     for child in &el.children {
         if let Node::Element(e) = child {
-            collect_styles(e, out);
+            collect_styles_csp(e, csp, out);
         }
     }
 }
@@ -13993,6 +14214,18 @@ pub enum RedirectMode {
     Error,
 }
 
+/// Fetch credentials mode (`fetch()` init `credentials`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CredentialsMode {
+    /// Cookies only same-origin (the fetch default).
+    #[default]
+    SameOrigin,
+    /// Cookies even cross-origin (CORS credentialed mode).
+    Include,
+    /// Never send or store cookies.
+    Omit,
+}
+
 /// One HTTP request to send (form submissions and JS `fetch()`
 /// carry a body and custom headers).
 #[derive(Clone, Debug)]
@@ -14006,6 +14239,11 @@ pub struct HttpRequest {
     /// time; values with CR/LF are dropped whole.
     pub headers: Vec<(String, String)>,
     pub redirect: RedirectMode,
+    /// Serialized origin to send as `Origin:` (CORS requests
+    /// and POSTs). Set by the engine/JS layer, never by page
+    /// script -- `Origin` stays a forbidden custom header.
+    pub origin: Option<String>,
+    pub credentials: CredentialsMode,
 }
 
 impl HttpRequest {
@@ -14016,6 +14254,8 @@ impl HttpRequest {
             body: Vec::new(),
             headers: Vec::new(),
             redirect: RedirectMode::Follow,
+            origin: None,
+            credentials: CredentialsMode::SameOrigin,
         }
     }
     pub fn post(content_type: &str, body: Vec<u8>) -> Self {
@@ -14025,6 +14265,8 @@ impl HttpRequest {
             body,
             headers: Vec::new(),
             redirect: RedirectMode::Follow,
+            origin: None,
+            credentials: CredentialsMode::SameOrigin,
         }
     }
     fn is_get(&self) -> bool {
@@ -14227,6 +14469,27 @@ fn fetch_kind(
                     "subresource load of non-public host {} from a public page was refused",
                     parsed.host
                 )));
+            }
+        }
+    }
+    // Mixed-content backstop: an https document's
+    // subresource/fetch/worker loads may not go to http
+    // (loopback exempt). Passive images and
+    // upgrade-insecure-requests loads are rewritten to https
+    // by the document-level check before reaching here, so
+    // anything still http at this choke point is active
+    // mixed content. Top-level navigation is exempt.
+    if !ctx.top_level_navigation && parsed.scheme == "http" {
+        if let Some(client) = &ctx.client_url {
+            if let Some(client_parsed) = parse_absolute(client) {
+                if client_parsed.scheme == "https"
+                    && !crate::url::is_local_host(&parsed.host)
+                {
+                    return Err(FetchError::Unsupported(format!(
+                        "mixed content blocked: https page may not load http subresource {}",
+                        parsed.display()
+                    )));
+                }
             }
         }
     }
@@ -15042,7 +15305,21 @@ fn fetch_http_via_ctx(
         FetchKind::Binary => "image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,font/woff,font/woff2,font/ttf,font/otf,application/octet-stream;q=0.5,*/*;q=0.1",
         FetchKind::FetchApi => "*/*",
     };
-    let cookie_header = {
+    // Credentials mode: `omit` never sends cookies;
+    // `same-origin` withholds them cross-origin (compared
+    // against the client document, when known). Form posts
+    // and navigations use the default and keep jar rules.
+    let send_cookies = match request.credentials {
+        CredentialsMode::Omit => false,
+        CredentialsMode::Include => true,
+        CredentialsMode::SameOrigin => match &ctx.client_url {
+            Some(client) => !crate::web_security::is_cross_origin(client, url),
+            None => true,
+        },
+    };
+    let cookie_header = if !send_cookies {
+        None
+    } else {
         let state = lock_net();
         let cookie_ctx = state.context(
             ctx.top_level_host.clone(),
@@ -15061,6 +15338,13 @@ fn fetch_http_via_ctx(
         head.push_str(&format!("Accept: {accept}\r\n"));
     }
     head.push_str("Accept-Encoding: gzip, deflate\r\nAccept-Language: en\r\n");
+    if let Some(origin) = &request.origin {
+        // Origin values are engine-serialized; still refuse
+        // anything that could split the request head.
+        if !origin.contains(['\r', '\n', '\0', ' ']) {
+            head.push_str(&format!("Origin: {origin}\r\n"));
+        }
+    }
     for (name, value) in &custom {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -15116,7 +15400,7 @@ fn fetch_http_via_ctx(
 
     // Cookies are stored from every response, redirects included,
     // before any status handling (a login 302 sets the session).
-    {
+    if send_cookies {
         let mut state = lock_net();
         let cookie_ctx = state.context(
             ctx.top_level_host.clone(),
@@ -15199,6 +15483,8 @@ fn fetch_http_via_ctx(
                 let mut get = HttpRequest::get();
                 get.headers = request.headers.clone();
                 get.redirect = request.redirect;
+                get.origin = request.origin.clone();
+                get.credentials = request.credentials;
                 get
             } else {
                 request.clone()
@@ -16708,6 +16994,8 @@ mod tests {
                 ("x-bad".into(), "a\r\nInjected: yes".into()),
             ],
             redirect: RedirectMode::Manual,
+            origin: None,
+            credentials: CredentialsMode::SameOrigin,
         };
         let fetched = fetch_api(
             &format!("http://127.0.0.1:{port}/thing"),

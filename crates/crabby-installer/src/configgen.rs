@@ -307,6 +307,186 @@ pub fn validate_partition_plan(
             .push(Issue::err("empty-plan", "partition plan is empty".into()));
         return r;
     }
+    // GPT holds at most 128 entries; refuse before the
+    // pairwise duplicate scan so a hostile plan cannot make
+    // validation quadratic (or allocate unbounded issues).
+    if parts.len() > 128 {
+        r.issues.push(Issue::err(
+            "too-many-partitions",
+            format!(
+                "{} partitions exceed the GPT entry table (128)",
+                parts.len()
+            ),
+        ));
+        return r;
+    }
+    // Per-partition allowlists and cross-field consistency.
+    // Every field below is interpolated into generated config
+    // text (fstab, crypttab, GRUB, the sealed manifest), so a
+    // value outside its vocabulary is an injection vector,
+    // not merely an odd plan: refuse it here even when the
+    // mount-specific checks further down would not look at it
+    // (an extra "/var" partition, say).
+    let mut seen_uuids: Vec<&str> = Vec::new();
+    for p in parts {
+        if !(1..=128).contains(&p.number) {
+            r.issues.push(Issue::err(
+                "partition-number",
+                format!(
+                    "partition number {} is outside the GPT range 1..=128",
+                    p.number
+                ),
+            ));
+        }
+        if p.size_mib == 0 {
+            r.issues.push(Issue::err(
+                "partition-empty",
+                format!("partition {} ({}) has zero size", p.number, p.mount),
+            ));
+        }
+        if p.device_node != partition_node(&disk.device, p.number) {
+            r.issues.push(Issue::err(
+                "partition-device-unbound",
+                format!(
+                    "partition device {:?} is not partition {} of target {:?}",
+                    p.device_node, p.number, disk.device
+                ),
+            ));
+        }
+        if !matches!(
+            p.mount.as_str(),
+            "/" | "/boot"
+                | "/boot/efi"
+                | "/home"
+                | "/var"
+                | "/var/log"
+                | "/tmp"
+                | "/opt"
+                | "/srv"
+                | "/usr"
+                | "/usr/local"
+                | "swap"
+                | "bios_grub"
+        ) {
+            r.issues.push(Issue::err(
+                "partition-mount",
+                format!("mount {:?} is not in the plan allowlist", p.mount),
+            ));
+        }
+        if !matches!(
+            p.fs.as_str(),
+            "fat32" | "vfat" | "ext4" | "ext3" | "ext2" | "btrfs" | "xfs" | "swap" | "none"
+        ) {
+            r.issues.push(Issue::err(
+                "partition-fs",
+                format!("filesystem {:?} is not in the plan allowlist", p.fs),
+            ));
+        }
+        // Mount/filesystem agreement beyond the special
+        // mounts checked below: a data mount carries a data
+        // filesystem, never swap/none/fat.
+        if matches!(
+            p.mount.as_str(),
+            "/boot" | "/var" | "/var/log" | "/tmp" | "/opt" | "/srv" | "/usr" | "/usr/local"
+        ) && !matches!(p.fs.as_str(), "ext4" | "ext3" | "ext2" | "btrfs" | "xfs")
+        {
+            r.issues.push(Issue::err(
+                "partition-fs",
+                format!(
+                    "partition {} mount {:?} filesystem {:?} do not agree",
+                    p.number, p.mount, p.fs
+                ),
+            ));
+        }
+        let role_consistent = match p.mount.as_str() {
+            "/boot/efi" => p.role == "esp",
+            "swap" => p.role == "swap",
+            "bios_grub" => p.role == "bios_grub",
+            "/home" => p.role == "home",
+            "/" => {
+                if state.encrypt_root {
+                    p.role == "luks"
+                } else {
+                    p.role == "root"
+                }
+            }
+            _ => p.role == "root",
+        };
+        if !role_consistent {
+            r.issues.push(Issue::err(
+                "partition-role",
+                format!(
+                    "partition {} mount {:?} role {:?} do not agree (encrypt_root={})",
+                    p.number, p.mount, p.role, state.encrypt_root
+                ),
+            ));
+        }
+        // Inner-filesystem placeholder exists exactly for a
+        // LUKS root; present elsewhere (or missing there) the
+        // fstab/GRUB UUID layers silently disagree.
+        let inner_expected = state.encrypt_root && p.mount == "/";
+        if inner_expected != p.inner_uuid_placeholder.is_some() {
+            r.issues.push(Issue::err(
+                "partition-uuid-layers",
+                format!(
+                    "partition {} ({}) inner UUID placeholder presence disagrees with the LUKS plan",
+                    p.number, p.mount
+                ),
+            ));
+        }
+        for uuid in
+            std::iter::once(p.uuid_placeholder.as_str()).chain(p.inner_uuid_placeholder.as_deref())
+        {
+            if !valid_uuid(uuid) {
+                r.issues.push(Issue::err(
+                    "partition-uuid",
+                    format!(
+                        "partition {} UUID placeholder {uuid:?} is malformed",
+                        p.number
+                    ),
+                ));
+            }
+            if seen_uuids.contains(&uuid) {
+                r.issues.push(Issue::err(
+                    "duplicate-uuid",
+                    format!("UUID placeholder {uuid} appears twice in the plan"),
+                ));
+            }
+            seen_uuids.push(uuid);
+        }
+        // Format discipline for every mode, not just erase:
+        // root/swap are always (re)created filesystems, an
+        // ESP is formatted only when erase mode creates it,
+        // a new home is formatted but a kept manual home may
+        // not be, bios_grub never is.
+        let required_format: Option<bool> = match p.mount.as_str() {
+            "/" | "swap" => Some(true),
+            "bios_grub" => Some(false),
+            "/boot/efi" => Some(state.mode == PartitionMode::EraseDisk),
+            "/home" if state.mode != PartitionMode::Manual => Some(true),
+            _ => None,
+        };
+        if let Some(required) = required_format {
+            if p.format != required {
+                r.issues.push(Issue::err(
+                    "partition-format",
+                    format!(
+                        "partition {} ({}) format={} but the plan rules require format={required}",
+                        p.number, p.mount, p.format
+                    ),
+                ));
+            }
+        }
+        if state.mode == PartitionMode::EraseDisk && p.start_mib.is_none() {
+            r.issues.push(Issue::err(
+                "partition-geometry",
+                format!(
+                    "erase-disk partition {} ({}) claims to be existing; erase mode creates every partition",
+                    p.number, p.mount
+                ),
+            ));
+        }
+    }
     // Duplicate mounts / numbers.
     for (i, a) in parts.iter().enumerate() {
         for b in &parts[i + 1..] {
@@ -499,16 +679,15 @@ pub fn validate_partition_plan(
             ));
         }
         if let Some(end) = p.end_mib() {
-            if end > disk_mib.saturating_sub(GPT_TAIL_RESERVE_MIB)
-                && state.mode == PartitionMode::EraseDisk
-            {
-                // Erase layout sums to the full disk size, so
-                // the tail reserve is reported, not hidden:
-                // a real helper shrinks the last partition.
-                r.issues.push(Issue::warn(
+            if end > disk_mib.saturating_sub(GPT_TAIL_RESERVE_MIB) {
+                // The final MiB holds the backup GPT in every
+                // mode: a known-offset partition ending inside
+                // it (alongside/manual included) would be
+                // overwritten by / overwrite the backup table.
+                r.issues.push(Issue::err(
                     "gpt-tail-reserve",
                     format!(
-                        "{} ends at {end} MiB of {disk_mib} MiB; helper must leave {GPT_TAIL_RESERVE_MIB} MiB for the backup GPT",
+                        "{} ends at {end} MiB of {disk_mib} MiB; {GPT_TAIL_RESERVE_MIB} MiB must stay reserved for the backup GPT",
                         p.device_node
                     ),
                 ));
@@ -541,7 +720,7 @@ pub fn validate_partition_plan(
     let total_mib: u64 = parts
         .iter()
         .fold(0u64, |acc, p| acc.saturating_add(p.size_mib));
-    if state.mode == PartitionMode::EraseDisk && total_mib > disk_mib {
+    if total_mib > disk_mib {
         r.issues.push(Issue::err(
             "plan-exceeds-disk",
             format!("planned {total_mib} MiB exceeds disk {disk_mib} MiB"),
@@ -755,16 +934,32 @@ pub fn kernel_cmdline(
     state: &InstallerState,
     parts: &[DetailedPartition],
 ) -> Result<String, String> {
-    let root = parts
-        .iter()
-        .find(|p| p.mount == "/")
+    // Exactly one root: taking the first of two would seal a
+    // command line for a different plan than the one shown.
+    let mut roots = parts.iter().filter(|p| p.mount == "/");
+    let root = roots
+        .next()
         .ok_or("no root partition for kernel command line")?;
+    if roots.next().is_some() {
+        return Err("multiple root partitions for kernel command line".into());
+    }
     if !valid_uuid(root.fs_uuid_placeholder()) || !valid_uuid(&root.uuid_placeholder) {
         return Err("root UUID placeholder is malformed".into());
     }
-    if state.encrypt_root && root.inner_uuid_placeholder.is_none() {
+    if state.encrypt_root
+        && (root.inner_uuid_placeholder.is_none()
+            || root.inner_uuid_placeholder.as_deref() == Some(root.uuid_placeholder.as_str())
+            || root.role != "luks")
+    {
         return Err(
             "encrypted root has no inner-filesystem UUID placeholder distinct from the LUKS container"
+                .into(),
+        );
+    }
+    if !state.encrypt_root && (root.inner_uuid_placeholder.is_some() || root.role == "luks") {
+        return Err(
+            "unencrypted plan carries LUKS root layers; refusing a command line that \
+             points at an inner filesystem nothing unlocks"
                 .into(),
         );
     }
@@ -780,10 +975,17 @@ pub fn kernel_cmdline(
             root.uuid_placeholder
         ));
     }
-    if let Some(swap) = parts.iter().find(|p| p.mount == "swap") {
-        if valid_uuid(&swap.uuid_placeholder) {
-            tokens.push(format!("resume=UUID={}", swap.uuid_placeholder));
+    let mut swaps = parts.iter().filter(|p| p.mount == "swap");
+    if let Some(swap) = swaps.next() {
+        if swaps.next().is_some() {
+            return Err("multiple swap partitions for kernel command line".into());
         }
+        // A malformed swap UUID must refuse, not silently
+        // drop resume= and seal a plan without hibernation.
+        if !valid_uuid(&swap.uuid_placeholder) || swap.inner_uuid_placeholder.is_some() {
+            return Err("swap UUID placeholder is malformed".into());
+        }
+        tokens.push(format!("resume=UUID={}", swap.uuid_placeholder));
     }
     let profile = LocaleProfile::from_state(state);
     for (key, value) in [
@@ -811,7 +1013,22 @@ pub fn crypttab(state: &InstallerState, parts: &[DetailedPartition]) -> Option<S
     if !state.encrypt_root {
         return None;
     }
-    let root = parts.iter().find(|p| p.mount == "/")?;
+    let mut roots = parts.iter().filter(|p| p.mount == "/");
+    let root = roots.next()?;
+    // The container UUID is interpolated raw into crypttab:
+    // anything but a well-formed UUID (a newline would forge
+    // a second entry, e.g. with a key file) refuses, as do a
+    // duplicate root and a non-LUKS role.
+    if roots.next().is_some()
+        || root.role != "luks"
+        || !valid_uuid(&root.uuid_placeholder)
+        || root
+            .inner_uuid_placeholder
+            .as_deref()
+            .is_none_or(|inner| !valid_uuid(inner) || inner == root.uuid_placeholder)
+    {
+        return None;
+    }
     Some(format!(
         "# /etc/crypttab - generated plan text (dry run); placeholder container UUID\n\
          {LUKS_MAPPER_NAME} UUID={} none luks\n",
@@ -944,7 +1161,27 @@ pub fn efibootmgr_argv(state: &InstallerState, parts: &[DetailedPartition]) -> O
         return None;
     }
     let disk = state.selected_disk()?;
-    let esp = parts.iter().find(|p| p.mount == "/boot/efi")?;
+    let mut esps = parts.iter().filter(|p| p.mount == "/boot/efi");
+    let esp = esps.next()?;
+    // The disk node and partition number become argv for a
+    // privileged tool: refuse a duplicate ESP, an out-of-GPT
+    // number, a device node that is not this disk's
+    // partition, a non-ESP filesystem, or a too-small ESP
+    // rather than emitting a plausible-looking invocation.
+    if esps.next().is_some()
+        || !(1..=128).contains(&esp.number)
+        || esp.role != "esp"
+        || !matches!(esp.fs.as_str(), "fat32" | "vfat")
+        || esp.size_mib < MIN_ESP_MIB
+        || esp.device_node != partition_node(&disk.device, esp.number)
+        || !disk.device.starts_with("/dev/")
+        || disk.device.len() > 128
+        || !disk.device[5..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
     Some(vec![
         "efibootmgr".into(),
         "--create".into(),
@@ -991,8 +1228,74 @@ pub fn validate_bootloader_text(kind: BootloaderKind, text: &str) -> ValidationR
             }
         }
     }
+    // Line allowlist: presence checks alone let an extra
+    // directive (a second menuentry, chainloader, password,
+    // set superusers...) ride along in otherwise-valid text.
+    // Only lines the generator emits may appear.
+    let count_prefix = |prefix: &str| {
+        text.lines()
+            .filter(|l| l.trim_start().starts_with(prefix))
+            .count()
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let allowed = match kind {
+            BootloaderKind::GrubUefi | BootloaderKind::GrubBios => {
+                trimmed == "}"
+                    || [
+                        "set default=",
+                        "set timeout=",
+                        "insmod ",
+                        "cryptomount -u ",
+                        "search --no-floppy --fs-uuid --set=root ",
+                        "menuentry \"Crabby Linux\" {",
+                        "menuentry \"Crabby Linux (recovery)\" {",
+                        "linux /boot/vmlinuz-",
+                        "initrd /boot/initrd.img-",
+                    ]
+                    .iter()
+                    .any(|p| trimmed.starts_with(p))
+            }
+            BootloaderKind::SystemdBoot => [
+                "title Crabby Linux",
+                "linux /vmlinuz-",
+                "initrd /initrd.img-",
+                "options ",
+                "default ",
+                "timeout ",
+                "console-mode ",
+                "editor ",
+            ]
+            .iter()
+            .any(|p| trimmed.starts_with(p)),
+        };
+        // Shell/GRUB metacharacters have no place in any
+        // generated line (the menuentry braces are the one
+        // exception, already shape-checked above).
+        let metachars = trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ';' | '$' | '`' | '|' | '&' | '<' | '>'));
+        if !allowed || metachars {
+            r.issues.push(Issue::err(
+                "boot-unknown-line",
+                format!("bootloader config line {trimmed:?} is not generated-config vocabulary"),
+            ));
+        }
+    }
     match kind {
         BootloaderKind::GrubUefi | BootloaderKind::GrubBios => {
+            if count_prefix("menuentry ") != 2
+                || count_prefix("linux ") != 2
+                || count_prefix("initrd ") != 2
+            {
+                r.issues.push(Issue::err(
+                    "boot-entry-count",
+                    "GRUB config must carry exactly the main and recovery entries".into(),
+                ));
+            }
             if !text.contains("menuentry \"Crabby Linux\"") {
                 r.issues.push(Issue::err(
                     "boot-entry",
@@ -1026,6 +1329,16 @@ pub fn validate_bootloader_text(kind: BootloaderKind, text: &str) -> ValidationR
             }
         }
         BootloaderKind::SystemdBoot => {
+            if count_prefix("title ") > 1
+                || count_prefix("linux ") > 1
+                || count_prefix("initrd ") > 1
+                || count_prefix("options ") > 1
+            {
+                r.issues.push(Issue::err(
+                    "boot-entry-count",
+                    "systemd-boot text carries duplicate entry lines".into(),
+                ));
+            }
             if !text.contains("title Crabby Linux") || !text.contains("options ") {
                 r.issues.push(Issue::err(
                     "boot-entry",
@@ -1220,8 +1533,12 @@ fn fstab(parts: &[DetailedPartition], root_fs: RootFs) -> String {
 /// GECOS field must not contain ':' ',' or newlines (passwd
 /// file structure). Strip rather than fail the whole plan.
 fn sanitize_gecos(name: &str) -> String {
+    // Bounded, and no control characters at all (escape
+    // sequences in a passwd GECOS field are terminal
+    // injection wherever the file is later displayed).
     name.chars()
-        .filter(|c| !matches!(c, ':' | ',' | '\n' | '\r'))
+        .filter(|c| !matches!(c, ':' | ',') && !c.is_control())
+        .take(128)
         .collect::<String>()
         .trim()
         .to_string()
@@ -1348,6 +1665,18 @@ fn user_files(state: &InstallerState) -> Vec<ConfigFile> {
 pub fn build_config_bundle(state: &InstallerState) -> Result<ConfigBundle, ValidationReport> {
     let parts = detailed_partitions(state);
     let mut report = validate_partition_plan(state, &parts);
+    // from_state clamps out-of-range indices for display;
+    // sealing a bundle must not silently substitute a
+    // different language/zone/keyboard than the one chosen.
+    if state.language >= LANGUAGES.len()
+        || state.timezone >= TIMEZONES.len()
+        || state.keyboard >= KEYBOARDS.len()
+    {
+        report.issues.push(Issue::err(
+            "locale-index",
+            "language/timezone/keyboard selection is out of range; refusing to substitute a default".into(),
+        ));
+    }
     let profile = LocaleProfile::from_state(state);
     report.extend(profile.validate());
     for e in state.user.errors() {
@@ -1813,5 +2142,99 @@ mod tests {
         s.disks[0].partitions[0].name = "/dev/nvme0n1p4294967295".into();
         let parts = detailed_partitions(&s);
         assert!(parts.iter().all(|p| p.number >= 1), "{parts:?}");
+        // ...and the resulting plan is refused, not sealed:
+        // number out of GPT range, malformed placeholder.
+        let report = validate_partition_plan(&s, &parts);
+        assert!(!report.is_ok(), "{:?}", report.issues);
+    }
+
+    #[test]
+    fn hostile_partition_fields_are_refused_not_interpolated() {
+        let s = ready();
+        // Injection through an extra mount / fs / device node.
+        let mut parts = detailed_partitions(&s);
+        parts[1].mount = "/var\nUUID=evil / ext4 defaults 0 1".into();
+        assert!(!validate_partition_plan(&s, &parts).is_ok());
+        let mut parts = detailed_partitions(&s);
+        parts[1].fs = "ext4\nUUID=evil".into();
+        assert!(!validate_partition_plan(&s, &parts).is_ok());
+        let mut parts = detailed_partitions(&s);
+        parts[1].device_node = "/dev/sdz9".into(); // not this disk
+        let report = validate_partition_plan(&s, &parts);
+        assert!(report
+            .errors()
+            .iter()
+            .any(|i| i.code == "partition-device-unbound"));
+        // Duplicate UUID placeholder across layers.
+        let mut parts = detailed_partitions(&s);
+        parts[1].uuid_placeholder = parts[0].uuid_placeholder.clone();
+        let report = validate_partition_plan(&s, &parts);
+        assert!(report.errors().iter().any(|i| i.code == "duplicate-uuid"));
+        // Unformatted root / reformatted shared ESP shapes.
+        let mut parts = detailed_partitions(&s);
+        parts[1].format = false;
+        assert!(!validate_partition_plan(&s, &parts).is_ok());
+        // Erase partition claiming to be existing.
+        let mut parts = detailed_partitions(&s);
+        parts[1].start_mib = None;
+        assert!(!validate_partition_plan(&s, &parts).is_ok());
+        // Oversized plan refuses before pairwise scans.
+        let many = vec![detailed_partitions(&s).remove(0); 129];
+        let report = validate_partition_plan(&s, &many);
+        assert!(report
+            .errors()
+            .iter()
+            .any(|i| i.code == "too-many-partitions"));
+    }
+
+    #[test]
+    fn duplicate_root_and_bad_swap_uuid_refuse_cmdline_and_crypttab() {
+        let mut s = ready();
+        s.encrypt_root = true;
+        let mut parts = detailed_partitions(&s);
+        let root = parts.iter().find(|p| p.mount == "/").unwrap().clone();
+        parts.push(root);
+        assert!(kernel_cmdline(&s, &parts).is_err());
+        assert!(crypttab(&s, &parts).is_none());
+        // Forged crypttab entry through the container UUID.
+        let mut parts = detailed_partitions(&s);
+        for p in &mut parts {
+            if p.mount == "/" {
+                p.uuid_placeholder = "x\nvictim UUID=evil none luks".into();
+            }
+        }
+        assert!(crypttab(&s, &parts).is_none());
+        assert!(kernel_cmdline(&s, &parts).is_err());
+        // Malformed swap UUID: refuse, never drop resume=.
+        let s = ready();
+        let mut parts = detailed_partitions(&s);
+        for p in &mut parts {
+            if p.mount == "swap" {
+                p.uuid_placeholder = "not-a-uuid".into();
+            }
+        }
+        assert!(kernel_cmdline(&s, &parts).is_err());
+        // Out-of-range locale index must not clamp-seal.
+        let mut s = ready();
+        s.language = usize::MAX;
+        assert!(build_config_bundle(&s).is_err());
+    }
+
+    #[test]
+    fn bootloader_text_rejects_extra_directives() {
+        let s = ready();
+        let parts = detailed_partitions(&s);
+        let cfg = grub_cfg(&s, &parts).unwrap();
+        assert!(validate_bootloader_text(BootloaderKind::GrubUefi, &cfg).is_ok());
+        for evil in [
+            format!("{cfg}menuentry \"Evil\" {{\n chainloader /evil.efi\n}}\n"),
+            format!("{cfg}set superusers=\"root\"\n"),
+            format!("{cfg}password hunter2\n"),
+        ] {
+            assert!(
+                !validate_bootloader_text(BootloaderKind::GrubUefi, &evil).is_ok(),
+                "{evil}"
+            );
+        }
     }
 }

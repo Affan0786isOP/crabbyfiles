@@ -277,7 +277,9 @@ pub fn run_self_test(serial: &mut Serial) -> bool {
         let from = current_id();
         match sched().pick_next() {
             Some(next) if next != idle => switch_to(from, next),
-            _ => cpu::hlt(), // only idle/sleepers: wait for a tick
+            // Pause, not hlt: deadline must be rechecked even
+            // if the timer stops delivering.
+            _ => cpu::pause(),
         }
     }
 

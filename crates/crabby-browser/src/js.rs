@@ -122,9 +122,10 @@ use crate::css_anim::{AnimationDirection, FillMode, TimingFunction};
 use crate::engine::{
     collapse_ws, document_cookie, escape_html, fetch_api, fetch_subresource_from,
     fetch_worker_script, parse_html, resolve_url, set_document_cookie, set_fetch_interceptor,
-    status_text_for, Document, Element, HttpRequest, InterceptedResponse, Node, RedirectMode,
-    Selector,
+    status_text_for, CredentialsMode, Document, Element, HttpRequest, InterceptedResponse, Node,
+    RedirectMode, Selector,
 };
+use crate::web_security::ResourceKind;
 use crate::message_clone::{CloneData, CloneGraph, CloneNode};
 use crate::service_worker as sw;
 use crate::web_anim::{
@@ -4060,7 +4061,20 @@ impl<'d> Interp<'d> {
                 if let Some(path) = &current {
                     if let Some(el) = element_at(&self.doc.root, path) {
                         if let Some(source) = el.attr(&format!("on{event_type}")) {
-                            handlers.push((Value::Str(source.to_string()), true));
+                            // CSP script-src-attr, checked at
+                            // dispatch so handlers inserted by
+                            // script after parse are gated too
+                            // (parse-time stripping alone would
+                            // miss those).
+                            if self.doc.csp.scripts_allowed()
+                                && self.doc.csp.allows_inline(
+                                    ResourceKind::ScriptAttr,
+                                    el.attr("nonce"),
+                                    source,
+                                )
+                            {
+                                handlers.push((Value::Str(source.to_string()), true));
+                            }
                         }
                     }
                 }
@@ -6128,7 +6142,26 @@ impl<'d> Interp<'d> {
     /// bare specifiers need import maps, which are not in the
     /// subset yet -- that is a labeled error, never a guess.
     pub fn load_module(&mut self, specifier: &str, referrer: &str) -> Result<Value, String> {
-        let url = resolve_module_url(specifier, referrer)?;
+        self.load_module_with_nonce(specifier, referrer, None)
+    }
+
+    pub fn load_module_with_nonce(
+        &mut self,
+        specifier: &str,
+        referrer: &str,
+        nonce: Option<&str>,
+    ) -> Result<Value, String> {
+        let resolved = resolve_module_url(specifier, referrer)?;
+        // Modules are script loads: CSP script-src + mixed
+        // content apply to the entry module and every import
+        // (imports carry no nonce; strict-dynamic trust
+        // propagation is not modeled, labeled in web_security).
+        let url = self.doc.csp.check_load(
+            ResourceKind::ScriptElem,
+            &self.doc.source_url.clone(),
+            &resolved,
+            nonce,
+        )?;
         if let Some(namespace) = self.modules.get(&url) {
             return Ok(namespace.clone());
         }
@@ -13821,6 +13854,17 @@ fn register_service_worker(
     if let Err(error) = sw::validate_registration(page_url, &script_url, None, None) {
         return reject(error.to_string());
     }
+    // CSP worker-src gates registration before any fetch.
+    if let Some(interp) = interp.as_ref() {
+        if let Err(error) =
+            interp
+                .doc
+                .csp
+                .check_load(ResourceKind::Worker, page_url, &script_url, None)
+        {
+            return reject(error);
+        }
+    }
     let fetched = match fetch_worker_script(&script_url, page_url) {
         Ok(fetched) => fetched,
         Err(error) => return reject(format!("service worker script fetch failed: {error}")),
@@ -15718,10 +15762,11 @@ impl<'d> Interp<'d> {
             Value::native("fetch", |interp, _t, args| {
                 // Synchronous fetch (labeled): the engine fetch is
                 // blocking, so the promise is already settled.
-                // Init is real: method/headers/body/redirect.
-                // `credentials`/`mode` are accepted and
-                // ignored (cookies follow the jar's SameSite and
-                // third-party rules). `signal` is real: an
+                // Init is real: method/headers/body/redirect/
+                // credentials/mode, with CSP connect-src, mixed
+                // content, and CORS (preflight, actual-response
+                // check, exposed-header filtering) enforced.
+                // `signal` is real: an
                 // already-aborted signal rejects with its
                 // reason before any request; the synchronous
                 // fetch cannot be aborted mid-flight (labeled).
@@ -15885,22 +15930,167 @@ impl<'d> Interp<'d> {
                     Some("error") => RedirectMode::Error,
                     _ => RedirectMode::Follow,
                 };
+                let credentials = match init_prop("credentials")
+                    .map(|v| v.to_js_string())
+                    .as_deref()
+                {
+                    None | Some("same-origin") => CredentialsMode::SameOrigin,
+                    Some("include") => CredentialsMode::Include,
+                    Some("omit") => CredentialsMode::Omit,
+                    Some(other) => {
+                        return reject(format!("fetch: invalid credentials mode {other}"))
+                    }
+                };
+                let mode = init_prop("mode")
+                    .map(|v| v.to_js_string())
+                    .unwrap_or_else(|| "cors".into());
+                if !matches!(mode.as_str(), "cors" | "same-origin" | "no-cors" | "navigate") {
+                    return reject(format!("fetch: invalid mode {mode}"));
+                }
+                let document_url = interp.doc.source_url.clone();
+                // CSP connect-src + mixed content first: a
+                // blocked load never reaches the network.
+                let url = match interp.doc.csp.check_load(
+                    ResourceKind::Connect,
+                    &document_url,
+                    &url,
+                    None,
+                ) {
+                    Ok(url) => url,
+                    Err(e) => return reject(e),
+                };
+                let cross_origin =
+                    crate::web_security::is_cross_origin(&document_url, &url);
+                if cross_origin && mode == "same-origin" {
+                    return reject(format!(
+                        "fetch: mode same-origin forbids cross-origin request to {url}"
+                    ));
+                }
+                let origin = crate::web_security::origin_of(&document_url)
+                    .unwrap_or_else(|| "null".into());
+                let credentialed = credentials == CredentialsMode::Include;
+                if cross_origin && mode == "cors" {
+                    // CORS preflight for non-simple requests.
+                    // No preflight cache (correct, just slower;
+                    // labeled in web_security).
+                    let request_headers =
+                        crate::web_security::non_safelisted_headers(
+                            &headers,
+                            content_type.as_deref(),
+                        );
+                    if crate::web_security::needs_preflight(
+                        &method,
+                        &headers,
+                        content_type.as_deref(),
+                    ) {
+                        let mut preflight_headers = vec![(
+                            "access-control-request-method".into(),
+                            method.clone(),
+                        )];
+                        if !request_headers.is_empty() {
+                            preflight_headers.push((
+                                "access-control-request-headers".into(),
+                                request_headers.join(", "),
+                            ));
+                        }
+                        let preflight = HttpRequest {
+                            method: "OPTIONS".into(),
+                            content_type: None,
+                            body: Vec::new(),
+                            headers: preflight_headers,
+                            redirect: RedirectMode::Error,
+                            origin: Some(origin.clone()),
+                            credentials: CredentialsMode::Omit,
+                        };
+                        match fetch_api(&url, &document_url, &preflight) {
+                            Ok(fetched) if (200..300).contains(&fetched.status) => {
+                                if let Err(e) =
+                                    crate::web_security::check_preflight_response(
+                                        &fetched.headers,
+                                        &origin,
+                                        credentialed,
+                                        &method,
+                                        &request_headers,
+                                    )
+                                {
+                                    return reject(e);
+                                }
+                            }
+                            Ok(fetched) => {
+                                return reject(format!(
+                                    "CORS preflight blocked: OPTIONS returned HTTP {}",
+                                    fetched.status
+                                ))
+                            }
+                            Err(e) => {
+                                return reject(format!("CORS preflight failed: {e}"))
+                            }
+                        }
+                    }
+                }
                 let request = HttpRequest {
-                    method,
+                    method: method.clone(),
                     content_type,
                     body,
                     headers,
                     redirect,
+                    // Origin goes on cross-origin requests and
+                    // same-origin non-GET/HEAD, as in browsers.
+                    origin: if cross_origin
+                        || !matches!(method.as_str(), "GET" | "HEAD")
+                    {
+                        Some(origin.clone())
+                    } else {
+                        None
+                    },
+                    credentials,
                 };
-                match fetch_api(&url, &interp.doc.source_url.clone(), &request) {
-                    Ok(fetched) => Ok(resolved_promise(response_object(
-                        fetched.status,
-                        fetched.status_text.clone(),
-                        fetched.final_url.clone(),
-                        fetched.final_url != url,
-                        fetched.headers.clone(),
-                        fetched.body.clone(),
-                    ))),
+                match fetch_api(&url, &document_url, &request) {
+                    Ok(fetched) => {
+                        if cross_origin && mode == "no-cors" {
+                            // Opaque response: script may not
+                            // read status, headers, or body.
+                            return Ok(resolved_promise(response_object(
+                                0,
+                                String::new(),
+                                fetched.final_url.clone(),
+                                false,
+                                Vec::new(),
+                                String::new(),
+                            )));
+                        }
+                        if cross_origin && mode == "cors" {
+                            if let Err(e) =
+                                crate::web_security::check_actual_response(
+                                    &fetched.headers,
+                                    &origin,
+                                    credentialed,
+                                )
+                            {
+                                return reject(e);
+                            }
+                            let visible = crate::web_security::filter_exposed_headers(
+                                fetched.headers.clone(),
+                                credentialed,
+                            );
+                            return Ok(resolved_promise(response_object(
+                                fetched.status,
+                                fetched.status_text.clone(),
+                                fetched.final_url.clone(),
+                                fetched.final_url != url,
+                                visible,
+                                fetched.body.clone(),
+                            )));
+                        }
+                        Ok(resolved_promise(response_object(
+                            fetched.status,
+                            fetched.status_text.clone(),
+                            fetched.final_url.clone(),
+                            fetched.final_url != url,
+                            fetched.headers.clone(),
+                            fetched.body.clone(),
+                        )))
+                    }
                     Err(e) => reject(e.to_string()),
                 }
             }),
@@ -16452,6 +16642,13 @@ impl<'d> Interp<'d> {
                                 "importScripts: {raw} is not a loadable URL"
                             )));
                         };
+                        // Service-worker imports must be
+                        // same-origin with the worker script.
+                        if crate::web_security::is_cross_origin(&import_base, &url) {
+                            return Err(type_error(format!(
+                                "importScripts: {url} is cross-origin; service worker imports must be same-origin"
+                            )));
+                        }
                         let fetched = fetch_worker_script(&url, &import_base).map_err(|e| {
                             throw_error("NetworkError", format!("importScripts {url} failed: {e}"))
                         })?;
@@ -16798,6 +16995,8 @@ struct ScriptTag {
     src: Option<String>,
     code: String,
     type_attr: String,
+    nonce: Option<String>,
+    integrity: Option<String>,
 }
 
 fn collect_scripts(el: &Element, out: &mut Vec<ScriptTag>) {
@@ -16806,6 +17005,8 @@ fn collect_scripts(el: &Element, out: &mut Vec<ScriptTag>) {
             src: el.attr("src").map(|s| s.to_string()),
             code: el.text_content(),
             type_attr: el.attr("type").unwrap_or("").trim().to_ascii_lowercase(),
+            nonce: el.attr("nonce").map(|s| s.to_string()),
+            integrity: el.attr("integrity").map(|s| s.to_string()),
         });
     }
     for child in &el.children {
@@ -16860,6 +17061,16 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                     continue;
                 }
             }
+            // CSP sandbox without allow-scripts: no script in
+            // the document runs at all.
+            if !interp.doc.csp.scripts_allowed() {
+                report.skipped += 1;
+                report.errors.push(
+                    "Content Security Policy sandbox blocked script execution (no allow-scripts)"
+                        .into(),
+                );
+                continue;
+            }
             if is_module {
                 module_index += 1;
                 let result = match &script.src {
@@ -16870,11 +17081,24 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                         // ./ or a URL).
                         let base = interp.doc.base_url.clone();
                         match resolve_url(&base, src) {
-                            Some(url) => interp.load_module(&url, &base).map(|_| ()),
+                            Some(url) => interp
+                                .load_module_with_nonce(&url, &base, script.nonce.as_deref())
+                                .map(|_| ()),
                             None => Err(format!("module src {src} is not a loadable URL")),
                         }
                     }
                     None => {
+                        if !interp.doc.csp.allows_inline(
+                            ResourceKind::ScriptElem,
+                            script.nonce.as_deref(),
+                            &script.code,
+                        ) {
+                            report.skipped += 1;
+                            report.errors.push(
+                                "Content Security Policy blocked inline module script".into(),
+                            );
+                            continue;
+                        }
                         if script.code.len() > MAX_SCRIPT_BYTES {
                             report.skipped += 1;
                             continue;
@@ -16907,8 +17131,35 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                             .push(format!("script src {src} is not a loadable URL"));
                         continue;
                     };
+                    // CSP script-src + mixed content gate the
+                    // fetch itself; SRI gates execution.
+                    let url = match interp.doc.csp.check_load(
+                        ResourceKind::ScriptElem,
+                        &interp.doc.source_url.clone(),
+                        &url,
+                        script.nonce.as_deref(),
+                    ) {
+                        Ok(url) => url,
+                        Err(e) => {
+                            report.skipped += 1;
+                            report.errors.push(e);
+                            continue;
+                        }
+                    };
                     match fetch_subresource_from(&url, &interp.doc.source_url.clone()) {
-                        Ok(fetched) if fetched.body.len() <= MAX_SCRIPT_BYTES => fetched.body,
+                        Ok(fetched) if fetched.body.len() <= MAX_SCRIPT_BYTES => {
+                            if let Some(integrity) = &script.integrity {
+                                if let Err(e) = crate::web_security::verify_integrity(
+                                    integrity,
+                                    &fetched.bytes,
+                                ) {
+                                    report.skipped += 1;
+                                    report.errors.push(format!("script {url}: {e}"));
+                                    continue;
+                                }
+                            }
+                            fetched.body
+                        }
                         Ok(_) => {
                             report.skipped += 1;
                             continue;
@@ -16920,7 +17171,20 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                         }
                     }
                 }
-                None => script.code.clone(),
+                None => {
+                    if !interp.doc.csp.allows_inline(
+                        ResourceKind::ScriptElem,
+                        script.nonce.as_deref(),
+                        &script.code,
+                    ) {
+                        report.skipped += 1;
+                        report
+                            .errors
+                            .push("Content Security Policy blocked inline script".into());
+                        continue;
+                    }
+                    script.code.clone()
+                }
             };
             if code.len() > MAX_SCRIPT_BYTES {
                 report.skipped += 1;
@@ -21356,6 +21620,159 @@ mod tests {
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         let text = doc.plain_text();
         assert!(text.contains("200|7|application/json|TypeError"), "{text}");
+    }
+
+    #[test]
+    fn csp_meta_nonce_sandbox_and_header_gate_scripts() {
+        // Meta CSP: inline without nonce blocked, nonce runs,
+        // inline handler + style attr stripped at parse.
+        let html = r#"<head><meta http-equiv="Content-Security-Policy"
+            content="script-src 'nonce-good'; style-src 'self'"></head>
+          <body><h1 id="h" onclick="document.getElementById('h').textContent='handler'"
+            style="color:red">before</h1>
+          <script>document.getElementById("h").textContent = "blocked";</script>
+          <script nonce="good">document.getElementById("h").textContent = "nonce-ran";</script>
+          </body>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert_eq!(report.skipped, 1, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("nonce-ran"), "{}", doc.plain_text());
+        let h1 = doc.root.find_first("h1").unwrap();
+        assert!(h1.attr("onclick").is_none(), "handler stripped by CSP");
+        assert!(h1.attr("style").is_none(), "style attr stripped by CSP");
+        // Header CSP applied after parse gates the same way.
+        let mut doc = parse_html(&page("document.getElementById('h').textContent='ran';"),
+            "https://example.com/page.html");
+        assert_eq!(
+            doc.apply_csp_headers(&[(
+                "content-security-policy".into(),
+                "script-src 'none'".into()
+            )]),
+            1
+        );
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.ran, 0, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("before"));
+        // Sandbox without allow-scripts: nothing runs.
+        let mut doc = parse_html(&page("document.getElementById('h').textContent='ran';"),
+            "https://example.com/page.html");
+        doc.apply_csp_headers(&[(
+            "content-security-policy".into(),
+            "sandbox allow-forms".into(),
+        )]);
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.ran, 0, "{:?}", report.errors);
+        assert!(report.errors[0].contains("sandbox"), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn csp_connect_src_blocks_fetch_before_network() {
+        let html = r#"<head><meta http-equiv="Content-Security-Policy"
+            content="connect-src 'none'; script-src 'unsafe-inline'"></head>
+          <body><h1 id="h">before</h1><script>
+          async function main() {
+            let outcome = "";
+            try { await fetch("https://api.example/data"); outcome = "fetched"; }
+            catch (e) { outcome = e.message; }
+            document.getElementById("h").textContent = outcome;
+          }
+          main();
+          </script></body>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("Content Security Policy blocked connection"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn cors_preflight_actual_and_exposed_headers() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Cross-origin: page is on a different port origin.
+        // Requests: OPTIONS preflight, PUT actual (ACAO ok),
+        // GET simple (no ACAO -> blocked), GET no-cors opaque.
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let len = text[..split]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= split + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&raw).into_owned();
+                let response = if request.starts_with("OPTIONS") {
+                    "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: http://127.0.0.1:9\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: x-api-key\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else if request.starts_with("PUT") {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: http://127.0.0.1:9\r\nAccess-Control-Expose-Headers: x-total\r\nX-Total: 42\r\nX-Secret: no\r\nContent-Length: 2\r\n\r\nok".to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nsecret".to_string()
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+                requests.push(request);
+            }
+            requests
+        });
+        let html = format!(
+            r#"<body><h1 id="h">before</h1><script>
+            async function main() {{
+              const put = await fetch("http://127.0.0.1:{port}/thing", {{
+                method: "PUT", headers: {{"X-Api-Key": "k"}}, body: "x"
+              }});
+              const putText = await put.text();
+              let blocked = "";
+              try {{ await fetch("http://127.0.0.1:{port}/plain"); blocked = "read"; }}
+              catch (e) {{ blocked = e.message.includes("CORS") ? "cors-blocked" : e.message; }}
+              const opaque = await fetch("http://127.0.0.1:{port}/plain", {{mode: "no-cors"}});
+              document.getElementById("h").textContent = [
+                put.status, putText, put.headers.get("x-total"),
+                put.headers.get("x-secret"), blocked, opaque.status
+              ].join("|");
+            }}
+            main();
+            </script></body>"#
+        );
+        let mut doc = parse_html(&html, "http://127.0.0.1:9/page.html");
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("200|ok|42||cors-blocked|0"), "{text}");
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("OPTIONS /thing"), "{}", requests[0]);
+        assert!(
+            requests[0].to_ascii_lowercase().contains("origin: http://127.0.0.1:9"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("access-control-request-method: put"),
+            "{}",
+            requests[0]
+        );
     }
     #[test]
     fn map_set_core_semantics() {

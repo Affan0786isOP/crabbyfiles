@@ -14,7 +14,7 @@
 //! in `var/lib/crabby` inside the target (traversal guard).
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const MARKER_REL: &str = "var/lib/crabby/install-probe-token";
@@ -25,6 +25,187 @@ pub fn valid_token(token: &str) -> bool {
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+#[cfg(unix)]
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
+#[cfg(unix)]
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+#[cfg(unix)]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const O_NOFOLLOW_NONBLOCK: i32 = 0x0004;
+
+/// Open without following a final-component symlink and
+/// without blocking on a fifo swapped in after a stat check.
+fn open_nofollow(path: &Path, write: bool, create: bool) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(!write).write(write).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(O_NOFOLLOW_NONBLOCK);
+    }
+    opts.open(path)
+}
+
+/// Exactly one `ID=` assignment, exactly `crabby`, no control
+/// characters. Duplicate ID lines are laundering: parsers
+/// disagree on first-vs-last wins, so `ID=debian` + `ID=crabby`
+/// (in either order) must not validate a foreign root.
+fn os_release_is_crabby(text: &str) -> bool {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+    {
+        return false;
+    }
+    let mut seen = 0usize;
+    for line in text.lines() {
+        if let Some((key, value)) = line.trim().split_once('=') {
+            if key.trim() == "ID" {
+                seen += 1;
+                if value != "crabby" {
+                    return false;
+                }
+            }
+        }
+    }
+    seen == 1
+}
+
+/// Read the canonical os-release through a no-follow handle
+/// whose identity matches the stat that was containment-
+/// checked, bounded, refusing hard links (a hard-linked host
+/// os-release inside a foreign root would validate it).
+fn read_os_release(path: &Path) -> Result<String, String> {
+    const MAX_OS_RELEASE_BYTES: u64 = 64 * 1024;
+    let meta = fs::metadata(path).map_err(|_| "target-root-no-os-release".to_string())?;
+    if !meta.is_file() {
+        return Err("target-root-no-os-release".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err("target-root-not-crabby".into());
+        }
+    }
+    let file =
+        open_nofollow(path, false, false).map_err(|_| "target-root-no-os-release".to_string())?;
+    let opened = file
+        .metadata()
+        .map_err(|_| "target-root-no-os-release".to_string())?;
+    if !opened.is_file() {
+        return Err("target-root-no-os-release".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != meta.dev() || opened.ino() != meta.ino() || opened.nlink() > 1 {
+            return Err("target-root-not-crabby".into());
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_OS_RELEASE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "target-root-no-os-release".to_string())?;
+    if bytes.len() as u64 > MAX_OS_RELEASE_BYTES {
+        return Err("target-root-no-os-release".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "target-root-no-os-release".to_string())
+}
+
+/// Create-or-validate one marker directory component,
+/// returning an error string in the established vocabulary.
+fn ensure_component(child: &Path, logical: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(child) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(format!("symlink-component:{}", logical.display()))
+        }
+        Ok(m) if !m.is_dir() => Err(format!("not-a-directory:{}", logical.display())),
+        Ok(_) => Ok(()),
+        Err(_) => match fs::create_dir(child) {
+            Ok(()) => Ok(()),
+            // Lost a creation race: re-validate what appeared
+            // instead of trusting or blindly failing.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                match fs::symlink_metadata(child) {
+                    Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(()),
+                    Ok(m) if m.file_type().is_symlink() => {
+                        Err(format!("symlink-component:{}", logical.display()))
+                    }
+                    _ => Err(format!("not-a-directory:{}", logical.display())),
+                }
+            }
+            Err(e) => Err(format!("mkdir:{}:{e}", logical.display())),
+        },
+    }
+}
+
+/// Open the marker file (creating it if needed, never
+/// truncating here: the caller fstat-checks regular-file and
+/// link count before any destructive length change).
+#[cfg(target_os = "linux")]
+fn open_marker(canon: &Path) -> Result<fs::File, String> {
+    use std::os::unix::io::AsRawFd;
+    // Directory-fd-relative traversal via /proc/self/fd: each
+    // component is opened O_NOFOLLOW|O_DIRECTORY and the next
+    // is addressed through that held fd, so swapping a checked
+    // component for a symlink afterwards cannot redirect the
+    // marker write outside the target root.
+    const O_DIRECTORY: i32 = 0o200000;
+    let open_dir = |path: &Path| -> Result<fs::File, String> {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(O_NOFOLLOW_NONBLOCK | O_DIRECTORY);
+        }
+        opts.open(path)
+            .map_err(|_| "target-root-not-a-real-directory".to_string())
+    };
+    let root = open_dir(canon)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (opened, stated) = (root.metadata(), fs::metadata(canon));
+        match (opened, stated) {
+            (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino() && a.is_dir() => {}
+            _ => return Err("target-root-not-a-real-directory".into()),
+        }
+    }
+    let mut dirs = vec![root];
+    let mut logical = canon.to_path_buf();
+    for part in ["var", "lib", "crabby"] {
+        logical.push(part);
+        let Some(parent) = dirs.last() else {
+            return Err("target-root-not-a-real-directory".into());
+        };
+        let fd = parent.as_raw_fd();
+        let child = PathBuf::from(format!("/proc/self/fd/{fd}/{part}"));
+        ensure_component(&child, &logical)?;
+        let dir = open_dir(&child).map_err(|_| format!("not-a-directory:{}", logical.display()))?;
+        dirs.push(dir);
+    }
+    let Some(parent) = dirs.last() else {
+        return Err("target-root-not-a-real-directory".into());
+    };
+    let fd = parent.as_raw_fd();
+    let marker = PathBuf::from(format!("/proc/self/fd/{fd}/install-probe-token"));
+    open_nofollow(&marker, true, true).map_err(|_| "marker-not-a-regular-file".to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_marker(canon: &Path) -> Result<fs::File, String> {
+    let mut dir = canon.to_path_buf();
+    for part in ["var", "lib", "crabby"] {
+        dir.push(part);
+        ensure_component(&dir, &dir)?;
+    }
+    open_nofollow(&canon.join(MARKER_REL), true, true)
+        .map_err(|_| "marker-not-a-regular-file".to_string())
 }
 
 /// Write the probe token marker into `target_root`.
@@ -43,6 +224,17 @@ pub fn write_install_probe_token(target_root: &Path, token: &str) -> Result<Path
     if canon == Path::new("/") {
         return Err("target-root-is-running-root".into());
     }
+    // A bind mount of the running root at another path is the
+    // running root however it is spelled: same dev+inode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(&canon), fs::metadata("/")) {
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return Err("target-root-is-running-root".into());
+            }
+        }
+    }
     // The os-release identity must come from inside the
     // target root: an absolute symlink (or symlinked etc/)
     // to a host file claiming ID=crabby must not validate a
@@ -56,48 +248,36 @@ pub fn write_install_probe_token(target_root: &Path, token: &str) -> Result<Path
     if !os_release_path.starts_with(&canon) {
         return Err("target-root-not-crabby".into());
     }
-    let os_release = crate::read_bounded_text(&os_release_path)
-        .map_err(|_| "target-root-no-os-release".to_string())?;
-    if !os_release.lines().any(|l| l.trim() == "ID=crabby") {
+    let os_release = read_os_release(&os_release_path)?;
+    if !os_release_is_crabby(&os_release) {
         return Err("target-root-not-crabby".into());
     }
-    // No symlink components below the target root.
-    let mut dir = canon.clone();
-    for part in ["var", "lib", "crabby"] {
-        dir.push(part);
-        match fs::symlink_metadata(&dir) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(format!("symlink-component:{}", dir.display()));
-            }
-            Ok(m) if !m.is_dir() => {
-                return Err(format!("not-a-directory:{}", dir.display()));
-            }
-            Ok(_) => {}
-            Err(_) => {
-                fs::create_dir(&dir).map_err(|e| format!("mkdir:{}:{e}", dir.display()))?;
-            }
-        }
-    }
+    // No symlink components below the target root, opened
+    // fd-relative on Linux so a post-check swap cannot
+    // redirect the write (see open_marker).
     let marker = canon.join(MARKER_REL);
-    // O_NOFOLLOW|O_NONBLOCK create-or-truncate with an fstat
-    // regular-file check: a marker swapped for a symlink or
-    // fifo after any stat check refuses instead of being
-    // followed/blocked on.
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK (Linux)
-    }
-    let mut file = opts
-        .open(&marker)
+    let mut file = open_marker(&canon)?;
+    // Fstat before truncating: a marker hard-linked to another
+    // file (or swapped for a fifo/device) refuses with that
+    // file's contents still intact. Truncate-at-open destroyed
+    // the linked file before any check could run.
+    let opened = file
+        .metadata()
         .map_err(|_| "marker-not-a-regular-file".to_string())?;
-    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+    if !opened.is_file() {
         return Err("marker-not-a-regular-file".into());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.nlink() > 1 {
+            return Err("marker-not-a-regular-file".into());
+        }
+    }
+    file.set_len(0).map_err(|e| format!("write-marker:{e}"))?;
     file.write_all(format!("{token}\n").as_bytes())
         .map_err(|e| format!("write-marker:{e}"))?;
+    file.sync_all().map_err(|e| format!("write-marker:{e}"))?;
     Ok(marker)
 }
 
@@ -207,6 +387,70 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&outside).unwrap(), "ID=crabby\n");
         let _ = fs::remove_file(outside);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn refuses_duplicate_or_malformed_id_lines() {
+        // Duplicate-key laundering: first-vs-last-wins parsers
+        // disagree, so neither order validates the root.
+        for (name, content) in [
+            ("dup1", "ID=debian\nID=crabby\n"),
+            ("dup2", "ID=crabby\nID=debian\n"),
+            ("dup3", "ID=crabby\nID=crabby\n"),
+            ("quoted", "ID=\"crabby\"\n"),
+            ("spaced", "ID= crabby\n"),
+            ("ctrl", "ID=crabby\u{0}\n"),
+        ] {
+            let root = fixture_root(name);
+            fs::write(root.join("etc/os-release"), content).unwrap();
+            assert_eq!(
+                write_install_probe_token(&root, "tok-1").unwrap_err(),
+                "target-root-not-crabby",
+                "{name}"
+            );
+            assert!(!root.join(MARKER_REL).exists(), "{name}");
+            let _ = fs::remove_dir_all(root);
+        }
+        assert!(os_release_is_crabby(
+            "NAME=Crabby\nID=crabby\nID_LIKE=debian\n"
+        ));
+    }
+
+    #[test]
+    fn refuses_hardlinked_marker_and_os_release_without_touching_them() {
+        let root = fixture_root("hardlink");
+        let marker = write_install_probe_token(&root, "tok-1").unwrap();
+        // Overwriting a longer previous marker truncates cleanly.
+        fs::write(&marker, "a-much-longer-previous-token\n").unwrap();
+        write_install_probe_token(&root, "tok-2").unwrap();
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "tok-2\n");
+        // Hard-linked marker: refuse before truncating, so the
+        // other name's contents survive byte-identical.
+        let outside = root.with_extension("linked-file");
+        fs::write(&outside, "precious\n").unwrap();
+        fs::remove_file(&marker).unwrap();
+        fs::hard_link(&outside, &marker).unwrap();
+        assert_eq!(
+            write_install_probe_token(&root, "tok-3").unwrap_err(),
+            "marker-not-a-regular-file"
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "precious\n");
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&root);
+
+        // Hard-linked host os-release inside a foreign root.
+        let root = fixture_root("hardlink-os");
+        let host = root.with_extension("host-os");
+        fs::write(&host, "ID=crabby\n").unwrap();
+        fs::remove_file(root.join("etc/os-release")).unwrap();
+        fs::hard_link(&host, root.join("etc/os-release")).unwrap();
+        assert_eq!(
+            write_install_probe_token(&root, "tok-1").unwrap_err(),
+            "target-root-not-crabby"
+        );
+        assert!(!root.join(MARKER_REL).exists());
+        let _ = fs::remove_file(&host);
         let _ = fs::remove_dir_all(root);
     }
 }

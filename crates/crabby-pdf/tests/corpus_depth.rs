@@ -833,3 +833,308 @@ fn seeded_mutation_corpus_invariants() {
         check_invariants(seed, &format!("seed {i}"));
     }
 }
+
+// ------------------------------------------------------------ round 3
+
+fn round3_form(names: &[&str]) -> crabby_pdf::forms::Form {
+    crabby_pdf::forms::Form {
+        fields: names
+            .iter()
+            .map(|name| crabby_pdf::forms::FormField {
+                name: name.to_string(),
+                kind: crabby_pdf::forms::FieldKind::Text,
+                value: FieldValue::Text("original".into()),
+                default_value: None,
+                tooltip: None,
+                read_only: false,
+                required: false,
+                multiline: true,
+                password: false,
+                comb: false,
+                max_len: None,
+                options: Vec::new(),
+                editable_choice: false,
+                radio: false,
+                widgets: Vec::new(),
+                font_size: None,
+                text_color: None,
+                alignment: 0,
+            })
+            .collect(),
+        has_xfa: false,
+        need_appearances: false,
+    }
+}
+
+#[test]
+fn round3_xfdf_spelling_variants_and_entities() {
+    // XFDF from other tools: single-quoted attributes, spaces
+    // around '=', value attributes, numeric character
+    // references and CDATA must import as written, not be
+    // silently skipped or applied literally.
+    let mut form = round3_form(&["a", "b", "c", "d"]);
+    let xfdf = "<xfdf><fields>\
+        <field name='a'><value>one</value></field>\
+        <field name = \"b\"><value xml:space=\"preserve\">two</value></field>\
+        <field name=\"c\"><value>&#65;&#x42;&amp;lt;</value></field>\
+        <field name=\"d\"><value><![CDATA[x < y & z]]></value></field>\
+        </fields></xfdf>";
+    let (applied, skipped) = form.import_xfdf(xfdf);
+    assert_eq!(applied, 4, "skipped {skipped:?}");
+    assert_eq!(form.field("a").unwrap().value.as_text(), "one");
+    assert_eq!(form.field("b").unwrap().value.as_text(), "two");
+    assert_eq!(form.field("c").unwrap().value.as_text(), "AB&lt;");
+    assert_eq!(form.field("d").unwrap().value.as_text(), "x < y & z");
+}
+
+#[test]
+fn round3_xfdf_valueless_and_comment_fields_do_not_apply() {
+    // A self-closing / value-less field must not clear the
+    // field (counted as applied) or steal the next field's
+    // value; a field inside an XML comment is not a field.
+    let mut form = round3_form(&["a", "b", "c"]);
+    let xfdf = "<xfdf><fields>\
+        <!-- <field name=\"c\"><value>commented</value></field> -->\
+        <field name=\"a\"/>\
+        <field name=\"b\"><value>bee</value></field>\
+        </fields></xfdf>";
+    let (applied, skipped) = form.import_xfdf(xfdf);
+    assert_eq!(applied, 1, "skipped {skipped:?}");
+    assert_eq!(form.field("a").unwrap().value.as_text(), "original");
+    assert_eq!(form.field("b").unwrap().value.as_text(), "bee");
+    assert_eq!(form.field("c").unwrap().value.as_text(), "original");
+    assert!(skipped.iter().any(|s| s == "a"), "skipped {skipped:?}");
+}
+
+#[test]
+fn round3_xfdf_long_name_does_not_apply_to_prefix_field() {
+    // Names were truncated to 1025 chars before lookup, so an
+    // XFDF entry for a longer name applied to a different
+    // field whose name is exactly that prefix.
+    let prefix = "n".repeat(1025);
+    let mut form = round3_form(&[&prefix]);
+    let xfdf = format!(
+        "<xfdf><fields><field name=\"{}x\"><value>wrong</value></field></fields></xfdf>",
+        prefix
+    );
+    let (applied, _skipped) = form.import_xfdf(&xfdf);
+    assert_eq!(applied, 0);
+    assert_eq!(form.fields[0].value.as_text(), "original");
+}
+
+#[test]
+fn round3_embedded_file_truncation_is_reported() {
+    // More name-tree pairs than the retained cap: the excess
+    // was silently dropped and the scan still claimed
+    // complete.
+    let mut names = String::new();
+    for i in 0..300 {
+        names.push_str(&format!("(f{i}.txt) 5 0 R "));
+    }
+    let catalog = format!(
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [{names}] >> >> >>"
+    );
+    let pdf = build(
+        &[
+            (1, catalog.into_bytes()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_vec(),
+            ),
+            (4, stream_obj("", b"BT (Hello) Tj ET")),
+            (
+                5,
+                b"<< /Type /Filespec /F (x.txt) /EF << /F 6 0 R >> >>".to_vec(),
+            ),
+            (6, stream_obj("", b"data")),
+        ],
+        1,
+        "",
+    );
+    let s = scan(&pdf);
+    assert_eq!(s.embedded_files.len(), 256);
+    assert!(!s.complete, "truncated attachments claimed complete");
+    assert!(
+        s.error.as_deref().unwrap_or("").contains("embedded"),
+        "{:?}",
+        s.error
+    );
+}
+
+#[test]
+fn round3_objstm_implausible_count_refused_before_alloc() {
+    // /N past the contained-object budget must be refused
+    // up front, not after reserving per-object vectors.
+    let header = b"1 0 ";
+    let mut body = format!(
+        "<< /Type /ObjStm /N 2000000 /First {} /Length {} >>\nstream\n",
+        header.len(),
+        header.len()
+    )
+    .into_bytes();
+    body.extend_from_slice(header);
+    body.extend_from_slice(b"\nendstream");
+    let pdf = build(
+        &[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_vec(),
+            ),
+            (4, stream_obj("", b"BT (Hello) Tj ET")),
+            (7, body),
+        ],
+        1,
+        "",
+    );
+    let s = scan(&pdf);
+    assert!(
+        s.error.as_deref().unwrap_or("").contains("implausibly"),
+        "{:?}",
+        s.error
+    );
+}
+
+#[test]
+fn round3_xref_stream_overlapping_index_is_an_error() {
+    // Overlapping /Index subsections claim object 1 twice in
+    // one section; first-wins silently picked one.
+    let bodies: Vec<(u32, Vec<u8>)> = vec![
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_vec(),
+        ),
+        (4, stream_obj("", b"BT (Hello) Tj ET")),
+    ];
+    let mut out = b"%PDF-1.5\n".to_vec();
+    let mut offsets: HashMap<u32, usize> = HashMap::new();
+    for (num, body) in &bodies {
+        offsets.insert(*num, out.len());
+        out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_at = out.len();
+    offsets.insert(9, xref_at);
+    let entry = |num: u32| -> Vec<u8> {
+        match offsets.get(&num) {
+            Some(at) => {
+                let mut e = vec![1u8];
+                e.extend_from_slice(&(*at as u32).to_be_bytes());
+                e.extend_from_slice(&[0, 0]);
+                e
+            }
+            None => vec![0; 7],
+        }
+    };
+    // Subsections [0..5] and [1..3]: objects 1 and 2 twice.
+    let mut entries = Vec::new();
+    for num in 0..5 {
+        entries.extend(entry(num));
+    }
+    for num in 1..3 {
+        entries.extend(entry(num));
+    }
+    let dict = format!(
+        "<< /Type /XRef /Size 10 /Root 1 0 R /W [1 4 2] /Index [0 5 1 2] /Length {} >>",
+        entries.len()
+    );
+    out.extend_from_slice(format!("9 0 obj\n{dict}\nstream\n").as_bytes());
+    out.extend_from_slice(&entries);
+    out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes());
+    let s = scan(&out);
+    assert!(!s.complete, "overlapping /Index claimed complete: {s:?}");
+    assert!(
+        s.error.as_deref().unwrap_or("").contains("twice"),
+        "{:?}",
+        s.error
+    );
+}
+
+#[test]
+fn round3_signature_scan_window_work_is_budgeted() {
+    // Planted /ByteRange tokens after megabytes of filler
+    // with no object bounds: each token rescanned the whole
+    // 4 MiB window three times (quadratic CPU). The scan
+    // must stop at a work budget and report the remainder
+    // unverified instead of grinding through every token.
+    let mut data = b"%PDF-1.7\n".to_vec();
+    data.extend(vec![b'x'; 4 * 1024 * 1024]);
+    for _ in 0..300 {
+        data.extend_from_slice(b"/ByteRange [0 1 2 3] ");
+    }
+    let reports = verify_pdf_signatures(&data).unwrap();
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.unsupported.as_deref().unwrap_or("").contains("budget")),
+        "{reports:?}"
+    );
+}
+
+#[test]
+fn round3_form_nested_option_array_does_not_recurse_forever() {
+    // /Opt as deeply nested arrays: pair parsing is
+    // depth-capped and option materialisation is capped
+    // during the parse, not after it.
+    let depth = 50_000;
+    let opt = format!("{} (x) {}", "[".repeat(depth), "]".repeat(depth));
+    let field = format!("<< /FT /Ch /T (color) /Opt {opt} >>");
+    let pdf = build(
+        &[
+            (
+                1,
+                b"<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>".to_vec(),
+            ),
+            (2, b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec()),
+            (3, b"<< /Fields [5 0 R] >>".to_vec()),
+            (
+                4,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+            ),
+            (5, field.into_bytes()),
+        ],
+        1,
+        "",
+    );
+    let form = parse_form(&pdf).unwrap();
+    assert_eq!(form.fields.len(), 1);
+    assert!(form.fields[0].options.len() <= 10_000);
+}
+
+#[test]
+fn round3_seeded_xfdf_corpus_invariants() {
+    let seed = b"<xfdf><fields><field name=\"a\"><value>one</value></field><field name='b'><value>&#65;</value></field><!-- <field name=\"c\"><value>x</value></field> --></fields></xfdf>";
+    let mut rng = Rng(0x33AA_600D);
+    for _ in 0..300 {
+        let mut variant = seed.to_vec();
+        match rng.below(3) {
+            0 => variant.truncate(rng.below(variant.len() + 1)),
+            1 => {
+                for _ in 0..1 + rng.below(12) {
+                    let at = rng.below(variant.len());
+                    variant[at] ^= 1 << rng.below(8);
+                }
+            }
+            _ => {
+                let start = rng.below(variant.len());
+                let len = rng.below(64).min(variant.len() - start);
+                let slice = variant[start..start + len].to_vec();
+                let at = rng.below(variant.len() + 1);
+                variant.splice(at..at, slice);
+            }
+        }
+        let text = String::from_utf8_lossy(&variant);
+        let mut form = round3_form(&["a", "b", "c"]);
+        let (applied, skipped) = form.import_xfdf(&text);
+        assert!(applied <= 10_000);
+        assert!(skipped.len() <= 10_001);
+        for field in &form.fields {
+            assert!(field.value.as_text().chars().count() <= 262_144);
+        }
+    }
+}

@@ -34,7 +34,7 @@
 //! Nothing here executes an installer or uninstaller binary.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::deps::{plan_uninstall, AppRelations, UninstallPlan, UninstallPolicy};
@@ -196,13 +196,7 @@ impl UninstallExecReport {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("txt.tmp");
-    {
-        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    crate::txn::write_atomic_unique(path, bytes)
 }
 
 fn read_journal(home: &Path) -> Result<Option<UninstallTxn>, String> {

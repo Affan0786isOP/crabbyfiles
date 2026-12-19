@@ -84,7 +84,9 @@ Developer ID signing/notarization — so picking apps is manual:
    Settings are left behind; CrabbyFiles settings live under
    `~/Library/Application Support/CrabbyFiles`.
 
-Suite bundles currently share the CrabbyFiles icon and have no
-Finder document-type associations; per-app icons and file-type
-claims are future work. The macOS backend caveats above apply
+Suite bundles currently share the CrabbyFiles icon (per-app icons
+are future work). Each bundle declares the document types and URL
+schemes its catalog row claims (Alternate role: they appear in
+Finder "Open With" and can be chosen as defaults, but installing
+never changes an existing default). The macOS backend caveats above apply
 to every suite app, not just CrabbyFiles.

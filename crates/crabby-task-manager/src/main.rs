@@ -408,7 +408,7 @@ impl App {
             }
         }
         if self.details_open {
-            self.inspection = self.selected.map(inspect_process);
+            self.refresh_inspection();
         }
         self.apply_collapsed_names();
         self.last_refresh = Instant::now();
@@ -799,11 +799,35 @@ impl App {
         self.rows.iter().find(|r| r.proc.pid == pid)
     }
 
+    /// Deep-inspect the selected process only if it is still
+    /// the instance the selected row names. A pid reused since
+    /// the snapshot yields no inspection (and an honest status)
+    /// rather than the replacement process's exe/cwd/fd paths
+    /// displayed under the previous process's name.
+    fn refresh_inspection(&mut self) {
+        let Some(identity) = self.selected_row().map(|r| ProcessIdentity::of(&r.proc)) else {
+            self.inspection = None;
+            return;
+        };
+        match inspect_process_verified(&identity) {
+            Ok(insp) => self.inspection = Some(insp),
+            Err(e) => {
+                self.inspection = None;
+                self.status = e;
+            }
+        }
+    }
+
     fn select(&mut self, pid: u32) {
         if self.selected != Some(pid) {
             self.confirm = None;
             if self.details_open {
-                self.inspection = Some(inspect_process(pid));
+                self.inspection = self
+                    .rows
+                    .iter()
+                    .find(|r| r.proc.pid == pid)
+                    .map(|r| ProcessIdentity::of(&r.proc))
+                    .and_then(|id| inspect_process_verified(&id).ok());
             }
         }
         self.selected = Some(pid);
@@ -901,7 +925,7 @@ impl App {
     fn request_end_tree_with(
         &mut self,
         signal: KillSignal,
-        kill: &mut dyn FnMut(u32, KillSignal) -> Result<String, String>,
+        kill: &mut dyn FnMut(&ProcessIdentity, KillSignal) -> Result<String, String>,
     ) -> bool {
         let Some(pid) = self.selected else {
             self.status = tr(self.locale, "select_process_first").into();
@@ -960,7 +984,9 @@ impl App {
     }
 
     fn request_end_tree(&mut self, signal: KillSignal) {
-        if self.request_end_tree_with(signal, &mut kill_process) {
+        if self.request_end_tree_with(signal, &mut |identity, sig| {
+            kill_process_verified(identity, sig)
+        }) {
             // Give the tree a moment, then show the result honestly.
             std::thread::sleep(Duration::from_millis(150));
             let status = self.status.clone();
@@ -1368,11 +1394,11 @@ impl App {
             "tree-toggle" if self.tab == TabChoice::Processes => self.toggle_tree_mode(),
             "details-toggle" if self.tab == TabChoice::Processes => {
                 self.details_open = !self.details_open;
-                self.inspection = if self.details_open {
-                    self.selected.map(inspect_process)
+                if self.details_open {
+                    self.refresh_inspection();
                 } else {
-                    None
-                };
+                    self.inspection = None;
+                }
             }
             "export-snapshot" => self.export_snapshot(),
             "pause-toggle" => {
@@ -4710,7 +4736,15 @@ fn draw_details(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // was taken from so a selection change never shows stale
     // data under a new name.
     if let (Some(r), Some(insp)) = (row, &app.inspection) {
-        if insp.pid == r.proc.pid {
+        // Identity, not pid alone: a reused pid's inspection
+        // must never render under this row's name. Unknown
+        // (empty/0, non-Linux) fields cannot disprove a match.
+        let same_instance = insp.pid == r.proc.pid
+            && (insp.name.is_empty() || insp.name == r.proc.name)
+            && (insp.start_ticks == 0
+                || r.proc.start_ticks == 0
+                || insp.start_ticks == r.proc.start_ticks);
+        if same_instance {
             lines.push(insp.summary_line());
             if let Some(exe) = &insp.exe {
                 lines.push(format!("exe: {exe}"));
@@ -5578,7 +5612,7 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                 let pid = first.proc.pid;
                 app.select(pid);
             }
-            app.inspection = app.selected.map(inspect_process);
+            app.refresh_inspection();
             app.status =
                 "Details: threads, fds, PSS/USS, signals, affinity · Efficiency/Affinity ask first"
                     .into();
@@ -5596,7 +5630,7 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             {
                 let pid = row.proc.pid;
                 app.select(pid);
-                app.inspection = Some(inspect_process(pid));
+                app.refresh_inspection();
                 app.request_efficiency_toggle();
             }
         }
@@ -6673,8 +6707,8 @@ mod tests {
         // Arm: confirmation lists count + names, nothing killed.
         app.select(10);
         let mut calls: Vec<u32> = Vec::new();
-        assert!(!app.request_end_tree_with(KillSignal::Term, &mut |pid, _| {
-            calls.push(pid);
+        assert!(!app.request_end_tree_with(KillSignal::Term, &mut |identity, _| {
+            calls.push(identity.pid);
             Ok(String::new())
         }));
         assert!(calls.is_empty());
@@ -6692,7 +6726,8 @@ mod tests {
         // Execute with a mock: children-first, editor fails,
         // walk continues, status reports the partial end.
         assert!(
-            app.request_end_tree_with(KillSignal::Term, &mut |pid, sig| {
+            app.request_end_tree_with(KillSignal::Term, &mut |identity, sig| {
+                let pid = identity.pid;
                 calls.push(pid);
                 assert_eq!(sig, KillSignal::Term);
                 if pid == 11 {
@@ -6798,8 +6833,8 @@ mod tests {
         // re-arm, never execute: the signals are distinct
         // confirmations.
         assert!(
-            !app.request_end_tree_with(KillSignal::Term, &mut |pid, sig| {
-                calls.push((pid, sig));
+            !app.request_end_tree_with(KillSignal::Term, &mut |identity, sig| {
+                calls.push((identity.pid, sig));
                 Ok(String::new())
             })
         );
@@ -6808,8 +6843,8 @@ mod tests {
             Some((10, ConfirmAction::EndTree(KillSignal::Term)))
         );
         assert!(
-            !app.request_end_tree_with(KillSignal::Kill, &mut |pid, sig| {
-                calls.push((pid, sig));
+            !app.request_end_tree_with(KillSignal::Kill, &mut |identity, sig| {
+                calls.push((identity.pid, sig));
                 Ok(String::new())
             })
         );
@@ -6824,7 +6859,8 @@ mod tests {
         // Execute through the mock: SIGKILL, children first,
         // partial failure reported, never a clean-end claim.
         assert!(
-            app.request_end_tree_with(KillSignal::Kill, &mut |pid, sig| {
+            app.request_end_tree_with(KillSignal::Kill, &mut |identity, sig| {
+                let pid = identity.pid;
                 calls.push((pid, sig));
                 if pid == 12 {
                     Err("permission denied".into())
@@ -6850,8 +6886,8 @@ mod tests {
         for pid in [1, self_pid, 20] {
             app.select(pid);
             assert!(
-                !app.request_end_tree_with(KillSignal::Kill, &mut |pid, sig| {
-                    calls.push((pid, sig));
+                !app.request_end_tree_with(KillSignal::Kill, &mut |identity, sig| {
+                    calls.push((identity.pid, sig));
                     Ok(String::new())
                 })
             );

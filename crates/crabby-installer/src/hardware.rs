@@ -201,6 +201,13 @@ pub fn parse_modalias(text: &str) -> Option<Modalias> {
             }
         }
     }
+    // 0x0000/0xffff are not vendors (0xffff is the all-ones
+    // read of a removed device) and base class 0x00/0xff is
+    // unclassified/unassigned: none may categorise as a
+    // known, non-blocking device.
+    if vendor == 0 || vendor == 0xffff || base == 0 || base == 0xff {
+        return None;
+    }
     Some(Modalias {
         vendor,
         device,
@@ -230,31 +237,100 @@ pub struct Inventoried {
     pub blocks_confident_install: bool,
 }
 
+/// A bound-driver name as sysfs spells it (`nvme`,
+/// `snd_hda_intel`, `sof-audio-pci-intel-tgl`, `vfio-pci`).
+/// An empty, oversize or path-like "driver" is not a bound
+/// driver: treating `Some("")` as bound laundered an
+/// unbound install-critical device into a confident plan.
+fn valid_driver_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with(['.', '-'])
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// PCI address as sysfs spells it (`0000:00:02.0`): domain,
+/// bus, slot (<= 0x1f) and function (<= 7), all hex.
+fn valid_pci_address(s: &str) -> bool {
+    let mut parts = s.split(':');
+    let (Some(domain), Some(bus), Some(slot_fn), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let hex = |v: &str, len: usize| v.len() == len && v.bytes().all(|b| b.is_ascii_hexdigit());
+    let Some((slot, function)) = slot_fn.split_once('.') else {
+        return false;
+    };
+    hex(domain, 4)
+        && hex(bus, 2)
+        && hex(slot, 2)
+        && hex(function, 1)
+        && u8::from_str_radix(slot, 16).is_ok_and(|v| v <= 0x1f)
+        && u8::from_str_radix(function, 16).is_ok_and(|v| v <= 7)
+}
+
 pub fn inventory(devices: &[PciFacts]) -> Vec<Inventoried> {
+    // Duplicate addresses with differing facts are
+    // conflicting evidence: neither copy may vouch for the
+    // device (e.g. one bound, one unbound, order decides).
+    let mut first_at: std::collections::HashMap<&str, &PciFacts> = std::collections::HashMap::new();
+    let mut conflicting: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for d in devices {
+        match first_at.get(d.address.as_str()) {
+            None => {
+                first_at.insert(d.address.as_str(), d);
+            }
+            Some(prev) if *prev != d => {
+                conflicting.insert(d.address.as_str());
+            }
+            _ => {}
+        }
+    }
     devices
         .iter()
         .map(|d| {
             let category = categorize_device(d.vendor, d.class);
-            let (verdict, blocks) = match (&d.driver, category.install_critical()) {
-                (Some(driver), _) => (
-                    match firmware_package_hint(driver) {
-                        Some(pkg) => format!(
-                            "driver bound: {driver} (firmware package: {pkg}; \
-                             blob presence/function not verified)"
-                        ),
-                        None => {
-                            format!("driver bound: {driver} (firmware blobs, if any, not verified)")
-                        }
-                    },
-                    false,
-                ),
-                (None, true) => (
-                    "NO DRIVER BOUND: installed system may lack this device; \
-                     check kernel/firmware support before installing"
+            let base_class = (d.class >> 16) & 0xff;
+            let identity_ok = valid_pci_address(&d.address)
+                && d.vendor != 0
+                && d.vendor != 0xffff
+                && base_class != 0
+                && base_class != 0xff
+                && d.class <= 0x00ff_ffff
+                && !conflicting.contains(d.address.as_str());
+            let driver = d.driver.as_deref().filter(|s| valid_driver_name(s));
+            let (verdict, blocks) = if !identity_ok {
+                (
+                    "DEVICE IDENTITY UNREADABLE OR CONFLICTING: cannot prove what                      this device is or whether a driver is bound"
                         .into(),
                     true,
-                ),
-                (None, false) => ("no driver bound (not install-critical)".into(), false),
+                )
+            } else {
+                match (driver, category.install_critical()) {
+                    (Some(driver), _) => (
+                        match firmware_package_hint(driver) {
+                            Some(pkg) => format!(
+                                "driver bound: {driver} (firmware package: {pkg}; \
+                                 blob presence/function not verified)"
+                            ),
+                            None => format!(
+                                "driver bound: {driver} (firmware blobs, if any, not verified)"
+                            ),
+                        },
+                        false,
+                    ),
+                    (None, true) => (
+                        "NO DRIVER BOUND: installed system may lack this device; \
+                         check kernel/firmware support before installing"
+                            .into(),
+                        true,
+                    ),
+                    (None, false) => {
+                        ("no driver bound (not install-critical)".into(), false)
+                    }
+                }
             };
             Inventoried {
                 facts: d.clone(),
@@ -289,12 +365,24 @@ pub fn pci_facts_from_texts(
     class: &str,
     driver: Option<String>,
 ) -> Option<PciFacts> {
+    if !valid_pci_address(&address) {
+        return None;
+    }
+    let vendor = u16::try_from(parse_sysfs_hex(vendor)?).ok()?;
+    let class = parse_sysfs_hex(class).filter(|c| *c <= 0x00ff_ffff)?;
+    let base_class = (class >> 16) & 0xff;
+    // All-ones / zero vendor and unclassified class are the
+    // signature of a removed or unreadable device, not a
+    // known non-critical one.
+    if vendor == 0 || vendor == 0xffff || base_class == 0 || base_class == 0xff {
+        return None;
+    }
     Some(PciFacts {
         address,
-        vendor: u16::try_from(parse_sysfs_hex(vendor)?).ok()?,
+        vendor,
         device: u16::try_from(parse_sysfs_hex(device)?).ok()?,
-        class: parse_sysfs_hex(class).filter(|c| *c <= 0x00ff_ffff)?,
-        driver,
+        class,
+        driver: driver.filter(|s| valid_driver_name(s)),
     })
 }
 
@@ -323,9 +411,21 @@ pub struct FirmwareFacts {
 /// exactly one value byte (0/1); anything else is hostile
 /// or a different variable and yields `None`.
 pub fn parse_efivar_bool(bytes: &[u8]) -> Option<bool> {
-    match bytes {
-        [_, _, _, _, 0] => Some(false),
-        [_, _, _, _, 1] => Some(true),
+    // Attributes (LE u32) must carry NON_VOLATILE |
+    // BOOTSERVICE_ACCESS | RUNTIME_ACCESS (0x7) and no bits
+    // outside the known attribute mask: a planted file with
+    // zero/garbage attributes and a 0 value byte must not
+    // report "SecureBoot disabled" as fact.
+    let [a0, a1, a2, a3, value] = bytes else {
+        return None;
+    };
+    let attrs = u32::from_le_bytes([*a0, *a1, *a2, *a3]);
+    if attrs & 0x7 != 0x7 || attrs & !0x77 != 0 {
+        return None;
+    }
+    match value {
+        0 => Some(false),
+        1 => Some(true),
         _ => None,
     }
 }
@@ -363,9 +463,17 @@ pub fn parse_tpm_major(text: &str) -> Option<u8> {
 
 pub fn firmware_verdict(f: &FirmwareFacts) -> String {
     let tpm = match f.tpm_major {
-        Some(v) => format!("; TPM {v}.0 present (presence only, no attestation)"),
+        Some(v @ (1 | 2)) => {
+            format!("; TPM {v}.0 present (presence only, no attestation)")
+        }
+        // A version outside 1/2 is unreadable evidence, not
+        // a "TPM 3.0" claim.
+        Some(_) => "; TPM version unreadable".into(),
         None => "; no TPM visible".into(),
     };
+    // Inconsistent facts (a SecureBoot value without UEFI
+    // or without the variable) are unverified, never
+    // silently resolved in whichever direction reads best.
     let base: String = match (f.uefi, f.secure_boot_var_present, f.secure_boot_enabled) {
         (true, true, Some(true)) => "UEFI; SecureBoot ENABLED (read-only efivar; \
                                       shim signing is Debian's, Crabby binaries unsigned)"
@@ -374,8 +482,9 @@ pub fn firmware_verdict(f: &FirmwareFacts) -> String {
         (true, true, None) => "UEFI; SecureBoot variable present (value unreadable, \
                                 state unverified)"
             .into(),
-        (true, false, _) => "UEFI; no SecureBoot variable visible".into(),
-        (false, _, _) => "BIOS/legacy boot; GRUB to MBR, no Secure Boot".into(),
+        (true, false, None) => "UEFI; no SecureBoot variable visible".into(),
+        (false, false, None) => "BIOS/legacy boot; GRUB to MBR, no Secure Boot".into(),
+        _ => "firmware facts inconsistent; Secure Boot state unverified".into(),
     };
     format!("{base}{tpm}")
 }
@@ -446,9 +555,14 @@ pub fn probe_hardware() -> HardwareReport {
             .count();
         HardwareReport {
             note: format!(
-                "probed {} PCI device(s) read-only; {} install-critical device(s) without a bound driver",
+                "probed {} PCI device(s) read-only; {} install-critical device(s) without a bound driver{}",
                 devices.len(),
-                blocking
+                blocking,
+                if devices.len() >= 4096 {
+                    "; PCI listing hit the entry cap and may be truncated"
+                } else {
+                    ""
+                }
             ),
             devices,
             firmware,
@@ -479,13 +593,20 @@ pub fn render_report(report: &HardwareReport) -> String {
         if d.category == Category::Other && !d.blocks_confident_install {
             continue; // keep the install report focused
         }
+        // Address/verdict are sysfs-derived: control
+        // characters must not forge extra report lines.
+        let clean = |s: &str| -> String {
+            s.chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        };
         out.push_str(&format!(
             "{} {:04x}:{:04x} {} — {}\n",
-            d.facts.address,
+            clean(&d.facts.address),
             d.facts.vendor,
             d.facts.device,
             d.category.label(),
-            d.verdict
+            clean(&d.verdict)
         ));
     }
     out
@@ -518,7 +639,9 @@ mod tests {
 
     #[test]
     fn unbound_critical_device_blocks_confidence() {
-        let inv = inventory(&[dev(0x010802, None), dev(0x030000, Some("i915"))]);
+        let mut display = dev(0x030000, Some("i915"));
+        display.address = "0000:00:02.0".into();
+        let inv = inventory(&[dev(0x010802, None), display]);
         assert!(inv[0].blocks_confident_install);
         assert!(inv[0].verdict.contains("NO DRIVER BOUND"));
         assert!(!inv[1].blocks_confident_install);
@@ -555,7 +678,7 @@ mod tests {
             ("0x8086", "0x2723", "0x1028000"),
         ] {
             assert!(
-                pci_facts_from_texts("a".into(), v, d, c, None).is_none(),
+                pci_facts_from_texts("0000:00:02.0".into(), v, d, c, None).is_none(),
                 "{v} {d} {c}"
             );
         }
@@ -719,6 +842,96 @@ mod tests {
         let huge = vec![1u8; 1_000_000];
         assert_eq!(read_efivar_bool(&huge[..]), None);
         assert_eq!(read_efivar_bool(&[][..]), None);
+    }
+
+    #[test]
+    fn empty_or_hostile_driver_is_not_bound() {
+        let drivers: Vec<String> = vec![
+            String::new(),
+            " ".into(),
+            "../../etc/passwd".into(),
+            "nvme\nforged".into(),
+            "x".repeat(65),
+        ];
+        for driver in &drivers {
+            let inv = inventory(&[dev(0x010802, Some(driver))]);
+            assert!(inv[0].blocks_confident_install, "{driver:?}");
+            assert!(inv[0].verdict.contains("NO DRIVER BOUND"));
+        }
+        // Same through the sysfs-text constructor.
+        let f = pci_facts_from_texts(
+            "0000:01:00.0".into(),
+            "0x144d",
+            "0xa808",
+            "0x010802",
+            Some(String::new()),
+        )
+        .unwrap();
+        assert_eq!(f.driver, None);
+    }
+
+    #[test]
+    fn invalid_pci_identity_blocks_and_refuses() {
+        // All-ones vendor / unclassified class / malformed
+        // address: unreadable device, never "other, fine".
+        for (v, c) in [
+            ("0xffff", "0x010802"),
+            ("0x0000", "0x010802"),
+            ("0x8086", "0xffffff"),
+            ("0x8086", "0x000000"),
+        ] {
+            assert!(
+                pci_facts_from_texts("0000:00:02.0".into(), v, "0x2723", c, None).is_none(),
+                "{v} {c}"
+            );
+        }
+        for addr in ["", "../00:02.0", "0000:00:20.0", "0000:00:02.8", "0:0:2.0"] {
+            assert!(
+                pci_facts_from_texts(addr.into(), "0x8086", "0x2723", "0x028000", None).is_none(),
+                "{addr}"
+            );
+        }
+        let mut ghost = dev(0xffffff, Some("nvme"));
+        ghost.vendor = 0xffff;
+        let inv = inventory(&[ghost]);
+        assert!(inv[0].blocks_confident_install);
+        assert!(inv[0].verdict.contains("UNREADABLE"));
+        // Modalias agrees.
+        assert_eq!(parse_modalias("pci:v0000ffffd00002723bc02sc80i00"), None);
+        assert_eq!(parse_modalias("pci:v00000000d00002723bc02sc80i00"), None);
+        assert_eq!(parse_modalias("pci:v00008086d00002723bcffsc80i00"), None);
+        assert_eq!(parse_modalias("pci:v00008086d00002723bc00sc80i00"), None);
+    }
+
+    #[test]
+    fn duplicate_address_conflict_blocks_both() {
+        let bound = dev(0x010802, Some("nvme"));
+        let unbound = dev(0x010802, None);
+        let inv = inventory(&[bound.clone(), unbound]);
+        assert!(inv.iter().all(|d| d.blocks_confident_install));
+        // Identical duplicates are not a conflict.
+        let inv = inventory(&[bound.clone(), bound]);
+        assert!(inv.iter().all(|d| !d.blocks_confident_install));
+    }
+
+    #[test]
+    fn efivar_attributes_and_firmware_consistency() {
+        // Zero/garbage attributes are not a SecureBoot fact.
+        assert_eq!(parse_efivar_bool(&[0, 0, 0, 0, 0]), None);
+        assert_eq!(parse_efivar_bool(&[0xff, 0xff, 0, 0, 1]), None);
+        assert_eq!(parse_efivar_bool(&[7, 0, 0, 0, 1]), Some(true));
+        // Value without UEFI/variable is inconsistent, and
+        // TPM 3 is unreadable, not a claim.
+        let f = FirmwareFacts {
+            uefi: false,
+            secure_boot_var_present: false,
+            secure_boot_enabled: Some(true),
+            tpm_major: Some(3),
+        };
+        let v = firmware_verdict(&f);
+        assert!(v.contains("inconsistent"), "{v}");
+        assert!(v.contains("TPM version unreadable"), "{v}");
+        assert!(!v.contains("TPM 3.0"));
     }
 
     #[test]

@@ -46,6 +46,12 @@ pub const MAX_FDS_LISTED: usize = 256;
 pub const MAX_PATH_CHARS: usize = 512;
 /// Cap on cgroup path characters kept.
 pub const MAX_CGROUP_CHARS: usize = 256;
+/// Cap on `task/` / `fd/` directory items examined in one
+/// inspection. Totals saturate at this bound (with the
+/// truncation flag set) instead of iterating — and first
+/// collecting and sorting — every thread/fd of a process
+/// with a million of them on every GUI refresh.
+pub const MAX_INSPECT_DIR_ITEMS: usize = 65_536;
 
 /// One thread of the inspected process.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -164,6 +170,16 @@ pub struct SignalMasks {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProcessInspection {
     pub pid: u32,
+    /// Process name (comm) captured with the inspection, and
+    /// its `/proc` start-time ticks (`0` = unknown, non-Linux
+    /// or unreadable). Together with `pid` this is the
+    /// instance identity the fields below belong to: callers
+    /// holding an older snapshot identity must refuse the
+    /// inspection when these do not match, or a reused pid's
+    /// exe/cwd/fd paths would be disclosed under the previous
+    /// process's name.
+    pub name: String,
+    pub start_ticks: u64,
     /// False when the platform has no inspector backend; the
     /// struct is then empty except `notes`.
     pub available: bool,
@@ -539,6 +555,53 @@ pub fn parse_thread_stat(tid: u32, stat: &str) -> Option<ThreadInfo> {
     })
 }
 
+/// Stream `items`, counting every one examined (saturating
+/// at `examine_cap`, past which examination stops) while
+/// retaining only the `keep` smallest values. The previous
+/// collect-all-then-sort made a process with very many
+/// threads/fds allocate and sort the whole set on every
+/// refresh just to display 256 rows. Returns
+/// `(retained_sorted, total_examined, truncated)` where
+/// `truncated` means rows were dropped or examination hit
+/// the cap, so `total_examined` is then a floor.
+fn bounded_smallest(
+    items: impl Iterator<Item = u32>,
+    keep: usize,
+    examine_cap: usize,
+) -> (Vec<u32>, usize, bool) {
+    let mut retained: Vec<u32> = Vec::with_capacity(keep.saturating_mul(2).min(1024));
+    let mut total = 0usize;
+    let mut truncated = false;
+    for item in items {
+        if total >= examine_cap {
+            truncated = true;
+            break;
+        }
+        total += 1;
+        retained.push(item);
+        // Compact periodically so retention stays O(keep),
+        // not O(total), while still ending with the smallest.
+        if retained.len() >= keep.saturating_mul(4).max(64) {
+            retained.sort_unstable();
+            retained.dedup();
+            if retained.len() > keep {
+                truncated = true;
+                retained.truncate(keep);
+            }
+        }
+    }
+    retained.sort_unstable();
+    retained.dedup();
+    if retained.len() > keep {
+        truncated = true;
+        retained.truncate(keep);
+    }
+    if total > retained.len() {
+        truncated = true;
+    }
+    (retained, total, truncated)
+}
+
 /// Inspect one process. Linux reads `/proc`; other platforms
 /// return an honestly unavailable inspection.
 pub fn inspect_process(pid: u32) -> ProcessInspection {
@@ -555,6 +618,33 @@ pub fn inspect_process(pid: u32) -> ProcessInspection {
                 .into(),
         )
     }
+}
+
+/// Inspect only if the live process is still the instance
+/// `identity` names, checked before and after the read: a
+/// pid reused since the caller's snapshot (or mid-inspection)
+/// is an error, and no field of the replacement process is
+/// returned under the old identity. On platforms without a
+/// start-time to check, the inspection's own name/start
+/// fields are still compared when known.
+pub fn inspect_process_verified(
+    identity: &crate::ProcessIdentity,
+) -> Result<ProcessInspection, String> {
+    crate::verify_process_identity(identity)?;
+    let insp = inspect_process(identity.pid);
+    crate::verify_process_identity(identity)?;
+    if insp.available
+        && ((identity.start_ticks != 0
+            && insp.start_ticks != 0
+            && insp.start_ticks != identity.start_ticks)
+            || (!insp.name.is_empty() && insp.name != identity.name))
+    {
+        return Err(format!(
+            "pid {} changed identity during inspection; refusing to report a reused pid",
+            identity.pid
+        ));
+    }
+    Ok(insp)
 }
 
 #[cfg(target_os = "linux")]
@@ -575,8 +665,24 @@ fn inspect_linux(pid: u32) -> ProcessInspection {
             format!("pid {pid} is not running (or /proc is unavailable)"),
         );
     }
+    // Identity first: name + start ticks from `stat`, so the
+    // fields below are attributable to one process instance
+    // and a reuse mid-inspection is detectable at the end.
+    let identity_of = |pid: u32| -> Option<(String, u64)> {
+        let stat = read_proc(pid, "stat")?;
+        let info = crate::parse_stat(&stat)?;
+        Some((info.name, info.start_ticks))
+    };
+    let Some((name, start_ticks)) = identity_of(pid) else {
+        return ProcessInspection::unavailable(
+            pid,
+            format!("pid {pid} exited or its identity is unreadable"),
+        );
+    };
     let mut out = ProcessInspection {
         pid,
+        name,
+        start_ticks,
         available: true,
         ..ProcessInspection::default()
     };
@@ -619,14 +725,15 @@ fn inspect_linux(pid: u32) -> ProcessInspection {
     // Threads.
     match std::fs::read_dir(base.join("task")) {
         Ok(read) => {
-            let mut tids: Vec<u32> = read
-                .filter_map(|e| e.ok())
-                .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
-                .collect();
-            tids.sort_unstable();
-            out.thread_total = tids.len();
-            out.threads_truncated = tids.len() > MAX_THREADS_LISTED;
-            for tid in tids.into_iter().take(MAX_THREADS_LISTED) {
+            let (tids, total, truncated) = bounded_smallest(
+                read.filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok()),
+                MAX_THREADS_LISTED,
+                MAX_INSPECT_DIR_ITEMS,
+            );
+            out.thread_total = total;
+            out.threads_truncated = truncated;
+            for tid in tids {
                 let stat =
                     read_capped_text(&base.join(format!("task/{tid}/stat")), MAX_PROC_ENTRY_BYTES)
                         .ok();
@@ -651,14 +758,15 @@ fn inspect_linux(pid: u32) -> ProcessInspection {
     // Open fds.
     match std::fs::read_dir(base.join("fd")) {
         Ok(read) => {
-            let mut fds: Vec<u32> = read
-                .filter_map(|e| e.ok())
-                .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
-                .collect();
-            fds.sort_unstable();
-            out.fd_total = fds.len();
-            out.fds_truncated = fds.len() > MAX_FDS_LISTED;
-            for fd in fds.into_iter().take(MAX_FDS_LISTED) {
+            let (fds, total, truncated) = bounded_smallest(
+                read.filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok()),
+                MAX_FDS_LISTED,
+                MAX_INSPECT_DIR_ITEMS,
+            );
+            out.fd_total = total;
+            out.fds_truncated = truncated;
+            for fd in fds {
                 let target = std::fs::read_link(base.join(format!("fd/{fd}")))
                     .map(|t| truncate_chars(&t.to_string_lossy(), MAX_PATH_CHARS))
                     .unwrap_or_else(|_| "(unreadable)".into());
@@ -670,7 +778,16 @@ fn inspect_linux(pid: u32) -> ProcessInspection {
             .notes
             .push("open fd list unreadable (permission?)".into()),
     }
-    out
+    // Identity last: if the pid was reused while the fields
+    // above were read, they may mix two process instances.
+    // Discard everything rather than attribute the mixture.
+    match identity_of(pid) {
+        Some((name, start)) if name == out.name && start == out.start_ticks => out,
+        _ => ProcessInspection::unavailable(
+            pid,
+            format!("pid {pid} changed identity during inspection; fields discarded"),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -765,6 +882,70 @@ mod tests {
         assert_eq!(thread.name, "my (thread)");
         assert_eq!(thread.ticks, 400);
         assert_eq!(thread.last_cpu, Some(7));
+    }
+
+    #[test]
+    fn bounded_smallest_keeps_smallest_and_caps_examination() {
+        // Under the keep bound: everything, sorted, exact total.
+        let (kept, total, truncated) = bounded_smallest([9, 3, 7, 3].into_iter(), 256, 65_536);
+        assert_eq!(kept, vec![3, 7, 9]);
+        assert_eq!(total, 4);
+        // Duplicates dropped count as truncation (conservative:
+        // real task/fd names are unique, so this never fires
+        // on genuine /proc data).
+        assert!(truncated);
+        let (kept, total, truncated) = bounded_smallest([9, 3, 7].into_iter(), 256, 65_536);
+        assert_eq!((kept, total, truncated), (vec![3, 7, 9], 3, false));
+        // Over keep: smallest retained regardless of arrival
+        // order, total exact, truncation flagged.
+        let (kept, total, truncated) = bounded_smallest(
+            (0..10_000u32).rev(),
+            MAX_THREADS_LISTED,
+            MAX_INSPECT_DIR_ITEMS,
+        );
+        assert_eq!(kept.len(), MAX_THREADS_LISTED);
+        assert_eq!(kept[0], 0);
+        assert_eq!(*kept.last().unwrap(), MAX_THREADS_LISTED as u32 - 1);
+        assert_eq!(total, 10_000);
+        assert!(truncated);
+        // Hostile count: examination saturates at the cap
+        // instead of iterating a million entries per refresh;
+        // total is then a floor and truncation says so.
+        let (kept, total, truncated) = bounded_smallest(0..1_000_000u32, 256, 65_536);
+        assert_eq!(kept.len(), 256);
+        assert_eq!(total, 65_536);
+        assert!(truncated);
+        // Degenerate keep.
+        let (kept, total, truncated) = bounded_smallest([1, 2].into_iter(), 0, 65_536);
+        assert!(kept.is_empty() && total == 2 && truncated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verified_inspection_refuses_reused_identity() {
+        let pid = std::process::id();
+        let insp = inspect_process(pid);
+        assert!(insp.available && !insp.name.is_empty() && insp.start_ticks != 0);
+        let identity = crate::ProcessIdentity {
+            pid,
+            name: insp.name.clone(),
+            start_ticks: insp.start_ticks,
+        };
+        let ok = inspect_process_verified(&identity).unwrap();
+        assert_eq!(ok.name, insp.name);
+        assert_eq!(ok.start_ticks, insp.start_ticks);
+        // Same pid, different start time = a reused pid: refuse
+        // and disclose nothing of the live process.
+        let reused = crate::ProcessIdentity {
+            start_ticks: insp.start_ticks + 1,
+            ..identity.clone()
+        };
+        assert!(inspect_process_verified(&reused).is_err());
+        let renamed = crate::ProcessIdentity {
+            name: "not-this-process".into(),
+            ..identity
+        };
+        assert!(inspect_process_verified(&renamed).is_err());
     }
 
     #[cfg(target_os = "linux")]

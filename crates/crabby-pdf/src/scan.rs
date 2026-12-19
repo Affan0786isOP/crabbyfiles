@@ -28,12 +28,16 @@
 //!   streams are likewise reported via `Scan::error` with
 //!   `complete == false`; the scan never fakes an empty
 //!   outline/form for a document it could not actually read.
-//!   Only FlateDecode (with PNG/TIFF predictors) is decoded
-//!   for xref/object streams; another filter there is an
-//!   honest error, not a silent skip. Page rendering itself
+//!   Stream filters decoded here are FlateDecode (with
+//!   PNG/TIFF predictors), LZWDecode, ASCIIHexDecode,
+//!   ASCII85Decode and RunLengthDecode, chained in declared
+//!   order, for xref/object/content/embedded-file streams;
+//!   an unsupported (image-codec) filter there is an honest
+//!   error or empty extraction, not a silent skip. Page
+//!   rendering itself
 //!   is delegated to `render::PdfDocument`.
 //! - Text extraction reads literal/hex strings in content
-//!   streams (FlateDecode via the render crate's own inflate)
+//!   streams (filter chain decoded as above)
 //!   and applies each font's `/ToUnicode` CMap (see
 //!   [`crate::cmap`]), so CID-keyed subset fonts extract as real
 //!   Unicode; fonts without a CMap fall back to WinAnsi-ish
@@ -298,7 +302,20 @@ fn scan_inner(
         }
     }
 
-    out.embedded_files = embedded_files(&catalog.dict, objects);
+    let (embedded, embedded_truncated) = embedded_files(&catalog.dict, objects);
+    out.embedded_files = embedded;
+    if embedded_truncated {
+        // Attachments past the retained cap were dropped:
+        // the scan must not claim complete over them.
+        let msg = "embedded-file name tree holds more than 256 files; \
+                   later attachments were not retained"
+            .to_string();
+        out.error = Some(match out.error.take() {
+            Some(prev) => format!("{prev}; {msg}"),
+            None => msg,
+        });
+        out.complete = false;
+    }
 
     // Take the model out while pages accumulate evaluation
     // warnings into it, then put it back.
@@ -370,9 +387,11 @@ pub const MAX_TOTAL_EXTRACTED_TEXT_BYTES: usize = 128 * 1024 * 1024;
 /// Name-tree `/Kids` are walked depth-first with cycle and
 /// count caps; `/Names` pairs are (key, filespec ref).
 /// Inline filespecs (dict value in the name tree) resolve
-/// like referenced ones; non-Flate EF filters are reported
+/// like referenced ones; unsupported EF filters are reported
 /// per-file in `error`, never silently dropped or faked.
-fn embedded_files(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<EmbeddedFile> {
+/// `(files, truncated)`: `truncated` when the name tree
+/// held more pairs than the retained cap.
+fn embedded_files(catalog: &str, objects: &HashMap<u32, Object>) -> (Vec<EmbeddedFile>, bool) {
     embedded_files_with_budgets(
         catalog,
         objects,
@@ -386,13 +405,13 @@ fn embedded_files_with_budgets(
     objects: &HashMap<u32, Object>,
     max_per_file: usize,
     max_total: usize,
-) -> Vec<EmbeddedFile> {
+) -> (Vec<EmbeddedFile>, bool) {
     const MAX_FILES: usize = 256;
     let Some(names) = subdict(catalog, "Names", objects) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(tree) = subdict(&names, "EmbeddedFiles", objects) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut pairs: Vec<(String, Option<u32>, Option<String>)> = Vec::new();
     fn walk(
@@ -402,11 +421,16 @@ fn embedded_files_with_budgets(
         pairs: &mut Vec<(String, Option<u32>, Option<String>)>,
         depth: usize,
     ) {
-        if depth > 16 || pairs.len() >= 256 {
+        // One pair past the cap is the truncation sentinel:
+        // collecting every pair of a flooded name tree before
+        // truncating is the alloc escape, and dropping the
+        // excess silently is the false-complete.
+        if depth > 16 || pairs.len() > MAX_FILES {
             return;
         }
         if let Some(arr) = array_text(dict, "Names") {
-            pairs.extend(name_tree_pairs(&arr));
+            let room = (MAX_FILES + 1).saturating_sub(pairs.len());
+            pairs.extend(name_tree_pairs(&arr, room));
         }
         for kid in dict_ref_list(dict, "Kids") {
             if visited.insert(kid) {
@@ -417,12 +441,13 @@ fn embedded_files_with_budgets(
         }
     }
     walk(&tree, objects, &mut HashSet::new(), &mut pairs, 0);
+    let truncated = pairs.len() > MAX_FILES;
     pairs.truncate(MAX_FILES);
     // Aggregate budget across every retained file, in
     // name-tree order: once it is spent, later files get a
     // per-file error and no retained bytes.
     let mut retained_total: usize = 0;
-    pairs
+    let files: Vec<EmbeddedFile> = pairs
         .into_iter()
         .map(|(key, spec_ref, inline)| {
             let mut file = EmbeddedFile {
@@ -450,10 +475,13 @@ fn embedded_files_with_budgets(
                     return file;
                 }
             };
-            file.name = dict_string(&spec.dict, "UF")
-                .or_else(|| dict_string(&spec.dict, "F"))
-                .unwrap_or(key);
-            file.description = dict_string(&spec.dict, "Desc");
+            file.name = cap_chars(
+                &dict_string(&spec.dict, "UF")
+                    .or_else(|| dict_string(&spec.dict, "F"))
+                    .unwrap_or(key),
+                4096,
+            );
+            file.description = dict_string(&spec.dict, "Desc").map(|d| cap_chars(&d, 8192));
             let Some(ef) = subdict(&spec.dict, "EF", objects) else {
                 file.error = Some("filespec has no /EF stream".into());
                 return file;
@@ -466,10 +494,10 @@ fn embedded_files_with_budgets(
                 file.error = Some("embedded-file stream object missing".into());
                 return file;
             };
-            file.mime = dict_name(&stream_obj.dict, "Subtype");
+            file.mime = dict_name(&stream_obj.dict, "Subtype").map(|m| cap_chars(&m, 256));
             if let Some(params) = subdict(&stream_obj.dict, "Params", objects) {
                 file.declared_size = dict_number(&params, "Size");
-                file.modified = dict_string(&params, "ModDate");
+                file.modified = dict_string(&params, "ModDate").map(|d| cap_chars(&d, 256));
             }
             let Some(raw) = &stream_obj.stream else {
                 file.error = Some("embedded-file object has no stream".into());
@@ -498,7 +526,12 @@ fn embedded_files_with_budgets(
             }
             file
         })
-        .collect()
+        .collect();
+    (files, truncated)
+}
+
+fn cap_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
 }
 
 /// `/Key << ... >>` inline sub-dictionary text, or the
@@ -568,21 +601,27 @@ fn array_text(dict: &str, key: &str) -> Option<String> {
 
 /// Name-tree `/Names` pairs: alternating string keys and
 /// filespec refs or inline filespec dicts.
-fn name_tree_pairs(arr: &str) -> Vec<(String, Option<u32>, Option<String>)> {
+fn name_tree_pairs(arr: &str, limit: usize) -> Vec<(String, Option<u32>, Option<String>)> {
     let bytes: Vec<u8> = arr.chars().map(|c| c as u32 as u8).collect();
+    // Collected once: per-inline-dict collection made a
+    // flooded name tree quadratic.
+    let mut chars: Option<Vec<char>> = None;
     let mut pairs = Vec::new();
     let mut i = 0;
     let mut pending_key: Option<String> = None;
-    while i < bytes.len() {
+    while i < bytes.len() && pairs.len() < limit {
         match bytes[i] {
             b'(' => {
                 let (raw, used) = read_literal(&bytes, i + 1);
-                pending_key = Some(decode_pdf_string(&raw));
+                pending_key = Some(cap_chars(&decode_pdf_string(&raw), 4096));
                 i += 1 + used;
             }
             b'<' if bytes.get(i + 1) != Some(&b'<') => {
                 if let Some(end) = arr[i..].find('>') {
-                    pending_key = Some(decode_pdf_string(&decode_hex(&arr[i + 1..i + end])));
+                    pending_key = Some(cap_chars(
+                        &decode_pdf_string(&decode_hex(&arr[i + 1..i + end])),
+                        4096,
+                    ));
                     i += end + 1;
                 } else {
                     break;
@@ -619,8 +658,8 @@ fn name_tree_pairs(arr: &str) -> Vec<(String, Option<u32>, Option<String>)> {
                     // than slicing out of bounds. Slice by chars:
                     // `bytes` is one entry per char, so byte
                     // indices into `arr` diverge on non-ASCII.
-                    let inline = if depth == 0 && j >= i + 4 {
-                        let chars: Vec<char> = arr.chars().collect();
+                    let inline = if depth == 0 && j >= i + 4 && j - i <= 65_536 {
+                        let chars = chars.get_or_insert_with(|| arr.chars().collect());
                         Some(chars[i + 2..j - 2].iter().collect())
                     } else {
                         None
@@ -1666,6 +1705,11 @@ fn read_xref_table(
     mut pos: usize,
     entries: &mut BTreeMap<u32, XrefEntry>,
 ) -> Result<String, String> {
+    // Object numbers claimed by this section: a duplicate
+    // (overlapping subsections) is corrupt, not first-wins.
+    // Numbers already in `entries` from a newer revision are
+    // the legitimate shadow case and stay silent.
+    let mut claimed_here: HashSet<u32> = HashSet::new();
     loop {
         let (tok, next) = next_token(data, pos).ok_or("xref table truncated")?;
         pos = next;
@@ -1714,6 +1758,12 @@ fn read_xref_table(
                 "f" => XrefEntry::Free,
                 other => return Err(format!("bad xref entry kind {other:?}")),
             };
+            if !claimed_here.insert(first + i) {
+                return Err(format!(
+                    "xref table lists object {} twice in one section",
+                    first + i
+                ));
+            }
             entries.entry(first + i).or_insert(entry);
         }
     }
@@ -1797,6 +1847,7 @@ fn read_xref_stream(
             .iter()
             .fold(0u64, |v, &b| (v << 8) | b as u64)
     };
+    let mut claimed_here: HashSet<u32> = HashSet::new();
     let mut at = 0usize;
     for (first, count) in index {
         for i in 0..count {
@@ -1834,6 +1885,12 @@ fn read_xref_stream(
                     ))
                 }
             };
+            if !claimed_here.insert((first + i) as u32) {
+                return Err(format!(
+                    "xref stream lists object {} twice in one section",
+                    first + i
+                ));
+            }
             entries.entry((first + i) as u32).or_insert(entry);
         }
     }
@@ -1865,7 +1922,10 @@ fn parse_object_stream(dict: &str, decoded: &[u8]) -> Result<Vec<(u32, Vec<u8>)>
             decoded.len()
         ));
     }
-    if count > MAX_XREF_ENTRIES {
+    if count > MAX_CONTAINED_OBJECTS {
+        // Past the global contained-object budget the stream
+        // cannot be retained whole anyway; refuse before
+        // reserving per-object vectors sized by /N.
         return Err(format!("/N {count} is implausibly large"));
     }
     let header = latin1(&decoded[..first]);
@@ -1877,7 +1937,7 @@ fn parse_object_stream(dict: &str, decoded: &[u8]) -> Result<Vec<(u32, Vec<u8>)>
             count * 2
         ));
     }
-    let mut pairs: Vec<(u32, usize)> = Vec::with_capacity(count);
+    let mut pairs: Vec<(u32, usize)> = Vec::with_capacity(count.min(65_536));
     for i in 0..count {
         let num: u32 = tokens[i * 2]
             .parse()
@@ -1903,7 +1963,7 @@ fn parse_object_stream(dict: &str, decoded: &[u8]) -> Result<Vec<(u32, Vec<u8>)>
             }
         }
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(65_536));
     for (i, (num, off)) in pairs.iter().enumerate() {
         let start = first + off;
         let end = pairs
@@ -2003,9 +2063,12 @@ fn dict_int_list(dict: &str, key: &str) -> Result<Option<Vec<usize>>, String> {
         .map(Some)
 }
 
-/// Strict stream decode for xref/object streams: FlateDecode
-/// (render crate inflate) with PNG/TIFF predictors, or no
-/// filter. Anything else — or corrupt data — is an error the
+/// Strict stream decode for xref/object streams and embedded
+/// files: FlateDecode (render crate inflate), LZWDecode,
+/// ASCIIHexDecode, ASCII85Decode and RunLengthDecode, chained
+/// in declared order, with PNG/TIFF predictors after
+/// Flate/LZW. An unsupported filter — or corrupt data — is an
+/// error the
 /// caller reports, never a raw pass-through pretending to be
 /// decoded. (Content streams keep the lenient path in
 /// [`decode_stream`].)
@@ -2019,14 +2082,14 @@ pub(crate) fn decode_stream_strict_capped(
     cap: usize,
 ) -> Result<Vec<u8>, String> {
     let filters = filter_names(dict)?;
-    let parms = decode_parms(dict)?;
+    let parms = decode_parms_list(dict)?;
     let over_cap = || format!("decoded stream exceeds the {cap}-byte cap");
     if filters.is_empty() {
         if stream.len() > cap {
             return Err(over_cap());
         }
         let mut data = stream.to_vec();
-        if let Some(parm) = &parms {
+        if let Some(Some(parm)) = parms.first() {
             data = apply_predictor(data, parm)?;
         }
         if data.len() > cap {
@@ -2034,44 +2097,397 @@ pub(crate) fn decode_stream_strict_capped(
         }
         return Ok(data);
     }
+    if filters.len() > MAX_STREAM_FILTERS {
+        return Err(format!(
+            "stream declares {} filters (cap {MAX_STREAM_FILTERS})",
+            filters.len()
+        ));
+    }
     let mut data = stream.to_vec();
-    for filter in &filters {
-        match filter.as_str() {
-            "FlateDecode" | "Fl" => {
-                data = match render::image::inflate_zlib_limited(&data, cap) {
+    for (i, filter) in filters.iter().enumerate() {
+        let parm = parms.get(i).and_then(|p| p.as_deref());
+        data = decode_one_filter(filter, &data, cap, parm)?;
+        if data.len() > cap {
+            return Err(over_cap());
+        }
+    }
+    Ok(data)
+}
+
+/// Filter-chain cap: real producers chain at most two or three
+/// (e.g. ASCII85 + Flate); a longer declared chain is a CPU
+/// amplification attempt, refused before any decoding.
+const MAX_STREAM_FILTERS: usize = 8;
+
+/// True for filters [`decode_one_filter`] actually decodes
+/// (ISO 32000 §7.4, incl. the inline-image abbreviations).
+/// Image-only filters (DCT/JPX/CCITT/JBIG2) are deliberately
+/// absent: their bytes are not text/object data and decoding
+/// them here would invent content.
+fn filter_supported(name: &str) -> bool {
+    matches!(
+        name,
+        "FlateDecode"
+            | "Fl"
+            | "LZWDecode"
+            | "LZW"
+            | "ASCIIHexDecode"
+            | "AHx"
+            | "ASCII85Decode"
+            | "A85"
+            | "RunLengthDecode"
+            | "RL"
+    )
+}
+
+/// Decode one filter stage, output capped at `cap` bytes.
+/// Predictor parameters apply after Flate/LZW (the only
+/// filters §7.4.4.3 defines them for); `EarlyChange` is read
+/// from the same parameter dict for LZW.
+fn decode_one_filter(
+    filter: &str,
+    data: &[u8],
+    cap: usize,
+    parm: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let over_cap = || format!("decoded stream exceeds the {cap}-byte cap");
+    let mut out = match filter {
+        "FlateDecode" | "Fl" => match render::image::inflate_zlib_limited(data, cap) {
+            Ok(d) => d,
+            Err(e) if format!("{e:?}").contains("exceeds limit") => {
+                return Err(over_cap());
+            }
+            Err(_) => {
+                // Some producers emit raw DEFLATE without the
+                // zlib wrapper; the render crate accepts that
+                // too (behind a synthesized header).
+                match render::image::inflate_zlib_limited(
+                    &[&[0x78, 0x9c], data].concat(),
+                    cap,
+                ) {
                     Ok(d) => d,
                     Err(e) if format!("{e:?}").contains("exceeds limit") => {
                         return Err(over_cap());
                     }
-                    Err(_) => {
-                        // Some producers emit raw DEFLATE without
-                        // the zlib wrapper; the render crate
-                        // accepts that too.
-                        match render::image::inflate_zlib_limited(
-                            &[&[0x78, 0x9c], &data[..]].concat(),
-                            cap,
-                        ) {
-                            Ok(d) => d,
-                            Err(e) if format!("{e:?}").contains("exceeds limit") => {
-                                return Err(over_cap());
-                            }
-                            Err(e) => {
-                                return Err(format!("FlateDecode failed ({e:?})"));
-                            }
+                    Err(e) => return Err(format!("FlateDecode failed ({e:?})")),
+                }
+            }
+        },
+        "LZWDecode" | "LZW" => {
+            let early_change = parm
+                .and_then(|p| dict_number(p, "EarlyChange"))
+                .unwrap_or(1);
+            if early_change > 1 {
+                return Err(format!("LZWDecode EarlyChange {early_change} is not 0 or 1"));
+            }
+            lzw_decode(data, cap, early_change == 1)?
+        }
+        "ASCIIHexDecode" | "AHx" => ascii_hex_decode(data, cap)?,
+        "ASCII85Decode" | "A85" => ascii85_decode(data, cap)?,
+        "RunLengthDecode" | "RL" => run_length_decode(data, cap)?,
+        other => return Err(format!("unsupported stream filter /{other}")),
+    };
+    if matches!(filter, "FlateDecode" | "Fl" | "LZWDecode" | "LZW") {
+        if let Some(parm) = parm {
+            out = apply_predictor(out, parm)?;
+            if out.len() > cap {
+                return Err(over_cap());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// ASCIIHexDecode (§7.4.2): hex digits, whitespace ignored,
+/// `>` ends the data, an odd final nibble is padded with 0.
+/// Any other byte is corruption, reported — not skipped, so a
+/// mislabeled binary stream cannot silently decode to a
+/// shorter plausible-looking prefix.
+fn ascii_hex_decode(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((data.len() / 2).min(cap));
+    let mut hi: Option<u8> = None;
+    for &b in data {
+        match b {
+            b'>' => break,
+            b if b.is_ascii_whitespace() => {}
+            b if b.is_ascii_hexdigit() => {
+                let v = (b as char).to_digit(16).unwrap() as u8;
+                match hi.take() {
+                    None => hi = Some(v),
+                    Some(h) => {
+                        if out.len() >= cap {
+                            return Err(format!(
+                                "decoded stream exceeds the {cap}-byte cap"
+                            ));
                         }
-                    }
-                };
-                if let Some(parm) = &parms {
-                    data = apply_predictor(data, parm)?;
-                    if data.len() > cap {
-                        return Err(over_cap());
+                        out.push(h * 16 + v);
                     }
                 }
             }
-            other => return Err(format!("unsupported stream filter /{other}")),
+            _ => {
+                return Err(format!(
+                    "ASCIIHexDecode: byte 0x{b:02x} is not a hex digit"
+                ))
+            }
         }
     }
-    Ok(data)
+    if let Some(h) = hi {
+        if out.len() >= cap {
+            return Err(format!("decoded stream exceeds the {cap}-byte cap"));
+        }
+        out.push(h * 16);
+    }
+    Ok(out)
+}
+
+/// ASCII85Decode (§7.4.3): groups of five `!`..=`u` chars to
+/// four bytes, `z` for four zero bytes, optional `<~`/`~>`
+/// framing, a final partial group of 2-4 chars padded with
+/// `u`. Overflow past u32 and out-of-range chars are errors.
+fn ascii85_decode(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
+    let mut body = data;
+    // Optional Adobe framing; whitespace may precede it.
+    let trimmed = {
+        let mut s = body;
+        while s.first().is_some_and(|b| b.is_ascii_whitespace()) {
+            s = &s[1..];
+        }
+        s
+    };
+    if trimmed.starts_with(b"<~") {
+        body = &trimmed[2..];
+    }
+    let mut out = Vec::with_capacity((body.len() * 4 / 5).min(cap));
+    let mut group: [u8; 5] = [0; 5];
+    let mut group_len = 0usize;
+    let push = |out: &mut Vec<u8>, bytes: &[u8]| -> Result<(), String> {
+        if out.len() + bytes.len() > cap {
+            return Err(format!("decoded stream exceeds the {cap}-byte cap"));
+        }
+        out.extend_from_slice(bytes);
+        Ok(())
+    };
+    let mut i = 0;
+    while i < body.len() {
+        let b = body[i];
+        i += 1;
+        match b {
+            b if b.is_ascii_whitespace() => {}
+            b'~' => {
+                // `~>` ends the data; a lone `~` is corruption.
+                if body.get(i) == Some(&b'>') {
+                    break;
+                }
+                return Err("ASCII85Decode: '~' not followed by '>'".into());
+            }
+            b'z' if group_len == 0 => push(&mut out, &[0, 0, 0, 0])?,
+            b'!'..=b'u' => {
+                group[group_len] = b - b'!';
+                group_len += 1;
+                if group_len == 5 {
+                    let value = group
+                        .iter()
+                        .fold(0u64, |acc, &d| acc * 85 + d as u64);
+                    if value > u32::MAX as u64 {
+                        return Err("ASCII85Decode: group value overflows 32 bits".into());
+                    }
+                    push(&mut out, &(value as u32).to_be_bytes())?;
+                    group_len = 0;
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "ASCII85Decode: byte 0x{b:02x} is outside '!'..='u'"
+                ))
+            }
+        }
+    }
+    if group_len == 1 {
+        return Err("ASCII85Decode: final group of one character".into());
+    }
+    if group_len > 1 {
+        for slot in &mut group[group_len..] {
+            *slot = 84; // pad with 'u'
+        }
+        let value = group.iter().fold(0u64, |acc, &d| acc * 85 + d as u64);
+        if value > u32::MAX as u64 {
+            return Err("ASCII85Decode: final group value overflows 32 bits".into());
+        }
+        push(&mut out, &(value as u32).to_be_bytes()[..group_len - 1])?;
+    }
+    Ok(out)
+}
+
+/// RunLengthDecode (§7.4.5): length byte 0-127 copies that
+/// many + 1 literal bytes, 129-255 repeats the next byte
+/// 257-length times, 128 is end-of-data. Truncated runs are
+/// errors, never short reads.
+fn run_length_decode(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let len = data[i];
+        i += 1;
+        match len {
+            128 => break,
+            0..=127 => {
+                let n = len as usize + 1;
+                if i + n > data.len() {
+                    return Err("RunLengthDecode: literal run past end of stream".into());
+                }
+                if out.len() + n > cap {
+                    return Err(format!("decoded stream exceeds the {cap}-byte cap"));
+                }
+                out.extend_from_slice(&data[i..i + n]);
+                i += n;
+            }
+            _ => {
+                let n = 257 - len as usize;
+                let Some(&byte) = data.get(i) else {
+                    return Err("RunLengthDecode: repeat run missing its byte".into());
+                };
+                i += 1;
+                if out.len() + n > cap {
+                    return Err(format!("decoded stream exceeds the {cap}-byte cap"));
+                }
+                out.resize(out.len() + n, byte);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// LZWDecode (§7.4.4): MSB-first variable-width codes, 256 =
+/// clear table, 257 = end of data, dictionary codes from 258,
+/// width growing 9 -> 12 bits. `early_change` selects whether
+/// the width grows one code early (the PDF default) or at the
+/// TIFF boundary. Output is capped; a code past the dictionary
+/// (other than the KwKwK next-code case) is corruption.
+fn lzw_decode(data: &[u8], cap: usize, early_change: bool) -> Result<Vec<u8>, String> {
+    const CLEAR: u32 = 256;
+    const EOD: u32 = 257;
+    // Dictionary as (prefix code, trailing byte); codes
+    // 0..=255 are single bytes, 256/257 are control codes.
+    let mut table: Vec<(u32, u8)> = Vec::with_capacity(4096);
+    let reset = |table: &mut Vec<(u32, u8)>| {
+        table.clear();
+        for b in 0..256u32 {
+            table.push((u32::MAX, b as u8));
+        }
+        table.push((u32::MAX, 0)); // CLEAR
+        table.push((u32::MAX, 0)); // EOD
+    };
+    reset(&mut table);
+    let mut out: Vec<u8> = Vec::new();
+    let mut bit_pos = 0usize;
+    let total_bits = data.len() * 8;
+    let mut prev: Option<u32> = None;
+    // Reused expansion stack (a 12-bit dictionary string can
+    // be up to ~4096 bytes; bounded by the table size).
+    let mut stack: Vec<u8> = Vec::new();
+    loop {
+        // Width: smallest w in 9..=12 whose code space holds
+        // the next dictionary code, grown one code early when
+        // EarlyChange=1 (grow when next code reaches 2^w - 1
+        // instead of 2^w).
+        let next_code = table.len() as u32;
+        let limit = if early_change { 1 } else { 0 };
+        let mut width = 9u32;
+        while width < 12 && next_code + limit >= (1u32 << width) {
+            width += 1;
+        }
+        if bit_pos + width as usize > total_bits {
+            // Running out of bits without EOD: some producers
+            // truncate the final padding; accept only when
+            // nothing but zero padding bits remain.
+            let remaining = total_bits - bit_pos;
+            let mut pad = 0u32;
+            for k in 0..remaining {
+                let byte = data[(bit_pos + k) / 8];
+                pad = (pad << 1) | ((byte >> (7 - (bit_pos + k) % 8)) & 1) as u32;
+            }
+            if pad == 0 && prev.is_some() {
+                return Ok(out);
+            }
+            return Err("LZWDecode: stream ends without end-of-data code".into());
+        }
+        let mut code = 0u32;
+        for k in 0..width as usize {
+            let byte = data[(bit_pos + k) / 8];
+            code = (code << 1) | ((byte >> (7 - (bit_pos + k) % 8)) & 1) as u32;
+        }
+        bit_pos += width as usize;
+        if code == CLEAR {
+            reset(&mut table);
+            prev = None;
+            continue;
+        }
+        if code == EOD {
+            return Ok(out);
+        }
+        let Some(prev_code) = prev else {
+            if code > 255 {
+                return Err(format!(
+                    "LZWDecode: first code {code} is not a literal byte"
+                ));
+            }
+            if out.len() >= cap {
+                return Err(format!("decoded stream exceeds the {cap}-byte cap"));
+            }
+            out.push(code as u8);
+            prev = Some(code);
+            continue;
+        };
+        // Expand `code` (or the KwKwK case code == next_code,
+        // whose string is prev's string + its first byte).
+        stack.clear();
+        let first_byte: u8;
+        if code < next_code {
+            let mut c = code;
+            loop {
+                let (prefix, byte) = table[c as usize];
+                stack.push(byte);
+                if prefix == u32::MAX {
+                    first_byte = byte;
+                    break;
+                }
+                c = prefix;
+                if stack.len() > 8192 {
+                    return Err("LZWDecode: dictionary string too long".into());
+                }
+            }
+        } else if code == next_code {
+            let mut c = prev_code;
+            loop {
+                let (prefix, byte) = table[c as usize];
+                stack.push(byte);
+                if prefix == u32::MAX {
+                    first_byte = byte;
+                    break;
+                }
+                c = prefix;
+                if stack.len() > 8192 {
+                    return Err("LZWDecode: dictionary string too long".into());
+                }
+            }
+            // KwKwK: output is prev string + its first byte;
+            // in stack (reverse) order the extra byte goes
+            // first.
+            stack.insert(0, first_byte);
+        } else {
+            return Err(format!(
+                "LZWDecode: code {code} past dictionary size {next_code}"
+            ));
+        }
+        if out.len() + stack.len() > cap {
+            return Err(format!("decoded stream exceeds the {cap}-byte cap"));
+        }
+        out.extend(stack.iter().rev());
+        if table.len() < 4096 {
+            table.push((prev_code, first_byte));
+        }
+        prev = Some(code);
+    }
 }
 
 /// `/Filter /Name` or `/Filter [/A /B]` names, in order,
@@ -2120,34 +2536,73 @@ fn filter_names(dict: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// `/DecodeParms << ... >>` (or `/DP`), first dict when an
-/// array of per-filter dicts is given — xref/object streams
-/// carry a single FlateDecode, so one dict is the whole story.
-/// A present-but-unreadable value (indirect reference, string)
-/// is an error: silently ignoring it drops the predictor and
-/// decodes garbage as if it were the stream. `null` (alone or
-/// as the array's first entry) is the producer spelling of
-/// "no parameters" and stays `Ok(None)`.
-fn decode_parms(dict: &str) -> Result<Option<String>, String> {
+/// `/DecodeParms` (or `/DP`) as a per-filter list: a single
+/// dict, `null`, or an array of dict/`null` entries aligned
+/// with the `/Filter` array. A present-but-unreadable value
+/// (indirect reference, string, number) is an error: silently
+/// ignoring it drops the predictor and decodes garbage as if
+/// it were the stream. `null` is the producer spelling of
+/// "no parameters" for that stage.
+fn decode_parms_list(dict: &str) -> Result<Vec<Option<String>>, String> {
     for key in ["DecodeParms", "DP"] {
-        if let Some(rest) = key_value_rest(dict, key) {
-            let rest = rest.trim_start();
-            let rest = rest.strip_prefix('[').map(str::trim_start).unwrap_or(rest);
-            if rest.starts_with("<<") {
-                return match extract_balanced_dict(rest) {
-                    Some((text, _)) => Ok(Some(text.to_string())),
-                    None => Err(format!("/{key} dictionary is unterminated")),
-                };
+        let Some(rest) = key_value_rest(dict, key) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if let Some(array) = rest.strip_prefix('[') {
+            let mut out = Vec::new();
+            let mut rest = array.trim_start();
+            loop {
+                if rest.starts_with(']') {
+                    return Ok(out);
+                }
+                if out.len() > MAX_STREAM_FILTERS {
+                    return Err(format!(
+                        "/{key} array has more than {MAX_STREAM_FILTERS} entries"
+                    ));
+                }
+                if rest.starts_with("<<") {
+                    let Some((text, used)) = extract_balanced_dict(rest) else {
+                        return Err(format!("/{key} dictionary is unterminated"));
+                    };
+                    out.push(Some(text.to_string()));
+                    rest = rest[used..].trim_start();
+                } else if rest.starts_with("null")
+                    && rest[4..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| c.is_ascii_whitespace() || c == ']')
+                {
+                    out.push(None);
+                    rest = rest[4..].trim_start();
+                } else {
+                    return Err(format!(
+                        "/{key} array entry is not a dictionary or null \
+                         (indirect decode parameters are not resolved here)"
+                    ));
+                }
             }
-            if rest.starts_with("null") {
-                return Ok(None);
-            }
-            return Err(format!(
-                "/{key} value is not a dictionary (indirect decode                  parameters are not resolved here)"
-            ));
         }
+        if rest.starts_with("<<") {
+            return match extract_balanced_dict(rest) {
+                Some((text, _)) => Ok(vec![Some(text.to_string())]),
+                None => Err(format!("/{key} dictionary is unterminated")),
+            };
+        }
+        if rest.starts_with("null")
+            && rest[4..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, '/' | '>' | ']'))
+        {
+            return Ok(vec![None]);
+        }
+        return Err(format!(
+            "/{key} value is not a dictionary \
+             (indirect decode parameters are not resolved here)"
+        ));
     }
-    Ok(None)
+    Ok(Vec::new())
 }
 
 /// PNG/TIFF predictors (ISO 32000 §7.4.4.3): xref streams from
@@ -2428,7 +2883,10 @@ fn dict_ref_list(dict: &str, key: &str) -> Vec<u32> {
     let bytes = arr.as_bytes();
     let mut refs = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
+    // Cap retained refs (page Kids at the scanned-page cap
+    // is the largest legitimate list); a flooded array must
+    // not materialise millions of refs first.
+    while i < bytes.len() && refs.len() < 100_000 {
         // Refs may butt against the next token (`1 0 R/XYZ`),
         // so scan for the pattern instead of splitting on
         // whitespace.
@@ -2791,13 +3249,15 @@ fn form_matrix(dict: &str, objects: &HashMap<u32, Object>) -> [f32; 6] {
     }
 }
 
-/// Filter-decode a stream for text extraction (FlateDecode
-/// via the render crate's inflate, predictors applied;
-/// unfiltered streams pass through; any other filter yields
-/// no bytes rather than raw garbage extracted as text).
+/// Filter-decode a stream for text extraction: the same
+/// filter chain as the strict path (Flate/LZW/ASCIIHex/
+/// ASCII85/RunLength, predictors after Flate/LZW), unfiltered
+/// streams pass through, and an unsupported filter (image
+/// codecs, an indirect reference) yields no bytes rather than
+/// raw garbage extracted as text.
 ///
 /// Capped at [`MAX_DECODED_STREAM`] like the strict path: a
-/// stream that inflates past the cap is refused (empty, so no
+/// stream that expands past the cap is refused (empty, so no
 /// text is extracted from it) rather than allocated whole or
 /// silently truncated mid-content, and an over-cap raw stream
 /// is refused the same way. A merely corrupt FlateDecode
@@ -2810,56 +3270,54 @@ fn decode_stream(obj: &Object, stream: &[u8]) -> Vec<u8> {
 fn decode_stream_capped(obj: &Object, stream: &[u8], cap: usize) -> Vec<u8> {
     // The filter list decides, not a substring: a /Note string
     // mentioning FlateDecode must not trigger inflation, an
-    // escaped /Flate#44ecode must, and a stream behind another
-    // filter (LZW, ASCII85, an indirect reference) yields no
-    // bytes rather than raw garbage extracted as text.
-    match filter_names(&obj.dict) {
-        Ok(filters) if filters.is_empty() => {
-            if stream.len() <= cap {
-                stream.to_vec()
-            } else {
-                Vec::new()
-            }
-        }
-        Ok(filters)
-            if filters
-                .iter()
-                .all(|f| matches!(f.as_str(), "FlateDecode" | "Fl")) =>
-        {
-            // Predictor parameters, when readable, apply after
-            // inflation exactly as on the strict path; an
-            // unreadable /DecodeParms refuses the stream.
-            let parms = match decode_parms(&obj.dict) {
-                Ok(parms) => parms,
-                Err(_) => return Vec::new(),
-            };
-            let mut data = stream.to_vec();
-            for _ in &filters {
-                data = match render::image::inflate_zlib_limited(&data, cap) {
-                    Ok(decoded) => decoded,
-                    Err(e) if format!("{e:?}").contains("exceeds limit") => {
-                        return Vec::new();
-                    }
-                    // Lenient fallback: a corrupt FlateDecode
-                    // stream keeps its raw bytes (some producers
-                    // store plain content under the name), bounded
-                    // by the cap. Only the first filter gets this
-                    // grace; a chained second filter over raw
-                    // bytes would be garbage.
-                    Err(_) if data.len() <= cap => return data,
-                    Err(_) => return Vec::new(),
-                };
-                if let Some(parm) = &parms {
-                    match apply_predictor(data, parm) {
-                        Ok(decoded) if decoded.len() <= cap => data = decoded,
-                        _ => return Vec::new(),
-                    }
-                }
-            }
-            data
-        }
-        _ => Vec::new(),
+    // escaped /Flate#44ecode must, and a stream behind an
+    // unsupported filter yields no bytes rather than raw
+    // garbage extracted as text.
+    let filters = match filter_names(&obj.dict) {
+        Ok(filters) => filters,
+        Err(_) => return Vec::new(),
+    };
+    if filters.is_empty() {
+        return if stream.len() <= cap {
+            stream.to_vec()
+        } else {
+            Vec::new()
+        };
     }
+    if filters.len() > MAX_STREAM_FILTERS
+        || !filters.iter().all(|f| filter_supported(f))
+    {
+        return Vec::new();
+    }
+    // Predictor parameters, when readable, apply after the
+    // Flate/LZW stage exactly as on the strict path; an
+    // unreadable /DecodeParms refuses the stream.
+    let parms = match decode_parms_list(&obj.dict) {
+        Ok(parms) => parms,
+        Err(_) => return Vec::new(),
+    };
+    let mut data = stream.to_vec();
+    for (i, filter) in filters.iter().enumerate() {
+        let parm = parms.get(i).and_then(|p| p.as_deref());
+        data = match decode_one_filter(filter, &data, cap, parm) {
+            Ok(decoded) => decoded,
+            Err(e) if e.contains("exceeds the") => return Vec::new(),
+            // Lenient fallback: a corrupt FlateDecode stream
+            // keeps its raw bytes (some producers store plain
+            // content under the name), bounded by the cap.
+            // Only the first filter gets this grace; a chained
+            // second filter over raw bytes would be garbage.
+            Err(_)
+                if i == 0
+                    && matches!(filter.as_str(), "FlateDecode" | "Fl")
+                    && data.len() <= cap =>
+            {
+                return data;
+            }
+            Err(_) => return Vec::new(),
+        };
+    }
+    data
 }
 
 // ---------------------------------------------------------- font / ToUnicode resolution
@@ -2899,6 +3357,21 @@ impl TextResources {
                 }
                 if let Some(cmap) = font_tounicode(&font_dict_text, objects) {
                     self.fonts.insert(name, cmap);
+                } else if matches!(
+                    dict_name(&font_dict_text, "Subtype").as_deref(),
+                    Some("Type1" | "MMType1" | "TrueType" | "Type3") | None
+                ) {
+                    // Simple font without ToUnicode: its
+                    // /Encoding (base + /Differences) is the
+                    // exact code->glyph mapping; byte fallback
+                    // would extract subset-remapped codes as
+                    // gibberish. Type0/CID fonts are excluded:
+                    // their codes are not single bytes.
+                    if let Some(cmap) =
+                        font_encoding_map(&font_dict_text, objects)
+                    {
+                        self.fonts.insert(name, cmap);
+                    }
                 }
             }
         }
@@ -3174,6 +3647,353 @@ fn font_entries(font_dict: &str, objects: &HashMap<u32, Object>) -> Vec<(String,
 /// A font dict's `/ToUnicode` CMap, if it has a usable one.
 /// Type0 fonts carry it on the parent dict; a few producers put
 /// it on the descendant CIDFont, so that is checked too.
+/// WinAnsiEncoding (CP1252) code -> Unicode, the base a
+/// `/Differences` array remaps. Undefined CP1252 slots map to
+/// the C1 control of the same value (what byte-fallback
+/// extraction produced before), never to invented text.
+fn winansi_char(code: u8) -> char {
+    match code {
+        0x80 => '\u{20ac}',
+        0x82 => '\u{201a}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201e}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02c6}',
+        0x89 => '\u{2030}',
+        0x8a => '\u{0160}',
+        0x8b => '\u{2039}',
+        0x8c => '\u{0152}',
+        0x8e => '\u{017d}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201c}',
+        0x94 => '\u{201d}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02dc}',
+        0x99 => '\u{2122}',
+        0x9a => '\u{0161}',
+        0x9b => '\u{203a}',
+        0x9c => '\u{0153}',
+        0x9e => '\u{017e}',
+        0x9f => '\u{0178}',
+        _ => code as char,
+    }
+}
+
+/// Adobe Glyph List name -> Unicode text, for the names a
+/// `/Differences` array realistically carries: ASCII,
+/// Latin-1, common punctuation/symbols, Greek, ligatures,
+/// plus the algorithmic `uniXXXX`/`uXXXXX` forms and
+/// `.suffix` variants (`A.swash` -> `A`). Unknown names
+/// return `None` and the code keeps its base mapping rather
+/// than inventing a character.
+fn glyph_name_unicode(name: &str) -> Option<String> {
+    let name = name.split('.').next().unwrap_or(name);
+    if name.len() == 1 {
+        return Some(name.to_string());
+    }
+    if let Some(hex) = name.strip_prefix("uni") {
+        if !hex.is_empty()
+            && hex.len() % 4 == 0
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let mut out = String::new();
+            for chunk in hex.as_bytes().chunks(4) {
+                let v = u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
+                out.push(char::from_u32(v)?);
+            }
+            return Some(out);
+        }
+        return None;
+    }
+    if let Some(hex) = name.strip_prefix('u') {
+        if (4..=6).contains(&hex.len())
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            return char::from_u32(v).map(|c| c.to_string());
+        }
+    }
+    // Latin-1 supplement names in codepoint order 0xC0..=0xFF.
+    const LATIN1_NAMES: &[&str] = &[
+        "Agrave", "Aacute", "Acircumflex", "Atilde", "Adieresis", "Aring",
+        "AE", "Ccedilla", "Egrave", "Eacute", "Ecircumflex", "Edieresis",
+        "Igrave", "Iacute", "Icircumflex", "Idieresis", "Eth", "Ntilde",
+        "Ograve", "Oacute", "Ocircumflex", "Otilde", "Odieresis",
+        "multiply", "Oslash", "Ugrave", "Uacute", "Ucircumflex",
+        "Udieresis", "Yacute", "Thorn", "germandbls", "agrave", "aacute",
+        "acircumflex", "atilde", "adieresis", "aring", "ae", "ccedilla",
+        "egrave", "eacute", "ecircumflex", "edieresis", "igrave",
+        "iacute", "icircumflex", "idieresis", "eth", "ntilde", "ograve",
+        "oacute", "ocircumflex", "otilde", "odieresis", "divide",
+        "oslash", "ugrave", "uacute", "ucircumflex", "udieresis",
+        "yacute", "thorn", "ydieresis",
+    ];
+    if let Some(i) = LATIN1_NAMES.iter().position(|&n| n == name) {
+        return char::from_u32(0xC0 + i as u32).map(|c| c.to_string());
+    }
+    let cp: u32 = match name {
+        "space" => 0x20,
+        "exclam" => 0x21,
+        "quotedbl" => 0x22,
+        "numbersign" => 0x23,
+        "dollar" => 0x24,
+        "percent" => 0x25,
+        "ampersand" => 0x26,
+        "quotesingle" => 0x27,
+        "parenleft" => 0x28,
+        "parenright" => 0x29,
+        "asterisk" => 0x2A,
+        "plus" => 0x2B,
+        "comma" => 0x2C,
+        "hyphen" | "minus" => 0x2D,
+        "period" => 0x2E,
+        "slash" => 0x2F,
+        "zero" => 0x30,
+        "one" => 0x31,
+        "two" => 0x32,
+        "three" => 0x33,
+        "four" => 0x34,
+        "five" => 0x35,
+        "six" => 0x36,
+        "seven" => 0x37,
+        "eight" => 0x38,
+        "nine" => 0x39,
+        "colon" => 0x3A,
+        "semicolon" => 0x3B,
+        "less" => 0x3C,
+        "equal" => 0x3D,
+        "greater" => 0x3E,
+        "question" => 0x3F,
+        "at" => 0x40,
+        "bracketleft" => 0x5B,
+        "backslash" => 0x5C,
+        "bracketright" => 0x5D,
+        "asciicircum" => 0x5E,
+        "underscore" => 0x5F,
+        "grave" => 0x60,
+        "braceleft" => 0x7B,
+        "bar" => 0x7C,
+        "braceright" => 0x7D,
+        "asciitilde" => 0x7E,
+        "exclamdown" => 0xA1,
+        "cent" => 0xA2,
+        "sterling" => 0xA3,
+        "currency" => 0xA4,
+        "yen" => 0xA5,
+        "brokenbar" => 0xA6,
+        "section" => 0xA7,
+        "dieresis" => 0xA8,
+        "copyright" => 0xA9,
+        "ordfeminine" => 0xAA,
+        "guillemotleft" => 0xAB,
+        "logicalnot" => 0xAC,
+        "registered" => 0xAE,
+        "macron" => 0xAF,
+        "degree" => 0xB0,
+        "plusminus" => 0xB1,
+        "twosuperior" => 0xB2,
+        "threesuperior" => 0xB3,
+        "acute" => 0xB4,
+        "mu" => 0xB5,
+        "paragraph" => 0xB6,
+        "periodcentered" => 0xB7,
+        "cedilla" => 0xB8,
+        "onesuperior" => 0xB9,
+        "ordmasculine" => 0xBA,
+        "guillemotright" => 0xBB,
+        "onequarter" => 0xBC,
+        "onehalf" => 0xBD,
+        "threequarters" => 0xBE,
+        "questiondown" => 0xBF,
+        "Euro" => 0x20AC,
+        "bullet" => 0x2022,
+        "ellipsis" => 0x2026,
+        "endash" => 0x2013,
+        "emdash" => 0x2014,
+        "quoteleft" => 0x2018,
+        "quoteright" => 0x2019,
+        "quotedblleft" => 0x201C,
+        "quotedblright" => 0x201D,
+        "dagger" => 0x2020,
+        "daggerdbl" => 0x2021,
+        "perthousand" => 0x2030,
+        "guilsinglleft" => 0x2039,
+        "guilsinglright" => 0x203A,
+        "trademark" => 0x2122,
+        "fi" => 0xFB01,
+        "fl" => 0xFB02,
+        "ff" => 0xFB00,
+        "ffi" => 0xFB03,
+        "ffl" => 0xFB04,
+        "OE" => 0x0152,
+        "oe" => 0x0153,
+        "Scaron" => 0x0160,
+        "scaron" => 0x0161,
+        "Ydieresis" => 0x0178,
+        "Zcaron" => 0x017D,
+        "zcaron" => 0x017E,
+        "florin" => 0x0192,
+        "circumflex" => 0x02C6,
+        "tilde" => 0x02DC,
+        "Alpha" => 0x0391,
+        "Beta" => 0x0392,
+        "Gamma" => 0x0393,
+        "Delta" => 0x0394,
+        "Epsilon" => 0x0395,
+        "Zeta" => 0x0396,
+        "Eta" => 0x0397,
+        "Theta" => 0x0398,
+        "Iota" => 0x0399,
+        "Kappa" => 0x039A,
+        "Lambda" => 0x039B,
+        "Mu" => 0x039C,
+        "Nu" => 0x039D,
+        "Xi" => 0x039E,
+        "Omicron" => 0x039F,
+        "Pi" => 0x03A0,
+        "Rho" => 0x03A1,
+        "Sigma" => 0x03A3,
+        "Tau" => 0x03A4,
+        "Upsilon" => 0x03A5,
+        "Phi" => 0x03A6,
+        "Chi" => 0x03A7,
+        "Psi" => 0x03A8,
+        "Omega" => 0x03A9,
+        "alpha" => 0x03B1,
+        "beta" => 0x03B2,
+        "gamma" => 0x03B3,
+        "delta" => 0x03B4,
+        "epsilon" => 0x03B5,
+        "zeta" => 0x03B6,
+        "eta" => 0x03B7,
+        "theta" => 0x03B8,
+        "iota" => 0x03B9,
+        "kappa" => 0x03BA,
+        "lambda" => 0x03BB,
+        "nu" => 0x03BD,
+        "xi" => 0x03BE,
+        "omicron" => 0x03BF,
+        "pi" => 0x03C0,
+        "rho" => 0x03C1,
+        "sigma1" => 0x03C2,
+        "sigma" => 0x03C3,
+        "tau" => 0x03C4,
+        "upsilon" => 0x03C5,
+        "phi" => 0x03C6,
+        "chi" => 0x03C7,
+        "psi" => 0x03C8,
+        "omega" => 0x03C9,
+        _ => return None,
+    };
+    char::from_u32(cp).map(|c| c.to_string())
+}
+
+/// Single-byte encoding map for a simple font without a
+/// `/ToUnicode` CMap, from its `/Encoding`: a named base
+/// (WinAnsiEncoding fully; MacRoman/Standard/PDFDoc bases are
+/// approximated by WinAnsi only when a `/Differences` array
+/// is present, since the differences are then the exact
+/// part) plus `/Differences` glyph-name remappings
+/// (ISO 32000 §9.6.5.1). `None` when there is no usable
+/// `/Encoding`, keeping the byte fallback. Type0/CID fonts
+/// are excluded by the caller: their codes are not bytes.
+fn font_encoding_map(
+    font_dict: &str,
+    objects: &HashMap<u32, Object>,
+) -> Option<crate::cmap::ToUnicode> {
+    let rest = key_value_rest(font_dict, "Encoding")?.trim_start();
+    let (base_name, differences): (Option<String>, Option<String>) =
+        if let Some(name) = rest.strip_prefix('/') {
+            let token: String = name
+                .chars()
+                .take_while(|c| {
+                    !c.is_whitespace()
+                        && !matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')')
+                })
+                .collect();
+            (Some(unescape_name(&token)), None)
+        } else {
+            // Inline dict or referenced encoding dict.
+            let dict_text;
+            let dict: &str = if rest.starts_with("<<") {
+                dict_text = extract_balanced_dict(rest)?.0.to_string();
+                &dict_text
+            } else if let Some(r) = parse_ref(rest) {
+                dict_text = objects.get(&r)?.dict.clone();
+                &dict_text
+            } else {
+                return None;
+            };
+            let base = dict_name(dict, "BaseEncoding");
+            let diffs = match key_value_rest(dict, "Differences") {
+                Some(d) => {
+                    let d = d.trim_start();
+                    if let Some(arr) = d.strip_prefix('[') {
+                        // Balanced bracket scan (names/numbers
+                        // only, no strings to skip in practice,
+                        // but cap the scan anyway).
+                        let end = arr.find(']').unwrap_or(arr.len());
+                        Some(arr[..end.min(64 * 1024)].to_string())
+                    } else if let Some(r) = parse_ref(d) {
+                        objects.get(&r).map(|o| {
+                            o.dict
+                                .trim()
+                                .trim_start_matches('[')
+                                .trim_end_matches(']')
+                                .chars()
+                                .take(64 * 1024)
+                                .collect()
+                        })
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            (base, diffs)
+        };
+    let has_differences = differences
+        .as_deref()
+        .is_some_and(|d| d.contains('/'));
+    match base_name.as_deref() {
+        Some("WinAnsiEncoding") | None if has_differences => {}
+        Some("WinAnsiEncoding") => {}
+        Some(_) if has_differences => {}
+        // A named non-WinAnsi base with no differences: keep
+        // the byte fallback rather than claiming a table we
+        // do not carry exactly.
+        _ => return None,
+    }
+    let mut entries: Vec<(u8, String)> = (0u16..=255)
+        .map(|c| (c as u8, winansi_char(c as u8).to_string()))
+        .collect();
+    if let Some(diffs) = &differences {
+        let mut code: Option<u32> = None;
+        for token in diffs.split_whitespace().take(4096) {
+            if let Some(name) = token.strip_prefix('/') {
+                if let Some(c) = code {
+                    if c <= 255 {
+                        if let Some(text) =
+                            glyph_name_unicode(&unescape_name(name))
+                        {
+                            entries[c as usize].1 = text;
+                        }
+                    }
+                    code = Some(c + 1);
+                }
+            } else if let Ok(n) = token.parse::<u32>() {
+                code = Some(n);
+            }
+        }
+    }
+    Some(crate::cmap::ToUnicode::from_single_byte(&entries))
+}
+
 fn font_tounicode(
     font_dict: &str,
     objects: &HashMap<u32, Object>,
@@ -3461,28 +4281,16 @@ fn resolve_form(
     if !is_form {
         return None;
     }
-    // decode_stream only really decodes FlateDecode; a form
-    // behind another filter (LZW, ASCII85, ...) would extract
-    // as garbage, so skip it instead.
-    if let Some(rest) = key_value_rest(&obj.dict, "Filter") {
-        let end = rest.find(">>").unwrap_or(rest.len());
-        let filters = &rest[..end];
-        let names: Vec<&str> = filters
-            .split('/')
-            .skip(1)
-            .map(|n| {
-                n.trim()
-                    .split(|c: char| c.is_whitespace() || matches!(c, ']' | '>' | '['))
-                    .next()
-                    .unwrap_or("")
-            })
-            .collect();
-        if names.iter().any(|n| !matches!(*n, "FlateDecode" | "Fl")) {
-            return None;
-        }
-    }
+    // decode_stream decodes the full supported filter chain
+    // and yields no bytes for an unsupported filter (image
+    // codecs, indirect references): such a form extracts as
+    // empty, never as garbage, so skip it instead.
     let stream = obj.stream.as_ref()?;
-    Some((num, obj.dict.clone(), decode_stream(obj, stream)))
+    let decoded = decode_stream(obj, stream);
+    if decoded.is_empty() && !stream.is_empty() {
+        return None;
+    }
+    Some((num, obj.dict.clone(), decoded))
 }
 
 /// Enter the Form XObject named `name` at a `Do`, appending its
@@ -4725,17 +5533,17 @@ mod tests {
 
     #[test]
     fn name_tree_truncated_inline_filespec_no_panic() {
-        let pairs = name_tree_pairs("(a.txt) <<");
+        let pairs = name_tree_pairs("(a.txt) <<", 256);
         assert_eq!(pairs.len(), 1);
         assert!(pairs[0].2.is_none(), "{pairs:?}");
-        let pairs = name_tree_pairs("(a.txt) <</Type /Filespec /F (caf\u{e9}.txt)");
+        let pairs = name_tree_pairs("(a.txt) <</Type /Filespec /F (caf\u{e9}.txt)", 256);
         assert_eq!(pairs.len(), 1);
         assert!(pairs[0].2.is_none(), "{pairs:?}");
     }
 
     #[test]
     fn name_tree_inline_filespec_non_ascii() {
-        let pairs = name_tree_pairs("(a.txt) <</Type /Filespec /F (caf\u{e9}.txt)>>");
+        let pairs = name_tree_pairs("(a.txt) <</Type /Filespec /F (caf\u{e9}.txt)>>", 256);
         assert_eq!(pairs.len(), 1);
         let inline = pairs[0].2.as_deref().unwrap();
         assert!(inline.contains("caf\u{e9}.txt"), "{inline}");
@@ -5305,6 +6113,69 @@ mod tests {
         out
     }
 
+
+    #[test]
+    fn simple_font_differences_encoding_extracts_real_text() {
+        // Subset simple font: codes 1..6 remapped by
+        // /Differences to C r a b fi Euro; code 65 keeps the
+        // WinAnsi base. Byte fallback would extract controls.
+        let content = b"BT /F1 12 Tf <01020304050641> Tj ET";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+               /Resources << /Font << /F1 6 0 R /F2 7 0 R >> >> \
+               /Contents 5 0 R >>"
+                .to_vec(),
+            b"<< >>".to_vec(),
+            stream_obj("", content),
+            b"<< /Type /Font /Subtype /TrueType /BaseFont /Subset \
+               /Encoding << /Type /Encoding \
+               /BaseEncoding /WinAnsiEncoding \
+               /Differences [1 /C /r /a /b /fi /Euro] >> >>"
+                .to_vec(),
+            // Referenced encoding dict with uniXXXX names.
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Other \
+               /Encoding 8 0 R >>"
+                .to_vec(),
+            b"<< /Differences [65 /uni03B1 /u03B2 /Omega.swash] >>".to_vec(),
+        ];
+        let s = scan(&make_pdf(&objects));
+        assert!(
+            s.page_texts[0].contains("Crab\u{fb01}\u{20ac}A"),
+            "Differences remap: {:?}",
+            s.page_texts[0]
+        );
+        // Direct map checks: referenced dict, uni/u forms,
+        // suffix stripping, unknown name keeps base.
+        let mut objs: HashMap<u32, Object> = HashMap::new();
+        objs.insert(
+            8,
+            Object {
+                dict: "<< /Differences [65 /uni03B1 /u03B2 /Omega.swash \
+                       /nosuchglyph] >>"
+                    .into(),
+                stream: None,
+            },
+        );
+        let map = font_encoding_map(
+            "<< /Subtype /Type1 /Encoding 8 0 R >>",
+            &objs,
+        )
+        .unwrap();
+        assert_eq!(map.decode(&[65, 66, 67, 68]), "\u{3b1}\u{3b2}\u{3a9}D");
+        // Named non-WinAnsi base without differences: no map
+        // claimed (byte fallback stays).
+        assert!(font_encoding_map(
+            "<< /Subtype /Type1 /Encoding /MacRomanEncoding >>",
+            &objs
+        )
+        .is_none());
+        assert_eq!(glyph_name_unicode("Eacute").as_deref(), Some("\u{c9}"));
+        assert_eq!(glyph_name_unicode("uni00410042").as_deref(), Some("AB"));
+        assert_eq!(glyph_name_unicode("nosuchglyph"), None);
+    }
+
     #[test]
     fn cid_font_text_extracts_via_tounicode() {
         // F2: Type0 CID font, FlateDecode ToUnicode, resources
@@ -5793,7 +6664,8 @@ mod tests {
             add(stream_ref, "<< /Length 60 >>", Some(vec![b'x'; size]));
         }
         let catalog = "<< /Type /Catalog /Pages 2 0 R /Names 5 0 R >>";
-        let files = embedded_files_with_budgets(catalog, &objects, 100, 128);
+        let (files, truncated) = embedded_files_with_budgets(catalog, &objects, 100, 128);
+        assert!(!truncated);
         assert_eq!(files.len(), 4, "{files:?}");
         assert_eq!(files[0].data.len(), 60);
         assert_eq!(files[0].error, None);
@@ -5860,6 +6732,181 @@ mod tests {
                 .len(),
             10_000
         );
+    }
+
+
+    const EARLY1_HEX: &str = "80150d065101c4ea69319ac4062391bcee6e10198de78101a8ea6d381cc406f3b194e4203a40c406c309e8f220321bcce2e1040a09068442a190e8844a29168c46a391e9048a4926944aa592e82c1e130b86c3e23138ac5e331b8ec7e43049fc9e532b96c8a614799d2a6d4d9cd42795391c96ad42accbe8d32a4cd69938a7ceea53eb3506b144addb2694b9bd3a75519ed52eb57a1d6ad748bdd7ee17fb1dd28184b4d166388af5befd62b9e0b1f68bc61ebb6ebed86e581b2e6eef86c9e7ef960b8e02c955bb616d5a9b6eaf1798d26c3219dda6272da2d763acfa7d9d736b8acbe8f5f83ce6a38dbed0eb71b9ae1ecb25cfcaf471999d2f572379ca68359dbdcf3389d7bd767c7b8e5e9bade0d572381d3eeec7bf9ee3effa5dcdd7378af4bc4dbb94e13ecde3b100b92e0ba902b9d0036d04be8febcef83f2ed3d90237706bc307be6fe3ccf7bf0e83d701c170cbff0dbe4fdbcaf73eedebd501414fac4cf4450fd3c8f6bbd0341d14c6f0c3fd1a3e31b42f12c7f0a445184230fc5b03c39154710644f20c2d1246522c4317c210f4591d46b29c6309441174110ec571cc35294472fc952e4d1244b5334a30acd324cb733ce5374cafb00000804018080280c0381004814058180681c0782008824098280a82c0b8300c8340d8380e83c0f84010844118481284c1385014854158581685c1786018864198681a86c1b8701c8741d8781e87c1f88020884218882288c2389024894258982689c278a0288a4298a82a8ac2b8b02c8b42d8b82e8bc2f8c0308c4318c8328cc338d0348d4358d8368dc378e0388e4398e83a8ec3b8f03c8f43d8f83e8fc3f90040904419084290c4391044914459184691c4792048924499284a92c4b9304c9344d9384e93c4f94050944519485294c5395054954559585695c5796058964599685a96c5b9705c9745d9785e97c5f98060984619886298c6399064994659986699c679a0689a4699a86a9ac6b9b06c9b46d9b86e9bc6f9c0709c4719c8729cc739d0749d4759d8769dc779e0789e4799e87a9ec7b9f07c9f47d9f87e9fc7fcf73ecff40d0742d0f44d1746d1f48d274ad2f4cd374ed3f50d4752d4f54d5756d5f58d675ad6f5cd775ed7f60d8762d8f64d9766d9f68da76adaf6cdb76edbf70dc772dcf74dd776ddf78de77adef7cdf77edff80e0782e0f84e1786e1f88e278ae2f8ce378ee3f90e4792e4f94e5796e5f98e679ae6f9ce779ee7fa0e87a2e8fa4e97a6e9fa8ea7aaeafaceb7aeebfb0ec7b2ecfb4ed7b6edfb8ee7baeefbcef73f50141508a194428a518a3948292528a594c29a538a79502a2548a99542aa558ab9582b2568ad95c2ba578af9602c2588b19642ca598b39682d25a8b596c2da5b8b79702e25c8b99742ea5d8bb9782f25e8bd97c2fa5f8bf980302608c198430a618c3988312628c598c31a638c7990322648c999432a658cb998332668cd99c33a678cf9a0342688d19a434a698d39a83526a8d59ac35a6b8d79b03626c8d99b436a6d8db9b83726e8dd9bc0ff2020";
+    const EARLY0_HEX: &str = "80150d065101c4ea69319ac4062391bcee6e10198de78101a8ea6d381cc406f3b194e4203a40c406c309e8f220321bcce2e1040a09068442a190e8844a29168c46a391e9048a4926944aa592e82c1e130b86c3e23138ac5e331b8ec7e43049fc9e532b96c8a614799d2a6d4d9cd42795391c96ad42accbe8d32a4cd69938a7ceea53eb3506b144addb2694b9bd3a75519ed52eb57a1d6ad748bdd7ee17fb1dd28184b4d166388af5befd62b9e0b1f68bc61ebb6ebed86e581b2e6eef86c9e7ef960b8e02c955bb616d5a9b6eaf1798d26c3219dda6272da2d763acfa7d9d736b8acbe8f5f83ce6a38dbed0eb71b9ae1ecb25cfcaf471999d2f572379ca68359dbdcf3389d7bd767c7b8e5e9bade0d572381d3eeec7bf9ee3effa5dcdd7378be9789b7729c27d9bc76201725c17520573a006da097d1fd79df07e5da7b2046ee0d7860f7cdfc799ef7e1d07ae0382e197fe1b7c9fb795ee7ddbd7aa02829f5899e88a1fa791ed77a0683a298de187fa347c63685e258fe1488a308461f8b6078722a8e20c89e4185a248ca458862f8421e8b23a8d6538c6128822e8221d8ae3986a5288e5f92a5c9a24896a66946159a64996e679ca6e995f600001008030100501807020090280b0300d0380f04011048130501505817060190681b0701d0781f080210882309025098270a0290a82b0b02d0b82f0c0310c8330d0350d8370e0390e83b0f03d0f83f10041108431104511847120491284b1304d1384f14051148531505515857160591685b1705d1785f180611886319065198671a0691a86b1b06d1b86f1c0711c8731d0751d8771e0791e87b1f07d1f87f20081208832108521887220892288b2308d2388f24091248932509525897260992689b2709d2789f280a1288a3290a5298a72a0a92a8ab2b0ad2b8af2c0b12c8b32d0b52d8b72e0b92e8bb2f0bd2f8bf300c1308c3310c5318c7320c9328cb330cd338cf340d1348d3350d5358d7360d9368db370dd378df380e1388e3390e5398e73a0e93a8eb3b0ed3b8ef3c0f13c8f33d0f53d8f73e0f93e8fb3f0fd3f8ff9ee7d9fe81a0e85a1e89a2e8da3e91a4e95a5e99a6e9da7ea1a8ea5a9ea9aaeadabeb1aceb5adeb9aeebdafec1b0ec5b1ec9b2ecdb3ed1b4ed5b5ed9b6eddb7ee1b8ee5b9ee9baeedbbef1bcef5bdef9beefdbff01c0f05c1f09c2f0dc3f11c4f15c5f19c6f1dc7f21c8f25c9f29caf2dcbf31ccf35cdf39cef3dcff41d0f45d1f49d2f4dd3f51d4f55d5f59d6f5dd7f61d8f65d9f69daf6ddbf71dcf75ddf79dee7ea0282a1286510a294628e520a494a296530a694e29e540a89522a6550aa9562ae560ac95a2b6570ae95e2be580b09622c6590b29662ce5a0b496a2d65b0b696e2de5c0b89722e65d0ba9762ee5e0bc97a2f65f0be97e2fe600c0982306610c298630e620c498a316630c698e31e640c8992326650ca99632e660cc99a336670ce99e33e680d09a2346690d29a634e6a0d49aa3566b0d69ae35e6c0d89b23666d0da9b636e6e0dc9ba3766f03fc8080";
+
+    #[test]
+    fn ascii_hex_85_runlength_filters_decode_and_refuse_corruption() {
+        // ASCIIHex: whitespace, odd nibble, `>` terminator.
+        assert_eq!(
+            decode_stream_strict("<< /Filter /ASCIIHexDecode >>", b"48 65 6c6c 6f>").unwrap(),
+            b"Hello"
+        );
+        assert_eq!(
+            decode_stream_strict("<< /Filter /AHx >>", b"48656c6c6f2").unwrap(),
+            b"Hello\x20"
+        );
+        assert!(decode_stream_strict("<< /Filter /ASCIIHexDecode >>", b"48zz")
+            .unwrap_err()
+            .contains("not a hex digit"));
+        // ASCII85 vectors from Python's base64.a85encode
+        // (independent implementation), Adobe framing and bare.
+        assert_eq!(
+            decode_stream_strict("<< /Filter /ASCII85Decode >>", b"<~9jqo^F*2M7~>").unwrap(),
+            b"Man sure"
+        );
+        assert_eq!(
+            decode_stream_strict(
+                "<< /Filter /A85 >>",
+                b"87cURD_*#-6q/;2Bl%m&EcWB"
+            )
+            .unwrap(),
+            b"Hello, PDF filters!"
+        );
+        // `z` shorthand and a partial final group.
+        assert_eq!(
+            decode_stream_strict("<< /Filter /ASCII85Decode >>", b"z9jqo^").unwrap(),
+            b"\0\0\0\0Man "
+        );
+        assert!(decode_stream_strict("<< /Filter /ASCII85Decode >>", b"uuuuu")
+            .unwrap_err()
+            .contains("overflows"));
+        assert!(decode_stream_strict("<< /Filter /ASCII85Decode >>", b"9")
+            .unwrap_err()
+            .contains("one character"));
+        // RunLength: literal run, repeat run, EOD, truncation.
+        assert_eq!(
+            decode_stream_strict(
+                "<< /Filter /RunLengthDecode >>",
+                &[2, b'a', b'b', b'c', 253, b'x', 128, 0, b'z']
+            )
+            .unwrap(),
+            b"abcxxxx"
+        );
+        assert!(decode_stream_strict("<< /Filter /RL >>", &[5, b'a'])
+            .unwrap_err()
+            .contains("past end"));
+        assert!(decode_stream_strict("<< /Filter /RL >>", &[200])
+            .unwrap_err()
+            .contains("missing its byte"));
+        // Caps bind on every filter, not just Flate.
+        let err = decode_stream_strict_capped("<< /Filter /RL >>", &[129, b'x'], 100)
+            .unwrap_err();
+        assert!(err.contains("exceeds the 100-byte cap"), "{err}");
+        // Chained filters decode in declared order with
+        // per-stage DecodeParms (ASCII85 over RunLength).
+        let rl: &[u8] = &[4, b'H', b'e', b'l', b'l', b'o', 128];
+        let chained = decode_stream_strict(
+            "<< /Filter [/ASCIIHexDecode /RunLengthDecode] \
+             /DecodeParms [null null] >>",
+            b"0448656c6c6f80",
+        )
+        .unwrap();
+        assert_eq!(chained, b"Hello");
+        assert_eq!(
+            decode_stream_strict("<< /Filter /RunLengthDecode >>", rl).unwrap(),
+            b"Hello"
+        );
+        // An over-long declared chain is refused up front.
+        let many = format!(
+            "<< /Filter [{}] >>",
+            "/ASCIIHexDecode ".repeat(MAX_STREAM_FILTERS + 1)
+        );
+        assert!(decode_stream_strict(&many, b"").unwrap_err().contains("filters"));
+        // Image filters stay honestly unsupported.
+        assert!(decode_stream_strict("<< /Filter /DCTDecode >>", b"\xff\xd8")
+            .unwrap_err()
+            .contains("unsupported stream filter /DCTDecode"));
+    }
+
+    #[test]
+    fn lzw_filter_decodes_early_change_both_ways() {
+        // Small hand-derived vector: codes
+        // 256,45,258,258,65,259,66,257 at 9 bits decode to
+        // "-----A---B" (dictionary: 258="--", 259="---").
+        assert_eq!(
+            decode_stream_strict(
+                "<< /Filter /LZWDecode >>",
+                &[0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01]
+            )
+            .unwrap(),
+            b"-----A---B"
+        );
+        // Long vectors crossing the 9->10 bit width boundary,
+        // generated by an independent Python encoder that
+        // simulates the decoder's dictionary growth; the two
+        // EarlyChange settings genuinely differ on the wire.
+        let mut expected = Vec::new();
+        for _ in 0..40 {
+            expected.extend_from_slice(b"The quick brown fox jumps over the lazy dog. ");
+        }
+        for _ in 0..3 {
+            expected.extend(0u8..=255);
+        }
+        let early1 = decode_hex(EARLY1_HEX);
+        let early0 = decode_hex(EARLY0_HEX);
+        assert_ne!(early1, early0);
+        assert_eq!(
+            decode_stream_strict("<< /Filter /LZWDecode >>", &early1).unwrap(),
+            expected
+        );
+        assert_eq!(
+            decode_stream_strict(
+                "<< /Filter /LZWDecode \
+                 /DecodeParms << /EarlyChange 0 >> >>",
+                &early0
+            )
+            .unwrap(),
+            expected
+        );
+        // The wrong EarlyChange does not silently produce the
+        // same bytes.
+        assert_ne!(
+            decode_stream_strict("<< /Filter /LZWDecode >>", &early0)
+                .unwrap_or_default(),
+            expected
+        );
+        // Corruption: code past the dictionary, bad EarlyChange.
+        assert!(decode_stream_strict("<< /Filter /LZWDecode >>", &[0x80, 0x40])
+            .is_err());
+        assert!(decode_stream_strict(
+            "<< /Filter /LZWDecode /DecodeParms << /EarlyChange 2 >> >>",
+            &early1
+        )
+        .unwrap_err()
+        .contains("EarlyChange"));
+        // Cap binds mid-expansion.
+        let err =
+            decode_stream_strict_capped("<< /Filter /LZWDecode >>", &early1, 100)
+                .unwrap_err();
+        assert!(err.contains("exceeds the 100-byte cap"), "{err}");
+    }
+
+    #[test]
+    fn lenient_content_decode_uses_full_filter_chain() {
+        // Content behind ASCII85+Flate-style chains extracts;
+        // behind an image filter it extracts nothing.
+        let obj = Object {
+            dict: "<< /Filter /ASCII85Decode >>".into(),
+            stream: None,
+        };
+        assert_eq!(
+            decode_stream_capped(&obj, b"87cURD_*#-6q/;2Bl%m&EcWB", 1024),
+            b"Hello, PDF filters!"
+        );
+        let obj = Object {
+            dict: "<< /Filter /DCTDecode >>".into(),
+            stream: None,
+        };
+        assert!(decode_stream_capped(&obj, b"\xff\xd8\xff", 1024).is_empty());
+        let obj = Object {
+            dict: "<< /Filter /LZWDecode >>".into(),
+            stream: None,
+        };
+        assert!(decode_stream_capped(&obj, &[0x80, 0x40], 1024).is_empty());
     }
 
     #[test]

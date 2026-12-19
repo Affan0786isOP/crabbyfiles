@@ -509,7 +509,7 @@ pub fn change_account_type(_username: &str, _to: AccountType) -> Result<(), Stub
     ))
 }
 
-// ---------- sign-in options (honest stubs) ----------
+// ---------- sign-in options (model; executor below) ----------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SignInMethod {
@@ -558,9 +558,12 @@ impl SignInMethod {
             ),
         }
     }
-    /// Every enrollment/change action is a stub today, including
-    /// password (which routes to the system tool). None of these
-    /// accept or store a secret.
+    /// Model-only refusal: this entry point has no command
+    /// runner, so it cannot enroll anything and says where the
+    /// real executor lives (`configure_signin_with`, wired from
+    /// the settings registry: passwd terminal, fprintd-enroll,
+    /// Howdy). None of these accept or store a secret. PIN has
+    /// no backend anywhere and says so.
     pub fn configure(self) -> Result<(), StubError> {
         match self {
             SignInMethod::Password => Err(stub(
@@ -572,12 +575,12 @@ impl SignInMethod {
                 "PIN sign-in is not implemented; your password remains the sign-in method.",
             )),
             SignInMethod::Fingerprint => Err(stub(
-                "Fingerprint enrollment",
-                "Fingerprint sign-in is not implemented; no biometric data is collected.",
+                "Fingerprint enrollment from this page model",
+                "Use the sign-in row action: it enrolls through fprintd when present; templates stay in fprintd, never in Crabby.",
             )),
             SignInMethod::Face => Err(stub(
-                "Face enrollment",
-                "Face sign-in is not implemented; no biometric data is collected.",
+                "Face enrollment from this page model",
+                "Use the sign-in row action: it enrolls through Howdy when present (needs admin + camera); models stay in Howdy.",
             )),
         }
     }

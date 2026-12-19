@@ -7,6 +7,27 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Chief 09:11 EST integrator landing: five resumed lanes (2026-12-19)
+- **All five chief lanes landed on main** (merge commits, one
+  push): Task Manager refuses reused-pid inspection and
+  end-tree signals (identity = name + start_ticks, verified
+  GUI/agent paths, 150 tests); Browser enforces CSP (header +
+  meta), sandbox, mixed content, CORS preflight/actual, SRI
+  and form-action end to end (577 tests); Notes gains Evernote
+  ENEX import/export with hostile-input caps (entity expansion
+  rejected, bounded XML/base64, safe links, 170 tests);
+  Backup/Office/Store symlink-TOCTOU hardening (unique
+  create-new staging temps, real-directory component checks,
+  atomic journal/save writes, 751 tests; union kept main's
+  legacy-bundle validation); Shell/Settings/Search/notifications
+  hostile-input bounds, bounded glob DP, honest import preview
+  (1,409 tests). Also on main since last chief check-in: Glint
+  verb-schema enforcement + audit-export streaming verify,
+  notifications docs + TOTP GUI, vault create/browse GUI and
+  idle auto-lock/reveal/edit/delete. Catalog **761 typed
+  actions**, gallery **2,163**, release-facts green. CI stays
+  disabled_manually; owed proof in `docs/TESTING_BACKLOG.md`.
+
 ### Integrator union: chief lane 5 onto main bad4bee4 (2026-12-19)
 - **Lane 5 (Shell+Settings+Search) merged with
   `origin/main` `bad4bee4`** (merge, not rebase): journal

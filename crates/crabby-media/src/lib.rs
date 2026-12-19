@@ -201,10 +201,13 @@ pub use celt::{
     CeltHeader, RangeDecoder,
 };
 pub use celt_synth::CeltDecoder;
-pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
+pub use decoder::{
+    open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, DecodeError,
+    DecodeResult, Decoder,
+};
 pub use dsp::{
-    crossfade_gains, crossfade_mix, normalize_gain, sleep_fade_gain, varispeed, Equalizer,
-    EQ_BANDS_HZ,
+    crossfade_gains, crossfade_mix, normalize_gain, sleep_fade_gain, varispeed, DspConfig,
+    Equalizer, EQ_BANDS_HZ,
 };
 pub use h264::{
     parse_annex_b_access_units, parse_avcc, parse_cabac_b_slice, parse_cabac_i_slice,
@@ -220,12 +223,17 @@ pub use h264_recon::{
     IntraNeighbours, ReconFrame, ReconMb,
 };
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
-pub use lyrics::{load_sidecar as load_sidecar_lyrics, parse_lrc, LyricLine, Lyrics};
+pub use lyrics::{
+    embedded_from_bytes as embedded_lyrics_from_bytes, load_embedded as load_embedded_lyrics,
+    load_for_track as load_lyrics_for_track, load_sidecar as load_sidecar_lyrics, parse_lrc,
+    LyricLine, Lyrics,
+};
 pub use matroska::{
-    codec_label as matroska_codec_label, embedded_subtitle_codec_supported, extract_subtitle_cues,
-    looks_like_ebml, parse_matroska, Chapter, DocType, MatroskaError, MatroskaInfo,
-    MatroskaSubtitleCue, MatroskaSubtitleCues, MatroskaSubtitleExtraction, MatroskaTrack,
-    SkippedSubtitleTrack, TrackKind as MatroskaTrackKind,
+    codec_label as matroska_codec_label, embedded_subtitle_codec_supported, extract_frames,
+    extract_subtitle_cues, looks_like_ebml, parse_matroska, Chapter, DocType, MatroskaError,
+    MatroskaFrame, MatroskaFrameExtraction, MatroskaInfo, MatroskaSubtitleCue,
+    MatroskaSubtitleCues, MatroskaSubtitleExtraction, MatroskaTrack, SkippedSubtitleTrack,
+    TrackKind as MatroskaTrackKind,
 };
 pub use mp4::{
     codec_label as mp4_codec_label,
