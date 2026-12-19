@@ -153,6 +153,19 @@ pub struct CalDavMeta {
     /// stores written before it existed = auto. The secret
     /// itself is still never persisted.
     pub auth_mode: String,
+    /// Leap-22 Microsoft Graph delta state: account,
+    /// Graph calendar id, `@odata.deltaLink` and its fixed
+    /// window. The delta link is an opaque sync cursor, not
+    /// a credential; the access token is never persisted.
+    pub graph_account: String,
+    pub graph_calendar_id: String,
+    pub graph_local_calendar_id: String,
+    pub graph_delta_link: String,
+    pub graph_window_start_unix: i64,
+    pub graph_window_end_unix: i64,
+    /// Leap-22 serialized `GraphWriteQueue` (pending GUI
+    /// create/update/delete writes awaiting replay).
+    pub graph_pending_writes: String,
 }
 
 /// Store-level settings persisted alongside calendars/events:
@@ -271,6 +284,23 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
         }
         if !c.auth_mode.is_empty() && c.auth_mode != "auto" {
             out.push_str(&format!("meta-caldav-auth\t{}\n", escape(&c.auth_mode)));
+        }
+        if !c.graph_delta_link.is_empty() {
+            out.push_str(&format!(
+                "meta-graph-delta\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                escape(&c.graph_account),
+                escape(&c.graph_calendar_id),
+                escape(&c.graph_local_calendar_id),
+                escape(&c.graph_delta_link),
+                c.graph_window_start_unix,
+                c.graph_window_end_unix,
+            ));
+        }
+        if !c.graph_pending_writes.is_empty() {
+            out.push_str(&format!(
+                "meta-graph-pending\t{}\n",
+                escape(&c.graph_pending_writes)
+            ));
         }
     }
     // VTIMEZONE definitions once per TZID (events and absolute
@@ -573,8 +603,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                         Some(parse_i64(fields[6], "last sync").map_err(&at)?)
                     },
                     last_error: unescape(fields[7]).map_err(&at)?,
-                    sync_session: String::new(),
-                    auth_mode: String::new(),
+                    ..CalDavMeta::default()
                 });
             }
             "meta-caldav-auth" if fields.len() == 2 => {
@@ -589,6 +618,32 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 match &mut meta.caldav {
                     Some(c) => c.sync_session = session,
                     None => return Err(at(fmt_err("caldav session record without caldav config"))),
+                }
+            }
+            "meta-graph-delta" if fields.len() == 7 => {
+                let account = unescape(fields[1]).map_err(&at)?;
+                let calendar_id = unescape(fields[2]).map_err(&at)?;
+                let local_id = unescape(fields[3]).map_err(&at)?;
+                let link = unescape(fields[4]).map_err(&at)?;
+                let window_start = parse_i64(fields[5], "graph window start").map_err(&at)?;
+                let window_end = parse_i64(fields[6], "graph window end").map_err(&at)?;
+                match &mut meta.caldav {
+                    Some(c) => {
+                        c.graph_account = account;
+                        c.graph_calendar_id = calendar_id;
+                        c.graph_local_calendar_id = local_id;
+                        c.graph_delta_link = link;
+                        c.graph_window_start_unix = window_start;
+                        c.graph_window_end_unix = window_end;
+                    }
+                    None => return Err(at(fmt_err("graph delta record without account config"))),
+                }
+            }
+            "meta-graph-pending" if fields.len() == 2 => {
+                let pending = unescape(fields[1]).map_err(&at)?;
+                match &mut meta.caldav {
+                    Some(c) => c.graph_pending_writes = pending,
+                    None => return Err(at(fmt_err("graph pending record without account config"))),
                 }
             }
             "vtimezone" if fields.len() == 3 => {
@@ -1545,6 +1600,15 @@ mod tests {
                 last_error: String::new(),
                 sync_session: "crabby-caldav-sync\tv1\nfailures\t0\n".into(),
                 auth_mode: "digest".into(),
+                graph_account: "ada@outlook.com".into(),
+                graph_calendar_id: "c1".into(),
+                graph_local_calendar_id: "personal".into(),
+                graph_delta_link:
+                    "https://graph.microsoft.com/v1.0/me/calendars/c1/calendarView/delta?$deltatoken=x"
+                        .into(),
+                graph_window_start_unix: 1_797_000_000,
+                graph_window_end_unix: 1_807_000_000,
+                graph_pending_writes: "delete\tgraph:a\ta\tA\n".into(),
             }),
             availability_ics: "BEGIN:VAVAILABILITY\r\nUID:a1\r\nEND:VAVAILABILITY\r\n".into(),
         };

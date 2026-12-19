@@ -56,6 +56,7 @@ use crate::itip::{
     apply_itip, build_cancel, build_counter, build_publish, build_request, ItipMethod, ItipOutcome,
 };
 use crate::journal::{search_journal, sorted_journal, JournalEntry, JournalStatus};
+use crate::jscalendar::{export_jscalendar_group, import_jscalendar};
 use crate::model::{Calendar, CalendarStore, Event, EventStatus, Occurrence};
 use crate::presence::{
     audit_focus, day_brief, next_up, ooo_conflicts, DayBrief, FocusAudit, PresenceProfile,
@@ -714,6 +715,51 @@ impl AgentApi {
             "read-only",
         );
         Ok(ics)
+    }
+
+    /// Whole-calendar JSCalendar (RFC 8984) Group export:
+    /// same bulk-details gate and audit as
+    /// [`Self::export_ics`].
+    pub fn export_jscalendar(&mut self, calendar_id: &str, now: i64) -> Result<String, String> {
+        if !self.permissions.can_read_details {
+            self.log(
+                now,
+                "export_jscalendar",
+                format!("refused export of {calendar_id}: no details permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not export calendar details".into());
+        }
+        let Some(calendar) = self.store.calendar(calendar_id).cloned() else {
+            self.log(
+                now,
+                "export_jscalendar",
+                format!("no calendar {calendar_id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no calendar with id {calendar_id}"));
+        };
+        let events: Vec<Event> = self
+            .store
+            .events
+            .iter()
+            .filter(|e| e.calendar_id == calendar_id)
+            .cloned()
+            .collect();
+        let json = export_jscalendar_group(&events, &calendar.name);
+        self.log(
+            now,
+            "export_jscalendar",
+            format!(
+                "exported calendar {calendar_id} as JSCalendar: {} events",
+                events.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(json)
     }
 
     /// Prepare an invitation for one event: builds the iTIP
@@ -1893,6 +1939,13 @@ impl AgentApi {
                 "Export a calendar as ICS (audited)",
                 p.can_read_details,
                 false,
+                details_reason.clone(),
+            ),
+            info(
+                "export_jscalendar",
+                "Export a calendar as a JSCalendar Group (RFC 8984, audited)",
+                p.can_read_details,
+                false,
                 details_reason,
             ),
             info(
@@ -1947,6 +2000,17 @@ impl AgentApi {
             info(
                 "import_ics",
                 "Import ICS text additively into a calendar (bounded, never overwrites)",
+                p.can_control,
+                true,
+                if p.can_control {
+                    "allowed with explicit confirmation on every call".into()
+                } else {
+                    control_reason.clone()
+                },
+            ),
+            info(
+                "import_jscalendar",
+                "Import JSCalendar JSON additively into a calendar (bounded, never overwrites, losses reported)",
                 p.can_control,
                 true,
                 if p.can_control {
@@ -2131,6 +2195,81 @@ impl AgentApi {
             "delete the imported events to undo",
         );
         Ok((imported, skipped, parsed.warnings))
+    }
+
+    /// Import JSCalendar (RFC 8984) JSON additively into a
+    /// calendar: same gate, caps and dedupe as
+    /// [`Self::import_ics`], with conversion losses
+    /// returned as warnings. Always confirms.
+    pub fn import_jscalendar(
+        &mut self,
+        calendar_id: &str,
+        json_text: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(Vec<String>, usize, Vec<String>), String> {
+        self.gate_inner("import_jscalendar", confirmed, now, true)?;
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "import_jscalendar", detail, false, "no state changed");
+            err
+        };
+        if json_text.len() > MAX_IMPORT_BYTES {
+            return Err(refuse(
+                self,
+                format!("refused import into {calendar_id}: input too large"),
+                format!("JSCalendar input too large (max {MAX_IMPORT_BYTES} bytes)"),
+            ));
+        }
+        if self.store.calendar(calendar_id).is_none() {
+            return Err(refuse(
+                self,
+                format!("no calendar {calendar_id}"),
+                format!("no calendar with id {calendar_id}"),
+            ));
+        }
+        let report = match import_jscalendar(json_text, calendar_id) {
+            Ok(report) => report,
+            Err(e) => {
+                return Err(refuse(
+                    self,
+                    format!("refused import into {calendar_id}: unparseable JSCalendar"),
+                    format!("cannot parse JSCalendar: {e}"),
+                ))
+            }
+        };
+        if report.events.len() > MAX_IMPORT_EVENTS {
+            return Err(refuse(
+                self,
+                format!(
+                    "refused import into {calendar_id}: {} events over cap",
+                    report.events.len()
+                ),
+                format!("JSCalendar has too many events (max {MAX_IMPORT_EVENTS} per import)"),
+            ));
+        }
+        let mut imported: Vec<String> = Vec::new();
+        let mut skipped = 0usize;
+        for mut event in report.events {
+            event.calendar_id = calendar_id.to_string();
+            if event.id.is_empty() || self.store.event(&event.id).is_some() {
+                skipped += 1;
+                continue;
+            }
+            let id = event.id.clone();
+            self.store.add_event(event);
+            imported.push(id);
+        }
+        self.log(
+            now,
+            "import_jscalendar",
+            format!(
+                "imported {} JSCalendar events into {calendar_id} ({skipped} skipped as duplicates)",
+                imported.len()
+            ),
+            true,
+            "delete the imported events to undo",
+        );
+        Ok((imported, skipped, report.losses))
     }
 
     /// Create a calendar. Same gate as `create_event` (control
@@ -3010,7 +3149,7 @@ mod tests {
         assert!(
             !find("build_itip_message").allowed && find("build_itip_message").requires_confirmation
         );
-        assert_eq!(actions.len(), 36); // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions, +Leap-14 series split, +presence (4), +Leap-15 preview_availability + iTIP apply/build
+        assert_eq!(actions.len(), 38); // +Leap-22 JSCalendar import/export // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions, +Leap-14 series split, +presence (4), +Leap-15 preview_availability + iTIP apply/build
     }
 
     #[test]
@@ -3288,6 +3427,46 @@ mod tests {
         assert!(again.is_empty());
         assert_eq!(skipped, 2);
         assert_eq!(api.store.events.len(), before + 2);
+    }
+
+    #[test]
+    fn jscalendar_verbs_are_gated_additive_and_round_trip() {
+        let json = r#"{"@type":"Group","name":"Work","entries":[{"@type":"Event","uid":"js-1@example","title":"JS one","start":"2026-12-20T09:00:00","duration":"PT1H","privacy":"secret"}]}"#;
+        let now = 1_700_000_100;
+        let mut denied = demo_api(AgentPermissions::default());
+        assert!(denied.import_jscalendar("work", json, true, now).is_err());
+        assert!(denied.export_jscalendar("work", now).is_err());
+        let perms = AgentPermissions {
+            can_read_details: true,
+            can_control: true,
+            require_confirmation: false,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        assert!(api.import_jscalendar("work", json, false, now).is_err());
+        assert!(api
+            .import_jscalendar("work", "not json", true, now)
+            .is_err());
+        let (imported, skipped, losses) = api.import_jscalendar("work", json, true, now).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(skipped, 0);
+        assert!(
+            losses.iter().any(|l| l.contains("privacy")),
+            "losses reported: {losses:?}"
+        );
+        let (again, skipped, _) = api.import_jscalendar("work", json, true, now).unwrap();
+        assert!(again.is_empty() && skipped == 1);
+        let exported = api.export_jscalendar("work", now).unwrap();
+        assert!(exported.contains("\"@type\":\"Group\"") || exported.contains("Group"));
+        assert!(exported.contains("JS one"));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "import_jscalendar" && a.allowed && a.requires_confirmation));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "export_jscalendar" && a.allowed));
     }
 
     #[test]

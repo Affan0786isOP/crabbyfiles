@@ -226,3 +226,12 @@ Seven notes revision-history verbs joined the bus
 **339 actions**. Body-bearing reads are sensitive-
 classified and facade-gated/audited; pin and
 restore-as-new carry bus undo tokens.
+
+## Update: calendar JSCalendar verbs (2026-12-18)
+
+`calendar.import_jscalendar` (additive bounded RFC 8984
+import, duplicates skipped, conversion losses returned as
+warnings, undo deletes imported events, always confirms)
+and `calendar.export_jscalendar` (per-calendar JSCalendar
+Group export, details grant, audited) joined the bus
+(Mail/Calendar Leap-22).

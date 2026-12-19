@@ -29,6 +29,26 @@ version (currently 0.2.0, pre-release; packaging prep on
   `listening`/`serving` state — anything else exits 1.
   Fixture/socket evidence only; a live QEMU guest and a
   shell/UI consumer are still owed.
+### Installer recovery identity re-probe (2026-12-18)
+- **Recovery identity is re-probed, not trusted from the
+  journal**: `--recovery-notice PATH` and the installer GUI
+  launch now probe live disks read-only and classify the
+  journal against that re-probed identity, so the Welcome
+  banner / CLI notice can show a verified match or a
+  swapped-disk identity mismatch instead of always
+  reporting identity as not re-probed. New
+  `--recovery-manifest PATH` modifier (installer GUI and
+  `--recovery-notice` only; strict rc2 argument conflicts
+  mirroring `--recovery-journal`) presents the sealed
+  install manifest so its digest is checked against the
+  journal: the read is bounded (1 MiB, regular file only,
+  symlink/fifo refused) and an unreadable or unverifiable
+  manifest is refused — exit 1 with no notice on the CLI,
+  a corrupt-style refusal banner in the GUI — never
+  silently ignored. Resume execution remains gate-refused;
+  fixture evidence only, real-hardware/QEMU recovery proof
+  still owed.
+
 ### Session input-device activity (2026-12-18)
 - **Opt-in, metadata-only input activity for
   `crabby-shell session-services`**: new
@@ -126,6 +146,39 @@ version (currently 0.2.0, pre-release; packaging prep on
   prints the snapshot (last-reported state, not proof of
   life). Fixture/socket evidence only; no live QEMU guest
   or shell consumer verified.
+### Mail/Calendar Leap-22: Graph delta sync, GUI writes, JSCalendar surface (2026-12-18)
+- **Microsoft Graph delta sync**: first round reads
+  `calendarView/delta` and persists the `@odata.deltaLink`
+  bound to account + Graph calendar + local calendar +
+  window; later rounds spend it host-pinned and apply only
+  changes and `@removed` tombstones. Expired token
+  (410/`syncStateNotFound`), rolled window, or binding
+  mismatch triggers an honest full resync whose merge
+  prunes vanished in-window Graph events (local-only and
+  out-of-window events untouched). 401/403/429 propagate
+  with the stored cursor kept; token never in errors.
+- **Graph GUI write wiring**: create/edit/delete in the
+  Microsoft-mapped calendar queues persisted pending writes
+  (coalesced; delete needs a confirming second click;
+  moving an event out queues a server delete). Sync rounds
+  replay the queue in order before reading, re-key created
+  events to `graph:<id>`, keep the queue intact on
+  transport/429/5xx/auth failure with `Retry-After`
+  surfaced, and drop already-gone 404 writes with a
+  warning. Status says "queued" until Graph accepts;
+  sync card shows the pending count (en/es/fr/de).
+- **JSCalendar surface**: `--jscalendar` import (bounded,
+  dedupe, losses printed; merge+persist with `--store`) and
+  `--export-jscalendar` Group export in Crabby Calendar,
+  plus gated agent verbs `calendar.import_jscalendar` /
+  `calendar.export_jscalendar` wired through the agent bus
+  (catalog pin 285 -> 290). Still no JMAP transport.
+- Screenshots: `apps/calendar/calendar-graph-queue-{light,
+  dark,glass}.png` (queued Microsoft writes state).
+  Mock/scripted-transport proof only; live Microsoft
+  account and real-desktop proof owed in
+  `docs/TESTING_BACKLOG.md`.
+
 ### Sandbox resume execution (2026-12-18)
 - **Interrupted journaled sandbox runs can resume**: new
   `execute_sandbox_resume` and helper

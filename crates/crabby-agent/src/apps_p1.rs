@@ -5495,12 +5495,26 @@ impl SemanticApp for CalendarApp {
                 ),
                 verb("get_event", false, &[("id", "string", true)]),
                 verb(
+                    "preview_availability",
+                    false,
+                    &[
+                        ("ics", "string", true),
+                        ("from_unix", "integer", true),
+                        ("to_unix", "integer", true),
+                    ],
+                ),
+                verb(
                     "export_ics",
                     false,
                     &[
                         ("calendar_id", "string", true),
                         ("dtstamp_unix", "integer", false),
                     ],
+                ),
+                verb(
+                    "export_jscalendar",
+                    false,
+                    &[("calendar_id", "string", true)],
                 ),
                 verb(
                     "create_calendar",
@@ -5539,6 +5553,33 @@ impl SemanticApp for CalendarApp {
                 destructive(
                     "import_ics",
                     &[("calendar_id", "string", true), ("ics", "string", true)],
+                ),
+                destructive(
+                    "import_jscalendar",
+                    &[
+                        ("calendar_id", "string", true),
+                        ("jscalendar", "string", true),
+                    ],
+                ),
+                destructive(
+                    "apply_itip_message",
+                    &[
+                        ("calendar_id", "string", true),
+                        ("ics", "string", true),
+                        ("my_address", "string", true),
+                        ("dtstamp_unix", "integer", false),
+                    ],
+                ),
+                destructive(
+                    "build_itip_message",
+                    &[
+                        ("id", "string", true),
+                        ("method", "string", true),
+                        ("proposer", "string", true),
+                        ("counter_start_unix", "integer", false),
+                        ("counter_end_unix", "integer", false),
+                        ("dtstamp_unix", "integer", false),
+                    ],
                 ),
                 destructive(
                     "send_invitation",
@@ -6930,6 +6971,13 @@ impl SemanticApp for CalendarApp {
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![("ics", Json::s(ics))]))
             }
+            "export_jscalendar" => {
+                let json = self
+                    .api
+                    .export_jscalendar(arg_str(args, "calendar_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![("jscalendar", Json::s(json))]))
+            }
             "create_calendar" => {
                 let calendar = self
                     .api
@@ -7063,6 +7111,161 @@ impl SemanticApp for CalendarApp {
                         ]),
                     )
                 }
+            }
+            "import_jscalendar" => {
+                let calendar_id = arg_str(args, "calendar_id")?.to_string();
+                let (imported, skipped, warnings) = self
+                    .api
+                    .import_jscalendar(&calendar_id, arg_str(args, "jscalendar")?, confirmed, now)
+                    .map_err(classify)?;
+                let result = Json::obj(vec![
+                    ("calendar_id", Json::s(&calendar_id)),
+                    ("imported_ids", strs_json(&imported)),
+                    ("imported", Json::Num(imported.len() as f64)),
+                    ("skipped_duplicates", Json::Num(skipped as f64)),
+                    ("warnings", strs_json(&warnings)),
+                ]);
+                if imported.is_empty() {
+                    ok_mutated(result, "nothing imported; nothing to undo")
+                } else {
+                    ok_undoable(
+                        result,
+                        format!("Delete the {} imported event(s)", imported.len()),
+                        Json::obj(vec![
+                            ("op", Json::s("delete_imported")),
+                            ("ids", strs_json(&imported)),
+                        ]),
+                    )
+                }
+            }
+
+            "preview_availability" => {
+                let from = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "from_unix").unwrap_or(now),
+                );
+                let to = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "to_unix").unwrap_or(now + 7 * 86_400),
+                );
+                let docs = self
+                    .api
+                    .preview_availability(arg_str(args, "ics")?, from, to, now)
+                    .map_err(classify)?;
+                let items: Vec<Json> = docs
+                    .iter()
+                    .map(|d| {
+                        Json::obj(vec![
+                            ("uid", Json::s(&d.uid)),
+                            ("summary", Json::s(&d.summary)),
+                            ("busy_type", Json::s(d.busy_type.ics_name())),
+                            ("priority", Json::Num(d.priority as f64)),
+                            ("periods", Json::Num(d.periods as f64)),
+                            ("problems", strs_json(&d.problems)),
+                            ("available_minutes", Json::Num(d.available_minutes as f64)),
+                            (
+                                "free_spans",
+                                Json::Arr(
+                                    d.free_spans
+                                        .iter()
+                                        .map(|span| {
+                                            Json::obj(vec![
+                                                (
+                                                    "start_unix",
+                                                    Json::Num(
+                                                        span.start.epoch_seconds_as_utc() as f64
+                                                    ),
+                                                ),
+                                                (
+                                                    "end_unix",
+                                                    Json::Num(
+                                                        span.end.epoch_seconds_as_utc() as f64
+                                                    ),
+                                                ),
+                                            ])
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("documents", Json::Arr(items))]))
+            }
+            "apply_itip_message" => {
+                let stamp = opt_i64(args, "dtstamp_unix")
+                    .map(crabby_calendar::DateTime::from_epoch_seconds_utc)
+                    .unwrap_or_else(|| crabby_calendar::DateTime::from_epoch_seconds_utc(now));
+                let outcomes = self
+                    .api
+                    .apply_itip_message(
+                        arg_str(args, "calendar_id")?,
+                        arg_str(args, "ics")?,
+                        arg_str(args, "my_address")?,
+                        stamp,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let items: Vec<Json> = outcomes
+                    .iter()
+                    .map(|o| {
+                        Json::obj(vec![
+                            ("method", Json::s(o.method.ics_name())),
+                            ("action", Json::s(format!("{:?}", o.action))),
+                            ("uid", Json::s(&o.uid)),
+                            ("summary", Json::s(&o.summary)),
+                            (
+                                "reply_ics",
+                                o.reply_ics
+                                    .as_ref()
+                                    .map(|r| Json::s(r))
+                                    .unwrap_or(Json::Null),
+                            ),
+                            (
+                                "reply_to",
+                                o.reply_to
+                                    .as_ref()
+                                    .map(|r| Json::s(r))
+                                    .unwrap_or(Json::Null),
+                            ),
+                            ("warnings", strs_json(&o.warnings)),
+                            ("sent", Json::Bool(false)),
+                        ])
+                    })
+                    .collect();
+                ok_mutated(
+                    Json::obj(vec![("outcomes", Json::Arr(items))]),
+                    "iTIP applied locally; any reply ICS is in-band only, nothing was sent",
+                )
+            }
+            "build_itip_message" => {
+                let stamp = opt_i64(args, "dtstamp_unix")
+                    .map(crabby_calendar::DateTime::from_epoch_seconds_utc)
+                    .unwrap_or_else(|| crabby_calendar::DateTime::from_epoch_seconds_utc(now));
+                let inv = self
+                    .api
+                    .build_itip_message(
+                        arg_str(args, "id")?,
+                        arg_str(args, "method")?,
+                        arg_str(args, "proposer")?,
+                        opt_i64(args, "counter_start_unix")
+                            .map(crabby_calendar::DateTime::from_epoch_seconds_utc),
+                        opt_i64(args, "counter_end_unix")
+                            .map(crabby_calendar::DateTime::from_epoch_seconds_utc),
+                        stamp,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("event_id", Json::s(&inv.event_id)),
+                        ("attendees", strs_json(&inv.attendees)),
+                        ("ics", Json::s(&inv.ics)),
+                        ("sent", Json::Bool(inv.sent)),
+                        ("warnings", strs_json(&inv.warnings)),
+                    ]),
+                    "iTIP message prepared in-band only; nothing was sent, nothing to undo",
+                )
             }
             "send_invitation" => {
                 let id = arg_str(args, "id")?.to_string();
