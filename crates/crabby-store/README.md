@@ -709,3 +709,15 @@ Recorded facts only: no store server publishes or
 features collections, no age or identity is verified, no
 PIN exists in the model, and checking installs and buys
 nothing.
+
+Pre-orders (offer lifecycle, local reservations, release
+readiness/amount-due plan) live in `preorder.txt` and
+add-ons/DLC (catalog, ownership transitions, collection
+quote, base-version install plan) in `addons.txt` (both
+strict atomic 0600) behind the detail-view dialogs, CLI
+`--preorder*` / `--addons` + `--addon-*`, and bus
+`store.preorder_list` + `store.preorder_record` +
+`store.addons_list` + `store.addons_record`. Local
+records only: no store server, checkout or entitlement
+backend backs them, and nothing is charged, reserved
+with a publisher, granted, downloaded or installed.

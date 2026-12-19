@@ -134,6 +134,20 @@ struct Args {
     autocorrect_options: Option<String>,
     preview_text: Option<String>,
     add_entry: Option<String>,
+    /// `--readability <document>` (Leap-40): goal +
+    /// snapshots + analysis over supplied text.
+    readability: Option<String>,
+    writing_goal: Option<String>,
+    snapshots: Option<String>,
+    analyse_text: Option<String>,
+    record_snapshot: Option<String>,
+    /// `--subtotals <sheet>` (Leap-40): group subtotals
+    /// + outline groups over recorded rows.
+    subtotals: Option<String>,
+    subtotal_function: Option<String>,
+    rows: Option<String>,
+    outline: Option<String>,
+    add_outline: Option<String>,
     confirm: bool,
     revised: Option<String>,
     author: Option<String>,
@@ -201,6 +215,16 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         autocorrect_options: None,
         preview_text: None,
         add_entry: None,
+        readability: None,
+        writing_goal: None,
+        snapshots: None,
+        analyse_text: None,
+        record_snapshot: None,
+        subtotals: None,
+        subtotal_function: None,
+        rows: None,
+        outline: None,
+        add_outline: None,
         confirm: false,
         revised: None,
         author: None,
@@ -308,6 +332,18 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             }
             "--preview-text" => a.preview_text = Some(value("--preview-text", inline, &mut it)?),
             "--add-entry" => a.add_entry = Some(value("--add-entry", inline, &mut it)?),
+            "--readability" => a.readability = Some(value("--readability", inline, &mut it)?),
+            "--writing-goal" => a.writing_goal = Some(value("--writing-goal", inline, &mut it)?),
+            "--snapshots" => a.snapshots = Some(value("--snapshots", inline, &mut it)?),
+            "--analyse-text" => a.analyse_text = Some(value("--analyse-text", inline, &mut it)?),
+            "--record-snapshot" => {
+                a.record_snapshot = Some(value("--record-snapshot", inline, &mut it)?)
+            }
+            "--subtotals" => a.subtotals = Some(value("--subtotals", inline, &mut it)?),
+            "--function" => a.subtotal_function = Some(value("--function", inline, &mut it)?),
+            "--rows" => a.rows = Some(value("--rows", inline, &mut it)?),
+            "--outline" => a.outline = Some(value("--outline", inline, &mut it)?),
+            "--add-outline" => a.add_outline = Some(value("--add-outline", inline, &mut it)?),
             "--confirm" => a.confirm = true,
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
@@ -348,10 +384,12 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.pdf_options.is_none()
         && a.figures_index.is_none()
         && a.autocorrect.is_none()
+        && a.readability.is_none()
+        && a.subtotals.is_none()
         && a.save_sidecar.is_some()
     {
         return Err(
-            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index or --autocorrect"
+            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability or --subtotals"
                 .into(),
         );
     }
@@ -381,6 +419,31 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         return Err(
             "--autocorrect needs --entries trigger>replacement:kind:enabled:uses;...".into(),
         );
+    }
+    if a.readability.is_none()
+        && (a.writing_goal.is_some()
+            || a.snapshots.is_some()
+            || a.analyse_text.is_some()
+            || a.record_snapshot.is_some())
+    {
+        return Err(
+            "--writing-goal/--snapshots/--analyse-text/--record-snapshot need --readability <document>"
+                .into(),
+        );
+    }
+    if a.record_snapshot.is_some() && a.analyse_text.is_none() {
+        return Err("--record-snapshot needs --analyse-text <text> to measure".into());
+    }
+    if a.subtotals.is_none()
+        && (a.subtotal_function.is_some()
+            || a.rows.is_some()
+            || a.outline.is_some()
+            || a.add_outline.is_some())
+    {
+        return Err("--function/--rows/--outline/--add-outline need --subtotals <sheet>".into());
+    }
+    if a.subtotals.is_some() && a.rows.is_none() {
+        return Err("--subtotals needs --rows label:group:value;...".into());
     }
     if a.bibliography.is_none() && (a.sources.is_some() || a.style.is_some() || a.cite.is_some()) {
         return Err("--sources/--style/--cite need --bibliography <document>".into());
@@ -422,9 +485,11 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.pdf_options.is_none()
         && a.insert_section.is_none()
         && a.add_entry.is_none()
+        && a.record_snapshot.is_none()
+        && a.add_outline.is_none()
     {
         return Err(
-            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert or --add-entry"
+            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot or --add-outline"
                 .into(),
         );
     }
@@ -616,6 +681,30 @@ Usage: crabby-office [--app writer|sheets|slides]
                   only --confirm records it.
                   --save-sidecar <dir> records the model
                   (0600)
+  --readability <document>
+                  Readability + writing goals (Leap-40):
+                  --writing-goal words:grade_x10 and
+                  --snapshots label:words:sentences:
+                  grade_x10;... list goal progress;
+                  --analyse-text <text> prints Flesch
+                  ease/grade, long sentences and goal
+                  progress (text measured, never stored);
+                  --record-snapshot <label> with
+                  --analyse-text prints the snapshot and
+                  only --confirm records its counts.
+                  --save-sidecar <dir> records the model
+                  (0600)
+  --subtotals <sheet>
+                  Subtotals + outline (Leap-40): --rows
+                  label:group:value;... with --function
+                  sum|count|average|min|max and
+                  --outline group:level:collapsed;...
+                  list group subtotals, grand total,
+                  visible-row and insert-rows plans;
+                  --add-outline <spec> prints the group
+                  and only --confirm records it.
+                  --save-sidecar <dir> records the model
+                  (0600). No sheet cells are touched
   --help          This text
   --version       Print version and exit
 
@@ -1420,6 +1509,106 @@ fn run_autocorrect(args: &Args) -> i32 {
     }
 }
 
+/// Leap-40: headless `--readability` over the shared
+/// model. Exit 0, 2 refused. Analysis measures supplied
+/// text only; recording a snapshot needs --confirm and
+/// stores counts, never text.
+fn run_readability(args: &Args) -> i32 {
+    let Some(document) = &args.readability else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::readability::ReadabilityBook::parse_spec(
+            document,
+            args.writing_goal.as_deref().unwrap_or_default(),
+            args.snapshots.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(text) = &args.analyse_text {
+            lines.extend(book.analysis_lines(text)?);
+        }
+        if let Some(label) = &args.record_snapshot {
+            let text = args.analyse_text.as_deref().unwrap_or_default();
+            if args.confirm {
+                lines.extend(book.apply_record_text(label, text)?);
+            } else {
+                let analysis = crabby_office::readability::analyse(text)?;
+                lines.push(format!(
+                    "Record plan: snapshot {label:?} with {} word(s), {} sentence(s), grade {:.1} for {document:?}",
+                    analysis.words, analysis.sentences, analysis.grade
+                ));
+                lines.push("plan only: re-run with --confirm to record the snapshot".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::readability::save_readability(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded readability at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: readability refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-40: headless `--subtotals` over the shared
+/// model. Exit 0, 2 refused. Adding an outline group
+/// records only with --confirm; no sheet cells touched.
+fn run_subtotals(args: &Args) -> i32 {
+    let Some(sheet) = &args.subtotals else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::subtotals::SubtotalsBook::parse_spec(
+            sheet,
+            args.subtotal_function.as_deref().unwrap_or_default(),
+            args.rows.as_deref().unwrap_or_default(),
+            args.outline.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        lines.extend(book.insert_plan());
+        if let Some(spec) = &args.add_outline {
+            if args.confirm {
+                lines.extend(book.apply_add_outline(spec)?);
+            } else {
+                let group = crabby_office::subtotals::OutlineGroup::parse_spec(spec)?;
+                lines.push(format!(
+                    "Add plan: outline {:?} at level {} on sheet {sheet:?}",
+                    group.group, group.level
+                ));
+                lines.push("plan only: re-run with --confirm to record the group".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::subtotals::save_subtotals(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded subtotals at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: subtotals refused: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -1469,6 +1658,12 @@ fn main() {
     }
     if args.autocorrect.is_some() {
         std::process::exit(run_autocorrect(&args));
+    }
+    if args.readability.is_some() {
+        std::process::exit(run_readability(&args));
+    }
+    if args.subtotals.is_some() {
+        std::process::exit(run_subtotals(&args));
     }
     if args.print_preview.is_some() || args.export_pdf.is_some() {
         std::process::exit(run_print_model(&args));
@@ -1876,6 +2071,18 @@ fn main() {
         // autotext manager over the labelled demo entries.
         app.mode = AppMode::Writer;
         app.begin_autocorrect();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("readability") {
+        // Screenshot QA (Leap-40): Writer readability +
+        // writing goals over the labelled demo book.
+        app.mode = AppMode::Writer;
+        app.begin_readability();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("subtotals") {
+        // Screenshot QA (Leap-40): Sheets subtotals +
+        // outline over the labelled demo rows.
+        app.mode = AppMode::Sheets;
+        app.begin_subtotals();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

@@ -316,6 +316,20 @@ struct App {
     parental_blocked: Option<String>,
     parental_demo: bool,
     parental_plan_armed: bool,
+    /// Pre-orders dialog (Leap-40): recorded offers +
+    /// reservations; local only, nothing charged.
+    preorder_dialog: bool,
+    preorder_book: PreorderBook,
+    preorder_blocked: Option<String>,
+    preorder_demo: bool,
+    preorder_plan_armed: bool,
+    /// Add-ons dialog (Leap-40): recorded catalog +
+    /// ownership; local only, nothing bought.
+    addons_dialog: bool,
+    addons_book: AddonsBook,
+    addons_blocked: Option<String>,
+    addons_demo: bool,
+    addons_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -599,6 +613,14 @@ impl App {
             Ok(b) => (b.unwrap_or_default(), None),
             Err(e) => (ParentalBook::default(), Some(e)),
         };
+        let (preorder_book, preorder_blocked) = match load_preorder(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (PreorderBook::default(), Some(e)),
+        };
+        let (addons_book, addons_blocked) = match load_addons(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (AddonsBook::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -711,6 +733,16 @@ impl App {
             parental_blocked,
             parental_demo: false,
             parental_plan_armed: false,
+            preorder_dialog: false,
+            preorder_book,
+            preorder_blocked,
+            preorder_demo: false,
+            preorder_plan_armed: false,
+            addons_dialog: false,
+            addons_book,
+            addons_blocked,
+            addons_demo: false,
+            addons_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -1600,6 +1632,82 @@ impl App {
             );
             return;
         }
+        if self.preorder_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "preorder-dialog",
+                HitMeta::button(self.t("preorder_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "preorder-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("preorder_title"),
+                    self.preorder_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "preorder-record",
+                HitMeta::button(self.t("preorder_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "preorder-plan",
+                HitMeta::button(self.t("preorder_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "preorder-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.addons_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "addons-dialog",
+                HitMeta::button(self.t("addons_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "addons-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("addons_title"),
+                    self.addons_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "addons-record",
+                HitMeta::button(self.t("addons_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "addons-plan",
+                HitMeta::button(self.t("addons_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "addons-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -2057,6 +2165,20 @@ impl App {
                             HitMeta::button(self.t("parental_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_preorder {
+                        self.hits.push_semantic(
+                            btn,
+                            "preorder-open",
+                            HitMeta::button(self.t("preorder_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_addons {
+                        self.hits.push_semantic(
+                            btn,
+                            "addons-open",
+                            HitMeta::button(self.t("addons_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -2468,6 +2590,22 @@ impl App {
             }
             "parental-record" => self.parental_record_gui(),
             "parental-plan" => self.parental_plan_gui(),
+            "preorder-open" => self.open_preorder_dialog(),
+            "preorder-close" => {
+                self.preorder_dialog = false;
+                self.preorder_plan_armed = false;
+                self.pending_focus = Some("preorder-open".into());
+            }
+            "preorder-record" => self.preorder_record_gui(),
+            "preorder-plan" => self.preorder_plan_gui(),
+            "addons-open" => self.open_addons_dialog(),
+            "addons-close" => {
+                self.addons_dialog = false;
+                self.addons_plan_armed = false;
+                self.pending_focus = Some("addons-open".into());
+            }
+            "addons-record" => self.addons_record_gui(),
+            "addons-plan" => self.addons_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -2589,6 +2727,10 @@ impl App {
                     self.activate("editorial-close");
                 } else if self.parental_dialog {
                     self.activate("parental-close");
+                } else if self.preorder_dialog {
+                    self.activate("preorder-close");
+                } else if self.addons_dialog {
+                    self.activate("addons-close");
                 } else if self.wishlist_dialog {
                     self.activate("wishlist-close");
                 } else if self.batch_dialog {
@@ -4704,6 +4846,286 @@ impl App {
                 .into();
     }
 
+    fn open_preorder_dialog(&mut self) {
+        self.preorder_dialog = true;
+        self.preorder_plan_armed = false;
+        self.status = self.t("preorder_status").to_string();
+        self.pending_focus = Some("preorder-record".into());
+    }
+
+    fn preorder_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("preorder_note").to_string()];
+        if let Some(blocked) = &self.preorder_blocked {
+            lines.push(format!(
+                "Preorder file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.preorder_book.lines(6));
+        lines
+    }
+
+    /// Reserve the selected app, recording a local open
+    /// offer for it first when none exists. Demo refuses;
+    /// nothing is charged.
+    fn preorder_record_gui(&mut self) {
+        if self.preorder_demo {
+            self.status =
+                "Demo preorder preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.preorder_blocked {
+            self.status = format!("Preorder file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let selected = self.selected.clone();
+        if self.preorder_book.get(&selected).is_none() {
+            if let Err(e) = self.preorder_book.record_offer(Offer {
+                app_id: selected.clone(),
+                title: selected.clone(),
+                release_date: "2027-06-01".into(),
+                price_cents: 1999,
+                deposit_cents: 0,
+                currency: "USD".into(),
+                state: OfferState::Open,
+            }) {
+                self.status = format!("Preorder refused: {e}");
+                return;
+            }
+        }
+        let result = self
+            .preorder_book
+            .reserve(&selected, "standard", false)
+            .and_then(|lines| save_preorder(&self.home, &self.preorder_book).map(|_| lines));
+        match result {
+            Ok(lines) => {
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Preorder refused: {e}"),
+        }
+    }
+
+    /// Two-step release plan for the selected app (or the
+    /// first offer). Demo refuses; plan only.
+    fn preorder_plan_gui(&mut self) {
+        if self.preorder_demo {
+            self.status =
+                "Demo preorder preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.preorder_blocked {
+            self.status = format!("Preorder file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(offer) = self
+            .preorder_book
+            .get(&self.selected)
+            .or_else(|| self.preorder_book.offers.first())
+        else {
+            self.status =
+                "Preorder refused: no offers recorded yet; record one via --preorder-offer".into();
+            return;
+        };
+        let app_id = offer.app_id.clone();
+        // Civil date from unix days (Howard Hinnant's
+        // algorithm), so the plan compares against today.
+        let days = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() / 86_400)
+            .unwrap_or(0)) as i64;
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if month <= 2 { y + 1 } else { y };
+        let today = format!("{year:04}-{month:02}-{day:02}");
+        if !self.preorder_plan_armed {
+            match self.preorder_book.release_plan(&app_id, &today) {
+                Ok(_) => {
+                    self.preorder_plan_armed = true;
+                    self.status = format!(
+                        "Review the release plan for {app_id:?}, then confirm to show readiness. Local only; nothing is charged or downloaded."
+                    );
+                }
+                Err(e) => self.status = format!("Preorder refused: {e}"),
+            }
+            return;
+        }
+        self.preorder_plan_armed = false;
+        match self.preorder_book.release_plan(&app_id, &today) {
+            Ok(lines) => {
+                self.status = lines
+                    .iter()
+                    .find(|l| l.contains("due on release") || l.contains("No live"))
+                    .cloned()
+                    .unwrap_or_else(|| lines.join(" "));
+            }
+            Err(e) => self.status = format!("Preorder refused: {e}"),
+        }
+    }
+
+    fn seed_preorder_demo(&mut self) {
+        self.persisted = false;
+        self.preorder_demo = true;
+        self.preorder_book = PreorderBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_preorder_dialog();
+        self.status =
+            "Demo preorder preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_addons_dialog(&mut self) {
+        self.addons_dialog = true;
+        self.addons_plan_armed = false;
+        self.status = self.t("addons_status").to_string();
+        self.pending_focus = Some("addons-record".into());
+    }
+
+    fn addons_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("addons_note").to_string()];
+        if let Some(blocked) = &self.addons_blocked {
+            lines.push(format!(
+                "Addons file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.addons_book.lines(6));
+        lines
+    }
+
+    /// Wishlist the first listed addon for the selected
+    /// app, recording one first when none exists. Demo
+    /// refuses; nothing is bought.
+    fn addons_record_gui(&mut self) {
+        if self.addons_demo {
+            self.status =
+                "Demo addons preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.addons_blocked {
+            self.status = format!("Addons file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let selected = self.selected.clone();
+        if !self
+            .addons_book
+            .addons
+            .iter()
+            .any(|a| a.app_id.eq_ignore_ascii_case(&selected))
+        {
+            if let Err(e) = self.addons_book.record_addon(Addon {
+                id: format!("{selected}-extra"),
+                app_id: selected.clone(),
+                title: "Extra content".into(),
+                kind: AddonKind::ContentPack,
+                price_cents: 499,
+                currency: "USD".into(),
+                requires_version: "1.0".into(),
+                state: AddonState::Listed,
+            }) {
+                self.status = format!("Addons refused: {e}");
+                return;
+            }
+        }
+        let Some(addon_id) = self
+            .addons_book
+            .addons
+            .iter()
+            .find(|a| a.app_id.eq_ignore_ascii_case(&selected) && a.state == AddonState::Listed)
+            .map(|a| a.id.clone())
+        else {
+            self.status =
+                "Addons refused: no listed addon for the selected app; record one via --addon-record"
+                    .into();
+            return;
+        };
+        let result = self
+            .addons_book
+            .set_ownership(&addon_id, OwnershipState::Wishlist)
+            .and_then(|lines| save_addons(&self.home, &self.addons_book).map(|_| lines));
+        match result {
+            Ok(lines) => {
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Addons refused: {e}"),
+        }
+    }
+
+    /// Two-step complete-the-collection quote for the
+    /// selected app (or the first addon's base app).
+    /// Demo refuses; quote only.
+    fn addons_plan_gui(&mut self) {
+        if self.addons_demo {
+            self.status =
+                "Demo addons preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.addons_blocked {
+            self.status = format!("Addons file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let app_id = if self
+            .addons_book
+            .addons
+            .iter()
+            .any(|a| a.app_id.eq_ignore_ascii_case(&self.selected))
+        {
+            self.selected.clone()
+        } else if let Some(first) = self.addons_book.addons.first() {
+            first.app_id.clone()
+        } else {
+            self.status =
+                "Addons refused: no addons recorded yet; record one via --addon-record".into();
+            return;
+        };
+        if !self.addons_plan_armed {
+            match self.addons_book.collection_quote(&app_id) {
+                Ok(_) => {
+                    self.addons_plan_armed = true;
+                    self.status = format!(
+                        "Review the collection quote for {app_id:?}, then confirm to show the total. Local only; nothing is bought."
+                    );
+                }
+                Err(e) => self.status = format!("Addons refused: {e}"),
+            }
+            return;
+        }
+        self.addons_plan_armed = false;
+        match self.addons_book.collection_quote(&app_id) {
+            Ok(lines) => {
+                self.status = lines
+                    .iter()
+                    .find(|l| {
+                        l.starts_with("Total to complete") || l.starts_with("Collection complete")
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| lines.join(" "));
+            }
+            Err(e) => self.status = format!("Addons refused: {e}"),
+        }
+    }
+
+    fn seed_addons_demo(&mut self) {
+        self.persisted = false;
+        self.addons_demo = true;
+        self.addons_book = AddonsBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_addons_dialog();
+        self.status =
+            "Demo addons preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
     fn open_batch_dialog(&mut self) {
         self.batch_dialog = true;
         self.batch_pending = None;
@@ -6717,6 +7139,8 @@ struct Layout {
     detail_compat: Option<Rect>,
     detail_editorial: Option<Rect>,
     detail_parental: Option<Rect>,
+    detail_preorder: Option<Rect>,
+    detail_addons: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -6777,6 +7201,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_compat = None;
     let mut detail_editorial = None;
     let mut detail_parental = None;
+    let mut detail_preorder = None;
+    let mut detail_addons = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -6807,6 +7233,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_compat = Some(Rect::new(cx + 128.0, top_h() + 296.0, 220.0, 38.0));
         detail_editorial = Some(Rect::new(cx + 360.0, top_h() + 296.0, 220.0, 38.0));
         detail_parental = Some(Rect::new(cx + 592.0, top_h() + 296.0, 212.0, 38.0));
+        detail_preorder = Some(Rect::new(cx + 128.0, top_h() + 342.0, 220.0, 38.0));
+        detail_addons = Some(Rect::new(cx + 360.0, top_h() + 342.0, 220.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -6893,6 +7321,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_compat,
         detail_editorial,
         detail_parental,
+        detail_preorder,
+        detail_addons,
         check_updates,
         updates_btn,
         channel_btn,
@@ -7208,6 +7638,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.parental_dialog {
         draw_parental_dialog(app, text, &mut p, w, h);
+    }
+    if app.preorder_dialog {
+        draw_preorder_dialog(app, text, &mut p, w, h);
+    }
+    if app.addons_dialog {
+        draw_addons_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -7822,6 +8258,42 @@ fn draw_parental_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         [
             (app.t("parental_record"), false),
             (app.t("parental_plan"), app.parental_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_preorder_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "preorder_title",
+        "preorder_note",
+        &app.preorder_lines(),
+        [
+            (app.t("preorder_record"), false),
+            (app.t("preorder_plan"), app.preorder_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_addons_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "addons_title",
+        "addons_note",
+        &app.addons_lines(),
+        [
+            (app.t("addons_record"), false),
+            (app.t("addons_plan"), app.addons_plan_armed),
             (app.t("host_close"), false),
         ],
     );
@@ -8839,6 +9311,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_parental {
         draw_button(p, text, app, btn, app.t("parental_open"), false);
     }
+    if let Some(btn) = lay.detail_preorder {
+        draw_button(p, text, app, btn, app.t("preorder_open"), false);
+    }
+    if let Some(btn) = lay.detail_addons {
+        draw_button(p, text, app, btn, app.t("addons_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -9061,7 +9539,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -9221,6 +9699,49 @@ Usage:
                [--home <dir>] (two-step decision;
                --confirm records it, re-deciding
                refuses)
+  crabby-store --preorder [--home <dir>]
+               (Leap-40 recorded pre-order offers and
+               local reservations; nothing charged,
+               reserved with a publisher or downloaded)
+  crabby-store --preorder-offer <spec> [--home <dir>]
+               (record app-id|title|YYYY-MM-DD|
+               price-cents|deposit-cents|currency|
+               announced|open|closed|released|
+               cancelled; deposit over price refuses)
+  crabby-store --preorder-reserve <app-id>
+               [--edition <name>] [--auto-download]
+               [--home <dir>] (reserve an open offer
+               locally; duplicate live reservations
+               refuse, nothing charged)
+  crabby-store --preorder-cancel <app-id> [--home <dir>]
+  crabby-store --preorder-plan <app-id>
+               --today YYYY-MM-DD [--home <dir>]
+               (release readiness + amount due; plan
+               only)
+  crabby-store --preorder-transition <app-id>
+               --state <state> [--confirm]
+               [--home <dir>] (two-step local state
+               change; illegal transitions refuse)
+  crabby-store --addons [--home <dir>]
+               (Leap-40 recorded add-on catalog and
+               ownership; nothing bought or installed)
+  crabby-store --addon-record <spec> [--home <dir>]
+               (record id|app-id|title|dlc|content-
+               pack|season-pass|theme|soundtrack|
+               price-cents|currency|requires-version|
+               listed|unlisted|retired)
+  crabby-store --addon-own <addon-id>
+               --state owned|wishlist|refunded
+               [--confirm] [--home <dir>] (two-step
+               ownership record; unlisted addons
+               cannot become owned)
+  crabby-store --addons-quote <app-id> [--home <dir>]
+               (complete-the-collection quote with
+               exact missing total; quote only)
+  crabby-store --addon-plan <addon-id>
+               [--installed-version <version>]
+               [--home <dir>] (install plan naming the
+               exact base-version requirement)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -11134,6 +11655,123 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--preorder")
+            || has("--preorder-offer")
+            || has("--preorder-reserve")
+            || has("--preorder-cancel")
+            || has("--preorder-transition")
+            || has("--preorder-plan")
+        {
+            // Leap-40: recorded pre-order offers +
+            // reservations; local only, nothing charged.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_preorder(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--preorder-offer") {
+                let line = book.record_offer(Offer::parse_spec(spec)?)?;
+                save_preorder(&home, &book)?;
+                println!("recorded {line}");
+            }
+            if let Some(app_id) = arg_value(args, "--preorder-reserve") {
+                let edition = arg_value(args, "--edition").unwrap_or("standard");
+                for line in book.reserve(app_id, edition, has("--auto-download"))? {
+                    println!("{line}");
+                }
+                save_preorder(&home, &book)?;
+            }
+            if let Some(app_id) = arg_value(args, "--preorder-cancel") {
+                for line in book.cancel_reservation(app_id)? {
+                    println!("{line}");
+                }
+                save_preorder(&home, &book)?;
+            }
+            if let Some(app_id) = arg_value(args, "--preorder-plan") {
+                let today =
+                    arg_value(args, "--today").ok_or("--preorder-plan needs --today YYYY-MM-DD")?;
+                for line in book.release_plan(app_id, today)? {
+                    println!("{line}");
+                }
+                println!("plan only: nothing was charged or downloaded");
+                return Ok(());
+            }
+            if let Some(app_id) = arg_value(args, "--preorder-transition") {
+                let next = OfferState::parse(arg_value(args, "--state").ok_or(
+                    "--preorder-transition needs --state announced|open|closed|released|cancelled",
+                )?)?;
+                if has("--confirm") {
+                    for line in book.transition_offer(app_id, next)? {
+                        println!("{line}");
+                    }
+                    save_preorder(&home, &book)?;
+                } else {
+                    println!(
+                        "plan only: re-run with --confirm to move {app_id:?} to {} locally",
+                        next.key()
+                    );
+                    return Ok(());
+                }
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--addons")
+            || has("--addon-record")
+            || has("--addon-own")
+            || has("--addons-quote")
+            || has("--addon-plan")
+        {
+            // Leap-40: recorded add-on catalog + ownership;
+            // local only, nothing bought or installed.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_addons(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--addon-record") {
+                let line = book.record_addon(Addon::parse_spec(spec)?)?;
+                save_addons(&home, &book)?;
+                println!("recorded {line}");
+            }
+            if let Some(addon_id) = arg_value(args, "--addon-own") {
+                let state = OwnershipState::parse(
+                    arg_value(args, "--state")
+                        .ok_or("--addon-own needs --state owned|wishlist|refunded")?,
+                )?;
+                if has("--confirm") {
+                    for line in book.set_ownership(addon_id, state)? {
+                        println!("{line}");
+                    }
+                    save_addons(&home, &book)?;
+                } else {
+                    println!(
+                        "plan only: re-run with --confirm to mark {addon_id:?} as {} locally",
+                        state.key()
+                    );
+                    return Ok(());
+                }
+            }
+            if let Some(app_id) = arg_value(args, "--addons-quote") {
+                for line in book.collection_quote(app_id)? {
+                    println!("{line}");
+                }
+                println!("quote only: nothing was bought");
+                return Ok(());
+            }
+            if let Some(addon_id) = arg_value(args, "--addon-plan") {
+                let version = arg_value(args, "--installed-version").unwrap_or("");
+                for line in book.install_plan(addon_id, version)? {
+                    println!("{line}");
+                }
+                println!("plan only: nothing was installed");
+                return Ok(());
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -11730,6 +12368,17 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--parental-check",
         "--parental-request",
         "--parental-approve",
+        "--preorder",
+        "--preorder-offer",
+        "--preorder-reserve",
+        "--preorder-cancel",
+        "--preorder-plan",
+        "--preorder-transition",
+        "--addons",
+        "--addon-record",
+        "--addon-own",
+        "--addons-quote",
+        "--addon-plan",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -11820,6 +12469,8 @@ fn main() {
                     Some("compat") => View::Detail,
                     Some("editorial") => View::Detail,
                     Some("parental") => View::Detail,
+                    Some("preorder") => View::Detail,
+                    Some("addons") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -12028,6 +12679,16 @@ fn main() {
         // Labeled demo fixture with the parental dialog
         // up; recording refuses, nothing persists.
         app.seed_parental_demo();
+    }
+    if args.iter().any(|a| a == "preorder") {
+        // Labeled demo fixture with the preorder dialog
+        // up; recording refuses, nothing persists.
+        app.seed_preorder_demo();
+    }
+    if args.iter().any(|a| a == "addons") {
+        // Labeled demo fixture with the addons dialog
+        // up; recording refuses, nothing persists.
+        app.seed_addons_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -14001,6 +14662,59 @@ mod gui_wiring_tests {
         app.compat_record_gui();
         assert!(app.status.contains("unknown"), "{}", app.status);
         assert!(!compat_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap40_preorder_and_addons_dialogs_demo_refuse_and_verdicts() {
+        let (mut app, dir) = a11y_app("leap40-preorder-addons");
+        app.seed_preorder_demo();
+        assert!(app.preorder_dialog);
+        assert_eq!(app.preorder_book.offers.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"preorder-dialog"), "{ids:?}");
+        assert!(ids.contains(&"preorder-plan"), "{ids:?}");
+        app.activate("preorder-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!preorder_path(&dir).exists());
+        app.activate("preorder-close");
+        assert!(!app.preorder_dialog);
+        // Real release plan over recorded facts: two-step.
+        app.preorder_demo = false;
+        app.preorder_book = PreorderBook::demo();
+        app.selected = "com.example.starforge".into();
+        app.preorder_plan_gui();
+        assert!(app.preorder_plan_armed);
+        app.preorder_plan_gui();
+        assert!(app.status.contains("due on release"), "{}", app.status);
+        assert!(!preorder_path(&dir).exists());
+
+        app.seed_addons_demo();
+        assert!(app.addons_dialog);
+        assert_eq!(app.addons_book.addons.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"addons-dialog"), "{ids:?}");
+        assert!(ids.contains(&"addons-plan"), "{ids:?}");
+        app.activate("addons-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!addons_path(&dir).exists());
+        app.activate("addons-close");
+        assert!(!app.addons_dialog);
+        // Real collection quote: exact missing total.
+        app.addons_demo = false;
+        app.addons_book = AddonsBook::demo();
+        app.selected = "com.example.starforge".into();
+        app.addons_plan_gui();
+        assert!(app.addons_plan_armed);
+        app.addons_plan_gui();
+        assert!(
+            app.status.contains("Total to complete: USD 39.98"),
+            "{}",
+            app.status
+        );
+        assert!(!addons_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2340,6 +2340,83 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-40 readability/subtotals/hooks/media-rotation/preorder/addons (2026-12-19, chief/bos-next25)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 308 lib + 27 bin passed;
+      crabby-office 283 lib + 3 bin passed; crabby-store
+      241 lib + 39 bin passed; crabby-agent catalog pin
+      850 measured (838 base 624cb95d + 12 Leap-40 verbs,
+      measured from pin-test failure left=850 before the
+      pin update, then pin test passed).
+      New tests: readability 3 + subtotals 3 + office
+      GUI 1, hooks 3 + media_rotation 3, preorder 3 +
+      addons 3 + store GUI 1.
+      Re-runs disclosed: first scoped run failed office
+      subtotals orphan-rollback + Sheets Data ribbon
+      freeze-hit (Subtotals button overflowed the Data
+      group; moved to Sheets Home Formulas); office+store
+      suites re-run once after fixes (283+3 / 241+39
+      passed), subtotals module tests re-run once after
+      the insert-plan sheet-row label fix (3 passed),
+      backup suite re-run once after the health-dialog
+      scroll fix (308+27 passed).
+      Light/Dark/Glass renders visually read (18):
+      office-readability, office-subtotals,
+      backup-job-hooks, backup-media-rotation (health
+      dialog scrolled to the Leap-40 sections; wheel +
+      PageUp/PageDown scroll added so sections past the
+      fold are reachable, not truncated), store-preorder,
+      store-addons trios (Glass modals opaque, no
+      overlap/truncation of controls); gallery recount
+      exact: header == refs == disk == TOC == 2316
+      (Backup 102, Office 117, Store 99).
+      CLI smoke: office --readability analysis + record
+      plan + --confirm sidecar, password= text refusal
+      (exit 2), readability.txt 0600; --subtotals group
+      sums + insert plan, add-outline plan + --confirm,
+      orphan outline refusal (exit 2), subtotals.txt
+      0600; backup --job-hooks add + pre plan + enable
+      flip, rm -rf and shell-metacharacter refusals
+      (exit 2), job-hooks.txt 0600; --media-rotation add
+      + next-medium plan + transition, retired->available
+      refusal (exit 2), media-rotation.txt 0600; store
+      --preorder-offer/-reserve/-plan (USD 49.99 due),
+      2027-02-30 refusal, transition plan,
+      preorder.txt 0600; --addon-record/-own plan +
+      --confirm, collection quote, base-version install
+      plan blockers, addons.txt 0600.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      8 Leap-40 p1 BOS verbs are present on both sides
+      (office readability/subtotals verbs are in the main
+      catalog).
+- [ ] Office readability + subtotals: OOXML/ODF interop
+      (readability/outline/subtotal parts extraction),
+      real document/sheet data sources in the GUI (demo
+      today), dictionary syllable counts; live-host bus
+      grants for writer_readability* and
+      sheets_subtotals*; real pointer/screen reader/
+      high-DPI, native-speaker review of es/fr/de
+- [ ] Backup hooks + media rotation: daemon/service
+      hook execution with timeout/failure enforcement,
+      real media handling (mount/label/eject, capacity
+      measurement), real targets/restores on
+      Windows/macOS/Linux; live-host bus grant/
+      confirmation for job_hooks_record and
+      media_rotation_record; real pointer/screen reader/
+      high-DPI, native review
+- [ ] Store preorder + addons: production Store
+      server/signing/checkout, real publisher
+      reservations, entitlement/download/install
+      backend (local records only today); live-host bus
+      grants; real pointer/screen reader/high-DPI,
+      native review
+
 ## Backup + Office + Store Leap-39 figures-index/autocorrect/restore-remap/job-deps/editorial/parental (2026-12-19, chief/bos-next24)
 - [x] Offline evidence (2026-12-19, cargo --offline -j2,
       debuginfo=0): crabby-backup 302 lib + 27 bin passed;

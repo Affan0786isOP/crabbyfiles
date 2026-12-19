@@ -414,3 +414,13 @@ Honest limits / not yet:
   the daemon/service yet (order/critical-path are plans
   over recorded estimates). Real restore execution and
   scheduler enforcement remain owed.
+
+- Leap-40 job hooks and media rotation are recorded
+  plans (0600 books beside one job): hooks record
+  pre/post/on-failure program labels with env names only
+  (shell metacharacters and secret-shaped material
+  refuse) but nothing executes them and the daemon does
+  not run hooks yet; media rotation records pool facts
+  (capacity/state/last-used) and a next-media plan but
+  probes no drive and mounts/writes/ejects nothing.
+  Hook execution and media handling remain owed.

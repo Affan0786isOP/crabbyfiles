@@ -260,8 +260,10 @@ pub use signing::{
     SIGNATURE_NAME,
 };
 pub mod backup_set;
+pub mod hooks;
 pub mod job_deps;
 pub mod job_templates;
+pub mod media_rotation;
 pub mod recovery_kit;
 pub mod restore_remap;
 pub mod shared_store;
@@ -275,11 +277,16 @@ pub use backup_set::{
     backup_sets_path, load_backup_sets, save_backup_sets, BackupSet, BackupSets, ConflictStrategy,
     SetJob,
 };
+pub use hooks::{hooks_path, load_hooks, save_hooks, Hook, HookFailure, HookPhase, HooksBook};
 pub use job_deps::{
     job_deps_path, load_job_deps, save_job_deps, JobDepsBook, JobNode as DepJobNode,
 };
 pub use job_templates::{
     job_templates_path, load_job_templates, save_job_templates, JobTemplate, JobTemplates,
+};
+pub use media_rotation::{
+    load_media_rotation, media_rotation_path, save_media_rotation, MediaItem, MediaKind,
+    MediaRotationBook, MediaState,
 };
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
@@ -5598,6 +5605,25 @@ pub struct Args {
     pub deps_add: Option<String>,
     pub deps_link: Option<String>,
     pub deps_order: bool,
+    /// `--job-hooks <dir>` (Leap-40): list recorded job
+    /// hooks; with `--hook-add <spec>` record one, with
+    /// `--hook-plan <phase>` print the run-order plan,
+    /// with `--hook-enable <id>=yes|no` flip one hook.
+    /// Plan only: nothing executes.
+    pub job_hooks: Option<String>,
+    pub hook_add: Option<String>,
+    pub hook_plan: Option<String>,
+    pub hook_enable: Option<String>,
+    /// `--media-rotation <dir>` (Leap-40): list the
+    /// recorded media pool; with `--media-add <spec>`
+    /// record one item, with `--media-next <day>` print
+    /// the next-media plan, with
+    /// `--media-transition <id>=<state>` move one item.
+    /// Recorded facts only: no drive is probed.
+    pub media_rotation: Option<String>,
+    pub media_add: Option<String>,
+    pub media_next: Option<String>,
+    pub media_transition: Option<String>,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -6287,7 +6313,15 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--remap-plan"
             | "--job-deps"
             | "--deps-add"
-            | "--deps-link" => {
+            | "--deps-link"
+            | "--job-hooks"
+            | "--hook-add"
+            | "--hook-plan"
+            | "--hook-enable"
+            | "--media-rotation"
+            | "--media-add"
+            | "--media-next"
+            | "--media-transition" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6328,6 +6362,14 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--job-deps" => a.job_deps = Some(v),
                     "--deps-add" => a.deps_add = Some(v),
                     "--deps-link" => a.deps_link = Some(v),
+                    "--job-hooks" => a.job_hooks = Some(v),
+                    "--hook-add" => a.hook_add = Some(v),
+                    "--hook-plan" => a.hook_plan = Some(v),
+                    "--hook-enable" => a.hook_enable = Some(v),
+                    "--media-rotation" => a.media_rotation = Some(v),
+                    "--media-add" => a.media_add = Some(v),
+                    "--media-next" => a.media_next = Some(v),
+                    "--media-transition" => a.media_transition = Some(v),
                     "--window-bytes" => {
                         a.window_bytes = Some(v.parse().map_err(|_| {
                             BackupError::Invalid(format!(
@@ -6554,6 +6596,47 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             return invalid("--deps-link wants <job>=<dependency>");
         }
     }
+    if a.job_hooks.is_none()
+        && (a.hook_add.is_some() || a.hook_plan.is_some() || a.hook_enable.is_some())
+    {
+        return invalid("--hook-add/--hook-plan/--hook-enable need --job-hooks <dir>");
+    }
+    if let Some(spec) = &a.hook_add {
+        crate::hooks::Hook::parse_spec(spec).map_err(BackupError::Invalid)?;
+    }
+    if let Some(phase) = &a.hook_plan {
+        crate::hooks::HookPhase::parse(phase).map_err(BackupError::Invalid)?;
+    }
+    if let Some(enable) = &a.hook_enable {
+        let Some((id, flag)) = enable.split_once('=') else {
+            return invalid("--hook-enable wants <hook-id>=yes|no");
+        };
+        if id.trim().is_empty() || !matches!(flag.trim(), "yes" | "no") {
+            return invalid("--hook-enable wants <hook-id>=yes|no");
+        }
+    }
+    if a.media_rotation.is_none()
+        && (a.media_add.is_some() || a.media_next.is_some() || a.media_transition.is_some())
+    {
+        return invalid("--media-add/--media-next/--media-transition need --media-rotation <dir>");
+    }
+    if let Some(spec) = &a.media_add {
+        crate::media_rotation::MediaItem::parse_spec(spec).map_err(BackupError::Invalid)?;
+    }
+    if let Some(day) = &a.media_next {
+        day.parse::<u64>().map_err(|_| {
+            BackupError::Invalid(format!("--media-next wants a day number, got {day:?}"))
+        })?;
+    }
+    if let Some(transition) = &a.media_transition {
+        let Some((id, state)) = transition.split_once('=') else {
+            return invalid("--media-transition wants <media-id>=<state>");
+        };
+        if id.trim().is_empty() {
+            return invalid("--media-transition wants <media-id>=<state>");
+        }
+        crate::media_rotation::MediaState::parse(state).map_err(BackupError::Invalid)?;
+    }
     if let Some(spec) = &a.target_record {
         crate::target_health::parse_target_spec(spec).map_err(BackupError::Invalid)?;
     }
@@ -6659,7 +6742,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -6795,6 +6878,30 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    Plan only: nothing is scheduled or
                    run and the daemon does not enforce
                    these dependencies yet
+  --job-hooks <dir> [--hook-add <spec>]
+                   [--hook-plan pre|post|on-failure]
+                   [--hook-enable <hook-id>=yes|no]
+                   Recorded job hooks (Leap-40). Spec:
+                   id|phase|program|timeout|abort|
+                   continue|enabled|env-names (names
+                   only, values refuse; shell
+                   metacharacters refuse). --hook-add
+                   records one hook; --hook-plan prints
+                   the exact run-order plan. Plan only:
+                   nothing is executed and the daemon
+                   does not run hooks yet
+  --media-rotation <dir> [--media-add <spec>]
+                   [--media-next <day>]
+                   [--media-transition <id>=<state>]
+                   Recorded media pool (Leap-40). Spec:
+                   id|label|tape|disk|usb|capacity-gb|
+                   available|in-use|offsite|retired|
+                   last-used-day|writes. --media-add
+                   records one item; --media-next prints
+                   the next-media plan (oldest available
+                   first, offsite-due warnings). Recorded
+                   facts only: no drive is probed and
+                   nothing is mounted or ejected
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]

@@ -493,6 +493,10 @@ struct App {
     status: String,
     dialog: bool,
     health_dialog: bool,
+    /// Leap-40: health-dialog line scroll (wheel /
+    /// PageUp / PageDown); sections past the fold stay
+    /// reachable instead of truncated.
+    health_scroll: usize,
     policy: ConflictPolicy,
     /// Real demo snapshot (temp folder), once the user runs one.
     demo_snapshot: Option<PathBuf>,
@@ -605,6 +609,14 @@ struct App {
     /// graph node; demo refuses, runs nothing.
     deps_pending: bool,
     deps_note: String,
+    /// Job hooks (Leap-40) in the health dialog: two-step
+    /// record of a pre-job hook; demo refuses, runs nothing.
+    hooks_pending: bool,
+    hooks_note: String,
+    /// Media rotation (Leap-40) in the health dialog:
+    /// two-step record of one media item; demo refuses.
+    media_pending: bool,
+    media_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -683,6 +695,7 @@ impl App {
             status,
             dialog: false,
             health_dialog: false,
+            health_scroll: 0,
             policy: ConflictPolicy::KeepBoth,
             demo_snapshot: None,
             demo_summary: None,
@@ -735,6 +748,10 @@ impl App {
             remap_note: String::new(),
             deps_pending: false,
             deps_note: String::new(),
+            hooks_pending: false,
+            hooks_note: String::new(),
+            media_pending: false,
+            media_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1869,6 +1886,16 @@ impl App {
                 HitMeta::button(tr(&self.locale, "health.deps_record", &[])),
             );
             self.hits.push_semantic(
+                health_hooks_rect(d),
+                "health-hooks-record",
+                HitMeta::button(tr(&self.locale, "health.hooks_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_media_rect(d),
+                "health-media-record",
+                HitMeta::button(tr(&self.locale, "health.media_record", &[])),
+            );
+            self.hits.push_semantic(
                 health_close_rect(d),
                 "health-close",
                 HitMeta::button(tr(&self.locale, "a11y.close_health", &[])).shortcut("Esc"),
@@ -2255,6 +2282,7 @@ impl App {
             }
             "health-open" => {
                 self.health_dialog = true;
+                self.health_scroll = 0;
                 self.status = tr(&self.locale, "status.health_open", &[]);
                 self.pending_focus = Some("health-close".into());
             }
@@ -2277,6 +2305,8 @@ impl App {
                 self.set_pending = false;
                 self.remap_pending = false;
                 self.deps_pending = false;
+                self.hooks_pending = false;
+                self.media_pending = false;
                 self.pending_focus = Some("health-open".into());
             }
             "health-target-check" => self.target_check_action(),
@@ -2284,6 +2314,8 @@ impl App {
             "health-set-export" => self.set_export_action(),
             "health-remap-record" => self.remap_record_action(),
             "health-deps-record" => self.deps_record_action(),
+            "health-hooks-record" => self.hooks_record_action(),
+            "health-media-record" => self.media_record_action(),
             "bundle-open" => self.open_bundle(),
             "bundle-close" => {
                 self.bundle_dialog = false;
@@ -2926,6 +2958,14 @@ impl App {
                         A11yKey::End
                     });
                     self.after_focus_move(outcome);
+                }
+                true
+            }
+            Key::PageDown | Key::PageUp if self.health_dialog => {
+                if key == Key::PageDown {
+                    self.health_scroll = self.health_scroll.saturating_add(10);
+                } else {
+                    self.health_scroll = self.health_scroll.saturating_sub(10);
                 }
                 true
             }
@@ -4595,6 +4635,180 @@ impl App {
         }
     }
 
+    /// Leap-40 job-hook lines for the health dialog.
+    fn hooks_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.hooks_title", &[])];
+        if !self.real {
+            let book = HooksBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.hooks_demo", &[]),
+                book.summary()
+            ));
+            if let Ok(plan) = book.run_plan("pre") {
+                if let Some(step) = plan.iter().find(|l| l.contains("[pre]")) {
+                    lines.push(step.trim().to_string());
+                }
+            }
+        } else {
+            let job = self.selected_job();
+            match load_hooks(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No job hooks recorded for job {} yet; recording stores a plan only and executes nothing.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!("Job-hooks file refused ({e}); not overwriting it.")),
+            }
+        }
+        if !self.hooks_note.is_empty() {
+            lines.push(self.hooks_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-40: two-step record of a pre-job hook for the
+    /// selected job. Demo refuses; executes nothing.
+    fn hooks_record_action(&mut self) {
+        if !self.real {
+            self.hooks_note =
+                "Demo hooks preview (in-memory only): recording is disabled and nothing persists or runs."
+                    .into();
+            self.status = self.hooks_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_hooks(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.hooks_note = format!("Job-hooks file refused ({e}); not overwriting it.");
+                self.status = self.hooks_note.clone();
+                return;
+            }
+        };
+        let hook = Hook {
+            id: "pre-job-check".into(),
+            phase: HookPhase::Pre,
+            program: "/usr/local/bin/pre-job-check".into(),
+            timeout_secs: 60,
+            on_failure: HookFailure::Abort,
+            enabled: true,
+            env_names: vec!["BACKUP_JOB".into()],
+        };
+        if !self.hooks_pending {
+            self.hooks_pending = true;
+            self.hooks_note = format!(
+                "Review: record pre-job hook {:?} ({}) for job {:?} (plan only, executes nothing). Then confirm.",
+                hook.id, hook.program, job.name
+            );
+            self.status = self.hooks_note.clone();
+            return;
+        }
+        self.hooks_pending = false;
+        match book
+            .record(hook)
+            .and_then(|line| save_hooks(&job.job_dir(), &book).map(|_| line))
+        {
+            Ok(line) => {
+                self.hooks_note = format!("Recorded {line} (plan only; nothing executes)");
+                self.status = self.hooks_note.clone();
+            }
+            Err(e) => {
+                self.hooks_note = format!("Job hooks refused: {e}");
+                self.status = self.hooks_note.clone();
+            }
+        }
+    }
+
+    /// Leap-40 media-rotation lines for the health dialog.
+    fn media_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.media_title", &[])];
+        if !self.real {
+            let book = MediaRotationBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.media_demo", &[]),
+                book.summary()
+            ));
+            if let Some(next) = book
+                .next_plan(19010)
+                .iter()
+                .find(|l| l.starts_with("Next medium:"))
+            {
+                lines.push(next.clone());
+            }
+        } else {
+            let job = self.selected_job();
+            match load_media_rotation(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No media pool recorded for job {} yet; recording stores facts only and probes no drive.",
+                    job.id
+                )),
+                Err(e) => {
+                    lines.push(format!("Media-rotation file refused ({e}); not overwriting it."))
+                }
+            }
+        }
+        if !self.media_note.is_empty() {
+            lines.push(self.media_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-40: two-step record of one media item for the
+    /// selected job. Demo refuses; probes nothing.
+    fn media_record_action(&mut self) {
+        if !self.real {
+            self.media_note =
+                "Demo media preview (in-memory only): recording is disabled and nothing persists or is probed."
+                    .into();
+            self.status = self.media_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_media_rotation(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.media_note = format!("Media-rotation file refused ({e}); not overwriting it.");
+                self.status = self.media_note.clone();
+                return;
+            }
+        };
+        let item = MediaItem {
+            id: "media-a".into(),
+            label: "Rotation A".into(),
+            kind: MediaKind::Disk,
+            capacity_gb: 2000,
+            state: MediaState::Available,
+            last_used_day: 0,
+            writes: 0,
+        };
+        if !self.media_pending {
+            self.media_pending = true;
+            self.media_note = format!(
+                "Review: record media {:?} ({:?}, {} GB, available) for job {:?} (recorded facts only). Then confirm.",
+                item.id, item.label, item.capacity_gb, job.name
+            );
+            self.status = self.media_note.clone();
+            return;
+        }
+        self.media_pending = false;
+        match book
+            .record(item)
+            .and_then(|line| save_media_rotation(&job.job_dir(), &book).map(|_| line))
+        {
+            Ok(line) => {
+                self.media_note = format!("Recorded {line} (facts only; no drive probed)");
+                self.status = self.media_note.clone();
+            }
+            Err(e) => {
+                self.media_note = format!("Media rotation refused: {e}");
+                self.status = self.media_note.clone();
+            }
+        }
+    }
+
     fn orch_run_action(&mut self) {
         if !self.real {
             self.orch_note =
@@ -5004,6 +5218,8 @@ impl App {
             lines.extend(self.set_lines());
             lines.extend(self.remap_lines());
             lines.extend(self.deps_lines());
+            lines.extend(self.hooks_lines());
+            lines.extend(self.media_lines());
             return lines;
         }
         let mut lines = vec![tr(
@@ -5088,6 +5304,8 @@ impl App {
         lines.extend(self.set_lines());
         lines.extend(self.remap_lines());
         lines.extend(self.deps_lines());
+        lines.extend(self.hooks_lines());
+        lines.extend(self.media_lines());
         lines
     }
 
@@ -5323,25 +5541,31 @@ fn restore_dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
 fn health_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.health_lines();
     let dw = (w - 160.0).min(860.0);
-    let dh = (198.0 + lines.len() as f32 * 19.0).min(h - 40.0);
+    let dh = (246.0 + lines.len() as f32 * 19.0).min(h - 40.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 fn health_close_rect(d: Rect) -> Rect {
     Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
 }
 fn health_target_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 24.0, d.bottom() - 104.0, 220.0, 36.0)
+    Rect::new(d.x() + 24.0, d.bottom() - 152.0, 220.0, 36.0)
 }
 fn health_template_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 256.0, d.bottom() - 104.0, 220.0, 36.0)
+    Rect::new(d.x() + 256.0, d.bottom() - 152.0, 220.0, 36.0)
 }
 fn health_set_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 488.0, d.bottom() - 104.0, 220.0, 36.0)
+    Rect::new(d.x() + 488.0, d.bottom() - 152.0, 220.0, 36.0)
 }
 fn health_remap_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 24.0, d.bottom() - 56.0, 220.0, 36.0)
+    Rect::new(d.x() + 24.0, d.bottom() - 104.0, 220.0, 36.0)
 }
 fn health_deps_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 256.0, d.bottom() - 104.0, 220.0, 36.0)
+}
+fn health_hooks_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.bottom() - 56.0, 220.0, 36.0)
+}
+fn health_media_rect(d: Rect) -> Rect {
     Rect::new(d.x() + 256.0, d.bottom() - 56.0, 220.0, 36.0)
 }
 fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
@@ -7448,9 +7672,14 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         12.0,
         pal.muted,
     );
+    let visible = (((d.bottom() - 160.0) - (d.y() + 78.0)) / 19.0)
+        .floor()
+        .max(1.0) as usize
+        + 1;
+    let scroll = app.health_scroll.min(lines.len().saturating_sub(visible));
     let mut ly = d.y() + 78.0;
-    for line in &lines {
-        if ly > d.bottom() - 112.0 {
+    for line in lines.iter().skip(scroll) {
+        if ly > d.bottom() - 160.0 {
             break;
         }
         text.draw(
@@ -7462,6 +7691,21 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             pal.text,
         );
         ly += 19.0;
+    }
+    if lines.len() > visible {
+        text.draw_right(
+            p,
+            &format!(
+                "lines {}-{} of {} (scroll / PageUp / PageDown)",
+                scroll + 1,
+                (scroll + visible).min(lines.len()),
+                lines.len()
+            ),
+            d.right() - 24.0,
+            d.bottom() - 162.0,
+            11.0,
+            pal.muted,
+        );
     }
     button(
         app,
@@ -7520,6 +7764,30 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             &tr(&app.locale, "health.deps_record", &[]),
             13.5,
             health_deps_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_hooks_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.hooks_record", &[]),
+            13.5,
+            health_hooks_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_media_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.media_record", &[]),
+            13.5,
+            health_media_rect(d).width() - 12.0,
         ),
         false,
     );
@@ -7970,6 +8238,8 @@ enum RenderState {
     BackupSets,
     RestoreRemap,
     JobDeps,
+    JobHooks,
+    MediaRotation,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -8001,6 +8271,8 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "backup-sets" => Some(RenderState::BackupSets),
         "restore-remap" => Some(RenderState::RestoreRemap),
         "job-deps" => Some(RenderState::JobDeps),
+        "job-hooks" => Some(RenderState::JobHooks),
+        "media-rotation" => Some(RenderState::MediaRotation),
         _ => None,
     }
 }
@@ -8254,7 +8526,10 @@ fn apply_render_state(app: &mut App, state: RenderState) {
             }
             app.health_dialog = true;
         }
-        RenderState::RestoreRemap | RenderState::JobDeps => {
+        RenderState::RestoreRemap
+        | RenderState::JobDeps
+        | RenderState::JobHooks
+        | RenderState::MediaRotation => {
             // Health dialog: demo fixture alternate-location
             // + dependency sections (labelled) or the
             // recorded books.
@@ -8268,6 +8543,11 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 app.run_demo_backup_at(base + 3600);
             }
             app.health_dialog = true;
+            if matches!(state, RenderState::JobHooks | RenderState::MediaRotation) {
+                // Leap-40 sections sit below the fold;
+                // scroll to them (clamped in draw).
+                app.health_scroll = usize::MAX / 2;
+            }
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -9803,6 +10083,143 @@ fn main() {
         return;
     }
 
+    if let Some(dir) = &args.job_hooks {
+        // Leap-40: recorded job hooks list / add / run-order
+        // plan / enable flip (executes nothing).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_hooks(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let mut changed = false;
+        if let Some(spec) = &args.hook_add {
+            let hook = Hook::parse_spec(spec).unwrap_or_else(|e| {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            });
+            match book.record(hook) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            changed = true;
+        }
+        if let Some(enable) = &args.hook_enable {
+            let (id, flag) = enable.split_once('=').expect("validated in parse_args");
+            match book.set_enabled(id.trim(), flag.trim() == "yes") {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            match save_hooks(dir, &book) {
+                Ok(path) => println!("recorded job hooks at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(phase) = &args.hook_plan {
+            match book.run_plan(phase) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.media_rotation {
+        // Leap-40: recorded media pool list / add /
+        // next-media plan / state transition (probes nothing).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_media_rotation(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let mut changed = false;
+        if let Some(spec) = &args.media_add {
+            let item = MediaItem::parse_spec(spec).unwrap_or_else(|e| {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            });
+            match book.record(item) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            changed = true;
+        }
+        if let Some(transition) = &args.media_transition {
+            let (id, state) = transition.split_once('=').expect("validated in parse_args");
+            let next = MediaState::parse(state).unwrap_or_else(|e| {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            });
+            match book.transition(id.trim(), next) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            match save_media_rotation(dir, &book) {
+                Ok(path) => println!("recorded media rotation at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(day) = &args.media_next {
+            let day: u64 = day.parse().expect("validated in parse_args");
+            for line in book.next_plan(day) {
+                println!("{line}");
+            }
+            return;
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
     if let Some(dir) = &args.backup_set {
         // Leap-38: recorded backup sets list / add /
         // portable JSON export / strict import with a
@@ -10361,8 +10778,13 @@ fn main() {
             }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
             Some(Event::Wheel { x, y, delta_y, .. }) => {
                 let l = layout(w as f32, h as f32, app.jobs.len(), app.job_scroll);
-                if !app.dialog
-                    && !app.health_dialog
+                if app.health_dialog {
+                    if delta_y > 0.0 {
+                        app.health_scroll = app.health_scroll.saturating_add(3);
+                    } else if delta_y < 0.0 {
+                        app.health_scroll = app.health_scroll.saturating_sub(3);
+                    }
+                } else if !app.dialog
                     && app.editor.is_none()
                     && l.jobs_panel.contains(Point::new(x as f32, y as f32))
                 {
@@ -11530,6 +11952,11 @@ mod gui_wiring_tests {
             Some(RenderState::RestoreRemap)
         );
         assert_eq!(parse_render_state("job-deps"), Some(RenderState::JobDeps));
+        assert_eq!(parse_render_state("job-hooks"), Some(RenderState::JobHooks));
+        assert_eq!(
+            parse_render_state("media-rotation"),
+            Some(RenderState::MediaRotation)
+        );
     }
 
     #[test]

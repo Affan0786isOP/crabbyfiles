@@ -774,6 +774,18 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     ("parental_status", "Parental controls open. Recorded facts only; Esc closes.", "Controles parentales abiertos. Solo datos registrados; Esc cierra.", "Contrôle parental ouvert. Faits enregistrés seulement ; Échap ferme.", "Kindersicherung offen. Nur aufgezeichnete Fakten; Esc schließt."),
     ("parental_record", "Request approval", "Solicitar aprobación", "Demander l'approbation", "Genehmigung anfordern"),
     ("parental_plan", "Check this app...", "Comprobar esta app...", "Vérifier cette app...", "Diese App prüfen..."),
+    ("preorder_open", "Pre-orders...", "Reservas...", "Précommandes...", "Vorbestellungen..."),
+    ("preorder_title", "Pre-orders", "Reservas", "Précommandes", "Vorbestellungen"),
+    ("preorder_note", "Recorded pre-order offers and local reservations with release dates, deposits and amounts due. Local only: nothing is charged, reserved with a publisher or downloaded.", "Ofertas de reserva y reservas locales registradas con fechas, depósitos y saldos. Solo local: nada se cobra ni se descarga.", "Offres de précommande et réservations locales enregistrées avec dates, acomptes et soldes. Local uniquement : rien n'est facturé ni téléchargé.", "Aufgezeichnete Vorbestell-Angebote und lokale Reservierungen mit Terminen, Anzahlungen und Restbeträgen. Nur lokal: nichts wird berechnet oder heruntergeladen."),
+    ("preorder_status", "Pre-orders open. Local records only; Esc closes.", "Reservas abiertas. Solo registros locales; Esc cierra.", "Précommandes ouvertes. Enregistrements locaux uniquement ; Échap ferme.", "Vorbestellungen offen. Nur lokale Aufzeichnungen; Esc schließt."),
+    ("preorder_record", "Reserve selected app", "Reservar la app elegida", "Réserver l'app choisie", "Gewählte App vorbestellen"),
+    ("preorder_plan", "Release plan...", "Plan de lanzamiento...", "Plan de sortie...", "Veröffentlichungsplan..."),
+    ("addons_open", "Add-ons / DLC...", "Complementos / DLC...", "Extensions / DLC...", "Add-ons / DLC..."),
+    ("addons_title", "Add-ons / DLC", "Complementos / DLC", "Extensions / DLC", "Add-ons / DLC"),
+    ("addons_note", "Recorded add-on catalog and ownership with a complete-the-collection quote and base-version install plan. Local only: nothing is bought, granted or installed.", "Catálogo de complementos y propiedad registrados con cotización para completar la colección y plan de instalación. Solo local: nada se compra ni se instala.", "Catalogue d'extensions et propriété enregistrés avec devis pour compléter la collection et plan d'installation. Local uniquement : rien n'est acheté ni installé.", "Aufgezeichneter Add-on-Katalog und Besitz mit Komplettierungs-Angebot und Installationsplan. Nur lokal: nichts wird gekauft oder installiert."),
+    ("addons_status", "Add-ons open. Local records only; Esc closes.", "Complementos abiertos. Solo registros locales; Esc cierra.", "Extensions ouvertes. Enregistrements locaux uniquement ; Échap ferme.", "Add-ons offen. Nur lokale Aufzeichnungen; Esc schließt."),
+    ("addons_record", "Wishlist first add-on", "Añadir el primero a deseos", "Ajouter la première aux souhaits", "Erstes Add-on auf Wunschliste"),
+    ("addons_plan", "Collection quote...", "Cotización de colección...", "Devis de collection...", "Sammlungs-Angebot..."),
     ("artifact_open_status", "Artifact picker open. Verify first; nothing installs until you confirm.", "Selector abierto. Verifica primero; nada se instala hasta confirmar.", "Sélecteur ouvert. Vérifiez d'abord ; rien ne s'installe avant confirmation.", "Artefakt-Auswahl offen. Zuerst prüfen; nichts installiert sich vor Bestätigung."),
 ];
 

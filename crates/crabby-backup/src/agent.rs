@@ -2756,6 +2756,34 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "job_hooks_plan",
+                "Recorded job hook run-order plan for a job directory (pre/post/on-failure, timeouts, failure policies); plan only, nothing is executed and the daemon does not run hooks yet",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "job_hooks_record",
+                "Record one job hook (id|phase|program|timeout|abort|continue|enabled|env-names) in the job directory; shell metacharacters and secret material refuse, nothing is executed",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "media_rotation_plan",
+                "Recorded media rotation next-media plan for a job directory (oldest available first, offsite-due warnings); recorded facts only, no drive is probed",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "media_rotation_record",
+                "Record one media item (id|label|kind|capacity-gb|state|last-used-day|writes) in the job directory pool; duplicates refuse, nothing is mounted or ejected",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
                 self.permissions.can_read,
@@ -3646,6 +3674,118 @@ impl AgentApi {
             Err(e) => lines.push(format!("Order plan refused: {e}")),
         }
         Ok(lines)
+    }
+
+    /// Job hook run-order plan (Leap-40). Read-only;
+    /// empty phase lists the recorded book.
+    pub fn job_hooks_plan(
+        &mut self,
+        job_id: &str,
+        phase: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("job_hooks_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_hooks(&job.job_dir())?.unwrap_or_default();
+        let lines = if phase.trim().is_empty() {
+            book.lines(50)
+        } else {
+            book.run_plan(phase)?
+        };
+        self.log(
+            now,
+            "job_hooks_plan",
+            format!("read job hook plan for job {job_id}"),
+            true,
+            "plan only; nothing executed",
+        );
+        Ok(lines)
+    }
+
+    /// Record one job hook (Leap-40; control +
+    /// confirmation). Shell/secret material refuses.
+    pub fn job_hooks_record(
+        &mut self,
+        job_id: &str,
+        hook_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_hooks_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let hook = crate::Hook::parse_spec(hook_spec)?;
+        let mut book = crate::load_hooks(&job.job_dir())?.unwrap_or_default();
+        let line = book.record(hook)?;
+        crate::save_hooks(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save job hooks: {e}"))?;
+        self.log(
+            now,
+            "job_hooks_record",
+            format!("recorded job hook for job {job_id}: {line}"),
+            true,
+            "plan recorded only; nothing executed",
+        );
+        Ok(vec![
+            format!("Recorded {line}"),
+            book.summary(),
+            "Plan only: nothing was executed and the daemon does not run hooks yet.".into(),
+        ])
+    }
+
+    /// Media rotation next-media plan (Leap-40).
+    /// Read-only; day 0 lists the recorded pool.
+    pub fn media_rotation_plan(
+        &mut self,
+        job_id: &str,
+        today_day: u64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("media_rotation_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_media_rotation(&job.job_dir())?.unwrap_or_default();
+        let lines = if today_day == 0 {
+            book.lines(50)
+        } else {
+            book.next_plan(today_day)
+        };
+        self.log(
+            now,
+            "media_rotation_plan",
+            format!("read media rotation plan for job {job_id}"),
+            true,
+            "plan only; no drive probed",
+        );
+        Ok(lines)
+    }
+
+    /// Record one media item (Leap-40; control +
+    /// confirmation). Duplicates refuse.
+    pub fn media_rotation_record(
+        &mut self,
+        job_id: &str,
+        media_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("media_rotation_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let item = crate::MediaItem::parse_spec(media_spec)?;
+        let mut book = crate::load_media_rotation(&job.job_dir())?.unwrap_or_default();
+        let line = book.record(item)?;
+        crate::save_media_rotation(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save media rotation: {e}"))?;
+        self.log(
+            now,
+            "media_rotation_record",
+            format!("recorded media item for job {job_id}: {line}"),
+            true,
+            "facts recorded only; no drive probed",
+        );
+        Ok(vec![
+            format!("Recorded {line}"),
+            book.summary(),
+            "Recorded facts only: nothing was mounted, written or ejected.".into(),
+        ])
     }
 
     fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {

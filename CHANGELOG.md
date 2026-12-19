@@ -7,6 +7,75 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-40 (2026-12-19)
+- **Office readability + writing goals**: recorded word
+  goal, target grade and progress snapshots (counts only,
+  never text) plus Flesch reading ease / Flesch-Kincaid
+  grade, sentence statistics, long-sentence and adverb
+  counts and reading time over supplied text, behind the
+  Writer Home "Readability" panel, `--readability` CLI
+  (`--analyse-text`, `--record-snapshot` plan unless
+  `--confirm`, `--save-sidecar`) and
+  `office.writer_readability{,_record}`. Analysis measures
+  supplied text only; no document is scanned or edited and
+  syllables are a labelled vowel-group estimate.
+- **Office subtotals + outline groups**: recorded data
+  rows with per-group subtotals (sum/count/average/min/
+  max), grand total, nested outline levels with collapse
+  state, a visible-row plan and an insert-subtotal-rows
+  plan naming exact positions, behind the Sheets Data
+  "Subtotals" panel, `--subtotals` CLI (`--add-outline`
+  plan unless `--confirm`) and
+  `office.sheets_subtotals{,_record}`. Recorded model
+  only: no sheet cells are read, inserted or hidden.
+- **Backup job hooks**: recorded pre/post/on-failure hook
+  definitions (program label, timeout, abort/continue
+  failure policy, enabled, environment variable names
+  only) with an exact run-order plan, behind the health
+  dialog, `--job-hooks` CLI and
+  `backup.job_hooks_{plan,record}`. Shell metacharacters,
+  secret-shaped material, env values and destructive
+  program labels refuse. Plan only: nothing is executed
+  and the daemon does not run hooks yet.
+- **Backup media rotation**: recorded removable-media
+  pool (tape/disk/USB, capacity, available/in-use/
+  offsite/retired, last-used day, writes) with cadence,
+  offsite window, oldest-available-first next-media plan
+  and offsite-due warnings, behind the health dialog,
+  `--media-rotation` CLI and
+  `backup.media_rotation_{plan,record}`. Recorded facts
+  only: no drive is probed and nothing is mounted,
+  written or ejected.
+- **Store pre-orders**: recorded offers (release date
+  validated as a real calendar date, price, deposit not
+  over price, announced/open/closed/released/cancelled
+  lifecycle) and local reservations (edition,
+  auto-download, reserved/cancelled) with a release
+  readiness plan naming the exact amount due, behind the
+  detail-view dialog, `--preorder*` CLI (transition plan
+  unless `--confirm`) and `store.preorder_{list,record}`.
+  Local only: nothing is charged, reserved with a
+  publisher or downloaded.
+- **Store add-ons / DLC**: recorded add-on catalog (dlc/
+  content-pack/season-pass/theme/soundtrack, price,
+  required base version, listed/unlisted/retired) and
+  ownership (owned/wishlist/refunded legal transitions,
+  unlisted addons cannot become owned) with a
+  complete-the-collection quote and a base-version
+  install plan, behind the detail-view dialog,
+  `--addons`/`--addon-*` CLI (ownership plan unless
+  `--confirm`) and `store.addons_{list,record}`. Local
+  only: nothing is bought, granted or installed.
+- All six: strict atomic 0600 sidecars
+  (`readability.txt`, `subtotals.txt`, `job-hooks.txt`,
+  `media-rotation.txt`, `preorder.txt`, `addons.txt`;
+  symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 838 -> 850 measured (+12 Leap-40 verbs, sensitive reads, confirmation-gated writes with approver plans naming exact targets).
+  Gallery 2298 -> 2316 exact.
+
 ### Backup + Office + Store Leap-39 (2026-12-19)
 - **Office table of figures + index generator**: recorded
   figure/table/equation captions and index terms with

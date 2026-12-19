@@ -383,6 +383,42 @@ pub enum OfficeAction {
         entries: String,
         entry: String,
     },
+    /// Leap-40 readability (read): recorded goal +
+    /// snapshots plus analysis over `text` when given.
+    /// Text is measured, never stored; edits nothing.
+    ReadabilityList {
+        document: String,
+        goal: String,
+        snapshots: String,
+        text: String,
+    },
+    /// Leap-40 readability (write): record one snapshot
+    /// measured from `text` under `label` (counts only).
+    ReadabilityRecord {
+        document: String,
+        goal: String,
+        snapshots: String,
+        label: String,
+        text: String,
+    },
+    /// Leap-40 subtotals (read): recorded rows + outline
+    /// groups, group subtotals and insert plan. No sheet
+    /// cells are read or rewritten.
+    SubtotalsList {
+        sheet: String,
+        function: String,
+        rows: String,
+        outline: String,
+    },
+    /// Leap-40 subtotals (write): record one outline
+    /// group spec in the recorded model.
+    SubtotalsRecord {
+        sheet: String,
+        function: String,
+        rows: String,
+        outline: String,
+        group: String,
+    },
 }
 
 impl OfficeAction {
@@ -411,6 +447,8 @@ impl OfficeAction {
                 | Self::PdfOptionsSet { .. }
                 | Self::FiguresIndexInsert { .. }
                 | Self::AutocorrectAdd { .. }
+                | Self::ReadabilityRecord { .. }
+                | Self::SubtotalsRecord { .. }
         )
     }
 
@@ -467,6 +505,10 @@ impl OfficeAction {
             Self::FiguresIndexInsert { .. } => "writer.figures_index_insert",
             Self::AutocorrectList { .. } => "writer.autocorrect",
             Self::AutocorrectAdd { .. } => "writer.autocorrect_add",
+            Self::ReadabilityList { .. } => "writer.readability",
+            Self::ReadabilityRecord { .. } => "writer.readability_record",
+            Self::SubtotalsList { .. } => "sheets.subtotals",
+            Self::SubtotalsRecord { .. } => "sheets.subtotals_record",
         }
     }
 }
@@ -1204,6 +1246,74 @@ impl OfficeAgent {
                     crate::autocorrect::AutocorrectBook::parse_spec(profile, options, entries)?;
                 let entry = crate::autocorrect::AutocorrectEntry::parse_spec(entry)?;
                 let lines = book.apply_add(entry)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::ReadabilityList {
+                document,
+                goal,
+                snapshots,
+                text,
+            } => {
+                bounded(document)?;
+                bounded(goal)?;
+                bounded(snapshots)?;
+                bounded(text)?;
+                let book =
+                    crate::readability::ReadabilityBook::parse_spec(document, goal, snapshots)?;
+                let mut lines = book.lines(50);
+                if !text.is_empty() {
+                    lines.extend(book.analysis_lines(text)?);
+                }
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::ReadabilityRecord {
+                document,
+                goal,
+                snapshots,
+                label,
+                text,
+            } => {
+                bounded(document)?;
+                bounded(goal)?;
+                bounded(snapshots)?;
+                bounded(label)?;
+                bounded(text)?;
+                let mut book =
+                    crate::readability::ReadabilityBook::parse_spec(document, goal, snapshots)?;
+                let lines = book.apply_record_text(label, text)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::SubtotalsList {
+                sheet,
+                function,
+                rows,
+                outline,
+            } => {
+                bounded(sheet)?;
+                bounded(function)?;
+                bounded(rows)?;
+                bounded(outline)?;
+                let book =
+                    crate::subtotals::SubtotalsBook::parse_spec(sheet, function, rows, outline)?;
+                let mut lines = book.lines(50);
+                lines.extend(book.insert_plan());
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::SubtotalsRecord {
+                sheet,
+                function,
+                rows,
+                outline,
+                group,
+            } => {
+                bounded(sheet)?;
+                bounded(function)?;
+                bounded(rows)?;
+                bounded(outline)?;
+                bounded(group)?;
+                let mut book =
+                    crate::subtotals::SubtotalsBook::parse_spec(sheet, function, rows, outline)?;
+                let lines = book.apply_add_outline(group)?;
                 Ok(lines.join("\n"))
             }
             OfficeAction::MailMergePreview {

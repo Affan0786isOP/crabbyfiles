@@ -1160,6 +1160,113 @@ impl AgentApi {
         Ok(lines)
     }
 
+    /// Pre-order offers / release plan (Leap-40).
+    /// Read-only; empty app lists the recorded book.
+    pub fn preorder_list(
+        &mut self,
+        app_id: &str,
+        today: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("preorder_list", now)?;
+        let book = crate::preorder::load_preorder(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = if app_id.trim().is_empty() {
+            book.lines(50)
+        } else {
+            book.release_plan(app_id, today)?
+        };
+        self.log(
+            now,
+            "preorder_list",
+            book.summary(),
+            true,
+            "read-only; local records only, nothing charged",
+        );
+        Ok(lines)
+    }
+
+    /// Record one pre-order offer (Leap-40; control +
+    /// confirmation). Local record only.
+    pub fn preorder_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("preorder_record", confirmed, now)?;
+        let (home, _) = self.library_state("preorder_record", now)?;
+        let mut book = crate::preorder::load_preorder(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let line = book.record_offer(crate::preorder::Offer::parse_spec(spec)?)?;
+        crate::preorder::save_preorder(&home, &book)
+            .map_err(|e| format!("could not save preorder book: {e}"))?;
+        self.log(
+            now,
+            "preorder_record",
+            line.clone(),
+            true,
+            "local record only; nothing charged or downloaded",
+        );
+        Ok(vec![format!("Recorded {line}"), book.summary()])
+    }
+
+    /// Add-on catalog / collection quote (Leap-40).
+    /// Read-only; empty app lists the recorded book.
+    pub fn addons_list(&mut self, app_id: &str, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("addons_list", now)?;
+        let book = crate::addons::load_addons(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = if app_id.trim().is_empty() {
+            book.lines(50)
+        } else {
+            book.collection_quote(app_id)?
+        };
+        self.log(
+            now,
+            "addons_list",
+            book.summary(),
+            true,
+            "read-only; local records only, nothing bought",
+        );
+        Ok(lines)
+    }
+
+    /// Record one add-on (Leap-40; control +
+    /// confirmation). Local record only.
+    pub fn addons_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("addons_record", confirmed, now)?;
+        let (home, _) = self.library_state("addons_record", now)?;
+        let mut book = crate::addons::load_addons(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let line = book.record_addon(crate::addons::Addon::parse_spec(spec)?)?;
+        crate::addons::save_addons(&home, &book)
+            .map_err(|e| format!("could not save addons book: {e}"))?;
+        self.log(
+            now,
+            "addons_record",
+            line.clone(),
+            true,
+            "local record only; nothing bought, granted or installed",
+        );
+        Ok(vec![format!("Recorded {line}"), book.summary()])
+    }
+
     /// Gift / redeem code (Leap-34): format validation
     /// only. No account/balance backend exists; codes are
     /// never stored or logged (masked form only).
@@ -2891,6 +2998,42 @@ impl AgentApi {
             mk(
                 "parental_approve",
                 "Decide a pending parental approval request for an exact family profile + app (approved|denied); re-deciding refuses, local gate only, installs and buys nothing (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "preorder_list",
+                "Recorded pre-order offers and reservations, or one offer release plan against a stated date; local records only, nothing charged, reserved with a publisher or downloaded (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "preorder_record",
+                "Record one pre-order offer (app-id|title|date|price-cents|deposit-cents|currency|state) locally; duplicates and deposit-over-price refuse, nothing is charged (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "addons_list",
+                "Recorded add-on catalog and ownership, or one base app complete-the-collection quote; local records only, nothing bought, granted or installed (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "addons_record",
+                "Record one add-on (id|app-id|title|kind|price-cents|currency|requires-version|state) locally; duplicates refuse, nothing is bought or installed (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

@@ -145,14 +145,24 @@ pub mod compat;
 pub use compat::{
     compat_path, load_compat, save_compat, AppRequirements, CompatBook, DeviceProfile,
 };
+pub mod addons;
 pub mod editorial;
+pub mod preorder;
 pub use editorial::{
     editorial_path, load_editorial, save_editorial, Collection, CollectionState, EditorialBook,
 };
 pub mod parental;
+pub use addons::{
+    addons_path, load_addons, save_addons, Addon, AddonKind, AddonState, AddonsBook, Ownership,
+    OwnershipState,
+};
 pub use parental::{
     load_parental, parental_path, save_parental, AppRating, Approval, ApprovalState, FamilyProfile,
     ParentalBook,
+};
+pub use preorder::{
+    load_preorder, preorder_path, save_preorder, Offer, OfferState, PreorderBook, Reservation,
+    ReservationState,
 };
 pub mod detail_media;
 pub use detail_media::{

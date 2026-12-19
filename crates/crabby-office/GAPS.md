@@ -840,3 +840,14 @@ What does **not** exist — no compatibility is claimed:
   autocorrect preview edits no document and learns
   nothing automatically. The GUI panels seed labelled
   demo data (real captions/entries arrive via CLI/agent).
+
+- Leap-40 readability + writing goals and subtotals +
+  outline groups are recorded models (0600 sidecars):
+  readability analyses supplied text only (counts-only
+  snapshots, syllables are a labelled vowel-group
+  estimate, no document is scanned or edited, no
+  OOXML/ODF extraction) and subtotals compute over
+  recorded rows (no sheet cells are read, inserted,
+  hidden or rewritten; outline collapse is a model plan).
+  The GUI panels seed labelled demo data (real
+  text/rows arrive via CLI/agent).

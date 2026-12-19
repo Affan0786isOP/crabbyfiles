@@ -8,6 +8,37 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-40, chief/bos-next25)
+
+- Office: readability + writing goals (Flesch ease/grade,
+  long sentences, word-goal progress, count-only
+  snapshots) and subtotals + outline groups (per-group
+  subtotals, grand total, collapsed outline, insert-rows
+  plan) — shared model + Writer/Sheets GUI panels + CLI +
+  bus verbs + i18n. Still open: OOXML/ODF interop for
+  readability/outline/subtotal parts, real GUI data
+  sources instead of demo seeds, live-host bus grants,
+  Windows/macOS/high-DPI/screen-reader proof, es/fr/de
+  native review.
+- Backup: job hooks (pre/post/on-failure recorded plans,
+  shell/secret refusal, run-order plan) and media
+  rotation (recorded pool, next-media plan, offsite-due
+  warnings) — health dialog + CLI + bus verbs + i18n.
+  Still open: daemon/service hook execution and media
+  handling (mount/label/eject), real targets/restores,
+  live-host bus grants, hardware/screen-reader proof,
+  native review.
+- Store: pre-orders (offers, reservations, release
+  readiness/amount-due plan) and add-ons/DLC (catalog,
+  ownership transitions, collection quote, base-version
+  install plan) — detail dialogs + CLI + bus verbs +
+  i18n. Still open: production Store server/signing/
+  checkout, real publisher reservations and entitlement
+  backend, live-host bus grants, hardware/screen-reader
+  proof, native review.
+- Catalog pin 838 -> 850 measured (+12 Leap-40 verbs, sensitive reads, confirmation-gated writes with approver plans naming exact targets); gallery 2298 -> 2316
+  exact.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-39, chief/bos-next24)
 
 - Office: table of figures + index generator (recorded

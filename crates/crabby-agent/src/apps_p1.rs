@@ -440,6 +440,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-39: remap plans name paths; deps
                 // order names jobs/groups.
                 | "restore_remap_plan" | "job_deps_order"
+                // Leap-40: hook plans name programs;
+                // media plans name pool items.
+                | "job_hooks_plan" | "media_rotation_plan"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -470,6 +473,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-39: editorial names curated apps;
                 // parental names family profile + app.
                 | "editorial_list" | "parental_check"
+                // Leap-40: preorder/addons name apps,
+                // prices and ownership.
+                | "preorder_list" | "addons_list"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10473,6 +10479,27 @@ impl SemanticApp for BackupApp {
                     "job_deps_record",
                     &[("job_id", "string", true), ("node", "string", true)],
                 ),
+                // Leap-40 job hooks + media rotation
+                // (plans only; nothing executed, mounted
+                // or probed).
+                verb(
+                    "job_hooks_plan",
+                    false,
+                    &[("job_id", "string", true), ("phase", "string", false)],
+                ),
+                destructive(
+                    "job_hooks_record",
+                    &[("job_id", "string", true), ("hook", "string", true)],
+                ),
+                verb(
+                    "media_rotation_plan",
+                    false,
+                    &[("job_id", "string", true), ("today_day", "integer", false)],
+                ),
+                destructive(
+                    "media_rotation_record",
+                    &[("job_id", "string", true), ("media", "string", true)],
+                ),
                 verb(
                     "orchestration_plan",
                     false,
@@ -10868,6 +10895,24 @@ impl SemanticApp for BackupApp {
             "job_deps_record" => format!(
                 "Record job node {:?} in backup job {}'s dependency graph (cycles and duplicates refuse; plan only, nothing is scheduled or run)",
                 arg_str(args, "node").unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "job_hooks_record" => format!(
+                "Record job hook {:?} in backup job {}'s directory (shell metacharacters and secret material refuse; plan only, nothing is executed and the daemon does not run hooks yet)",
+                arg_str(args, "hook")
+                    .unwrap_or("?")
+                    .split('|')
+                    .next()
+                    .unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "media_rotation_record" => format!(
+                "Record media item {:?} in backup job {}'s rotation pool (duplicates refuse; recorded facts only, nothing is mounted, written or ejected)",
+                arg_str(args, "media")
+                    .unwrap_or("?")
+                    .split('|')
+                    .next()
+                    .unwrap_or("?"),
                 arg_str(args, "job_id").unwrap_or("?")
             ),
             other => format!("backup.{other}"),
@@ -12657,6 +12702,62 @@ impl SemanticApp for BackupApp {
                     "graph recorded only; nothing scheduled or run",
                 )
             }
+            "job_hooks_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let phase = opt_str(args, "phase").unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .job_hooks_plan(&job_id, &phase, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("plan only; nothing executed")),
+                ]))
+            }
+            "job_hooks_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let hook = arg_str(args, "hook")?.to_string();
+                let lines = self
+                    .api
+                    .job_hooks_record(&job_id, &hook, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "plan recorded only; nothing executed",
+                )
+            }
+            "media_rotation_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let today_day = opt_u64(args, "today_day").unwrap_or(0);
+                let lines = self
+                    .api
+                    .media_rotation_plan(&job_id, today_day, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("plan only; no drive probed")),
+                ]))
+            }
+            "media_rotation_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let media = arg_str(args, "media")?.to_string();
+                let lines = self
+                    .api
+                    .media_rotation_record(&job_id, &media, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "facts recorded only; no drive probed",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -13887,6 +13988,17 @@ impl SemanticApp for StoreApp {
                         ("decision", "string", true),
                     ],
                 ),
+                // Leap-40 pre-orders + add-ons (local
+                // records only; nothing charged, bought
+                // or installed).
+                verb(
+                    "preorder_list",
+                    false,
+                    &[("app_id", "string", false), ("today", "string", false)],
+                ),
+                destructive("preorder_record", &[("spec", "string", true)]),
+                verb("addons_list", false, &[("app_id", "string", false)]),
+                destructive("addons_record", &[("spec", "string", true)]),
                 // Leap-32 batch bus registration: the six
                 // facade batch verbs. Artifacts are
                 // app_id=/absolute/path file references,
@@ -14076,6 +14188,22 @@ impl SemanticApp for StoreApp {
                 arg_str(args, "profile").unwrap_or("?"),
                 arg_str(args, "app_id").unwrap_or("?"),
                 arg_str(args, "decision").unwrap_or("?")
+            ),
+            "preorder_record" => format!(
+                "Record pre-order offer for app {:?} in the local store home (local record only; duplicates and deposit-over-price refuse, nothing is charged or downloaded)",
+                arg_str(args, "spec")
+                    .unwrap_or("?")
+                    .split('|')
+                    .next()
+                    .unwrap_or("?")
+            ),
+            "addons_record" => format!(
+                "Record add-on {:?} in the local store home (local record only; duplicates refuse, nothing is bought, granted or installed)",
+                arg_str(args, "spec")
+                    .unwrap_or("?")
+                    .split('|')
+                    .next()
+                    .unwrap_or("?")
             ),
             "install_batch" | "install_batch_on_disk" => {
                 let requested = batch_requested_arg(args).unwrap_or_default();
@@ -15649,6 +15777,56 @@ impl SemanticApp for StoreApp {
                         ("lines", strs_json(&lines)),
                     ]),
                     "local gate only; nothing installed or bought",
+                )
+            }
+            "preorder_list" => {
+                let app_id = opt_str(args, "app_id").unwrap_or("").to_string();
+                let today = opt_str(args, "today").unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .preorder_list(&app_id, &today, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&app_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local records only; nothing charged or downloaded"),
+                    ),
+                ]))
+            }
+            "preorder_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .preorder_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local record only; nothing charged",
+                )
+            }
+            "addons_list" => {
+                let app_id = opt_str(args, "app_id").unwrap_or("").to_string();
+                let lines = self.api.addons_list(&app_id, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&app_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local records only; nothing bought or installed"),
+                    ),
+                ]))
+            }
+            "addons_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .addons_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local record only; nothing bought or installed",
                 )
             }
             "reclaim_library" => {

@@ -23,11 +23,13 @@ use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, L
 use crate::mail_merge::{plan_merge, preview_record, FieldMapping, MailMergePlan, MergeSource};
 use crate::pdf_options::PdfOptions;
 use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
+use crate::readability::ReadabilityBook;
 use crate::sheet::{
     recalc_workbook, unix_to_excel_serial, AutoFilter, CellAddr, CellValue, NumFmt, Sheet,
     SheetClipboard,
 };
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
+use crate::subtotals::SubtotalsBook;
 use crate::tracked_changes::TrackedChanges;
 use crate::what_if::WhatIfModel;
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
@@ -222,6 +224,14 @@ pub struct OfficeApp {
     /// entries + preview. Demo refuses to add.
     pub autocorrect_panel: Option<AutocorrectBook>,
     pub autocorrect_pending_add: bool,
+    /// Writer readability + writing goals (Leap-40):
+    /// recorded goal/snapshots + analysis. Demo refuses.
+    pub readability_panel: Option<ReadabilityBook>,
+    pub readability_pending_record: bool,
+    /// Sheets subtotals + outline (Leap-40): recorded
+    /// rows/groups + insert plan. Demo refuses.
+    pub subtotals_panel: Option<SubtotalsBook>,
+    pub subtotals_pending_add: bool,
 }
 
 /// State behind the mail-merge modal.
@@ -328,6 +338,10 @@ impl OfficeApp {
             figures_pending_insert: false,
             autocorrect_panel: None,
             autocorrect_pending_add: false,
+            readability_panel: None,
+            readability_pending_record: false,
+            subtotals_panel: None,
+            subtotals_pending_add: false,
         }
     }
 
@@ -733,6 +747,12 @@ impl OfficeApp {
         } else if self.autocorrect_panel.take().is_some() {
             self.autocorrect_pending_add = false;
             self.status = "Autocorrect closed. Document unchanged.".into();
+        } else if self.readability_panel.take().is_some() {
+            self.readability_pending_record = false;
+            self.status = "Readability closed. Document unchanged.".into();
+        } else if self.subtotals_panel.take().is_some() {
+            self.subtotals_pending_add = false;
+            self.status = "Subtotals closed. Sheet unchanged.".into();
         } else if self.whatif_panel.take().is_some() {
             self.whatif_pending_apply = false;
             self.status = "What-if closed. Sheet unchanged.".into();
@@ -2130,6 +2150,135 @@ impl OfficeApp {
         }
     }
 
+    /// Writer Proofing > Readability (Leap-40): recorded
+    /// goal/snapshots over the shared model. Seeds labelled
+    /// demo data; real data arrives via the CLI/agent.
+    pub fn begin_readability(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("readability.none").into();
+            return;
+        }
+        self.readability_panel = Some(ReadabilityBook::demo());
+        self.readability_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("readability.title"),
+            if self.demo {
+                "(demo goal/snapshots)"
+            } else {
+                "(demo goal/snapshots; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn readability_lines(&self) -> Vec<String> {
+        match &self.readability_panel {
+            Some(book) => {
+                let mut lines = book.lines(5);
+                if let Ok(analysis) = book.analysis_lines(
+                    "The field report is ready. It covers the north sites and the south sites in plain words.",
+                ) {
+                    lines.extend(analysis.into_iter().take(3));
+                }
+                lines
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of a measured demo-text snapshot.
+    /// Demo refuses and persists nothing; counts only.
+    pub fn apply_readability_record(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo readability preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.readability_panel else {
+            return;
+        };
+        if !self.readability_pending_record {
+            self.readability_pending_record = true;
+            self.status = format!(
+                "Review: record snapshot \"panel-check\" (counts only) for {:?}. Then confirm.",
+                book.document
+            );
+            return;
+        }
+        self.readability_pending_record = false;
+        match book.apply_record_text(
+            "panel-check",
+            "The field report is ready. It covers the north sites and the south sites in plain words.",
+        ) {
+            Ok(lines) => {
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Readability refused: {e}"),
+        }
+    }
+
+    /// Sheets Data > Subtotals (Leap-40): recorded rows
+    /// and outline groups over the shared model. Seeds
+    /// labelled demo data; real data via CLI/agent.
+    pub fn begin_subtotals(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("subtotals.none").into();
+            return;
+        }
+        self.subtotals_panel = Some(SubtotalsBook::demo());
+        self.subtotals_pending_add = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("subtotals.title"),
+            if self.demo {
+                "(demo rows)"
+            } else {
+                "(demo rows; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn subtotals_lines(&self) -> Vec<String> {
+        match &self.subtotals_panel {
+            Some(book) => {
+                let mut lines = book.lines(4);
+                lines.extend(book.insert_plan().into_iter().take(5));
+                lines
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step add of the West outline group. Demo
+    /// refuses; a duplicate refuses; no sheet rows hide.
+    pub fn apply_subtotals_add(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo subtotals preview (in-memory only): adding is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.subtotals_panel else {
+            return;
+        };
+        if !self.subtotals_pending_add {
+            self.subtotals_pending_add = true;
+            self.status = format!(
+                "Review: record outline group West at level 1 on sheet {:?}. Then confirm.",
+                book.sheet
+            );
+            return;
+        }
+        self.subtotals_pending_add = false;
+        match book.apply_add_outline("West:1:no") {
+            Ok(lines) => {
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Subtotals refused: {e}"),
+        }
+    }
+
     /// Writer Insert > Contents: insert a generated table of
     /// contents after the current paragraph (one undo step).
     /// No headings is an honest no-op, never an empty shell.
@@ -2950,6 +3099,16 @@ impl OfficeApp {
         {
             return;
         }
+        if self.readability_panel.is_some()
+            && !matches!(id, "act:readability-close" | "act:readability-record")
+        {
+            return;
+        }
+        if self.subtotals_panel.is_some()
+            && !matches!(id, "act:subtotals-close" | "act:subtotals-add")
+        {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -3492,6 +3651,12 @@ impl OfficeApp {
             (AppMode::Writer, "autocorrect") => self.begin_autocorrect(),
             (_, "autocorrect-close") => self.escape(),
             (_, "autocorrect-add") => self.apply_autocorrect_add(),
+            (AppMode::Writer, "readability") => self.begin_readability(),
+            (_, "readability-close") => self.escape(),
+            (_, "readability-record") => self.apply_readability_record(),
+            (AppMode::Sheets, "subtotals") => self.begin_subtotals(),
+            (_, "subtotals-close") => self.escape(),
+            (_, "subtotals-add") => self.apply_subtotals_add(),
             (AppMode::Sheets, "what-if") => self.begin_what_if(),
             (_, "whatif-close") => self.escape(),
             (_, "whatif-cycle") => self.cycle_what_if(),
@@ -3718,6 +3883,8 @@ impl OfficeApp {
             || self.pdf_options_panel.is_some()
             || self.figures_panel.is_some()
             || self.autocorrect_panel.is_some()
+            || self.readability_panel.is_some()
+            || self.subtotals_panel.is_some()
         {
             return;
         }
@@ -3817,6 +3984,8 @@ impl OfficeApp {
             || self.pdf_options_panel.is_some()
             || self.figures_panel.is_some()
             || self.autocorrect_panel.is_some()
+            || self.readability_panel.is_some()
+            || self.subtotals_panel.is_some()
         {
             return;
         }
@@ -4252,6 +4421,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
                     b("act:autocorrect", "Correct", "lint"),
+                    b("act:readability", "Readability", "stats"),
                 ],
             },
         ],
@@ -4329,6 +4499,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:sum", "AutoSum", "sum"),
                     b("act:recalc", "Recalc", "recalc"),
+                    b("act:subtotals", "Subtotals", "sum"),
                 ],
             },
         ],
@@ -9143,6 +9314,72 @@ fn draw_autocorrect_overlay(
     );
 }
 
+fn draw_readability_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.readability_panel.is_none() {
+        return;
+    }
+    let lines = app.readability_lines();
+    let record = app.locale.t("readability.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "readability.title",
+        "readability.note",
+        &lines,
+        "readability-summary",
+        &[
+            ("act:readability-record", &record),
+            ("act:readability-close", "Close"),
+        ],
+    );
+}
+
+fn draw_subtotals_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.subtotals_panel.is_none() {
+        return;
+    }
+    let lines = app.subtotals_lines();
+    let add = app.locale.t("subtotals.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "subtotals.title",
+        "subtotals.note",
+        &lines,
+        "subtotals-summary",
+        &[
+            ("act:subtotals-add", &add),
+            ("act:subtotals-close", "Close"),
+        ],
+    );
+}
+
 fn draw_print_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -9349,6 +9586,8 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_pdf_options_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_figures_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_autocorrect_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_readability_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_subtotals_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -9577,6 +9816,54 @@ mod tests {
         assert!(real.pdf_options_pending_record);
         real.apply_pdf_options_record();
         assert!(real.status.contains("Recorded options"), "{}", real.status);
+    }
+
+    #[test]
+    fn leap40_readability_and_subtotals_panels_demo_refuse_real_apply() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.activate("act:readability");
+        assert!(app.readability_panel.is_some());
+        assert!(app
+            .readability_lines()
+            .join("\n")
+            .contains("Flesch reading ease"));
+        app.activate("act:readability-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert_eq!(app.readability_panel.as_ref().unwrap().snapshots.len(), 2);
+        app.activate("act:readability-close");
+        assert!(app.readability_panel.is_none());
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        sheets.activate("act:subtotals");
+        assert!(sheets.subtotals_panel.is_some());
+        assert!(sheets
+            .subtotals_lines()
+            .join("\n")
+            .contains("Grand sum = 5065"));
+        sheets.activate("act:subtotals-add");
+        assert!(
+            sheets.status.contains("in-memory only"),
+            "{}",
+            sheets.status
+        );
+        sheets.activate("act:subtotals-close");
+        assert!(sheets.subtotals_panel.is_none());
+        // Real app: two-step record + outline add apply.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        real.begin_readability();
+        real.apply_readability_record();
+        assert!(real.readability_pending_record);
+        real.apply_readability_record();
+        assert_eq!(real.readability_panel.as_ref().unwrap().snapshots.len(), 3);
+        real.escape();
+        let mut real_sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        real_sheets.begin_subtotals();
+        real_sheets.apply_subtotals_add();
+        assert!(real_sheets.subtotals_pending_add);
+        real_sheets.apply_subtotals_add();
+        assert_eq!(
+            real_sheets.subtotals_panel.as_ref().unwrap().outline.len(),
+            3
+        );
     }
 
     #[test]
