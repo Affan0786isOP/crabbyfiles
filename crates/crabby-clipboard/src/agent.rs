@@ -73,15 +73,18 @@ use crate::paste::{
     PasteTarget, SequenceSeparator,
 };
 use crate::query::{search_history, QueryReport};
+use crate::ranksearch::{bm25_search, Bm25Report};
 use crate::schedule::{schedule_report, SchedulePolicy, ScheduleReport};
 use crate::share::{
     expand_template, negotiate_format, plan_import_conflicts, redact_entry, ImportCandidate,
     ImportConflictPolicy, ImportPlan, NegotiatedPayload, RedactionPolicy, RedactionReport,
     TargetCaps,
 };
+use crate::smartpaste::{run_pipeline, PipelineReport, SmartStep};
 use crate::storage::{
     plan_quota, plan_storage, ChunkConfig, EvictionPolicy, QuotaPlan, StoragePlan, TierPolicy,
 };
+use crate::tables::{table_report, TableReport};
 use crate::transcribe::{transcribe_entry, TranscribeMode, Transcription};
 use crate::transform::{parse_pipeline, preview_pipeline, PipelinePreview};
 use crate::vault::{redaction_plan_for_entry, RedactionPlan};
@@ -2444,6 +2447,143 @@ impl AgentApi {
         })
     }
 
+    /// Leap-14 table/list census of one entry; counts
+    /// only, sensitive entries refused (re-detected).
+    pub fn table_report(&mut self, id: u64, now: i64) -> Result<TableReport, String> {
+        let entry = self.leap12_entry("table_report", id, now)?;
+        if entry.is_sensitive() {
+            self.log(
+                now,
+                "table_report",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            return Err("sensitive entries are refused".into());
+        }
+        let report = table_report(&entry.text).map_err(|e| {
+            self.log(
+                now,
+                "table_report",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        // Success is audited too (counts only), not just
+        // refusals.
+        self.log(
+            now,
+            "table_report",
+            format!(
+                "entry {id}: {} tables, {} rows",
+                report.tables, report.total_rows
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Leap-14 BM25 ranked search; sensitive entries are
+    /// never indexed, hit or counted. Hits carry ids,
+    /// scores and query-term contributions only.
+    pub fn bm25_search(
+        &mut self,
+        query: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<Bm25Report, String> {
+        self.read_gate("bm25_search", now)?;
+        let report = bm25_search(&self.history, query, limit).map_err(|e| {
+            self.log(
+                now,
+                "bm25_search",
+                "bad query".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        // Counts only — never the query text.
+        self.log(
+            now,
+            "bm25_search",
+            format!(
+                "{} hits over {} docs",
+                report.hits.len(),
+                report.docs_indexed
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Leap-14 smart-paste pipeline dry-run over one
+    /// entry: per-step change counts only, the transformed
+    /// text is not returned. Sensitive entries refused.
+    pub fn smart_pipeline(
+        &mut self,
+        id: u64,
+        step_tokens: &[&str],
+        now: i64,
+    ) -> Result<PipelineReport, String> {
+        let entry = self.leap12_entry("smart_pipeline", id, now)?;
+        if entry.is_sensitive() {
+            self.log(
+                now,
+                "smart_pipeline",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            return Err("sensitive entries are refused".into());
+        }
+        let mut steps = Vec::new();
+        for token in step_tokens {
+            match SmartStep::from_token(token) {
+                Some(step) => steps.push(step),
+                None => {
+                    self.log(
+                        now,
+                        "smart_pipeline",
+                        "bad step".into(),
+                        false,
+                        "no state changed",
+                    );
+                    return Err("unknown smart-paste step".into());
+                }
+            }
+        }
+        let report = run_pipeline(&entry.text, &steps)
+            .map(|(_, report)| report)
+            .map_err(|e| {
+                self.log(
+                    now,
+                    "smart_pipeline",
+                    format!("entry {id}: refused"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.log(
+            now,
+            "smart_pipeline",
+            format!(
+                "entry {id}: {} steps, {} -> {} bytes",
+                report.steps.len(),
+                report.input_bytes,
+                report.output_bytes
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -3631,5 +3771,47 @@ mod tests {
         assert!(denied.compress_history(300).is_err());
         assert!(denied.transcribe_entry(note_id, "braille", 301).is_err());
         assert!(denied.data_query(data_id, "$.items", 302).is_err());
+    }
+
+    #[test]
+    fn leap14_verbs_audit_success_counts_only() {
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let table_id = add(
+            &mut history,
+            "<table> <tr> <td>apples</td> <td>3</td> </tr> </table>",
+            100,
+        );
+        let secret_id = add(&mut history, "password: hunter2secret", 101);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let report = api.table_report(table_id, 200).unwrap();
+        assert_eq!(report.tables, 1);
+        let hits = api.bm25_search("apples", 10, 201).unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        let pipe = api
+            .smart_pipeline(table_id, &["trim-trailing"], 202)
+            .unwrap();
+        assert_eq!(pipe.steps.len(), 1);
+        assert!(api.table_report(secret_id, 203).is_err());
+        assert!(api.smart_pipeline(secret_id, &["dedent"], 204).is_err());
+        // Successes audited with ok=true, refusals ok=false,
+        // and no audit detail carries content or the query.
+        for action in ["table_report", "bm25_search", "smart_pipeline"] {
+            assert!(
+                api.audit().iter().any(|a| a.action == action && a.ok),
+                "{action} success not audited"
+            );
+        }
+        assert!(api
+            .audit()
+            .iter()
+            .all(|a| !a.detail.contains("hunter2") && !a.detail.contains("apples")));
     }
 }
