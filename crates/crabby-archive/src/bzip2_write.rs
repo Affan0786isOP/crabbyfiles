@@ -58,7 +58,11 @@ struct BitWriter {
 
 impl BitWriter {
     fn new() -> Self {
-        Self { out: Vec::new(), acc: 0, nbits: 0 }
+        Self {
+            out: Vec::new(),
+            acc: 0,
+            nbits: 0,
+        }
     }
     fn bits(&mut self, n: u32, value: u64) {
         debug_assert!(n <= 32);
@@ -362,8 +366,7 @@ fn encode_block(w: &mut BitWriter, rle: &[u8], block_crc: u32) {
         }
         let mut freqs = vec![vec![0u64; alpha]; n_groups];
         for (chunk, &g) in selectors.iter().enumerate() {
-            for &s in &symbols[chunk * GROUP_SIZE..((chunk + 1) * GROUP_SIZE).min(symbols.len())]
-            {
+            for &s in &symbols[chunk * GROUP_SIZE..((chunk + 1) * GROUP_SIZE).min(symbols.len())] {
                 freqs[g][s as usize] += 1;
             }
         }

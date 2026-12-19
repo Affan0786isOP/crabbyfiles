@@ -26,8 +26,9 @@ pub struct SplitVolume {
     pub base_name: String,
 }
 
-const ARCHIVE_EXTS: [&str; 13] = [
-    "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "tgz", "cbz", "iso", "deb", "cpio",
+const ARCHIVE_EXTS: [&str; 17] = [
+    "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "tgz", "cbz", "iso", "deb", "cpio", "cab",
+    "rpm", "lz4", "ar",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
@@ -43,6 +44,20 @@ pub(crate) fn has_archive_ext(name: &str) -> bool {
 /// for ordinary names — including a plain `name.001` with no archive
 /// extension in front of it, which is just as likely to be something
 /// else entirely.
+/// Parse a volume index without overflow: `None` for zero or a
+/// value too large to represent (the name is still a split
+/// volume; only the exact index is unknown, never "not split").
+fn volume_index(digits: &str) -> Option<Option<u32>> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return None; // volume 0 does not exist
+    }
+    Some(trimmed.parse::<u32>().ok())
+}
+
 pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
     let name = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let lower = name.to_ascii_lowercase();
@@ -51,16 +66,13 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
     if let Some(stem) = lower.strip_suffix(".rar") {
         if let Some(pos) = stem.rfind(".part") {
             let digits = &stem[pos + 5..];
-            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                let index: u32 = digits.parse().ok()?;
-                if index >= 1 {
-                    return Some(SplitVolume {
-                        scheme: "RAR part (.partN.rar)",
-                        index: Some(index),
-                        is_first: index == 1,
-                        base_name: name[..pos].to_string(),
-                    });
-                }
+            if let Some(index) = volume_index(digits) {
+                return Some(SplitVolume {
+                    scheme: "RAR part (.partN.rar)",
+                    index,
+                    is_first: index == Some(1),
+                    base_name: name[..pos].to_string(),
+                });
             }
         }
     }
@@ -83,12 +95,11 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
         // name.zNN (spanned ZIP: .z01 is volume 1, .zip is last)
         if ext.starts_with(".z") && ext[2..].bytes().all(|b| b.is_ascii_digit()) && !stem.is_empty()
         {
-            let n: u32 = ext[2..].parse().ok()?;
-            if n >= 1 {
+            if let Some(index) = volume_index(&ext[2..]) {
                 return Some(SplitVolume {
                     scheme: "spanned ZIP (.zNN)",
-                    index: Some(n),
-                    is_first: n == 1,
+                    index,
+                    is_first: index == Some(1),
                     base_name: name[..name.len() - 4].to_string(),
                 });
             }
@@ -96,14 +107,12 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
     }
     // name.<archive-ext>.NNN (7-Zip / generic numeric split)
     if let Some((stem, digits)) = lower.rsplit_once('.') {
-        if digits.len() >= 3 && digits.bytes().all(|b| b.is_ascii_digit()) && has_archive_ext(stem)
-        {
-            let index: u32 = digits.parse().ok()?;
-            if index >= 1 {
+        if digits.len() >= 3 && has_archive_ext(stem) {
+            if let Some(index) = volume_index(digits) {
                 return Some(SplitVolume {
                     scheme: "numeric (.001)",
-                    index: Some(index),
-                    is_first: index == 1,
+                    index,
+                    is_first: index == Some(1),
                     base_name: name[..stem.len()].to_string(),
                 });
             }
@@ -172,11 +181,13 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
     let eocd = find_eocd(data)?;
     let mut disk_number = u16le(data, eocd + 4)? as u32;
     let mut cd_disk = u16le(data, eocd + 6)? as u32;
+    let mut entries_this_disk = u16le(data, eocd + 8)? as u64;
     let mut entries_total = u16le(data, eocd + 10)? as u64;
     let mut cd_size = u32le(data, eocd + 12)? as u64;
     let mut cd_offset = u32le(data, eocd + 16)? as u64;
     let comment_len = u16le(data, eocd + 20)? as usize;
     let saturated = entries_total == 0xFFFF
+        || entries_this_disk == 0xFFFF
         || cd_size == 0xFFFF_FFFF
         || cd_offset == 0xFFFF_FFFF
         || disk_number == 0xFFFF
@@ -186,7 +197,15 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
     let mut zip64 = false;
     if eocd >= 20 && &data[eocd - 20..eocd - 16] == b"PK\x06\x07" {
         let loc = eocd - 20;
-        let record_offset = u64le(data, loc + 8)? as usize;
+        // Locator: disk holding the ZIP64 record + total disks.
+        // Either saying "more than this disk" is multi-disk even
+        // when the record itself claims disk 0.
+        let locator_disk = u32le(data, loc + 4)?;
+        let locator_total_disks = u32le(data, loc + 16)?;
+        if locator_disk != 0 || locator_total_disks > 1 {
+            disk_number = disk_number.max(locator_disk).max(1);
+        }
+        let record_offset = usize::try_from(u64le(data, loc + 8)?).unwrap_or(usize::MAX);
         // The record normally sits right before the locator, but its
         // declared offset is authoritative; accept either, verified
         // by signature, and never follow an out-of-range offset.
@@ -195,8 +214,9 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
             .find(|&o| data.get(o..o + 4) == Some(b"PK\x06\x06".as_slice()));
         if let Some(rec) = record {
             zip64 = true;
-            disk_number = u32le(data, rec + 16)?;
+            disk_number = disk_number.max(u32le(data, rec + 16)?);
             cd_disk = u32le(data, rec + 20)?;
+            entries_this_disk = u64le(data, rec + 24)?;
             entries_total = u64le(data, rec + 32)?;
             cd_size = u64le(data, rec + 40)?;
             cd_offset = u64le(data, rec + 48)?;
@@ -207,7 +227,7 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
         // the real values are unknowable from this file.
         return Some(ZipProbe {
             zip64: true,
-            multi_disk: disk_number != 0 || cd_disk != 0,
+            multi_disk: disk_number != 0 || cd_disk != 0 || entries_this_disk != entries_total,
             disk_number,
             entries_total,
             central_dir_size: cd_size,
@@ -219,10 +239,12 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
         });
     }
 
-    let multi_disk = disk_number != 0 || cd_disk != 0;
+    // Fewer entries on this disk than in total means the rest
+    // live on other disks, whatever the disk numbers claim.
+    let multi_disk = disk_number != 0 || cd_disk != 0 || entries_this_disk != entries_total;
     // Walk the central directory only when it lies inside this file.
     let (mut encrypted, mut aes, mut strong) = (None, None, false);
-    if !multi_disk {
+    if !multi_disk && entries_total <= MAX_PROBE_CD_ENTRIES {
         if let Ok(mut pos) = usize::try_from(cd_offset) {
             let mut enc = 0usize;
             let mut aes_n = 0usize;
@@ -255,7 +277,15 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                 pos += 46 + nl as usize + el as usize + cl as usize;
                 walked += 1;
             }
-            if ok {
+            // The walked directory must end exactly where the
+            // declared CD size says, inside this file and before
+            // the EOCD: a forged count/offset/size that walks a
+            // decoy directory must report unknown, not a clean
+            // encrypted count.
+            let extent_ok = cd_offset
+                .checked_add(cd_size)
+                .is_some_and(|end| end == pos as u64 && end <= eocd as u64);
+            if ok && extent_ok {
                 encrypted = Some(enc);
                 aes = Some(aes_n);
             }
@@ -309,8 +339,14 @@ pub struct TarProbe {
     /// GNU sparse entries (typeflag S): listed size is the stored
     /// size; expanded size lives in the sparse map.
     pub sparse_entries: usize,
-    /// Data ended mid-header or mid-entry, or the scan cap hit.
+    /// Data ended mid-header or mid-entry.
     pub truncated: bool,
+    /// Scan stopped at the header cap: later headers were not
+    /// examined, so counts are a prefix, not a verdict.
+    pub scan_capped: bool,
+    /// Non-zero bytes after the end-of-archive zero blocks:
+    /// appended entries some readers would still see.
+    pub trailing_nonzero_bytes: usize,
 }
 
 const MAX_PROBE_TAR_HEADERS: usize = 8192;
@@ -389,11 +425,13 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
         gnu_longnames: 0,
         sparse_entries: 0,
         truncated: false,
+        scan_capped: false,
+        trailing_nonzero_bytes: 0,
     };
     let mut pos = 0usize;
     loop {
         if probe.headers_scanned >= MAX_PROBE_TAR_HEADERS {
-            probe.truncated = true;
+            probe.scan_capped = true;
             break;
         }
         let Some(block) = data.get(pos..pos + 512) else {
@@ -406,6 +444,7 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
             break;
         };
         if block.iter().all(|&b| b == 0) {
+            probe.trailing_nonzero_bytes = data[pos..].iter().filter(|&&b| b != 0).count();
             break;
         }
         if !tar_checksum_ok(block) {
@@ -458,18 +497,45 @@ pub struct GzipProbe {
     pub os_byte: u8,
 }
 
+/// Bitwise CRC-32 (IEEE), bounded by the header sizes probed
+/// here; no table allocation on hostile input.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
 pub fn probe_gzip(data: &[u8]) -> Option<GzipProbe> {
     if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
         return None;
     }
     let flags = data[3];
+    // Reserved flag bits must be zero (RFC 1952); a stream
+    // setting them is not a gzip member we can describe.
+    if flags & 0xe0 != 0 {
+        return None;
+    }
     let mtime = u32le(data, 4)?;
     let mut pos = 10usize;
     let mut has_extra = false;
     if flags & 0x04 != 0 {
         has_extra = true;
         let xlen = u16le(data, pos)? as usize;
-        pos += 2 + xlen;
+        pos += 2;
+        // Extra field must lie inside the data.
+        if pos.checked_add(xlen).is_none_or(|end| end > data.len()) {
+            return None;
+        }
+        pos += xlen;
     }
     let read_cstr = |pos: &mut usize| -> Option<Option<String>> {
         let start = *pos;
@@ -496,6 +562,21 @@ pub fn probe_gzip(data: &[u8]) -> Option<GzipProbe> {
     } else {
         None
     };
+    if flags & 0x02 != 0 {
+        // Header CRC16 = low half of CRC-32 over the header so
+        // far; verify it instead of merely noting its presence.
+        let stored = u16le(data, pos)?;
+        if stored != crc32(&data[..pos]) as u16 {
+            return None;
+        }
+        pos += 2;
+    }
+    // A member needs at least one deflate byte plus the 8-byte
+    // CRC32/ISIZE trailer after the header; a header alone is
+    // truncated, not a describable gzip member.
+    if data.len() < pos + 9 {
+        return None;
+    }
     Some(GzipProbe {
         mtime_unix: mtime,
         original_name,
@@ -518,7 +599,8 @@ pub struct ArchiveProbe {
     pub gzip: Option<GzipProbe>,
     /// Legacy container kind when recognized by magic:
     /// `"ar"`, `"cpio (newc)"`, `"cpio (odc)"`, `"ISO 9660"`,
-    /// `"thin ar (external members)"`.
+    /// `"thin ar (external members)"`, `"DEB package"`,
+    /// `"RPM package"`, `"Microsoft Cabinet"`, `"LZ4 stream"`.
     pub container: Option<&'static str>,
     pub warnings: Vec<String>,
 }
@@ -562,6 +644,12 @@ impl ArchiveProbe {
             if t.truncated {
                 parts.push("truncated".to_string());
             }
+            if t.scan_capped {
+                parts.push("header scan capped".to_string());
+            }
+            if t.trailing_nonzero_bytes > 0 {
+                parts.push("data after end-of-archive marker".to_string());
+            }
         }
         parts.join(", ")
     }
@@ -579,6 +667,9 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
         || data.starts_with(b"PK\x05\x06")
         || data.starts_with(b"PK\x07\x08")
         || data.starts_with(b"PK\x06\x06")
+        // Self-extracting/prepended-stub ZIP: no PK magic at 0,
+        // but a well-formed EOCD still ends the file.
+        || find_eocd(data).is_some()
     {
         probe.zip = probe_zip(data);
     }
@@ -586,7 +677,15 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
         probe.tar = probe_tar(data);
     }
     probe.gzip = probe_gzip(data);
-    probe.container = if data.starts_with(b"!<thin>\n") {
+    probe.container = if crabby_core::deb::is_deb(data) {
+        Some("DEB package")
+    } else if crabby_core::rpm::is_rpm(data) {
+        Some("RPM package")
+    } else if crabby_core::cab::is_cab(data) {
+        Some("Microsoft Cabinet")
+    } else if crabby_core::lz4::is_lz4(data) {
+        Some("LZ4 stream")
+    } else if data.starts_with(b"!<thin>\n") {
         Some("thin ar (external members)")
     } else if data.starts_with(b"!<arch>\n") {
         Some("ar")
@@ -604,6 +703,61 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
             "thin ar archive: members are external files and cannot be listed from this image"
                 .into(),
         );
+    }
+
+    // Package honesty at probe time (before listing): scripts
+    // are never executed and signatures are never verified
+    // here, and the probe says so instead of letting a clean
+    // listing imply either.
+    if probe.container == Some("DEB package") {
+        match crabby_core::deb::deb_info(data) {
+            Ok(info) => {
+                if !info.maintainer_scripts.is_empty() {
+                    probe.warnings.push(format!(
+                        "maintainer scripts present ({}); listed only, never executed",
+                        info.maintainer_scripts.join(", ")
+                    ));
+                }
+                if !info.unverified_signatures.is_empty() {
+                    probe.warnings.push(format!(
+                        "package signatures present but not verified (no keyring): {}",
+                        info.unverified_signatures.join(", ")
+                    ));
+                }
+            }
+            Err(e) => probe
+                .warnings
+                .push(format!("DEB package metadata unreadable: {e}")),
+        }
+    }
+    if probe.container == Some("RPM package") {
+        match crabby_core::rpm::rpm_info(data) {
+            Ok(info) => {
+                if !info.unverified_signatures.is_empty() {
+                    probe.warnings.push(format!(
+                        "package signatures present but not verified (no keyring): {}",
+                        info.unverified_signatures.join(", ")
+                    ));
+                }
+            }
+            Err(e) => probe
+                .warnings
+                .push(format!("RPM package metadata unreadable: {e}")),
+        }
+    }
+    if probe.container == Some("Microsoft Cabinet") {
+        if let Ok(listed) = crabby_core::cab::list_cab(data) {
+            let list_only = listed
+                .iter()
+                .filter(|e| e.unsupported_reason().is_some())
+                .count();
+            if list_only > 0 {
+                probe.warnings.push(format!(
+                    "{list_only} cabinet entr{} list only (Quantum/LZX or continued across cabinets)",
+                    if list_only == 1 { "y" } else { "ies" }
+                ));
+            }
+        }
     }
 
     if let Some(s) = &probe.split {
@@ -656,6 +810,17 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
             probe
                 .warnings
                 .push("tar data ends mid-entry: archive is truncated".into());
+        }
+        if t.scan_capped {
+            probe
+                .warnings
+                .push("tar header scan hit its cap; later entries were not examined".into());
+        }
+        if t.trailing_nonzero_bytes > 0 {
+            probe.warnings.push(format!(
+                "{} non-zero byte(s) after the tar end-of-archive marker (appended data)",
+                t.trailing_nonzero_bytes
+            ));
         }
         if t.sparse_entries > 0 {
             probe.warnings.push(format!(
@@ -839,7 +1004,7 @@ mod tests {
     fn gzip_header_fields() {
         let mut d = vec![0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 3];
         d.extend_from_slice(b"inner.tar\0");
-        d.extend_from_slice(&[0u8; 8]);
+        d.extend_from_slice(&[0u8; 9]); // deflate byte + trailer
         let g = probe_gzip(&d).unwrap();
         assert_eq!(g.original_name.as_deref(), Some("inner.tar"));
         assert_eq!(g.os_byte, 3);
@@ -852,5 +1017,143 @@ mod tests {
             let p = probe_archive("x.zip.002", data);
             assert!(p.needs_other_volumes()); // name alone says so
         }
+    }
+}
+
+#[cfg(test)]
+mod chunk4_tests {
+    use super::*;
+
+    #[test]
+    fn split_volume_huge_index_still_split() {
+        for name in [
+            "x.part99999999999999999999.rar",
+            "x.zip.99999999999999999999",
+            "x.part00000000000000000002.rar",
+        ] {
+            let v = detect_split_volume(name).unwrap_or_else(|| panic!("{name}"));
+            assert!(!v.is_first, "{name}");
+        }
+        assert_eq!(
+            detect_split_volume("x.part00000000000000000002.rar")
+                .unwrap()
+                .index,
+            Some(2)
+        );
+        assert!(detect_split_volume("x.part0.rar").is_none());
+        assert!(detect_split_volume("x.zip.000").is_none());
+    }
+
+    #[test]
+    fn zip_entries_this_disk_mismatch_is_multi_disk() {
+        // Disk numbers claim single-disk; entry counts disagree.
+        let mut d = Vec::new();
+        d.extend_from_slice(b"PK\x05\x06");
+        d.extend_from_slice(&0u16.to_le_bytes()); // disk 0
+        d.extend_from_slice(&0u16.to_le_bytes()); // cd disk 0
+        d.extend_from_slice(&1u16.to_le_bytes()); // entries this disk
+        d.extend_from_slice(&5u16.to_le_bytes()); // entries total
+        d.extend_from_slice(&0u32.to_le_bytes());
+        d.extend_from_slice(&0u32.to_le_bytes());
+        d.extend_from_slice(&0u16.to_le_bytes());
+        let probe = probe_archive("span.zip", &d);
+        assert!(probe.zip.as_ref().unwrap().multi_disk);
+        assert!(probe.needs_other_volumes());
+    }
+
+    #[test]
+    fn zip_forged_cd_size_encryption_unknown_not_zero() {
+        // Real zip, then lie about the CD size: the walk no
+        // longer ends where declared, so encryption is unknown.
+        let bytes = crate::create_archive(
+            crate::CreateSpec::default(),
+            &[crate::CreateItem {
+                archive_name: "a.txt".into(),
+                data: b"hi".to_vec(),
+                is_dir: false,
+                modified_unix: None,
+            }],
+        )
+        .unwrap();
+        let z = probe_zip(&bytes).unwrap();
+        assert_eq!(z.encrypted_entries, Some(0));
+        let mut forged = bytes.clone();
+        let eocd = forged.len() - 22;
+        forged[eocd + 12..eocd + 16].copy_from_slice(&4u32.to_le_bytes());
+        let z = probe_zip(&forged).unwrap();
+        assert_eq!(z.encrypted_entries, None);
+        assert_eq!(z.aes_entries, None);
+    }
+
+    #[test]
+    fn sfx_zip_is_probed() {
+        let bytes = crate::create_archive(
+            crate::CreateSpec::default(),
+            &[crate::CreateItem {
+                archive_name: "a.txt".into(),
+                data: b"hi".to_vec(),
+                is_dir: false,
+                modified_unix: None,
+            }],
+        )
+        .unwrap();
+        let mut sfx = b"MZ fake stub bytes....".to_vec();
+        sfx.extend_from_slice(&bytes);
+        let probe = probe_archive("setup.exe", &sfx);
+        assert!(probe.zip.is_some(), "prepended-stub zip must probe");
+    }
+
+    #[test]
+    fn tar_trailing_data_and_scan_cap_are_distinct() {
+        fn block(name: &str) -> Vec<u8> {
+            let mut b = vec![0u8; 512];
+            b[..name.len()].copy_from_slice(name.as_bytes());
+            b[124..136].copy_from_slice(b"00000000000\0");
+            b[156] = b'0';
+            b[257..263].copy_from_slice(b"ustar\0");
+            for i in 148..156 {
+                b[i] = b' ';
+            }
+            let sum: u64 = b.iter().map(|&x| x as u64).sum();
+            b[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            b
+        }
+        let mut d = block("a.txt");
+        d.extend_from_slice(&[0u8; 1024]);
+        d.extend(block("smuggled.txt"));
+        let t = probe_tar(&d).unwrap();
+        assert!(t.trailing_nonzero_bytes > 0);
+        assert!(!t.truncated);
+        assert!(probe_archive("x.tar", &d)
+            .warnings
+            .iter()
+            .any(|w| w.contains("end-of-archive")));
+
+        // Over the header cap: capped, not "truncated".
+        let mut d = Vec::new();
+        for i in 0..(MAX_PROBE_TAR_HEADERS + 5) {
+            d.extend(block(&format!("f{i}.txt")));
+        }
+        d.extend_from_slice(&[0u8; 1024]);
+        let t = probe_tar(&d).unwrap();
+        assert!(t.scan_capped);
+        assert!(!t.truncated);
+    }
+
+    #[test]
+    fn gzip_reserved_flags_and_header_crc() {
+        let mut d = vec![0x1f, 0x8b, 8, 0x80, 0, 0, 0, 0, 0, 3];
+        d.extend_from_slice(&[0u8; 9]);
+        assert!(probe_gzip(&d).is_none(), "reserved flag bit");
+        // Header-only member (no body/trailer room).
+        let d = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert!(probe_gzip(&d).is_none(), "truncated member");
+        // FHCRC wrong.
+        let mut d = vec![0x1f, 0x8b, 8, 0x02, 0, 0, 0, 0, 0, 3, 0, 0];
+        d.extend_from_slice(&[0u8; 9]);
+        assert!(probe_gzip(&d).is_none(), "bad header crc");
+        let crc = crc32(&d[..10]) as u16;
+        d[10..12].copy_from_slice(&crc.to_le_bytes());
+        assert!(probe_gzip(&d).is_some());
     }
 }
