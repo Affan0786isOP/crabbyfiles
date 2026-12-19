@@ -24,12 +24,15 @@ pub mod agent;
 pub mod analysis;
 pub mod annotations;
 pub mod autopair;
+pub mod bidi;
 pub mod brackets;
 pub mod breadcrumbs;
 pub mod colors;
 pub mod column;
+pub mod completion;
 pub mod concordance;
 pub mod conflicts;
+pub mod crdt;
 pub mod diff;
 pub mod editorconfig;
 pub mod emmet;
@@ -41,6 +44,7 @@ pub mod grammar;
 pub mod grapheme;
 pub mod guides;
 pub mod heading_ops;
+pub mod histogram;
 pub mod keymap;
 pub mod largefile;
 pub mod links;
@@ -75,6 +79,7 @@ pub mod table;
 pub mod table_ops;
 pub mod textobjects;
 pub mod transforms;
+pub mod tsquery;
 pub mod undo_tree;
 pub mod unicode_audit;
 pub mod workspace;
@@ -237,10 +242,29 @@ pub use links::{
     LinkKind, LinkReport, LinkStats, TargetKind,
 };
 
+pub use bidi::{
+    bidi_class, bidi_report, mirrored as bidi_mirrored, paragraph_direction,
+    resolve_levels as bidi_resolve_levels, visual_order as bidi_visual_order,
+    visual_string as bidi_visual_string, BaseDirection, BidiClass, BidiReport, VisualChar,
+};
 pub use brackets::{
     apply_repair, depth_histogram, depth_profile, diagnose as diagnose_brackets, enclosing_chain,
     pair_at, repair as repair_brackets, repair_plan, BracketChar, BracketDiagnosis, BracketIssue,
     DiagnoseOptions, EnclosingPair, IssueKind, RepairEdit, RepairPlan, RepairStrategy,
+};
+pub use completion::{
+    apply_completion, complete as complete_at, completion_report, harvest as harvest_identifiers,
+    score_match as completion_score, signature_help_at, word_prefix_at, Candidate, CandidateKind,
+    CompletionItem, CompletionReport, Param as SignatureParam, Signature, SignatureHelp,
+};
+pub use crdt::{
+    from_text as crdt_from_text, Crdt, CrdtStats, Id as CrdtId, Integrated as CrdtIntegrated,
+    Op as CrdtOp,
+};
+pub use histogram::{
+    detect_moves, histogram_diff as histogram_line_diff, histogram_report, refine_pair,
+    similarity as diff_similarity, HOp, HistogramDiff, HistogramStats, MovedBlock, RefinedSpan,
+    TokenKind as RefineTokenKind,
 };
 pub use ot::{
     map_position as ot_map_position, rebase as ot_rebase, transform as ot_transform,
@@ -269,6 +293,10 @@ pub use syntax_tree::{
     node_text as syntax_node_text, parse as parse_syntax_tree, Edit as SyntaxEdit,
     Node as SyntaxNode, NodeKind as SyntaxNodeKind, ReuseStats as SyntaxReuseStats,
     Tree as SyntaxTree, TreeStats as SyntaxTreeStats,
+};
+pub use tsquery::{
+    parse_query, query_report as ts_query_report, run_query, Capture as QueryCapture,
+    Predicate as QueryPredicate, Query as TsQuery, QueryError, QueryMatch, QueryReport,
 };
 pub use undo_tree::{
     diff_delta as undo_diff_delta, HistoryNode, HistoryStats, NodeId as HistoryNodeId,

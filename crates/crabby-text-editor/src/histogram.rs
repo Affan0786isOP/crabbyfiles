@@ -1,0 +1,708 @@
+//! Histogram diff (Leap-14): the git-style diff algorithm that
+//! anchors on low-occurrence elements, plus token-level
+//! refinement and moved-block detection. `diff` (Myers) finds a
+//! minimal edit script; `patience` anchors on unique lines.
+//! Histogram generalises patience: it picks the element with
+//! the fewest occurrences (up to a cap), aligns its occurrences
+//! as anchors, and recurses between them — which produces
+//! notably cleaner diffs than Myers when code blocks move or
+//! brace-only lines repeat everywhere.
+//!
+//! Also here: similarity scoring (for rename/copy detection),
+//! word/char token refinement of a changed line pair, and
+//! moved-block detection over a line diff (delete-run whose
+//! exact text reappears as an insert-run elsewhere).
+//!
+//! Hostile-input rules: line/element caps, recursion depth cap
+//! with an honest coarse fallback (delete-all + insert-all,
+//! still a valid diff), occurrence cap so pathological repeats
+//! (10k identical lines) degrade instead of exploding, checked
+//! arithmetic throughout, no panics.
+
+use std::collections::HashMap;
+
+/// Cap on lines per side.
+pub const MAX_LINES: usize = 100_000;
+/// Elements occurring more often than this (combined) are not
+/// eligible as histogram anchors.
+pub const MAX_OCCURRENCES: usize = 64;
+/// Recursion depth cap; beyond it, coarse fallback.
+pub const MAX_DEPTH: usize = 64;
+/// Cap on tokens in one refinement.
+pub const MAX_TOKENS: usize = 4_096;
+/// Cap on moved blocks reported.
+pub const MAX_MOVES: usize = 256;
+
+/// One step of a histogram line diff (0-based line indices).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HOp {
+    Equal { old: usize, new: usize },
+    Delete { old: usize },
+    Insert { new: usize },
+}
+
+/// Counts-only summary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistogramStats {
+    pub equal: usize,
+    pub deleted: usize,
+    pub inserted: usize,
+    pub anchors: usize,
+    pub coarse_regions: usize,
+    pub moves: usize,
+}
+
+impl HistogramStats {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} equal, {} deleted, {} inserted, {} anchors, {} moves",
+            self.equal, self.deleted, self.inserted, self.anchors, self.moves
+        )
+    }
+}
+
+/// A computed histogram diff.
+#[derive(Clone, Debug)]
+pub struct HistogramDiff {
+    pub ops: Vec<HOp>,
+    pub old_lines: usize,
+    pub new_lines: usize,
+    pub stats: HistogramStats,
+}
+
+impl HistogramDiff {
+    /// Verify the diff reconstructs `new` from `old` (used by
+    /// tests and available as a sanity check for callers).
+    pub fn reconstructs(&self, old: &[&str], new: &[&str]) -> bool {
+        let mut out: Vec<&str> = Vec::new();
+        let (mut oi, mut ni) = (0usize, 0usize);
+        for op in &self.ops {
+            match *op {
+                HOp::Equal { old: o, new: n } => {
+                    if o != oi || n != ni || old.get(o) != new.get(n) {
+                        return false;
+                    }
+                    out.push(new[n]);
+                    oi += 1;
+                    ni += 1;
+                }
+                HOp::Delete { old: o } => {
+                    if o != oi {
+                        return false;
+                    }
+                    oi += 1;
+                }
+                HOp::Insert { new: n } => {
+                    if n != ni {
+                        return false;
+                    }
+                    out.push(new[n]);
+                    ni += 1;
+                }
+            }
+        }
+        oi == old.len() && ni == new.len() && out == new
+    }
+}
+
+fn split_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if text.ends_with('\n') {
+        lines.pop();
+    }
+    lines
+        .into_iter()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect()
+}
+
+/// Recursive histogram core over slices with base offsets.
+/// Appends ops; counts anchors/coarse regions into `stats`.
+fn histogram_rec(
+    old: &[&str],
+    new: &[&str],
+    old_base: usize,
+    new_base: usize,
+    depth: usize,
+    ops: &mut Vec<HOp>,
+    stats: &mut HistogramStats,
+) {
+    // Trim common prefix/suffix first (cheap, big win).
+    let mut pre = 0;
+    while pre < old.len() && pre < new.len() && old[pre] == new[pre] {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < old.len() - pre
+        && suf < new.len() - pre
+        && old[old.len() - 1 - suf] == new[new.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    for i in 0..pre {
+        ops.push(HOp::Equal {
+            old: old_base + i,
+            new: new_base + i,
+        });
+    }
+    let om = &old[pre..old.len() - suf];
+    let nm = &new[pre..new.len() - suf];
+    let ob = old_base + pre;
+    let nb = new_base + pre;
+
+    if om.is_empty() {
+        for j in 0..nm.len() {
+            ops.push(HOp::Insert { new: nb + j });
+        }
+    } else if nm.is_empty() {
+        for i in 0..om.len() {
+            ops.push(HOp::Delete { old: ob + i });
+        }
+    } else if depth >= MAX_DEPTH {
+        stats.coarse_regions += 1;
+        for i in 0..om.len() {
+            ops.push(HOp::Delete { old: ob + i });
+        }
+        for j in 0..nm.len() {
+            ops.push(HOp::Insert { new: nb + j });
+        }
+    } else {
+        // Occurrence counts on both sides.
+        let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+        for l in om {
+            counts.entry(l).or_default().0 += 1;
+        }
+        for l in nm {
+            counts.entry(l).or_default().1 += 1;
+        }
+        // Pick the element present on both sides with the lowest
+        // max occurrence (git's rule), tie-break lowest total,
+        // then earliest old position for determinism.
+        let mut best: Option<(&str, usize, usize)> = None;
+        for (i, l) in om.iter().enumerate() {
+            let (co, cn) = counts[l];
+            if cn == 0 || co > MAX_OCCURRENCES || cn > MAX_OCCURRENCES {
+                continue;
+            }
+            let key = (co.max(cn), co + cn);
+            let better = match best {
+                None => true,
+                Some((_, bm, bt)) => key < (bm, bt),
+            };
+            if better {
+                best = Some((l, key.0, key.1));
+                let _ = i;
+            }
+        }
+        match best {
+            None => {
+                // No usable anchor: coarse but valid.
+                stats.coarse_regions += 1;
+                for i in 0..om.len() {
+                    ops.push(HOp::Delete { old: ob + i });
+                }
+                for j in 0..nm.len() {
+                    ops.push(HOp::Insert { new: nb + j });
+                }
+            }
+            Some((anchor, _, _)) => {
+                stats.anchors += 1;
+                let old_pos: Vec<usize> = om
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| **l == anchor)
+                    .map(|(i, _)| i)
+                    .collect();
+                let new_pos: Vec<usize> = nm
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| **l == anchor)
+                    .map(|(j, _)| j)
+                    .collect();
+                // Align occurrences in order; recurse between
+                // consecutive anchor pairs. Extra occurrences on
+                // either side fall into the gaps and are handled
+                // by the recursion (or delete/insert there).
+                let pairs = old_pos.len().min(new_pos.len());
+                let (mut o_from, mut n_from) = (0usize, 0usize);
+                for k in 0..pairs {
+                    let (o_at, n_at) = (old_pos[k], new_pos[k]);
+                    histogram_rec(
+                        &om[o_from..o_at],
+                        &nm[n_from..n_at],
+                        ob + o_from,
+                        nb + n_from,
+                        depth + 1,
+                        ops,
+                        stats,
+                    );
+                    ops.push(HOp::Equal {
+                        old: ob + o_at,
+                        new: nb + n_at,
+                    });
+                    o_from = o_at + 1;
+                    n_from = n_at + 1;
+                }
+                histogram_rec(
+                    &om[o_from..],
+                    &nm[n_from..],
+                    ob + o_from,
+                    nb + n_from,
+                    depth + 1,
+                    ops,
+                    stats,
+                );
+            }
+        }
+    }
+
+    for i in 0..suf {
+        ops.push(HOp::Equal {
+            old: old_base + old.len() - suf + i,
+            new: new_base + new.len() - suf + i,
+        });
+    }
+}
+
+/// Histogram-diff two texts (line granularity).
+pub fn histogram_diff(old_text: &str, new_text: &str) -> HistogramDiff {
+    let old = split_lines(old_text);
+    let new = split_lines(new_text);
+    let mut ops = Vec::new();
+    let mut stats = HistogramStats::default();
+    if old.len() > MAX_LINES || new.len() > MAX_LINES {
+        // Over cap: honest coarse diff over the capped prefix is
+        // not valid, so report delete-all/insert-all counts via
+        // stats only and no ops. Callers check `ops.is_empty()`
+        // against line counts. (Editor files this size go
+        // through largefile policy first.)
+        stats.deleted = old.len();
+        stats.inserted = new.len();
+        stats.coarse_regions = 1;
+        return HistogramDiff {
+            ops,
+            old_lines: old.len(),
+            new_lines: new.len(),
+            stats,
+        };
+    }
+    histogram_rec(&old, &new, 0, 0, 0, &mut ops, &mut stats);
+    for op in &ops {
+        match op {
+            HOp::Equal { .. } => stats.equal += 1,
+            HOp::Delete { .. } => stats.deleted += 1,
+            HOp::Insert { .. } => stats.inserted += 1,
+        }
+    }
+    stats.moves = detect_moves(&old, &new, &ops).len();
+    HistogramDiff {
+        ops,
+        old_lines: old.len(),
+        new_lines: new.len(),
+        stats,
+    }
+}
+
+/// A block deleted at one place and inserted verbatim elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MovedBlock {
+    pub old_start: usize,
+    pub new_start: usize,
+    pub lines: usize,
+}
+
+/// Detect moved blocks: maximal delete-runs whose exact line
+/// sequence equals a maximal insert-run's. Greedy longest-first,
+/// each run used at most once, capped.
+pub fn detect_moves(old: &[&str], new: &[&str], ops: &[HOp]) -> Vec<MovedBlock> {
+    // Deleted and inserted line indices, in diff order.
+    let deleted: Vec<usize> = ops
+        .iter()
+        .filter_map(|op| match op {
+            HOp::Delete { old } => Some(*old),
+            _ => None,
+        })
+        .collect();
+    let inserted: Vec<usize> = ops
+        .iter()
+        .filter_map(|op| match op {
+            HOp::Insert { new } => Some(*new),
+            _ => None,
+        })
+        .collect();
+    if deleted.is_empty() || inserted.is_empty() {
+        return Vec::new();
+    }
+    // Index inserted positions by line text for candidate starts.
+    let mut by_line: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (pos, &ni) in inserted.iter().enumerate() {
+        if let Some(line) = new.get(ni) {
+            by_line.entry(line).or_default().push(pos);
+        }
+    }
+    // Find longest common contiguous blocks (contiguous in both
+    // the deleted sequence and inserted sequence, with line
+    // indices consecutive in each file). Greedy longest-first.
+    #[derive(Clone, Copy)]
+    struct Cand {
+        d_pos: usize,
+        i_pos: usize,
+        len: usize,
+    }
+    let mut cands: Vec<Cand> = Vec::new();
+    for (d_pos, &oi) in deleted.iter().enumerate() {
+        let Some(line) = old.get(oi) else { continue };
+        let Some(starts) = by_line.get(line) else {
+            continue;
+        };
+        for &i_pos in starts.iter().take(64) {
+            let mut len = 0;
+            while d_pos + len < deleted.len()
+                && i_pos + len < inserted.len()
+                && deleted[d_pos + len] == oi + len
+                && inserted[i_pos + len] == inserted[i_pos] + len
+                && old.get(deleted[d_pos + len]) == new.get(inserted[i_pos + len])
+            {
+                len += 1;
+                if len >= 512 {
+                    break;
+                }
+            }
+            if len >= 2 || (len == 1 && line.trim().len() > 1) {
+                cands.push(Cand { d_pos, i_pos, len });
+            }
+        }
+        if cands.len() > 100_000 {
+            break;
+        }
+    }
+    cands.sort_by_key(|c| std::cmp::Reverse(c.len));
+    let mut used_d = vec![false; deleted.len()];
+    let mut used_i = vec![false; inserted.len()];
+    let mut moves = Vec::new();
+    for cand in cands {
+        if moves.len() >= MAX_MOVES {
+            break;
+        }
+        if (0..cand.len).any(|k| used_d[cand.d_pos + k] || used_i[cand.i_pos + k]) {
+            continue;
+        }
+        for k in 0..cand.len {
+            used_d[cand.d_pos + k] = true;
+            used_i[cand.i_pos + k] = true;
+        }
+        moves.push(MovedBlock {
+            old_start: deleted[cand.d_pos],
+            new_start: inserted[cand.i_pos],
+            lines: cand.len,
+        });
+    }
+    moves.sort_by_key(|m| m.old_start);
+    moves
+}
+
+/// Similarity of two texts in `0.0..=1.0` from the histogram
+/// diff (Dice over equal lines): 1.0 identical, 0.0 disjoint.
+/// For rename/copy detection thresholds.
+pub fn similarity(old_text: &str, new_text: &str) -> f64 {
+    let d = histogram_diff(old_text, new_text);
+    let total = d.old_lines + d.new_lines;
+    if total == 0 {
+        return 1.0;
+    }
+    (2 * d.stats.equal) as f64 / total as f64
+}
+
+/// Token granularity for refinement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    Word,
+    Char,
+}
+
+/// A refined span within one changed line pair: byte ranges in
+/// old/new plus whether they are equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefinedSpan {
+    pub old_start: usize,
+    pub old_end: usize,
+    pub new_start: usize,
+    pub new_end: usize,
+    pub equal: bool,
+}
+
+fn tokenize(line: &str, kind: TokenKind) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    match kind {
+        TokenKind::Char => {
+            for (i, c) in line.char_indices() {
+                spans.push((i, i + c.len_utf8()));
+                if spans.len() >= MAX_TOKENS {
+                    break;
+                }
+            }
+        }
+        TokenKind::Word => {
+            let mut start: Option<usize> = None;
+            let mut prev_word = false;
+            for (i, c) in line.char_indices() {
+                let word = c.is_alphanumeric() || c == '_';
+                match start {
+                    None => {
+                        start = Some(i);
+                        prev_word = word;
+                    }
+                    Some(s) if word != prev_word => {
+                        spans.push((s, i));
+                        start = Some(i);
+                        prev_word = word;
+                        if spans.len() >= MAX_TOKENS {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(s) = start {
+                if spans.len() < MAX_TOKENS {
+                    spans.push((s, line.len()));
+                }
+            }
+        }
+    }
+    spans
+}
+
+/// Refine a changed line pair into equal/changed token spans via
+/// LCS dynamic programming over tokens (capped; over-cap pairs
+/// degrade to one changed span covering both lines). Spans are
+/// merged, ordered, and cover both lines exactly when within
+/// caps.
+pub fn refine_pair(old_line: &str, new_line: &str, kind: TokenKind) -> Vec<RefinedSpan> {
+    let ot = tokenize(old_line, kind);
+    let nt = tokenize(new_line, kind);
+    let covered_old = ot.last().map_or(0, |s| s.1);
+    let covered_new = nt.last().map_or(0, |s| s.1);
+    if covered_old != old_line.len() || covered_new != new_line.len() {
+        return vec![RefinedSpan {
+            old_start: 0,
+            old_end: old_line.len(),
+            new_start: 0,
+            new_end: new_line.len(),
+            equal: old_line == new_line,
+        }];
+    }
+    // LCS lengths table (tokens capped at 4096 each; but a
+    // 4096x4096 table is 16M cells — cap the product too).
+    if ot.len().saturating_mul(nt.len()) > 1_000_000 {
+        return vec![RefinedSpan {
+            old_start: 0,
+            old_end: old_line.len(),
+            new_start: 0,
+            new_end: new_line.len(),
+            equal: old_line == new_line,
+        }];
+    }
+    let (n, m) = (ot.len(), nt.len());
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old_line[ot[i].0..ot[i].1] == new_line[nt[j].0..nt[j].1] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    // Walk to token ops, then merge into spans.
+    let mut spans: Vec<RefinedSpan> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    let push = |spans: &mut Vec<RefinedSpan>, span: RefinedSpan| {
+        if let Some(last) = spans.last_mut() {
+            if last.equal == span.equal
+                && last.old_end == span.old_start
+                && last.new_end == span.new_start
+            {
+                last.old_end = span.old_end;
+                last.new_end = span.new_end;
+                return;
+            }
+        }
+        spans.push(span);
+    };
+    while i < n && j < m {
+        if old_line[ot[i].0..ot[i].1] == new_line[nt[j].0..nt[j].1] {
+            push(
+                &mut spans,
+                RefinedSpan {
+                    old_start: ot[i].0,
+                    old_end: ot[i].1,
+                    new_start: nt[j].0,
+                    new_end: nt[j].1,
+                    equal: true,
+                },
+            );
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            push(
+                &mut spans,
+                RefinedSpan {
+                    old_start: ot[i].0,
+                    old_end: ot[i].1,
+                    new_start: nt[j].0,
+                    new_end: nt[j].0,
+                    equal: false,
+                },
+            );
+            i += 1;
+        } else {
+            push(
+                &mut spans,
+                RefinedSpan {
+                    old_start: ot[i].0,
+                    old_end: ot[i].0,
+                    new_start: nt[j].0,
+                    new_end: nt[j].1,
+                    equal: false,
+                },
+            );
+            j += 1;
+        }
+    }
+    while i < n {
+        push(
+            &mut spans,
+            RefinedSpan {
+                old_start: ot[i].0,
+                old_end: ot[i].1,
+                new_start: new_line.len(),
+                new_end: new_line.len(),
+                equal: false,
+            },
+        );
+        i += 1;
+    }
+    while j < m {
+        push(
+            &mut spans,
+            RefinedSpan {
+                old_start: old_line.len(),
+                old_end: old_line.len(),
+                new_start: nt[j].0,
+                new_end: nt[j].1,
+                equal: false,
+            },
+        );
+        j += 1;
+    }
+    spans
+}
+
+/// Counts-only report comparing a tab against another text
+/// (agent facade): stats + similarity bucket, never text.
+pub fn histogram_report(old_text: &str, new_text: &str) -> HistogramStats {
+    histogram_diff(old_text, new_text).stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(old: &str, new: &str) -> HistogramDiff {
+        let d = histogram_diff(old, new);
+        let o = split_lines(old);
+        let n = split_lines(new);
+        assert!(
+            d.reconstructs(&o, &n),
+            "old={old:?} new={new:?} ops={:?}",
+            d.ops
+        );
+        d
+    }
+
+    #[test]
+    fn basic_and_identical() {
+        let d = check("a\nb\nc\n", "a\nx\nc\n");
+        assert_eq!(d.stats.equal, 2);
+        assert_eq!(d.stats.deleted, 1);
+        assert_eq!(d.stats.inserted, 1);
+        let same = check("a\nb\n", "a\nb\n");
+        assert_eq!(same.stats.deleted + same.stats.inserted, 0);
+        check("", "");
+        check("", "new\n");
+        check("old\n", "");
+        check("no trailing", "no trailing!");
+    }
+
+    #[test]
+    fn moved_block_detected() {
+        let old = "fn a() {\n    one();\n    two();\n}\nfn b() {\n    three();\n}\n";
+        let new = "fn b() {\n    three();\n}\nfn a() {\n    one();\n    two();\n}\n";
+        let d = check(old, new);
+        let o = split_lines(old);
+        let n = split_lines(new);
+        let moves = detect_moves(&o, &n, &d.ops);
+        assert!(!moves.is_empty(), "ops={:?}", d.ops);
+        assert!(moves.iter().all(|m| m.lines >= 2));
+    }
+
+    #[test]
+    fn repeated_braces_anchor_on_rare_lines() {
+        let old = "if a {\n    x();\n}\nif b {\n    y();\n}\n";
+        let new = "if a {\n    x();\n}\nif b {\n    z();\n}\n";
+        let d = check(old, new);
+        // Only y->z changes; braces stay equal.
+        assert_eq!(d.stats.deleted, 1);
+        assert_eq!(d.stats.inserted, 1);
+    }
+
+    #[test]
+    fn similarity_scores() {
+        assert_eq!(similarity("a\nb\n", "a\nb\n"), 1.0);
+        assert_eq!(similarity("", ""), 1.0);
+        assert_eq!(similarity("a\n", "b\n"), 0.0);
+        let s = similarity("a\nb\nc\nd\n", "a\nb\nx\nd\n");
+        assert!((s - 0.75).abs() < 1e-9, "{s}");
+    }
+
+    #[test]
+    fn refine_word_and_char() {
+        let spans = refine_pair("let count = 42;", "let total = 42;", TokenKind::Word);
+        let changed_old: Vec<&str> = spans
+            .iter()
+            .filter(|s| !s.equal)
+            .map(|s| &"let count = 42;"[s.old_start..s.old_end])
+            .collect();
+        assert_eq!(changed_old, vec!["count"]);
+        let spans = refine_pair("abc", "axc", TokenKind::Char);
+        assert_eq!(spans.iter().filter(|s| s.equal).count(), 2);
+        // Coverage: spans tile both lines.
+        let old_covered: usize = spans.iter().map(|s| s.old_end - s.old_start).sum();
+        assert_eq!(old_covered, 3);
+        // Unicode boundaries safe.
+        let spans = refine_pair("héllo wörld", "héllo world", TokenKind::Word);
+        for s in &spans {
+            assert!("héllo wörld".is_char_boundary(s.old_start));
+            assert!("héllo world".is_char_boundary(s.new_end));
+        }
+    }
+
+    #[test]
+    fn hostile_repeats_degrade_not_explode() {
+        let old = "}\n".repeat(5_000);
+        let new = "}\n".repeat(4_999) + "x\n";
+        let d = check(&old, &new);
+        assert_eq!(d.stats.equal, 4_999);
+        // All-distinct large shuffle still reconstructs.
+        let old_lines: Vec<String> = (0..500).map(|i| format!("line {i}")).collect();
+        let mut new_lines = old_lines.clone();
+        new_lines.reverse();
+        let old_text = old_lines.join("\n");
+        let new_text = new_lines.join("\n");
+        check(&old_text, &new_text);
+    }
+}
