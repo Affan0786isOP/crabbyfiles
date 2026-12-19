@@ -3866,6 +3866,75 @@ impl Sheet {
         let value = literal_value(input);
         self.dv_violation(addr, Some(&value))
     }
+
+    /// In-cell dropdown choices for `addr` (Leap-26 picker
+    /// backend): the first list rule covering the cell with
+    /// `show_dropdown`, as display strings. Fixed lists keep
+    /// authored order; range lists read live cell display
+    /// values row-major, skipping blanks and de-duplicating
+    /// case-insensitively (first spelling wins). Bounded to
+    /// [`MAX_DV_LIST_ITEMS`]. `None` when no dropdown rule
+    /// covers the cell. The window picker that renders these
+    /// is still owed; this is the model it will drive.
+    pub fn dv_dropdown_choices(&self, addr: CellAddr) -> Option<Vec<String>> {
+        let rule = self.dv_rules.iter().find(|r| {
+            r.show_dropdown
+                && r.contains(addr)
+                && matches!(r.kind, DvKind::List { .. } | DvKind::ListRange { .. })
+        })?;
+        let mut out: Vec<String> = Vec::new();
+        let push = |item: String, out: &mut Vec<String>| {
+            if !item.is_empty()
+                && out.len() < MAX_DV_LIST_ITEMS
+                && !out.iter().any(|seen| seen.eq_ignore_ascii_case(&item))
+            {
+                out.push(item);
+            }
+        };
+        match &rule.kind {
+            DvKind::List { items } => {
+                for item in items {
+                    push(item.clone(), &mut out);
+                }
+            }
+            DvKind::ListRange { lo, hi } => {
+                for row in lo.row..=hi.row {
+                    for col in lo.col..=hi.col {
+                        let value = self.value(CellAddr::new(col, row));
+                        if !matches!(value, CellValue::Empty) {
+                            push(value.display(), &mut out);
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("filtered to list kinds above"),
+        }
+        Some(out)
+    }
+
+    /// Apply a dropdown choice to `addr` (Leap-26): the choice
+    /// must be one of [`Self::dv_dropdown_choices`] (exact
+    /// spelling from the list, so a picker cannot smuggle an
+    /// unlisted value past a Stop rule) and must pass every
+    /// validation rule covering the cell. One undo step.
+    /// Returns false and changes nothing otherwise.
+    pub fn dv_apply_choice(&mut self, addr: CellAddr, choice: &str) -> bool {
+        let Some(choices) = self.dv_dropdown_choices(addr) else {
+            return false;
+        };
+        if !choices.iter().any(|c| c == choice) {
+            return false;
+        }
+        if self
+            .dv_violation(addr, Some(&CellValue::Text(choice.to_string())))
+            .is_some_and(|v| v.style == DvErrorStyle::Stop)
+        {
+            return false;
+        }
+        self.set(addr, choice.to_string());
+        true
+    }
+
     /// Cells inside validation ranges whose current value
     /// breaks a rule (Excel's Circle Invalid Data): at most
     /// `limit` addresses plus the exact total. Only non-empty
@@ -13749,5 +13818,50 @@ mod tests {
         let back = Sheet::from_own_format(&text).unwrap();
         assert_eq!(back.display(CellAddr::parse("D4").unwrap()), "30");
         assert!(back.is_spill_ghost(CellAddr::parse("D2").unwrap()));
+    }
+    #[test]
+    fn leap26_dropdown_choices_and_apply() {
+        let mut sheet = Sheet::new("Data");
+        sheet.set(CellAddr::parse("F1").unwrap(), "Red");
+        sheet.set(CellAddr::parse("F2").unwrap(), "green");
+        sheet.set(CellAddr::parse("F3").unwrap(), "RED");
+        assert!(sheet.add_dv_rule(
+            DvRule::parse(
+                "list:$F$1:$F$3",
+                CellAddr::parse("A1").unwrap(),
+                CellAddr::parse("A2").unwrap(),
+            )
+            .unwrap()
+        ));
+        assert!(sheet.add_dv_rule(
+            DvRule::parse(
+                "list:Yes,No no-dropdown",
+                CellAddr::parse("B1").unwrap(),
+                CellAddr::parse("B1").unwrap(),
+            )
+            .unwrap()
+        ));
+        // Range choices: live values, dedup case-insensitive.
+        assert_eq!(
+            sheet.dv_dropdown_choices(CellAddr::parse("A1").unwrap()),
+            Some(vec!["Red".to_string(), "green".to_string()])
+        );
+        // show_dropdown=false and uncovered cells: no picker.
+        assert_eq!(
+            sheet.dv_dropdown_choices(CellAddr::parse("B1").unwrap()),
+            None
+        );
+        assert_eq!(
+            sheet.dv_dropdown_choices(CellAddr::parse("Z9").unwrap()),
+            None
+        );
+        // Apply exact choice; unlisted refused, nothing changes.
+        assert!(sheet.dv_apply_choice(CellAddr::parse("A1").unwrap(), "green"));
+        assert_eq!(sheet.input(CellAddr::parse("A1").unwrap()), "green");
+        assert!(!sheet.dv_apply_choice(CellAddr::parse("A1").unwrap(), "Blue"));
+        assert_eq!(sheet.input(CellAddr::parse("A1").unwrap()), "green");
+        // One undo step back.
+        assert!(sheet.undo());
+        assert_eq!(sheet.input(CellAddr::parse("A1").unwrap()), "");
     }
 }

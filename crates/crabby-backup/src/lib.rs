@@ -5635,6 +5635,11 @@ pub struct Args {
     /// file (Leap-25, create-new, owner-only on Unix) and
     /// print its public key; needs no jobs file.
     pub generate_signing_key: Option<String>,
+    /// `--signing-public-key <seed-file>` (Leap-26): print
+    /// the public key + key id for an existing seed file
+    /// (rotation/trust setup); seed never printed, needs no
+    /// jobs file.
+    pub signing_public_key: Option<String>,
     /// `--verify-signatures <job-id>`: verify manifest.sig
     /// sidecars + parent chain; exit 1 on invalid/untrusted/
     /// chain break (and on unsigned with --require-signed).
@@ -5879,6 +5884,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             "--generate-signing-key" => {
                 a.generate_signing_key = Some(it.next().ok_or_else(|| {
                     BackupError::Invalid("--generate-signing-key needs a seed file path".into())
+                })?);
+            }
+            "--signing-public-key" => {
+                a.signing_public_key = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--signing-public-key needs a seed file path".into())
                 })?);
             }
             "--verify-signatures" => {
@@ -6327,6 +6337,10 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    to overwrite; owner-only on Unix) and print
                    the public key + key id to trust. Keep the
                    seed outside the backup destination
+  --signing-public-key <seed>
+                   Print the public key + key id for an
+                   existing seed file (the seed itself is
+                   never printed)
   --verify-signatures <job-id> [--trusted-key <64-hex>...]
                    [--trusted-key-file <path>...] [--require-signed]
                    Verify manifest signatures + parent digest
@@ -7889,6 +7903,16 @@ mod tests {
         assert!(a.version);
         assert!(parse_args(["--locale", "ja-JP"].into_iter().map(String::from)).is_err());
         assert!(parse_args(["--locale"].into_iter().map(String::from)).is_err());
+        // Leap-26 signing-public-key derivation arg.
+        let a = parse_args(
+            ["--signing-public-key", "/keys/seed.hex"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.signing_public_key.as_deref(), Some("/keys/seed.hex"));
+        assert!(parse_args(["--signing-public-key"].into_iter().map(String::from)).is_err());
+        assert!(HELP.contains("--signing-public-key"));
         // Drill command shape: plan xor record, measurements
         // and policy only with their command.
         let a = parse_args(
