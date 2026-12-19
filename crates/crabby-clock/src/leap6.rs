@@ -994,8 +994,27 @@ pub fn parse_rrule(text: &str) -> Result<Rrule, String> {
 /// Whether a (possibly hand-built) rule is inside the
 /// supported subset. `expand_rrule` refuses hostile structs
 /// (COUNT=0, INTERVAL=0/u32::MAX, weekday 99, ordinal
-/// i8::MIN, COUNT+UNTIL) instead of panicking or guessing.
+/// i8::MIN, COUNT+UNTIL, duplicate BYxxx entries) instead of
+/// panicking or guessing. Duplicate entries are refused
+/// here for the same reason [`parse_rrule`] refuses them in
+/// text: a hand-built rule must not be "more valid" than the
+/// text form it would format to. COUNT+UNTIL is likewise
+/// refused here because RFC 5545 and [`parse_rrule`] forbid
+/// the combination.
 fn rrule_is_valid(rule: &Rrule) -> bool {
+    fn has_duplicates<T: PartialEq>(items: &[T]) -> bool {
+        items
+            .iter()
+            .enumerate()
+            .any(|(i, item)| items[..i].contains(item))
+    }
+    if has_duplicates(&rule.by_day)
+        || has_duplicates(&rule.by_month_day)
+        || has_duplicates(&rule.by_month)
+        || has_duplicates(&rule.by_set_pos)
+    {
+        return false;
+    }
     if !(1..=366).contains(&rule.interval)
         || rule
             .count
@@ -1044,49 +1063,70 @@ fn rrule_is_valid(rule: &Rrule) -> bool {
 
 /// Render a parsed rule back to canonical RRULE text
 /// (round-trips through [`parse_rrule`]).
+///
+/// Hand-built rules are sanitised so the output always
+/// parses back: out-of-range entries are dropped, scalar
+/// fields clamped into the supported ranges, and every
+/// BYxxx list is de-duplicated (first occurrence wins, order
+/// otherwise preserved; BYDAY entries de-duplicate on the
+/// exact weekday+ordinal pair, so `TU` and `2TU` both stay).
+/// That matters because [`parse_rrule`] refuses duplicate
+/// entries: emitting `BYDAY=MO,MO` would not parse back.
+///
+/// COUNT+UNTIL: the combination is invalid (RFC 5545;
+/// [`parse_rrule`] refuses it and `rrule_is_valid` refuses
+/// such a struct, so `expand_rrule` returns `None`). For
+/// formatting such an invalid hand-built rule, a valid COUNT
+/// wins and UNTIL is dropped, rather than emitting text the
+/// parser would refuse; a rule with only an out-of-range
+/// COUNT falls through to UNTIL. Valid rules (at most one of
+/// COUNT/UNTIL) round-trip exactly.
 pub fn format_rrule(rule: &Rrule) -> String {
     const CODES: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+    fn dedup_preserve<T: Copy + PartialEq>(items: impl Iterator<Item = T>) -> Vec<T> {
+        let mut out: Vec<T> = Vec::new();
+        for item in items {
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+        out
+    }
     // Sanitise hand-built hostile fields so the output always
-    // parses back: out-of-range entries are dropped, scalar
+    // parses back: out-of-range entries are dropped, lists
+    // de-duplicated and capped at the parser's limits, scalar
     // fields clamped into the supported ranges.
-    let by_month: Vec<u32> = {
-        let mut v: Vec<u32> = rule
-            .by_month
+    let by_month: Vec<u32> = dedup_preserve(
+        rule.by_month
             .iter()
             .copied()
-            .filter(|m| (1..=12).contains(m))
-            .collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    let by_day: Vec<ByDay> = rule
-        .by_day
-        .iter()
-        .copied()
-        .filter(|d| {
-            d.weekday <= 6
-                && d.ordinal
-                    .map(|o| {
-                        o != 0
-                            && (-5..=5).contains(&o)
-                            && matches!(rule.freq, RruleFreq::Monthly | RruleFreq::Yearly)
-                    })
-                    .unwrap_or(true)
-        })
-        .collect();
-    let by_month_day: Vec<i8> = rule
-        .by_month_day
-        .iter()
-        .copied()
-        .filter(|d| *d != 0 && (-31..=31).contains(d))
-        .collect();
-    let mut by_set_pos: Vec<i16> = rule
-        .by_set_pos
-        .iter()
-        .copied()
-        .filter(|d| *d != 0 && (-366..=366).contains(d))
-        .collect();
+            .filter(|m| (1..=12).contains(m)),
+    );
+    let mut by_day: Vec<ByDay> = dedup_preserve(rule.by_day.iter().copied().filter(|d| {
+        d.weekday <= 6
+            && d.ordinal
+                .map(|o| {
+                    o != 0
+                        && (-5..=5).contains(&o)
+                        && matches!(rule.freq, RruleFreq::Monthly | RruleFreq::Yearly)
+                })
+                .unwrap_or(true)
+    }));
+    by_day.truncate(64);
+    let mut by_month_day: Vec<i8> = dedup_preserve(
+        rule.by_month_day
+            .iter()
+            .copied()
+            .filter(|d| *d != 0 && (-31..=31).contains(d)),
+    );
+    by_month_day.truncate(64);
+    let mut by_set_pos: Vec<i16> = dedup_preserve(
+        rule.by_set_pos
+            .iter()
+            .copied()
+            .filter(|d| *d != 0 && (-366..=366).contains(d)),
+    );
+    by_set_pos.truncate(64);
     if by_day.is_empty() && by_month_day.is_empty() && by_month.is_empty() {
         by_set_pos.clear();
     }
@@ -1103,6 +1143,7 @@ pub fn format_rrule(rule: &Rrule) -> String {
     if interval != 1 {
         parts.push(format!("INTERVAL={interval}"));
     }
+    // COUNT+UNTIL is invalid (see doc comment): COUNT wins.
     if let Some(count) = rule.count.filter(|c| (1..=100_000).contains(c)) {
         parts.push(format!("COUNT={count}"));
     } else if let Some(until) = rule.until_unix {
@@ -3183,6 +3224,149 @@ mod proof_tests {
             let _ = expand_rrule(&base, t, 0, &[i64::MIN, i64::MAX]);
             let _ = next_rrule_occurrence(&base, t, 0, i64::MAX, &[]);
         }
+    }
+
+    #[test]
+    fn proof_rrule_duplicate_lists_deduped_and_refused() {
+        // Regression: parse_rrule refuses duplicate BYxxx
+        // entries, so format_rrule must de-duplicate every
+        // list (first occurrence wins) or its output would
+        // not parse back; rrule_is_valid must refuse the
+        // same duplicates in a hand-built struct.
+        let mo = ByDay {
+            weekday: 1,
+            ordinal: None,
+        };
+        let we = ByDay {
+            weekday: 3,
+            ordinal: None,
+        };
+        let dup = Rrule {
+            freq: RruleFreq::Monthly,
+            interval: 1,
+            count: Some(6),
+            until_unix: None,
+            // Exact-entry dedup: 2TU repeats, bare TU and
+            // -1TU are distinct entries and stay.
+            by_day: vec![
+                ByDay {
+                    weekday: 2,
+                    ordinal: Some(2),
+                },
+                mo,
+                ByDay {
+                    weekday: 2,
+                    ordinal: Some(2),
+                },
+                ByDay {
+                    weekday: 2,
+                    ordinal: None,
+                },
+                ByDay {
+                    weekday: 2,
+                    ordinal: Some(-1),
+                },
+                mo,
+                we,
+            ],
+            by_month_day: vec![15, 1, 15, -1, 1],
+            by_month: vec![12, 1, 12],
+            by_set_pos: vec![1, -1, 1, -1],
+            week_start: 1,
+        };
+        let text = format_rrule(&dup);
+        assert_eq!(
+            text,
+            "FREQ=MONTHLY;COUNT=6;BYMONTH=12,1;BYDAY=2TU,MO,TU,-1TU,WE;BYMONTHDAY=15,1,-1;BYSETPOS=1,-1"
+        );
+        let expected = Rrule {
+            by_day: vec![
+                ByDay {
+                    weekday: 2,
+                    ordinal: Some(2),
+                },
+                mo,
+                ByDay {
+                    weekday: 2,
+                    ordinal: None,
+                },
+                ByDay {
+                    weekday: 2,
+                    ordinal: Some(-1),
+                },
+                we,
+            ],
+            by_month_day: vec![15, 1, -1],
+            by_month: vec![12, 1],
+            by_set_pos: vec![1, -1],
+            ..dup.clone()
+        };
+        assert_eq!(parse_rrule(&text).unwrap(), expected);
+        // The plain Glint case: BYDAY=MO,MO must not be emitted.
+        let weekly_dup = Rrule {
+            freq: RruleFreq::Weekly,
+            by_day: vec![mo, mo],
+            by_month_day: Vec::new(),
+            by_month: Vec::new(),
+            by_set_pos: Vec::new(),
+            ..dup.clone()
+        };
+        assert_eq!(format_rrule(&weekly_dup), "FREQ=WEEKLY;COUNT=6;BYDAY=MO");
+        assert!(parse_rrule(&format_rrule(&weekly_dup)).is_ok());
+
+        // rrule_is_valid / expand refuse duplicates in each list.
+        let base = parse_rrule("FREQ=MONTHLY;BYDAY=2TU;BYMONTHDAY=15;COUNT=3").unwrap();
+        assert!(rrule_is_valid(&base));
+        let start = unix(2026, 1, 13, 12);
+        let mut dup_by_day = base.clone();
+        dup_by_day.by_day = vec![mo, mo];
+        let mut dup_by_month_day = base.clone();
+        dup_by_month_day.by_month_day = vec![15, 15];
+        let mut dup_by_month = base.clone();
+        dup_by_month.by_month = vec![1, 1];
+        let mut dup_by_set_pos = base.clone();
+        dup_by_set_pos.by_set_pos = vec![1, 1];
+        for rule in [dup_by_day, dup_by_month_day, dup_by_month, dup_by_set_pos] {
+            assert!(!rrule_is_valid(&rule), "{rule:?}");
+            assert_eq!(expand_rrule(&rule, start, 0, &[]), None, "{rule:?}");
+        }
+        // Distinct ordinal entries for one weekday stay valid.
+        let mut rule = base.clone();
+        rule.by_day = vec![
+            ByDay {
+                weekday: 2,
+                ordinal: Some(2),
+            },
+            ByDay {
+                weekday: 2,
+                ordinal: None,
+            },
+        ];
+        assert!(rrule_is_valid(&rule));
+    }
+
+    #[test]
+    fn proof_rrule_count_and_until_pinned() {
+        // COUNT+UNTIL: RFC 5545 forbids it, so parse refuses
+        // the text and rrule_is_valid/expand refuse the
+        // struct. format_rrule of such an invalid hand-built
+        // rule emits COUNT only (UNTIL dropped) so the output
+        // still parses back; it never emits both.
+        assert!(parse_rrule("FREQ=DAILY;COUNT=5;UNTIL=20261231").is_err());
+        let mut rule = parse_rrule("FREQ=DAILY;COUNT=5").unwrap();
+        rule.until_unix = Some(unix(2026, 12, 31, 0));
+        assert!(!rrule_is_valid(&rule));
+        assert_eq!(expand_rrule(&rule, unix(2026, 1, 1, 9), 0, &[]), None);
+        let text = format_rrule(&rule);
+        assert_eq!(text, "FREQ=DAILY;COUNT=5");
+        assert!(!text.contains("UNTIL"), "{text}");
+        let reparsed = parse_rrule(&text).unwrap();
+        assert_eq!(reparsed.count, Some(5));
+        assert_eq!(reparsed.until_unix, None);
+        // UNTIL alone still round-trips exactly.
+        let until_only = parse_rrule("FREQ=DAILY;UNTIL=20261231T000000Z").unwrap();
+        assert!(rrule_is_valid(&until_only));
+        assert_eq!(parse_rrule(&format_rrule(&until_only)).unwrap(), until_only);
     }
 
     #[test]
