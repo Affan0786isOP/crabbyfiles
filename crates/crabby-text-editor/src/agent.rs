@@ -48,9 +48,12 @@ use crate::folding::{compute_folds, fold_report, FoldReport};
 use crate::fuzzy::fuzzy_rank;
 use crate::grammar::{check_grammar, GrammarOptions, GrammarReport};
 use crate::guides::{indent_guides, whitespace_marks, LineGuides, WhitespaceMark, WhitespaceMode};
+use crate::heading_ops::{generate_toc, heading_report, HeadingReport, TocOptions};
 use crate::keymap::{plan_keymap, KeymapPlan};
 use crate::largefile::{index_stats, IndexStats, LargeFilePolicy};
 use crate::macros::{expand_macro, MacroLibrary, PlaybackPlan};
+use crate::merge3::{merge3, MergeOptions, MergeOutcome};
+use crate::multi_plan::{plan_template, EditPlan, TemplateOptions};
 use crate::patch::{apply_patch, parse_patch, ApplyOptions};
 use crate::prose::{lint_style, StyleOptions, StyleReport};
 use crate::quickfix::{parse_output as parse_quickfix_output, ParseReport as QuickfixParseReport};
@@ -60,6 +63,7 @@ use crate::sorting::SortMode;
 use crate::spell::{check_text, Dictionary, SpellReport};
 use crate::structured::{check_structured, sniff_structured, StructuredKind, StructuredReport};
 use crate::table::{detect_delimiter, parse_table, TableReport};
+use crate::table_ops::{infer_schema, ColumnSchema};
 use crate::textobjects::{expand_selection, text_object, Scope, TextObjectKind};
 use crate::unicode_audit::{audit_unicode, UnicodeAudit};
 use crate::{Document, Editor};
@@ -880,6 +884,34 @@ impl AgentApi {
             info(
                 "grammar_check_tab",
                 "Grammar-heuristic check of a tab with positioned findings (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "merge3_tabs",
+                "Three-way merge of base/ours/theirs tabs with conflict markers (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "table_schema_tab",
+                "Inferred CSV/TSV column schema for a tab: types, mixed flags, distinct counts (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "heading_report_tab",
+                "Markdown heading counts, diagnostics and generated table of contents for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "multi_plan_tab",
+                "Preview a multi-cursor template edit plan over caller selections in a tab without applying it (body grant; audited counts only)",
                 p.can_read_body,
                 false,
                 body_reason.clone(),
@@ -2606,6 +2638,145 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Three-way merge of three tabs (Leap-10): `base_tab`
+    /// is the common ancestor, `ours_tab`/`theirs_tab` the
+    /// two derivations. Planning only — the merged text is
+    /// returned with conflict markers where the sides
+    /// disagree; no tab is modified. Body grant required
+    /// (the result is document text); audit counts only.
+    pub fn merge3_tabs(
+        &mut self,
+        base_tab: usize,
+        ours_tab: usize,
+        theirs_tab: usize,
+        now: i64,
+    ) -> Result<MergeOutcome, String> {
+        self.body_gate("merge3_tabs", base_tab, now)?;
+        self.doc_or_err("merge3_tabs", base_tab, now)?;
+        self.doc_or_err("merge3_tabs", ours_tab, now)?;
+        self.doc_or_err("merge3_tabs", theirs_tab, now)?;
+        let base = self.editor.tabs[base_tab].text.clone();
+        let ours = self.editor.tabs[ours_tab].text.clone();
+        let theirs = self.editor.tabs[theirs_tab].text.clone();
+        match merge3(&base, &ours, &theirs, &MergeOptions::default()) {
+            Ok(outcome) => {
+                self.log(
+                    now,
+                    "merge3_tabs",
+                    format!(
+                        "merged tabs {base_tab}/{ours_tab}/{theirs_tab}: {} clean regions, {} conflicts, {} output lines",
+                        outcome.report().clean_regions,
+                        outcome.stats.conflicts,
+                        outcome.stats.output_lines
+                    ),
+                    true,
+                    "no state changed",
+                );
+                Ok(outcome)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "merge3_tabs",
+                    format!("refused merge of tabs {base_tab}/{ours_tab}/{theirs_tab}: over caps"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Inferred column schema for a CSV/TSV tab (Leap-10).
+    /// Column names come from the header row, so this needs
+    /// the body grant; audit carries counts only.
+    pub fn table_schema_tab(
+        &mut self,
+        tab: usize,
+        has_header: bool,
+        now: i64,
+    ) -> Result<Vec<ColumnSchema>, String> {
+        self.body_gate("table_schema_tab", tab, now)?;
+        self.doc_or_err("table_schema_tab", tab, now)?;
+        let text = &self.editor.tabs[tab].text;
+        let delimiter = detect_delimiter(text);
+        let schema = infer_schema(&parse_table(text, delimiter), has_header);
+        self.log(
+            now,
+            "table_schema_tab",
+            format!(
+                "inferred schema on tab {tab}: {} columns, {} mixed",
+                schema.len(),
+                schema.iter().filter(|c| c.mixed).count()
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(schema)
+    }
+
+    /// Markdown heading report plus generated table of
+    /// contents for a tab (Leap-10). Body grant required
+    /// (the TOC carries heading titles); audit counts only.
+    pub fn heading_report_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<(HeadingReport, String), String> {
+        self.body_gate("heading_report_tab", tab, now)?;
+        self.doc_or_err("heading_report_tab", tab, now)?;
+        let text = &self.editor.tabs[tab].text;
+        let report = heading_report(text);
+        let toc = generate_toc(text, &TocOptions::default());
+        self.log(
+            now,
+            "heading_report_tab",
+            format!(
+                "heading report on tab {tab}: {} headings, {} diagnostics",
+                report.headings, report.diagnostics
+            ),
+            true,
+            "no state changed",
+        );
+        Ok((report, toc))
+    }
+
+    /// Preview a multi-cursor template edit plan (Leap-10)
+    /// over caller-supplied byte selections in a tab.
+    /// Nothing is applied; the plan's replacements derive
+    /// from selected text, so the body grant is required
+    /// and the audit carries counts only (never the
+    /// template or selections' text).
+    pub fn multi_plan_tab(
+        &mut self,
+        tab: usize,
+        selections: &[(usize, usize)],
+        template: &str,
+        now: i64,
+    ) -> Result<EditPlan, String> {
+        self.body_gate("multi_plan_tab", tab, now)?;
+        self.doc_or_err("multi_plan_tab", tab, now)?;
+        let plan = plan_template(
+            &self.editor.tabs[tab].text,
+            selections,
+            template,
+            &TemplateOptions::default(),
+        );
+        self.log(
+            now,
+            "multi_plan_tab",
+            format!(
+                "planned {}-selection template on tab {tab}: {} edits, {} errors",
+                selections.len(),
+                plan.edits.len(),
+                plan.errors.len()
+            ),
+            plan.is_valid(),
+            "no state changed",
+        );
+        Ok(plan)
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -3715,7 +3886,75 @@ mod leap9_agent_tests {
         for name in ["keymap_plan", "macro_plan", "grammar_check_tab"] {
             assert!(names.contains(&name), "{name}");
         }
-        // 46 catalog entries before Leap-9, +3 = 49.
-        assert_eq!(names.len(), 49);
+        // 46 catalog entries before Leap-9, +3 = 49, +4 in
+        // Leap-10 = 53.
+        assert_eq!(names.len(), 53);
+    }
+}
+
+#[cfg(test)]
+mod leap10_agent_tests {
+    use super::*;
+
+    fn editor_with(text: &str) -> Editor {
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/notes.md"), text.to_string());
+        e
+    }
+
+    #[test]
+    fn leap10_verbs_gated_and_audited_without_text() {
+        let now = 1_700_001_000;
+        let text = "# SecretTitle\n\nname,amt\nana,10\nbob,20\n";
+        // Default grant: every Leap-10 verb refuses (all read
+        // document bodies).
+        let mut api = AgentApi::new(editor_with(text), AgentPermissions::default());
+        assert!(api.merge3_tabs(0, 0, 0, now).is_err());
+        assert!(api.table_schema_tab(0, true, now).is_err());
+        assert!(api.heading_report_tab(0, now).is_err());
+        assert!(api.multi_plan_tab(0, &[(0, 1)], "$n", now).is_err());
+
+        // Body grant: verbs work, audit stays counts-only.
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with(text), perms);
+        api.editor.tabs.push(Document::from_path(
+            PathBuf::from("/tmp/ours.md"),
+            "# SecretTitle\n\nname,amt\nana,11\nbob,20\n".to_string(),
+        ));
+        api.editor.tabs.push(Document::from_path(
+            PathBuf::from("/tmp/theirs.md"),
+            "# SecretTitle\n\nname,amt\nana,10\nbob,22\n".to_string(),
+        ));
+        let merged = api.merge3_tabs(0, 1, 2, now).unwrap();
+        assert!(merged.is_clean());
+        assert!(merged.text.contains("ana,11") && merged.text.contains("bob,22"));
+        assert!(api.merge3_tabs(0, 1, 99, now).is_err());
+        let schema = api.table_schema_tab(0, true, now).unwrap();
+        assert_eq!(schema.len(), 2);
+        let (report, toc) = api.heading_report_tab(0, now).unwrap();
+        assert_eq!(report.headings, 1);
+        assert!(toc.contains("SecretTitle"));
+        let plan = api
+            .multi_plan_tab(0, &[(0, 1)], "$n. ${selected}", now)
+            .unwrap();
+        assert!(plan.is_valid());
+        assert_eq!(plan.edits[0].replacement, "1. #");
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("SecretTitle")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "merge3_tabs",
+            "table_schema_tab",
+            "heading_report_tab",
+            "multi_plan_tab",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        assert_eq!(names.len(), 53);
     }
 }

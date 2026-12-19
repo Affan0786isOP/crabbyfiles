@@ -282,6 +282,32 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   `keymap_plan` and `macro_plan` (caller-supplied,
   `can_read`) and `grammar_check_tab` (body grant), all
   audited with counts only.
+- **Merge, table ops, headings, edit plans (Leap-10)**
+  (`src/merge3.rs`, `src/table_ops.rs`, `src/heading_ops.rs`,
+  `src/multi_plan.rs`): pure-logic models, not yet GUI
+  surfaces. Three-way merge diffs ours/theirs against a
+  common base, applies non-overlapping hunks cleanly and
+  emits standard conflict markers (optional diff3 base
+  section, ours/theirs/union favour policies, shared edge
+  lines hoisted out of conflicts). Table ops are the write
+  side of CSV/TSV mode: row/column insert/delete/move,
+  series fill, gap interpolation, filtering, group-by
+  aggregation, pivot, key join, schema inference/validation
+  and a spreadsheet formula evaluator (relative/`$`-locked
+  refs, ranges, SUM/AVG/MIN/MAX/COUNT/ABS/ROUND/SQRT/IF)
+  for computed columns. Heading ops work on Markdown
+  structure outside fenced code: GitHub slugs, TOC
+  generation/refresh between `<!-- toc -->` markers,
+  section extract/move/promote/demote, dotted renumbering
+  and structural diagnostics. Multi-cursor edit planning
+  previews batch edits without applying them — template
+  numbering (`$n`, padded, alpha, roman, case transforms),
+  number increment (padding/hex preserved), surround
+  toggle, caret alignment, case conversion — with
+  validation, atomic apply and offset mapping. Agent verbs
+  (all body grant, counts-only audit): `merge3_tabs`,
+  `table_schema_tab`, `heading_report_tab`,
+  `multi_plan_tab`.
 - **File-size cap**: open, session-restore and external-change
   reload read through a 32 MiB capped reader; a larger file
   is refused whole with an honest status, never truncated

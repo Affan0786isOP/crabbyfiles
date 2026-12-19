@@ -35,11 +35,14 @@ pub mod fuzzy;
 pub mod grammar;
 pub mod grapheme;
 pub mod guides;
+pub mod heading_ops;
 pub mod keymap;
 pub mod largefile;
 pub mod lsp;
 pub mod macros;
 pub mod marks;
+pub mod merge3;
+pub mod multi_plan;
 pub mod multicursor;
 pub mod outline;
 pub mod patch;
@@ -56,6 +59,7 @@ pub mod spell;
 pub mod strings;
 pub mod structured;
 pub mod table;
+pub mod table_ops;
 pub mod textobjects;
 pub mod transforms;
 pub mod unicode_audit;
@@ -144,6 +148,12 @@ pub use unicode_audit::{
 pub use grammar::{
     check_grammar, GrammarFinding, GrammarOptions, GrammarReport, GrammarRule, GrammarSeverity,
 };
+pub use heading_ops::{
+    extract_section, generate_toc, heading_diagnostics, heading_report, heading_tree, move_section,
+    parse_headings, renumber_headings, section_range, shift_section_level, slugify,
+    strip_heading_numbering, update_toc, Heading, HeadingDiagKind, HeadingDiagnostic, HeadingNode,
+    HeadingReport, MoveDirection, TocOptions,
+};
 pub use keymap::{
     analyze_bindings, default_bindings, parse_bindings, parse_sequence, parse_stroke, plan_emacs,
     plan_keymap, plan_vim, Binding, BindingReport, InsertAt, Key, KeySequence, KeyStroke,
@@ -153,6 +163,21 @@ pub use macros::{
     apply_events, expand_macro, valid_macro_name, ApplyOutcome as MacroApplyOutcome, KillDirection,
     KillRing, LastChange, Macro, MacroEvent, MacroLibrary, MacroMove, MacroRecorder, PlaybackPlan,
     Registers,
+};
+pub use merge3::{
+    merge3, Favor, MergeConflict, MergeOptions, MergeOutcome, MergeReport, MergeStats,
+};
+pub use multi_plan::{
+    alpha_label, apply_plan, map_offset, plan_align_carets, plan_case, plan_increment,
+    plan_surround, plan_template, roman_label, transform_case, validate_plan,
+    CaseTransform as PlanCaseTransform, EditPlan, PlanEdit, PlanError, TemplateOptions,
+};
+pub use table_ops::{
+    cell_ref_name, computed_column, delete_column, delete_row, eval_formula, fill_series,
+    filter_rows, format_number, group_by, infer_cell_type, infer_schema, insert_column, insert_row,
+    interpolate_missing, join as join_tables, move_column, move_row, parse_cell_ref, pivot,
+    rectangular, set_cell, validate_table, Agg, CellType, ColumnSchema, Filter, FilterOp, JoinKind,
+    TableIssue,
 };
 
 pub use autopair::{
