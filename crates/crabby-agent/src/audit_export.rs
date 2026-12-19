@@ -26,6 +26,10 @@
 //! mutates the log, and exporting a persistent log file
 //! verifies its hash chain first ([`export_audit_file`]) so a
 //! tampered trail is refused, not laundered into a clean CSV.
+//! Loading a persistent log is bounded and streaming
+//! ([`MAX_AUDIT_LOG_BYTES`]): a non-regular or oversized log
+//! (or anchor) is refused whole, never truncated into a
+//! partial trail presented as complete.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -850,34 +854,220 @@ fn export_csv(selected: &[&AuditEntry], options: &ExportOptions) -> String {
     out
 }
 
-/// Parse a persistent audit log file (hash-chained JSONL as
-/// written by `foundation::audit`) into entries. The chain is
-/// verified first; a corrupt/truncated log is refused rather
-/// than exported. Read-only: the file is never modified.
-pub fn load_audit_file(path: &Path) -> Result<Vec<AuditEntry>, String> {
-    let anchor = foundation::audit::anchor_path_for(path);
-    foundation::audit::verify_file(path, Some(&anchor))
-        .map_err(|e| format!("audit log {} failed verification: {e}", path.display()))?;
-    let text = std::fs::read_to_string(path)
+/// Largest persistent audit log segment [`load_audit_file`]
+/// will load: twice `foundation::audit::DEFAULT_MAX_BYTES`
+/// (the 16 MiB rotation segment), leaving headroom for a
+/// segment written under a somewhat larger rotation cap.
+/// Anything bigger is refused whole — never truncated into a
+/// partial trail presented as complete. A log grown past
+/// this (rotation disabled, or a planted file) must be
+/// exported per rotated segment instead.
+pub const MAX_AUDIT_LOG_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Largest single stored line accepted while streaming. The
+/// writer caps stored fields (actor/action 256 B, outcome
+/// 64 B, detail 2048 B) and JSON escaping expands a byte to
+/// at most 6, so a genuine line stays far under this; a
+/// longer line is foreign bytes, refused rather than held.
+const MAX_AUDIT_LINE_BYTES: usize = 64 * 1024;
+
+/// The `.head` anchor is one tiny JSON object (~110 bytes).
+/// It is size-checked before verification so a planted huge
+/// or non-regular anchor is refused instead of being read
+/// whole (or blocking, for a FIFO) inside `verify_file`.
+const MAX_AUDIT_ANCHOR_BYTES: u64 = 4096;
+
+/// Open the log for export: regular file only (never a
+/// symlink, FIFO, device, or directory), at most
+/// [`MAX_AUDIT_LOG_BYTES`], checked from metadata before
+/// opening and again on the opened handle, so an oversized
+/// or swapped-in file is refused before `verify_file` reads
+/// it. `O_NOFOLLOW | O_NONBLOCK` on Unix closes the
+/// check-then-open race for the final component; on
+/// non-Unix the metadata checks are the documented best
+/// effort (same house pattern as the prefs/store readers).
+fn open_audit_log_bounded(path: &Path) -> Result<std::fs::File, String> {
+    let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("read audit log {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "audit log {} is not a regular file — refusing to export",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_AUDIT_LOG_BYTES {
+        return Err(format!(
+            "audit log {} is {} bytes, exceeds the {MAX_AUDIT_LOG_BYTES}-byte \
+             export limit — refusing to load it whole or present a partial \
+             trail as complete; export a rotated segment instead",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW | O_NONBLOCK raw values (no libc dep):
+        // Linux/Android vs macOS/BSD, as in foundation::audit.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        options.custom_flags(flags);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("read audit log {}: {e}", path.display()))?;
+    match file.metadata() {
+        Ok(m) if m.is_file() && m.len() <= MAX_AUDIT_LOG_BYTES => Ok(file),
+        Ok(m) if m.is_file() => Err(format!(
+            "audit log {} grew to {} bytes, exceeds the {MAX_AUDIT_LOG_BYTES}-byte \
+             export limit — refusing to export",
+            path.display(),
+            m.len()
+        )),
+        _ => Err(format!(
+            "audit log {} is not a regular file — refusing to export",
+            path.display()
+        )),
+    }
+}
+
+/// Refuse a present-but-implausible anchor (non-regular or
+/// oversized) before verification reads it. A missing anchor
+/// is left to `verify_file`, which knows whether the segment
+/// may legitimately have none (empty log).
+fn check_anchor_bounded(anchor: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(anchor) {
+        Ok(meta) if !meta.is_file() => Err(format!(
+            "audit anchor {} is not a regular file — refusing to export",
+            anchor.display()
+        )),
+        Ok(meta) if meta.len() > MAX_AUDIT_ANCHOR_BYTES => Err(format!(
+            "audit anchor {} is {} bytes, exceeds the {MAX_AUDIT_ANCHOR_BYTES}-byte \
+             limit for an anchor — refusing to export",
+            anchor.display(),
+            meta.len()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The streamed entries must be exactly the segment
+/// `verify_file` verified: same count, same head seq/hash.
+/// An append (or edit) landing between verification and the
+/// streaming read is refused, not silently exported
+/// unverified; the operator retries.
+fn check_matches_verified(
+    entries: &[AuditEntry],
+    report: &foundation::audit::VerifyReport,
+    path: &Path,
+) -> Result<(), String> {
+    let head_matches = match entries.last() {
+        None => report.entries == 0 && report.head_seq == 0,
+        Some(last) => {
+            entries.len() as u64 == report.entries
+                && last.seq == report.head_seq
+                && entries.first().is_some_and(|f| f.seq == report.first_seq)
+                && last.hash.as_deref() == Some(foundation::audit::to_hex(&report.head).as_str())
+        }
+    };
+    if head_matches {
+        Ok(())
+    } else {
+        Err(format!(
+            "audit log {} changed during export (verified {} entries to seq {}, \
+             read {} entries) — refusing to export an unverified trail; retry",
+            path.display(),
+            report.entries,
+            report.head_seq,
+            entries.len()
+        ))
+    }
+}
+
+/// Parse a persistent audit log file (hash-chained JSONL as
+/// written by `foundation::audit`) into entries. The file is
+/// size/type-checked before verification, the chain is
+/// verified, and entries are then streamed line by line
+/// under total and per-line caps (cap+1 proof: oversize is
+/// refused, never truncated). A corrupt, truncated, or
+/// oversized log is refused rather than exported.
+/// Read-only: the file is never modified.
+pub fn load_audit_file(path: &Path) -> Result<Vec<AuditEntry>, String> {
+    let file = open_audit_log_bounded(path)?;
+    let anchor = foundation::audit::anchor_path_for(path);
+    check_anchor_bounded(&anchor)?;
+    let report = foundation::audit::verify_file(path, Some(&anchor))
+        .map_err(|e| format!("audit log {} failed verification: {e}", path.display()))?;
+    let entries = parse_audit_stream(file, MAX_AUDIT_LOG_BYTES, MAX_AUDIT_LINE_BYTES, path)?;
+    check_matches_verified(&entries, &report, path)?;
+    Ok(entries)
+}
+
+/// Stream-parse stored audit lines from `reader`, refusing
+/// past `max_bytes` total or `max_line_bytes` per line. The
+/// whole log text is never held in memory; only the parsed
+/// entries (bounded by the byte cap) accumulate.
+fn parse_audit_stream(
+    reader: impl std::io::Read,
+    max_bytes: u64,
+    max_line_bytes: usize,
+    path: &Path,
+) -> Result<Vec<AuditEntry>, String> {
+    use std::io::{BufRead, Read};
+    let mut reader = std::io::BufReader::new(reader);
     let mut entries = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    let mut total: u64 = 0;
+    let mut raw_line: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    loop {
+        raw_line.clear();
+        // cap+1 per line: read at most one byte past the line
+        // limit so an oversized line is proven from bytes
+        // actually read without ever holding it whole, and
+        // the running total below proves the byte cap the
+        // same way for a file that grows mid-read. Oversize
+        // is refused, never truncated into a parseable prefix.
+        let read = (&mut reader)
+            .take((max_line_bytes as u64).saturating_add(1))
+            .read_until(b'\n', &mut raw_line)
+            .map_err(|e| format!("read audit log {}: {e}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        i += 1;
+        total += read as u64;
+        if total > max_bytes {
+            return Err(format!(
+                "audit log {} exceeds the {max_bytes}-byte export limit while \
+                 reading — refusing to present a partial trail as complete",
+                path.display()
+            ));
+        }
+        if raw_line.len() > max_line_bytes {
+            return Err(format!(
+                "audit log line {i} is {} bytes, exceeds the {max_line_bytes}-byte \
+                 stored-line limit — refusing to export",
+                raw_line.len()
+            ));
+        }
+        let line = std::str::from_utf8(&raw_line)
+            .map_err(|_| format!("audit log line {i}: not valid UTF-8"))?;
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let value = Json::parse(line).map_err(|e| format!("audit log line {}: {e}", i + 1))?;
+        let value = Json::parse(line).map_err(|e| format!("audit log line {}: {e}", i))?;
         // Strict fields: the hash chain proves these bytes are
         // the ones written, but a missing/mistyped field must
         // refuse the export, not silently become seq 0 / empty
         // actor in an auditor's copy. Sequence must also be
         // strictly increasing across the file.
-        let field_err = |field: &str| {
-            format!(
-                "audit log line {}: missing or mistyped field {field:?}",
-                i + 1
-            )
-        };
+        let field_err =
+            |field: &str| format!("audit log line {}: missing or mistyped field {field:?}", i);
         let seq = value
             .get("seq")
             .and_then(Json::as_u64)
@@ -887,10 +1077,7 @@ pub fn load_audit_file(path: &Path) -> Result<Vec<AuditEntry>, String> {
             .last()
             .is_some_and(|prev: &AuditEntry| seq <= prev.seq)
         {
-            return Err(format!(
-                "audit log line {}: seq {seq} is not increasing",
-                i + 1
-            ));
+            return Err(format!("audit log line {}: seq {seq} is not increasing", i));
         }
         let unix_time = value
             .get("ts")
@@ -920,12 +1107,7 @@ pub fn load_audit_file(path: &Path) -> Result<Vec<AuditEntry>, String> {
             "dry_run" => AuditOutcome::DryRun,
             "failed" => AuditOutcome::Failed,
             "approved" => AuditOutcome::Approved,
-            other => {
-                return Err(format!(
-                    "audit log line {}: unknown outcome {other:?}",
-                    i + 1
-                ))
-            }
+            other => return Err(format!("audit log line {}: unknown outcome {other:?}", i)),
         };
         // Persistent detail carries "[undo_id=…]" suffixes
         // (see Registry::record); split it back out so export
@@ -1096,6 +1278,166 @@ mod tests {
         // A huge caller-supplied cap must not size the vec.
         let buckets = timeline(entries.iter(), usize::MAX);
         assert!(buckets.len() <= 10_000);
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-audit-export-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A real chained log + anchor with two entries.
+    fn write_valid_log(dir: &Path) -> std::path::PathBuf {
+        use foundation::audit::{AuditConfig, AuditRecord, PersistentAuditLog};
+        let path = dir.join("audit.jsonl");
+        let mut log = PersistentAuditLog::open(
+            path.clone(),
+            AuditConfig {
+                fsync: false,
+                ..AuditConfig::default()
+            },
+        )
+        .unwrap();
+        for (action, detail) in [("files.list", "listed €"), ("files.copy", "copied")] {
+            log.append(AuditRecord {
+                unix_time: 1_700_000_000,
+                actor: "tester",
+                action,
+                outcome: "completed",
+                detail,
+            })
+            .unwrap();
+        }
+        drop(log);
+        path
+    }
+
+    #[test]
+    fn oversized_audit_log_refused_by_size_not_loaded() {
+        // Regression: load_audit_file handed the whole file to
+        // verify_file (fs::read) and then read_to_string again,
+        // unbounded — a planted multi-GB "audit log" was loaded
+        // into memory twice before any refusal. An oversized
+        // log must be refused from its metadata, before verify.
+        let dir = temp_dir("oversized");
+        let path = dir.join("audit.jsonl");
+        let file = std::fs::File::create(&path).unwrap();
+        // Sparse: one byte past the export cap.
+        file.set_len(MAX_AUDIT_LOG_BYTES + 1).unwrap();
+        drop(file);
+        let err = load_audit_file(&path).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(err.contains("partial"), "{err}");
+        // Export refuses the same way, no partial CSV/JSON.
+        assert!(export_audit_file(
+            &path,
+            &AuditFilter::default(),
+            ExportFormat::Csv,
+            &ExportOptions::default(),
+            0,
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_log_streams_and_matches_verified_head() {
+        let dir = temp_dir("valid");
+        let path = write_valid_log(&dir);
+        let entries = load_audit_file(&path).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].detail, "listed €");
+        assert_eq!(entries[1].seq, 2);
+        assert!(entries.iter().all(|e| e.hash.is_some()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_regular_audit_log_refused_without_blocking() {
+        let dir = temp_dir("nonregular");
+        // Directory.
+        let err = load_audit_file(&dir).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        #[cfg(unix)]
+        {
+            // Symlink to a genuine log: refused, not followed.
+            let real = write_valid_log(&dir);
+            let link = dir.join("link.jsonl");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err = load_audit_file(&link).unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+            // FIFO: refused from metadata; opening it for read
+            // would block forever waiting for a writer.
+            let fifo = dir.join("fifo.jsonl");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo available on unix test hosts");
+            assert!(status.success());
+            let err = load_audit_file(&fifo).unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_anchor_refused_before_verify() {
+        let dir = temp_dir("anchor");
+        let path = write_valid_log(&dir);
+        let anchor = foundation::audit::anchor_path_for(&path);
+        // Pad the anchor past its cap: refused by size, not
+        // read whole inside verify_file.
+        let mut text = std::fs::read_to_string(&anchor).unwrap();
+        text.push_str(&" ".repeat(MAX_AUDIT_ANCHOR_BYTES as usize));
+        std::fs::write(&anchor, text).unwrap();
+        let err = load_audit_file(&path).unwrap_err();
+        assert!(err.contains("anchor") && err.contains("exceeds"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_caps_refuse_total_and_line_oversize() {
+        let path = Path::new("audit.jsonl");
+        // Total cap: cap+1 proof from bytes actually read.
+        let data = vec![b'x'; 2048];
+        let err = parse_audit_stream(&data[..], 1024, 4096, path).unwrap_err();
+        assert!(err.contains("exceeds") && err.contains("partial"), "{err}");
+        // Per-line cap, well under the total cap.
+        let mut line = vec![b'x'; 500];
+        line.push(b'\n');
+        let err = parse_audit_stream(&line[..], 1 << 20, 128, path).unwrap_err();
+        assert!(err.contains("stored-line limit"), "{err}");
+        // Non-UTF-8 line refused with its line number.
+        let err = parse_audit_stream(&b"\xff\xfe\n"[..], 1 << 20, 128, path).unwrap_err();
+        assert!(err.contains("line 1") && err.contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn changed_during_export_refused() {
+        // Entries read after verification must match the
+        // verified count/head exactly; an appended entry in
+        // the verify→read window is refused, not exported
+        // unverified.
+        let dir = temp_dir("changed");
+        let path = write_valid_log(&dir);
+        let entries = load_audit_file(&path).unwrap();
+        let anchor = foundation::audit::anchor_path_for(&path);
+        let report = foundation::audit::verify_file(&path, Some(&anchor)).unwrap();
+        assert!(check_matches_verified(&entries, &report, &path).is_ok());
+        let mut extra = entries.clone();
+        let mut appended = entries[1].clone();
+        appended.seq = 3;
+        extra.push(appended);
+        let err = check_matches_verified(&extra, &report, &path).unwrap_err();
+        assert!(err.contains("changed during export"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
