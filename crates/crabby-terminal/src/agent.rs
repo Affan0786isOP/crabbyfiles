@@ -1207,6 +1207,117 @@ impl AgentApi {
         ))
     }
 
+    /// Leap-12 planner gate: read permission, audited refusal.
+    fn planner_gate(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                action,
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        Ok(())
+    }
+
+    /// Leap-12 planner (read-gated, audited): run bytes through
+    /// the incremental VT reassembler in small chunks (proving
+    /// split-sequence handling). Counts only; no text/payload.
+    pub fn check_vt_stream(&mut self, payload: &[u8], now: i64) -> Result<String, String> {
+        self.planner_gate("check_vt_stream", now)?;
+        let mut stream = crate::vt_stream::VtStream::new();
+        for chunk in payload.chunks(7) {
+            stream.feed(chunk);
+        }
+        stream.finish();
+        let text = crate::vt_stream::summary(&stream.stats());
+        self.log(now, "check_vt_stream", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-12 planner (read-gated, audited): scan text for
+    /// secrets. Counts only — neither the secrets nor the
+    /// redacted text reach the summary or audit.
+    pub fn scan_redaction(&mut self, text: &str, now: i64) -> Result<String, String> {
+        self.planner_gate("scan_redaction", now)?;
+        let report = crate::redact::redact(text);
+        let text = crate::redact::summary(&report);
+        self.log(now, "scan_redaction", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-12 planner (read-gated, audited): parse shell
+    /// history file content (`format` may be "auto"). Counts
+    /// only; command text never reaches summary or audit.
+    pub fn check_history_file(
+        &mut self,
+        content: &str,
+        format: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("check_history_file", now)?;
+        let format = if format == "auto" {
+            None
+        } else {
+            Some(
+                crate::history_file::HistoryFormat::parse(format).ok_or_else(|| {
+                    format!(
+                        "unknown history format: {}",
+                        format.chars().take(32).collect::<String>()
+                    )
+                })?,
+            )
+        };
+        let report = crate::history_file::parse(content.as_bytes(), format);
+        let text = crate::history_file::summary(&report);
+        self.log(now, "check_history_file", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-12 planner (read-gated, audited): feed tmux
+    /// control-mode lines to the state tracker. Counts only;
+    /// pane output and names never reach summary or audit.
+    pub fn check_tmux_control(&mut self, lines: &str, now: i64) -> Result<String, String> {
+        self.planner_gate("check_tmux_control", now)?;
+        let mut state = crate::tmux_control::ControlState::new();
+        let mut malformed = 0usize;
+        for line in lines.lines().take(10_000) {
+            if state.feed_line(line).is_err() {
+                malformed += 1;
+            }
+        }
+        let text = format!(
+            "{}; {} malformed line(s)",
+            crate::tmux_control::summary(&state),
+            malformed
+        );
+        self.log(now, "check_tmux_control", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-12 planner (read-gated, audited): estimate the
+    /// render-damage frame plan for scattered dirty cells.
+    pub fn estimate_damage(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        dirty_cells: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("estimate_damage", now)?;
+        let (plan, cells, rects) = crate::damage::estimate_plan(cols, rows, dirty_cells);
+        let text = format!(
+            "damage estimate: {plan} plan, {cells} repaint cell(s), {rects} rect(s)              for {}x{} grid with {} dirty cell(s)",
+            cols.min(crate::damage::MAX_GRID_CELLS),
+            rows.min(crate::damage::MAX_GRID_CELLS),
+            dirty_cells,
+        );
+        self.log(now, "estimate_damage", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1264,7 +1375,12 @@ impl AgentApi {
             info("plan_link_open", "Plan opening a hyperlink/OSC 8 target: verdict and risk codes only (planner, nothing opens)", p.can_read, false, read_reason.clone()),
             info("quantize_color", "Quantize an RGB colour to mono/ansi16/xterm256/truecolor (planner)", p.can_read, false, read_reason.clone()),
             info("check_ime_preedit", "Validate an IME preedit snapshot, counts only (planner, no input sent)", p.can_read, false, read_reason.clone()),
-            info("estimate_scrollback_index", "Estimate scrollback trigram-index cost for a line count (planner, no scrollback read)", p.can_read, false, read_reason),
+            info("estimate_scrollback_index", "Estimate scrollback trigram-index cost for a line count (planner, no scrollback read)", p.can_read, false, read_reason.clone()),
+            info("check_vt_stream", "Reassemble/classify a VT byte stream in chunks, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("scan_redaction", "Scan text for secrets, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_history_file", "Parse shell history file content, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_tmux_control", "Track tmux control-mode lines, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("estimate_damage", "Estimate render-damage frame plan for dirty cells (planner)", p.can_read, false, read_reason),
             // requires_confirmation is only meaningful on an
             // allowed verb; a denied verb reports false.
             info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
@@ -2264,6 +2380,70 @@ mod tests {
             "quantize_color",
             "check_ime_preedit",
             "estimate_scrollback_index",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap12_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_500;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let stream = api
+            .check_vt_stream(b"hi\x1b]52;c;c2VjcmV0\x07", now)
+            .unwrap();
+        assert!(stream.contains("1 sensitive"), "{stream}");
+        assert!(!stream.contains("c2VjcmV0"), "{stream}");
+        let scan = api.scan_redaction("API_KEY=supersecretvalue", now).unwrap();
+        assert!(scan.contains("1 secret(s)"), "{scan}");
+        assert!(!scan.contains("supersecretvalue"), "{scan}");
+        let hist = api
+            .check_history_file(
+                "#1700000000\nls\nexport TOKEN=supersecretvalue\n",
+                "auto",
+                now,
+            )
+            .unwrap();
+        assert!(hist.contains("2 entr(ies)"), "{hist}");
+        assert!(!hist.contains("supersecretvalue"), "{hist}");
+        assert!(api.check_history_file("ls", "bogus", now).is_err());
+        let tmux = api
+            .check_tmux_control(
+                "%session-changed $0 main\n%window-add @1\n%output %1 hello\n",
+                now,
+            )
+            .unwrap();
+        assert!(tmux.contains("1 window(s)"), "{tmux}");
+        assert!(!tmux.contains("hello"), "{tmux}");
+        let damage = api.estimate_damage(80, 24, 10, now).unwrap();
+        assert!(damage.contains("damage estimate:"), "{damage}");
+        for entry in api.audit() {
+            assert!(
+                !entry.detail.contains("supersecretvalue"),
+                "{}",
+                entry.detail
+            );
+            assert!(!entry.detail.contains("c2VjcmV0"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.check_vt_stream(b"x", now).is_err());
+        assert!(denied.scan_redaction("x", now).is_err());
+        assert!(denied.check_history_file("ls", "auto", now).is_err());
+        assert!(denied.check_tmux_control("%exit", now).is_err());
+        assert!(denied.estimate_damage(80, 24, 1, now).is_err());
+        let actions = api.actions();
+        for name in [
+            "check_vt_stream",
+            "scan_redaction",
+            "check_history_file",
+            "check_tmux_control",
+            "estimate_damage",
         ] {
             assert!(
                 actions.iter().any(|a| a.name == name && a.allowed),
