@@ -65,8 +65,8 @@ impl ImageFormat {
 }
 
 /// Bitmaps header extension: where the bitmap directory
-/// lives. Directory entries and bitmap tables/data are not
-/// walked by this reader.
+/// lives. [`inspect_image`] walks the directory entries,
+/// bitmap tables, and bitmap data clusters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Qcow2BitmapDirectory {
     pub bitmap_count: u32,
@@ -113,6 +113,9 @@ pub struct Qcow2Header {
     /// Bitmap directory location from the bitmaps header
     /// extension, when present.
     pub bitmap_directory: Option<Qcow2BitmapDirectory>,
+    /// Bitmaps autoclear bit: bitmap data is consistent and
+    /// no bitmap may carry the in-use flag.
+    pub autoclear_bitmaps: bool,
     /// Encryption header location from the FDE pointer
     /// extension; present exactly for LUKS images.
     pub encryption_header: Option<Qcow2EncryptionHeader>,
@@ -422,18 +425,22 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
             // still open; the directory range is validated
             // against the file in `inspect_image` either way.
             0x2385_2875 => {
-                if data.len() < 24 {
+                // Bitmaps are a version-3 feature (the autoclear
+                // field does not exist in v2) and the extension
+                // is exactly 24 bytes.
+                if version != 3 || data.len() != 24 {
                     return None;
                 }
                 let bitmap_count = be_u32(data, 0)?;
                 let reserved = be_u32(data, 4)?;
                 let size = be_u64(data, 8)?;
                 let offset = be_u64(data, 16)?;
-                // Each directory entry is at least 24 fixed
-                // bytes plus a non-empty name, padded to 8.
+                // Each directory entry is 32 fixed bytes plus a
+                // non-empty name, padded to 8: at least 40.
                 if bitmap_count == 0
                     || reserved != 0
-                    || size < bitmap_count as u64 * 32
+                    || size % 8 != 0
+                    || size < bitmap_count as u64 * 40
                     || offset < cluster_size
                     || offset % cluster_size != 0
                     || offset >= QCOW2_OFFSET_LIMIT
@@ -448,12 +455,16 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
             }
             // Full-disk-encryption header pointer.
             0x0537_be77 => {
-                if data.len() < 16 {
+                if data.len() != 16 {
                     return None;
                 }
                 let offset = be_u64(data, 0)?;
                 let length = be_u64(data, 8)?;
-                if length == 0
+                // The LUKS1 header struct is 592 bytes and the
+                // written length covers whole 512-byte sectors
+                // of header + key material.
+                if length < 592
+                    || length % 512 != 0
                     || offset < cluster_size
                     || offset % cluster_size != 0
                     || offset >= QCOW2_OFFSET_LIMIT
@@ -495,6 +506,7 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         lazy_refcounts,
         backing_format,
         bitmap_directory,
+        autoclear_bitmaps,
         encryption_header,
     })
 }
@@ -601,10 +613,22 @@ fn qcow2_ranges_overlap(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
 ///   Compressed spans overlap no metadata, standard data
 ///   cluster, or other compressed span beyond the shared
 ///   final sector packing the spec allows.
+/// - Bitmap directory entries, bitmap tables, and bitmap
+///   data clusters are walked: dirty-tracking type/flags/
+///   granularity sanity, unique names, exact table coverage
+///   of the virtual size, table-entry flag/offset rules, and
+///   bitmap data owned by exactly one entry, aliasing no
+///   metadata or guest data. A LUKS encryption header must
+///   carry a sane LUKS1 struct (magic/version, cipher/mode/
+///   hash tokens, payload offset and key size, non-zero
+///   master-key digest/iterations, UUID) with at least one
+///   enabled key slot whose AF material fits before the
+///   payload offset without overlapping another slot's.
 /// - Unless lazy refcounts are in effect, every referenced
 ///   cluster's stored refcount is at least its computed
 ///   reference count (metadata, L2 tables weighted by L1
-///   references, standard data, compressed host clusters),
+///   references, standard data, compressed host clusters,
+///   bitmap directory/tables/data, LUKS header clusters),
 ///   no cluster past EOF carries a refcount, and a copied
 ///   flag reachable from the active L1 (the only place it is
 ///   accurate) means computed and stored refcounts of
@@ -623,11 +647,12 @@ fn qcow2_ranges_overlap(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
 ///
 /// Honest limits: this is still not `qemu-img check` (absent
 /// here; fixture evidence only). Guest data and compressed
-/// payloads are not read or decompressed. Bitmap directory
-/// entries/tables/data, LUKS header contents, and snapshot
-/// extra data (including VM-state size, though VM-state
-/// clusters reachable from a snapshot L1 are audited as data)
-/// are not walked, so a stored refcount above the computed
+/// payloads are not read or decompressed. Bitmap data
+/// contents, LUKS key material/digest correctness (no
+/// passphrase is tried), and snapshot extra data (including
+/// VM-state size, though VM-state clusters reachable from a
+/// snapshot L1 are audited as data) are not walked, so a
+/// stored refcount above the computed
 /// count -- a leak, or a reference from an unwalked
 /// structure -- is not refused, and neither is a clear copied
 /// flag on a singly-referenced cluster (the safe direction:
@@ -728,13 +753,132 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     }
     // Bitmap directory and LUKS encryption header clusters
     // are metadata: in-file, overlapping nothing else, and
-    // refcounted like the tables above. Their contents
-    // (directory entries, bitmap tables, LUKS payload) are
-    // not walked.
+    // refcounted like the tables above. Bitmap directory
+    // entries and bitmap tables are walked here; LUKS header
+    // contents are walked after the metadata-overlap check.
+    let mut bitmap_data: Vec<(u64, bool)> = Vec::new();
     if let Some(dir) = &header.bitmap_directory {
         match range_in_file(dir.offset, dir.size) {
             Some(r) => ranges.push(r),
             None => return false,
+        }
+        if dir.size / 8 + 1 > budget {
+            return false;
+        }
+        budget -= dir.size / 8 + 1;
+        let dir_end = dir.offset + dir.size;
+        let mut cursor = dir.offset;
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..dir.bitmap_count {
+            let mut fixed = [0u8; 32];
+            if cursor.checked_add(32).is_none_or(|e| e > dir_end)
+                || !read_at(file, cursor, &mut fixed)
+            {
+                return false;
+            }
+            let table_size = be_u32(&fixed, 0).unwrap();
+            let bitmap_type = be_u32(&fixed, 4).unwrap();
+            let table_offset = be_u64(&fixed, 8).unwrap();
+            let granularity = be_u64(&fixed, 16).unwrap();
+            let name_size = u16::from_be_bytes([fixed[24], fixed[25]]) as u64;
+            let extra_size = u16::from_be_bytes([fixed[26], fixed[27]]) as u64;
+            let flags = be_u32(&fixed, 28).unwrap();
+            let entry_len = 32 + extra_size + name_size;
+            let padded = entry_len.div_ceil(8) * 8;
+            if cursor.checked_add(padded).is_none_or(|e| e > dir_end) {
+                return false;
+            }
+            // Only dirty-tracking bitmaps (type 0, no extra data
+            // defined) are understood; unknown types/flags are
+            // refused, never ignored. In-use contradicts a set
+            // autoclear bit; with autoclear clear it marks
+            // inconsistent data a bitmap-ignoring reader may
+            // still open, so the contents are walked either way.
+            if bitmap_type != 0
+                || extra_size != 0
+                || flags & !0b11 != 0
+                || (header.autoclear_bitmaps && flags & 1 != 0)
+                || name_size == 0
+                || name_size > 1023
+                || !granularity.is_power_of_two()
+                || !(512..=(1u64 << 32)).contains(&granularity)
+            {
+                return false;
+            }
+            // The table must cover exactly the virtual disk:
+            // each entry names a cluster of bits, each bit
+            // covering `granularity` guest bytes.
+            let coverage = granularity as u128 * cluster as u128 * 8;
+            let required = (header.virtual_size_bytes as u128).div_ceil(coverage);
+            if table_size as u128 != required {
+                return false;
+            }
+            let mut name = vec![0u8; name_size as usize];
+            if !read_at(file, cursor + 32 + extra_size, &mut name)
+                || name.iter().any(|&c| c < 0x20 || c == 0x7f)
+            {
+                return false;
+            }
+            names.push(name);
+            if table_size == 0 {
+                if table_offset != 0 {
+                    return false;
+                }
+            } else {
+                if table_offset < cluster
+                    || table_offset % cluster != 0
+                    || table_offset >= QCOW2_OFFSET_LIMIT
+                {
+                    return false;
+                }
+                match range_in_file(table_offset, table_size as u64 * 8) {
+                    Some(r) => ranges.push(r),
+                    None => return false,
+                }
+                if table_size as u64 > budget {
+                    return false;
+                }
+                budget -= table_size as u64;
+                let scanned =
+                    scan_entries(file, table_offset, table_size as u64, &mut |_, entry| {
+                        // Bit 0 all-zeroes, bit 1 all-ones, bits
+                        // 2..8 and 56..62 reserved, bit 63 copied;
+                        // bits 9..55 are the cluster offset.
+                        if entry & 0x7f00_0000_0000_01fc != 0 {
+                            return false;
+                        }
+                        let offset = entry & QCOW2_ENTRY_OFFSET_MASK;
+                        let copied = entry & (1u64 << 63) != 0;
+                        match entry & 0b11 {
+                            0 => {
+                                if offset < cluster
+                                    || offset % cluster != 0
+                                    || range_in_file(offset, cluster).is_none()
+                                    || bitmap_data.len() >= MAX_QCOW2_AUDIT_REFERENCES
+                                {
+                                    return false;
+                                }
+                                bitmap_data.push((offset, copied));
+                                true
+                            }
+                            1 | 2 => offset == 0 && !copied,
+                            _ => false,
+                        }
+                    });
+                if !scanned {
+                    return false;
+                }
+            }
+            cursor += padded;
+        }
+        // Directory size is the exact sum of padded entries,
+        // and bitmap names are unique.
+        if cursor != dir_end {
+            return false;
+        }
+        names.sort_unstable();
+        if names.windows(2).any(|w| w[0] == w[1]) {
+            return false;
         }
     }
     if let Some(enc) = &header.encryption_header {
@@ -871,6 +1015,89 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         return false;
     }
 
+    // LUKS header contents: a LUKS1 header struct plus key
+    // material inside the encryption-header clusters. A zeroed
+    // or forged header must not verify as an encrypted image.
+    if let Some(enc) = &header.encryption_header {
+        if budget < 74 {
+            return false;
+        }
+        budget -= 74;
+        let mut h = [0u8; 592];
+        if !read_at(file, enc.offset, &mut h)
+            || &h[0..6] != b"LUKS\xba\xbe"
+            || u16::from_be_bytes([h[6], h[7]]) != 1
+        {
+            return false;
+        }
+        // NUL-terminated, zero-padded printable tokens.
+        let token = |field: &[u8]| -> bool {
+            match field.iter().position(|&c| c == 0) {
+                Some(0) | None => false,
+                Some(n) => {
+                    field[..n].iter().all(|&c| (0x21..=0x7e).contains(&c))
+                        && field[n..].iter().all(|&c| c == 0)
+                }
+            }
+        };
+        if !token(&h[8..40]) || !token(&h[40..72]) || !token(&h[72..104]) || !token(&h[168..208]) {
+            return false;
+        }
+        let payload_sectors = be_u32(&h, 104).unwrap() as u64;
+        let key_bytes = be_u32(&h, 108).unwrap() as u64;
+        let payload_bytes = payload_sectors * 512;
+        // Payload (key material end) sits past the header
+        // struct, inside the written header length, which is
+        // the payload offset rounded up to whole clusters.
+        if payload_sectors < 2
+            || payload_bytes > enc.length
+            || enc.length >= payload_bytes + cluster
+            || !matches!(key_bytes, 16 | 24 | 32 | 48 | 64)
+            || h[112..132].iter().all(|&c| c == 0)
+            || be_u32(&h, 164).unwrap() == 0
+        {
+            return false;
+        }
+        // Key slots: known state markers, at least one enabled,
+        // enabled slots carry iterations/stripes and AF key
+        // material wholly between the header struct and the
+        // payload offset, never overlapping another slot's.
+        let mut enabled = 0usize;
+        let mut material: Vec<(u64, u64)> = Vec::new();
+        for i in 0..8 {
+            let slot = 208 + i * 48;
+            match be_u32(&h, slot).unwrap() {
+                0x0000_AC71 => {}
+                0x00AC_71F3 => {
+                    enabled += 1;
+                    let iterations = be_u32(&h, slot + 4).unwrap();
+                    let material_sectors = be_u32(&h, slot + 40).unwrap() as u64;
+                    let stripes = be_u32(&h, slot + 44).unwrap() as u64;
+                    if iterations == 0 || stripes == 0 || material_sectors < 2 {
+                        return false;
+                    }
+                    let start = material_sectors * 512;
+                    let len = (key_bytes * stripes).div_ceil(512) * 512;
+                    let Some(end) = start.checked_add(len) else {
+                        return false;
+                    };
+                    if end > payload_bytes {
+                        return false;
+                    }
+                    material.push((start, end));
+                }
+                _ => return false,
+            }
+        }
+        if enabled == 0 {
+            return false;
+        }
+        material.sort_unstable();
+        if material.windows(2).any(|w| w[1].0 < w[0].1) {
+            return false;
+        }
+    }
+
     // Scan every L1 view. L2 references are packed as
     // offset | active-reachable<<62 | active-copied<<63 (the
     // offset itself is under 2^56); copied flags in snapshot
@@ -951,6 +1178,20 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     metadata_ranges.extend(distinct_l2.iter().map(|&(o, _, _)| (o, o + cluster)));
     metadata_ranges.sort_unstable();
 
+    // Bitmap data clusters are owned by exactly one bitmap
+    // entry: no duplicates, no metadata/L2 aliasing, and they
+    // carry computed references (copied means exactly one)
+    // like guest data. Guest-data/compressed aliasing is
+    // checked once those clusters are known, below.
+    bitmap_data.sort_unstable();
+    if bitmap_data.windows(2).any(|w| w[0].0 == w[1].0)
+        || bitmap_data
+            .iter()
+            .any(|&(o, _)| qcow2_ranges_overlap(&metadata_ranges, o, o + cluster))
+    {
+        return false;
+    }
+
     // Computed references per host cluster, with multiplicity:
     // L2 tables once per L1 reference, then data below, then
     // non-L2 metadata ranges expanded per cluster.
@@ -959,6 +1200,15 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         refs.push((packed & QCOW2_ENTRY_OFFSET_MASK) / cluster);
     }
     drop(l2_refs);
+    if refs.len() + bitmap_data.len() > MAX_QCOW2_AUDIT_REFERENCES {
+        return false;
+    }
+    for &(offset, copied) in &bitmap_data {
+        refs.push(offset / cluster);
+        if copied {
+            copied_clusters.push(offset / cluster);
+        }
+    }
 
     // Scan each distinct L2 table's contents once; a table
     // shared by k L1 views contributes k references to each
@@ -1110,6 +1360,23 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     standard_clusters.dedup();
     compressed_spans.sort_unstable();
     compressed_spans.dedup();
+    // Bitmap data clusters alias no guest data either
+    // (both lists sorted: binary search + linear sweep).
+    let mut span_idx = 0usize;
+    for &(offset, _) in &bitmap_data {
+        if standard_clusters.binary_search(&(offset / cluster)).is_ok() {
+            return false;
+        }
+        while span_idx < compressed_spans.len() && compressed_spans[span_idx].1 <= offset {
+            span_idx += 1;
+        }
+        if compressed_spans
+            .get(span_idx)
+            .is_some_and(|&(start, _)| start < offset + cluster)
+        {
+            return false;
+        }
+    }
     for &(start, sector_end) in &compressed_spans {
         let first = start / cluster;
         let last = (sector_end - 1) / cluster;
@@ -4031,6 +4298,7 @@ mod proof3_qcow2_tests {
             }
         }
     }
+    #[derive(Clone, Copy)]
     struct Layout {
         cluster: u64,
         rc_table_off: u64,
@@ -4347,11 +4615,11 @@ mod proof3_qcow2_tests {
         assert!(parse_qcow2_header(&b).is_none(), "LUKS without FDE pointer");
         let mut fde = Vec::new();
         fde.extend_from_slice(&(10u64 << 16).to_be_bytes());
-        fde.extend_from_slice(&592u64.to_be_bytes());
+        fde.extend_from_slice(&(1u64 << 20).to_be_bytes());
         put_ext(&mut b, 104, 0x0537_be77, &fde);
         let h = parse_qcow2_header(&b).expect("LUKS v3 with FDE pointer parses");
         assert!(h.encrypted);
-        assert_eq!(h.encryption_header.unwrap().length, 592);
+        assert_eq!(h.encryption_header.unwrap().length, 1 << 20);
         let spec = Spec {
             version: 2,
             ..Spec::default()
@@ -4933,7 +5201,7 @@ mod proof3_qcow2_tests {
             data_clusters: 2,
             ..Spec::default()
         };
-        let (base, lay) = build(&spec);
+        let (base, _lay) = build(&spec);
         // Unknown extension: ignored per spec.
         let mut b = base.clone();
         let next = put_ext(&mut b, 104, 0x1234_5678, b"abc");
@@ -4948,23 +5216,12 @@ mod proof3_qcow2_tests {
         let next = put_ext(&mut b, 104, 0x6803_f857, &entry);
         put_ext(&mut b, next, 0, &[]);
         assert!(inspect_bytes(&b).format_verified, "feature name table");
-        // Bitmaps extension with the autoclear bit set and a
-        // real directory cluster.
-        let mut b = base.clone();
-        put64(&mut b, 88, 1);
-        let data = bitmaps_ext_data(1, 0, 32, lay.data_off);
-        let next = put_ext(&mut b, 104, 0x2385_2875, &data);
-        put_ext(&mut b, next, 0, &[]);
+        // Bitmaps extension with a real directory/table/data
+        // walk (see bitmap_image), and LUKS with a real LUKS1
+        // header (see luks_image).
+        let (b, _) = bitmap_image();
         assert!(inspect_bytes(&b).format_verified, "bitmaps extension");
-        // LUKS with its full-disk-encryption header pointer
-        // naming a real cluster.
-        let mut b = base.clone();
-        put32(&mut b, 32, 2);
-        let mut fde = Vec::new();
-        fde.extend_from_slice(&lay.data_off.to_be_bytes());
-        fde.extend_from_slice(&592u64.to_be_bytes());
-        let next = put_ext(&mut b, 104, 0x0537_be77, &fde);
-        put_ext(&mut b, next, 0, &[]);
+        let (b, _) = luks_image();
         let got = inspect_bytes(&b);
         assert!(
             got.format_verified,
@@ -5026,7 +5283,7 @@ mod proof3_qcow2_tests {
                 Box::new(move |b| {
                     let mut fde = Vec::new();
                     fde.extend_from_slice(&lay.data_off.to_be_bytes());
-                    fde.extend_from_slice(&592u64.to_be_bytes());
+                    fde.extend_from_slice(&(16 * lay.cluster).to_be_bytes());
                     put_ext(b, 104, 0x0537_be77, &fde);
                 }),
             ),
@@ -5072,7 +5329,7 @@ mod proof3_qcow2_tests {
                         b,
                         104,
                         0x2385_2875,
-                        &bitmaps_ext_data(0, 0, 32, lay.data_off),
+                        &bitmaps_ext_data(0, 0, 40, lay.data_off),
                     );
                 }),
             ),
@@ -5084,7 +5341,7 @@ mod proof3_qcow2_tests {
                         b,
                         104,
                         0x2385_2875,
-                        &bitmaps_ext_data(1, 1, 32, lay.data_off),
+                        &bitmaps_ext_data(1, 1, 40, lay.data_off),
                     );
                 }),
             ),
@@ -5096,7 +5353,7 @@ mod proof3_qcow2_tests {
                         b,
                         104,
                         0x2385_2875,
-                        &bitmaps_ext_data(1, 0, 32, lay.data_off + 512),
+                        &bitmaps_ext_data(1, 0, 40, lay.data_off + 512),
                     );
                 }),
             ),
@@ -5108,7 +5365,7 @@ mod proof3_qcow2_tests {
                         b,
                         104,
                         0x2385_2875,
-                        &bitmaps_ext_data(1, 0, 32, lay.rc_block_off),
+                        &bitmaps_ext_data(1, 0, 40, lay.rc_block_off),
                     );
                 }),
             ),
@@ -5116,7 +5373,7 @@ mod proof3_qcow2_tests {
                 "bitmap directory beyond EOF",
                 Box::new(|b| {
                     put64(b, 88, 1);
-                    put_ext(b, 104, 0x2385_2875, &bitmaps_ext_data(1, 0, 32, 1 << 40));
+                    put_ext(b, 104, 0x2385_2875, &bitmaps_ext_data(1, 0, 40, 1 << 40));
                 }),
             ),
             (
@@ -5125,7 +5382,7 @@ mod proof3_qcow2_tests {
                     put32(b, 32, 2);
                     let mut fde = Vec::new();
                     fde.extend_from_slice(&lay.rc_block_off.to_be_bytes());
-                    fde.extend_from_slice(&592u64.to_be_bytes());
+                    fde.extend_from_slice(&(16 * lay.cluster).to_be_bytes());
                     put_ext(b, 104, 0x0537_be77, &fde);
                 }),
             ),
@@ -5135,7 +5392,7 @@ mod proof3_qcow2_tests {
                     put32(b, 32, 2);
                     let mut fde = Vec::new();
                     fde.extend_from_slice(&(1u64 << 40).to_be_bytes());
-                    fde.extend_from_slice(&592u64.to_be_bytes());
+                    fde.extend_from_slice(&(16 * lay.cluster).to_be_bytes());
                     put_ext(b, 104, 0x0537_be77, &fde);
                 }),
             ),
@@ -5154,5 +5411,353 @@ mod proof3_qcow2_tests {
         put32(&mut b, 104, 0x1234_5678);
         put32(&mut b, 108, 500);
         assert_refused(&b, "extension overlaps backing name");
+    }
+
+    // ---- proof round 5: bitmap directory/table + LUKS contents ----
+
+    fn put16(b: &mut [u8], off: usize, v: u16) {
+        b[off..off + 2].copy_from_slice(&v.to_be_bytes());
+    }
+
+    /// Valid dirty bitmap: directory cluster, table cluster
+    /// (2 entries cover 64 GiB at 64 KiB granularity / 64 KiB
+    /// clusters), one bitmap data cluster, one all-zero entry.
+    fn bitmap_image() -> (Vec<u8>, Layout) {
+        let spec = Spec {
+            data_clusters: 3,
+            ..Spec::default()
+        };
+        let (mut b, lay) = build(&spec);
+        let c = lay.cluster;
+        let dir = lay.data_off as usize;
+        put32(&mut b, dir, 2); // bitmap_table_size
+        put32(&mut b, dir + 4, 0); // type: dirty tracking
+        put64(&mut b, dir + 8, lay.data_off + c); // table offset
+        put64(&mut b, dir + 16, 65_536); // granularity
+        put16(&mut b, dir + 24, 3); // name_size
+        put16(&mut b, dir + 26, 0); // extra_data_size
+        put32(&mut b, dir + 28, 2); // flags: auto
+        b[dir + 32..dir + 35].copy_from_slice(b"bm0");
+        let table = (lay.data_off + c) as usize;
+        put64(&mut b, table, COPIED | (lay.data_off + 2 * c));
+        put64(&mut b, table + 8, 1); // all-zeroes flag
+        put64(&mut b, 88, 1); // autoclear bitmaps
+        let data = bitmaps_ext_data(1, 0, 40, lay.data_off);
+        let next = put_ext(&mut b, 104, 0x2385_2875, &data);
+        put_ext(&mut b, next, 0, &[]);
+        (b, lay)
+    }
+
+    #[test]
+    fn valid_bitmap_contents_verify() {
+        let (b, _) = bitmap_image();
+        let got = inspect_bytes(&b);
+        assert!(got.format_verified, "warnings: {:?}", got.warnings);
+        // Autoclear clear + in_use set: inconsistent bitmap data
+        // a reader ignoring bitmaps may still open, but the
+        // contents are still walked.
+        let (mut b, lay) = bitmap_image();
+        put64(&mut b, 88, 0);
+        put32(&mut b, lay.data_off as usize + 28, 3); // in_use|auto
+        assert!(inspect_bytes(&b).format_verified, "in-use bitmap");
+    }
+
+    #[test]
+    fn hostile_bitmap_contents_refused() {
+        let (base, lay) = bitmap_image();
+        let c = lay.cluster;
+        let dir = lay.data_off as usize;
+        let table = (lay.data_off + c) as usize;
+        let cases: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>)> = vec![
+            (
+                "zeroed directory entry",
+                Box::new(move |b| b[dir..dir + 40].fill(0)),
+            ),
+            (
+                "unknown bitmap type",
+                Box::new(move |b| put32(b, dir + 4, 1)),
+            ),
+            (
+                "granularity not power of two",
+                Box::new(move |b| put64(b, dir + 16, 1000)),
+            ),
+            (
+                "granularity below minimum",
+                Box::new(move |b| put64(b, dir + 16, 256)),
+            ),
+            (
+                "table too small to cover virtual size",
+                Box::new(move |b| put32(b, dir, 1)),
+            ),
+            (
+                "table larger than virtual size needs",
+                Box::new(move |b| put32(b, dir, 3)),
+            ),
+            (
+                "table offset unaligned",
+                Box::new(move |b| put64(b, dir + 8, lay.data_off + c + 512)),
+            ),
+            (
+                "table overlaps directory",
+                Box::new(move |b| put64(b, dir + 8, lay.data_off)),
+            ),
+            (
+                "table overlaps refcount block",
+                Box::new(move |b| put64(b, dir + 8, lay.rc_block_off)),
+            ),
+            (
+                "table beyond EOF",
+                Box::new(move |b| put64(b, dir + 8, 1 << 40)),
+            ),
+            (
+                "empty bitmap name",
+                Box::new(move |b| put16(b, dir + 24, 0)),
+            ),
+            (
+                "bitmap name control byte",
+                Box::new(move |b| b[dir + 33] = 1),
+            ),
+            (
+                "unknown bitmap flags",
+                Box::new(move |b| put32(b, dir + 28, 4)),
+            ),
+            (
+                "in_use with autoclear set",
+                Box::new(move |b| put32(b, dir + 28, 3)),
+            ),
+            (
+                "table entry reserved bit",
+                Box::new(move |b| put64(b, table, COPIED | (lay.data_off + 2 * c) | 4)),
+            ),
+            (
+                "table entry zero and one flags",
+                Box::new(move |b| put64(b, table + 8, 3)),
+            ),
+            (
+                "all-zero entry carrying offset",
+                Box::new(move |b| put64(b, table + 8, 1 | (lay.data_off + 2 * c))),
+            ),
+            (
+                "copied flag on all-zero entry",
+                Box::new(move |b| put64(b, table + 8, COPIED | 1)),
+            ),
+            (
+                "bitmap data in refcount block",
+                Box::new(move |b| put64(b, table, COPIED | lay.rc_block_off)),
+            ),
+            (
+                "bitmap data cluster duplicated",
+                Box::new(move |b| {
+                    put64(b, table + 8, lay.data_off + 2 * c);
+                    set_refcount(b, &lay, lay.data_off + 2 * c, 2);
+                }),
+            ),
+            (
+                "bitmap data refcount zero",
+                Box::new(move |b| set_refcount(b, &lay, lay.data_off + 2 * c, 0)),
+            ),
+            (
+                "copied bitmap data refcount two",
+                Box::new(move |b| set_refcount(b, &lay, lay.data_off + 2 * c, 2)),
+            ),
+            (
+                "directory size past entries",
+                Box::new(move |b| {
+                    let data = bitmaps_ext_data(1, 0, 48, lay.data_off);
+                    put_ext(b, 104, 0x2385_2875, &data);
+                }),
+            ),
+            (
+                "bitmaps extension trailing bytes",
+                Box::new(move |b| {
+                    let mut data = bitmaps_ext_data(1, 0, 40, lay.data_off);
+                    data.extend_from_slice(&[0u8; 8]);
+                    let next = put_ext(b, 104, 0x2385_2875, &data);
+                    put_ext(b, next, 0, &[]);
+                }),
+            ),
+        ];
+        for (why, mutate) in cases {
+            let mut b = base.clone();
+            mutate(&mut b);
+            assert_refused(&b, why);
+        }
+        // Extra data on a dirty bitmap (entry grown to fit it,
+        // name shifted past it): no extra data is defined.
+        let mut b = base.clone();
+        put16(&mut b, dir + 26, 8);
+        b[dir + 40..dir + 43].copy_from_slice(b"bm0");
+        let data = bitmaps_ext_data(1, 0, 48, lay.data_off);
+        put_ext(&mut b, 104, 0x2385_2875, &data);
+        assert_refused(&b, "dirty bitmap extra data");
+        // Duplicate bitmap names: two directory entries, two
+        // tables (all-zero entries only), same name.
+        let spec = Spec {
+            data_clusters: 3,
+            ..Spec::default()
+        };
+        let (mut b, lay) = build(&spec);
+        let c = lay.cluster;
+        for (i, table_off) in [lay.data_off + c, lay.data_off + 2 * c].iter().enumerate() {
+            let e = lay.data_off as usize + i * 40;
+            put32(&mut b, e, 2);
+            put64(&mut b, e + 8, *table_off);
+            put64(&mut b, e + 16, 65_536);
+            put16(&mut b, e + 24, 3);
+            put32(&mut b, e + 28, 2);
+            b[e + 32..e + 35].copy_from_slice(b"bm0");
+            put64(&mut b, *table_off as usize, 1);
+            put64(&mut b, *table_off as usize + 8, 2); // all-ones
+        }
+        put64(&mut b, 88, 1);
+        let data = bitmaps_ext_data(2, 0, 80, lay.data_off);
+        let next = put_ext(&mut b, 104, 0x2385_2875, &data);
+        put_ext(&mut b, next, 0, &[]);
+        assert_refused(&b, "duplicate bitmap name");
+        // Bitmap data cluster aliasing a guest data cluster.
+        let (mut b, lay) = bitmap_image();
+        let c = lay.cluster;
+        put64(&mut b, lay.l1_off as usize, COPIED | (lay.data_off + 2 * c));
+        assert_refused(&b, "bitmap data aliases L2 table");
+    }
+
+    /// Valid LUKS1 header in 16 header clusters (1 MiB):
+    /// payload_offset 2048 sectors, one enabled key slot whose
+    /// AF material fits before the payload offset.
+    fn luks_image() -> (Vec<u8>, Layout) {
+        let spec = Spec {
+            data_clusters: 16,
+            ..Spec::default()
+        };
+        let (mut b, lay) = build(&spec);
+        let h = lay.data_off as usize;
+        b[h..h + 6].copy_from_slice(b"LUKS\xba\xbe");
+        put16(&mut b, h + 6, 1); // version
+        b[h + 8..h + 11].copy_from_slice(b"aes");
+        b[h + 40..h + 51].copy_from_slice(b"xts-plain64");
+        b[h + 72..h + 78].copy_from_slice(b"sha256");
+        put32(&mut b, h + 104, 2048); // payload_offset sectors
+        put32(&mut b, h + 108, 32); // key_bytes
+        b[h + 112..h + 132].fill(0xA5); // mk_digest
+        b[h + 132..h + 164].fill(0x5A); // mk_digest_salt
+        put32(&mut b, h + 164, 100_000); // mk_digest_iter
+        b[h + 168..h + 204].copy_from_slice(b"12345678-1234-1234-1234-123456789abc");
+        // Key slot 0 enabled; slots 1..8 disabled.
+        let slot = h + 208;
+        put32(&mut b, slot, 0x00AC_71F3);
+        put32(&mut b, slot + 4, 100_000); // iterations
+        b[slot + 8..slot + 40].fill(0x3C); // salt
+        put32(&mut b, slot + 40, 8); // key_material_offset sectors
+        put32(&mut b, slot + 44, 4000); // stripes
+        for i in 1..8 {
+            put32(&mut b, h + 208 + i * 48, 0x0000_AC71);
+        }
+        put32(&mut b, 32, 2); // crypt_method LUKS
+        let mut fde = Vec::new();
+        fde.extend_from_slice(&lay.data_off.to_be_bytes());
+        fde.extend_from_slice(&(16 * lay.cluster).to_be_bytes());
+        let next = put_ext(&mut b, 104, 0x0537_be77, &fde);
+        put_ext(&mut b, next, 0, &[]);
+        (b, lay)
+    }
+
+    #[test]
+    fn valid_luks_contents_verify() {
+        let (b, _) = luks_image();
+        let got = inspect_bytes(&b);
+        assert!(got.format_verified, "warnings: {:?}", got.warnings);
+        assert!(got.qcow2.unwrap().encrypted);
+    }
+
+    #[test]
+    fn hostile_luks_contents_refused() {
+        let (base, lay) = luks_image();
+        let h = lay.data_off as usize;
+        let cases: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>)> = vec![
+            (
+                "zeroed LUKS header",
+                Box::new(move |b| b[h..h + 592].fill(0)),
+            ),
+            ("bad LUKS magic", Box::new(move |b| b[h] = b'X')),
+            ("LUKS version 2", Box::new(move |b| put16(b, h + 6, 2))),
+            (
+                "empty cipher name",
+                Box::new(move |b| b[h + 8..h + 11].fill(0)),
+            ),
+            (
+                "cipher name not NUL-terminated",
+                Box::new(move |b| b[h + 8..h + 40].fill(b'a')),
+            ),
+            (
+                "payload offset inside header struct",
+                Box::new(move |b| put32(b, h + 104, 1)),
+            ),
+            (
+                "payload offset past header length",
+                Box::new(move |b| put32(b, h + 104, 4096)),
+            ),
+            (
+                "key_bytes not a key size",
+                Box::new(move |b| put32(b, h + 108, 7)),
+            ),
+            (
+                "zero master-key digest",
+                Box::new(move |b| b[h + 112..h + 132].fill(0)),
+            ),
+            (
+                "zero mk_digest_iter",
+                Box::new(move |b| put32(b, h + 164, 0)),
+            ),
+            ("empty UUID", Box::new(move |b| b[h + 168] = 0)),
+            (
+                "no enabled key slot",
+                Box::new(move |b| put32(b, h + 208, 0x0000_AC71)),
+            ),
+            (
+                "unknown key slot state",
+                Box::new(move |b| put32(b, h + 208, 0x1234_5678)),
+            ),
+            (
+                "enabled slot zero iterations",
+                Box::new(move |b| put32(b, h + 212, 0)),
+            ),
+            (
+                "enabled slot zero stripes",
+                Box::new(move |b| put32(b, h + 252, 0)),
+            ),
+            (
+                "key material overlaps header struct",
+                Box::new(move |b| put32(b, h + 248, 1)),
+            ),
+            (
+                "key material past payload offset",
+                Box::new(move |b| put32(b, h + 248, 2000)),
+            ),
+            (
+                "FDE length below LUKS header struct",
+                Box::new(move |b| {
+                    let mut fde = Vec::new();
+                    fde.extend_from_slice(&lay.data_off.to_be_bytes());
+                    fde.extend_from_slice(&512u64.to_be_bytes());
+                    put_ext(b, 104, 0x0537_be77, &fde);
+                }),
+            ),
+            (
+                "FDE extension trailing bytes",
+                Box::new(move |b| {
+                    let mut fde = Vec::new();
+                    fde.extend_from_slice(&lay.data_off.to_be_bytes());
+                    fde.extend_from_slice(&(16 * lay.cluster).to_be_bytes());
+                    fde.extend_from_slice(&[0u8; 8]);
+                    let next = put_ext(b, 104, 0x0537_be77, &fde);
+                    put_ext(b, next, 0, &[]);
+                }),
+            ),
+        ];
+        for (why, mutate) in cases {
+            let mut b = base.clone();
+            mutate(&mut b);
+            assert_refused(&b, why);
+        }
     }
 }

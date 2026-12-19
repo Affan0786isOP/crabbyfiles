@@ -51,7 +51,9 @@ impl Json {
     }
     pub fn as_u64(&self) -> Option<u64> {
         self.as_f64().and_then(|n| {
-            if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 {
+            // Strictly below 2^64: u64::MAX as f64 rounds up
+            // to 2^64, whose cast back saturates to u64::MAX.
+            if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < 18446744073709551616.0 {
                 Some(n as u64)
             } else {
                 None
@@ -75,6 +77,13 @@ impl Json {
     }
 
     fn write(&self, out: &mut String, depth: usize) {
+        // Parsed values nest at most 65 deep; a programmatically
+        // built value must not recurse (or indent) without
+        // bound and overflow the stack.
+        if depth > 64 {
+            out.push_str("null");
+            return;
+        }
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -325,6 +334,10 @@ impl Parser<'_> {
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.err("bad number"))?;
+        // Overflow to f64 infinity (1e999) is deliberately
+        // accepted here: downstream readers drop non-finite
+        // fields individually, so one planted rect cannot
+        // void a whole sidecar, and `to_pretty` writes null.
         text.parse::<f64>()
             .map(Json::Num)
             .map_err(|_| self.err("bad number"))
@@ -508,5 +521,37 @@ mod tests {
             assert!(Json::parse(bad).is_err(), "accepted {bad:?}");
         }
         assert!(Json::parse("[0,-0.5e+10,\"\\ud83d\\ude00\"]").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+
+    #[test]
+    fn proof5_out_of_range_u64_rejected() {
+        // 2^64 is past u64::MAX; the f64 cast saturates, so a
+        // planted id/page must not read back as u64::MAX.
+        assert_eq!(Json::Num(18446744073709551616.0).as_u64(), None);
+        assert_eq!(
+            Json::Num(18446744073709549568.0).as_u64(),
+            Some(18446744073709549568)
+        );
+    }
+
+    #[test]
+    fn proof5_to_pretty_deep_nesting_is_bounded() {
+        let mut v = Json::Null;
+        for _ in 0..10_000 {
+            v = Json::Arr(vec![v]);
+        }
+        let text = v.to_pretty();
+        assert!(
+            text.len() < 100_000,
+            "pretty output unbounded: {}",
+            text.len()
+        );
+        // Dropping a 10k-deep value recurses; leak it instead.
+        std::mem::forget(v);
     }
 }
