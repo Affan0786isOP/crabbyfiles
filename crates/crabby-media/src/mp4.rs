@@ -1937,7 +1937,9 @@ fn parse_audio_entry(
     let mut chan_layout: Option<u32> = None;
     parse_audio_children(children, track, &mut audio, &mut chan_layout, warnings)?;
     if let (Some(config), Some(tag)) = (&mut track.alac, chan_layout) {
-        if config.channel_layout_tag.is_none() {
+        // Only claim a sibling layout that describes the
+        // config's own channel count.
+        if config.channel_layout_tag.is_none() && tag & 0xFFFF == config.channels as u32 {
             config.channel_layout_tag = Some(tag);
         }
     }
