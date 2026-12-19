@@ -270,9 +270,40 @@ without scraping its stdout. Publishing errors are counted
 are never fatal to the loop. The reader mode,
 `session-services --status --status-file PATH`, loads the
 seam and prints one summary line; it conflicts with every
-loop flag except `--status-file` (strict rc2 args, as does
+loop flag except `--status-file` and the reader-only
+judgements below (strict rc2 args, as does
 `--status-file` with `--touch-activity`), and a load/parse
-failure exits 1. The packaged unit publishes to
+failure exits 1. Seam v2 also stamps the writer pid at
+every publish (v1 still parses, unstamped), and the reader
+prints `writer-pid`, a `freshness` verdict, and `age-secs`
+on its one line: `legacy` (v1, no writer pid, freshness
+unknown), `live` (a process with the writer pid exists
+under `/proc`), `writer-gone` (starting/running but no
+such process — a crashed or killed loop; exits 1),
+`finished` (terminal; pid and age are not judged), and
+`clock-skew` (the update stamp lies ahead of the reader's
+clock beyond a small tolerance, so no age computed from
+it means anything; exits 1). The printed age is advisory
+unless the reader judges it: `--max-age-secs N`
+(reader-only, canonical decimal, `N >= 0`) makes a
+starting/running stamped seam older than `N` seconds
+`stale-age` and exits 1 (an age exactly `N` is still
+live), while without it a merely old seam is judged by
+writer liveness alone; finished and legacy seams are
+never age- or skew-judged. `--require-stamp`
+(reader-only) is the v1 sunset switch: a legacy
+unstamped seam exits 1 instead of 0, so callers that must
+not accept freshness-unknown seams can close the
+migration window, while stamped seams are judged as
+usual. Both flags without `--status`, repeated, or with
+an invalid `--max-age-secs` value are strict rc2 usage
+errors, like the rest of the CLI. Honest limits: `live`
+only proves a process with that pid exists — a recycled
+pid reads live after the real writer died, and `/proc`
+does not cross pid namespaces — and the age/skew
+verdicts are only as good as the writer's stamp and the
+reader's wall clock (an NTP step or hand-set clock can
+manufacture or mask skew). The packaged unit publishes to
 `%t/crabby-session/status.txt` under its existing
 `RuntimeDirectory=crabby-session`, still defaulting to
 `--dry-run`. A live UI consumer of the seam and live-session
