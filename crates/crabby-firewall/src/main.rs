@@ -188,22 +188,10 @@ impl Form {
                 backend,
             )
         } else {
-            let t = self.target.trim();
-            let ports = if let Some((a, b)) = t.split_once('-') {
-                match (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
-                    (Ok(a), Ok(b)) => (a, b),
-                    _ => {
-                        return Err(format!(
-                            "'{t}' is not a port or range like 8080 or 8000-8010"
-                        ))
-                    }
-                }
-            } else {
-                match t.parse::<u16>() {
-                    Ok(p) => (p, p),
-                    Err(_) => return Err(format!("{t:?} is not a port number (1-65535)")),
-                }
-            };
+            // Strict shared parser: "+80" / "080" / "0" / backwards
+            // ranges are errors, never silently normalised.
+            let ports = crabby_firewall::analysis::parse_port_spec(&self.target)
+                .map_err(|e| format!("port: {e} (like 8080 or 8000-8010)"))?;
             Rule::new_port(
                 &self.name,
                 self.action,
@@ -403,7 +391,20 @@ impl App {
             return;
         }
         let backend = self.snap.status.backend;
-        match form.to_rule(backend).and_then(|r| plan_create(&r, backend)) {
+        let planned = form.to_rule(backend).and_then(|r| {
+            let mut plan = plan_create(&r, backend)?;
+            if self.snap.rules.len() < crabby_firewall::analysis::MAX_ANALYZE_RULES {
+                let mut all = self.snap.rules.clone();
+                all.push(r);
+                for f in crabby_firewall::analysis::analyze_rules(&all) {
+                    if f.later == self.snap.rules.len() {
+                        plan.push_warning(f.message);
+                    }
+                }
+            }
+            Ok(plan)
+        });
+        match planned {
             Ok(plan) => {
                 self.dialog = Some(Dialog::Confirm {
                     title: "Create this rule?".into(),
@@ -1676,13 +1677,19 @@ fn theme_from(choice: ThemeChoice) -> Theme {
     }
 }
 
+/// Strip control characters (incl. ESC/newlines) from untrusted
+/// backend text before terminal output.
+fn clean(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn print_once(snap: &Snapshot, json: bool) {
     if json {
         println!("{}", snapshot_to_json(snap));
         return;
     }
     println!("Crabby Firewall — {}", snap.status.headline());
-    println!("{}", snap.status.detail);
+    println!("{}", clean(&snap.status.detail));
     println!(
         "backend={} available={} enabled={:?} profile={} default-in={:?} default-out={:?} privileged={}",
         snap.status.backend.label(),
@@ -1694,7 +1701,7 @@ fn print_once(snap: &Snapshot, json: bool) {
         snap.status.privileged
     );
     for warn in &snap.warnings {
-        println!("warning: {warn}");
+        println!("warning: {}", clean(warn));
     }
     println!(
         "{:<7} {:<24} {:<9} {:<28} {:<12} {}",
@@ -1704,11 +1711,11 @@ fn print_once(snap: &Snapshot, json: bool) {
         println!(
             "{:<7} {:<24.24} {:<9} {:<28.28} {:<12} {}",
             r.action.label(),
-            r.name,
+            clean(&r.name),
             r.direction.label(),
-            r.target_label(),
+            clean(&r.target_label()),
             r.profile.label(),
-            r.remote.as_deref().unwrap_or("Anywhere")
+            clean(r.remote.as_deref().unwrap_or("Anywhere"))
         );
     }
     println!("{} rules", snap.rules.len());
@@ -1893,14 +1900,23 @@ fn main() {
             }
             Some(Event::Text(s)) => {
                 if let Some(Dialog::NewRule(form)) = &mut app.dialog {
-                    form.field_mut().push_str(&s);
+                    let field = form.field_mut();
+                    for c in s.chars() {
+                        if field.len() < 1024 {
+                            field.push(c);
+                        }
+                    }
                 } else if app.dialog.is_none() {
                     // 'n' opens the new-rule form only from an empty search,
                     // so searching for "nginx" still works.
                     if s == "n" && app.query.is_empty() {
                         click_new_rule(&mut app);
                     } else {
-                        app.query.push_str(&s);
+                        for c in s.chars() {
+                            if app.query.len() < 512 {
+                                app.query.push(c);
+                            }
+                        }
                         app.scroll = 0;
                     }
                 }

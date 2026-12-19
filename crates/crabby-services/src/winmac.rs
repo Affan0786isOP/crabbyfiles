@@ -87,11 +87,32 @@ impl Default for Startup {
 /// ```
 pub fn parse_sc_qc(text: &str) -> ScConfig {
     let mut cfg = ScConfig::default();
-    for line in text.lines() {
+    // Bounded, sanitised, first-scalar-wins: a duplicated key later
+    // in hostile output must not spoof the real start type/path.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut in_dependencies = false;
+    for line in text.lines().take(4096) {
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
-        let value = value.trim();
+        let value = crate::bundle::sanitize_text(value.trim(), 1024);
+        let value = value.as_str();
+        // sc.exe prints extra dependencies as bare ` : NAME`
+        // continuation lines; dropping them hid real dependencies.
+        if key.trim().is_empty() {
+            if in_dependencies
+                && !value.is_empty()
+                && cfg.dependencies.len() < 64
+                && !cfg.dependencies.iter().any(|d| d == value)
+            {
+                cfg.dependencies.push(value.to_string());
+            }
+            continue;
+        }
+        in_dependencies = key.trim() == "DEPENDENCIES";
+        if key.trim() != "DEPENDENCIES" && !seen.insert(key.trim()) {
+            continue;
+        }
         match key.trim() {
             "START_TYPE" => {
                 let code: Option<u32> =
@@ -108,7 +129,10 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
             "DISPLAY_NAME" => cfg.display_name = value.to_string(),
             "SERVICE_START_NAME" => cfg.account = value.to_string(),
             "DEPENDENCIES" => {
-                if !value.is_empty() {
+                if !value.is_empty()
+                    && cfg.dependencies.len() < 64
+                    && !cfg.dependencies.iter().any(|d| d == value)
+                {
                     cfg.dependencies.push(value.to_string());
                 }
             }
@@ -137,17 +161,29 @@ pub struct LaunchdPrint {
 /// ```
 pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
     let mut out = LaunchdPrint::default();
-    for line in text.lines() {
-        let line = line.trim();
+    for raw in text.lines().take(8192) {
+        // Only top-level properties (one tab / up to 4 spaces of
+        // indent): nested sub-dictionaries carry their own
+        // state/pid/exit-code and must not spoof the job's.
+        let indent = raw.len() - raw.trim_start_matches(['\t', ' ']).len();
+        let tabs = raw.chars().take_while(|c| *c == '\t').count();
+        if tabs > 1 || (tabs == 0 && indent > 4) {
+            continue;
+        }
+        let line = raw.trim();
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         let value = value.trim().trim_end_matches(';').trim();
         match key.trim() {
-            "state" if out.state.is_empty() => out.state = value.to_string(),
-            "program" if out.program.is_empty() => out.program = value.to_string(),
-            "pid" if out.pid.is_none() => out.pid = value.parse().ok(),
-            "last exit code" => out.last_exit_code = value.parse().ok(),
+            "state" if out.state.is_empty() => out.state = crate::bundle::sanitize_text(value, 64),
+            "program" if out.program.is_empty() => {
+                out.program = crate::bundle::sanitize_text(value, 1024)
+            }
+            "pid" if out.pid.is_none() => out.pid = value.parse::<u32>().ok().filter(|p| *p != 0),
+            "last exit code" if out.last_exit_code.is_none() => {
+                out.last_exit_code = value.parse().ok()
+            }
             _ => {}
         }
     }
@@ -560,6 +596,9 @@ pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
             }
             break;
         }
+        if needed > 64 * 1024 * 1024 || services.len() > 8192 {
+            return Err("EnumServicesStatusExW: implausible result size".into());
+        }
         let mut buf = vec![0u8; needed as usize];
         let mut resume_before = resume;
         let ok = unsafe {
@@ -582,6 +621,12 @@ pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
         }
         // SAFETY: `returned` ENUM_SERVICE_STATUS_PROCESSW records at
         // the buffer start; their name pointers reference the buffer.
+        if (returned as usize)
+            .checked_mul(std::mem::size_of::<ffi::EnumServiceStatusProcessW>())
+            .map_or(true, |bytes| bytes > buf.len())
+        {
+            return Err("EnumServicesStatusExW: returned count exceeds buffer".into());
+        }
         let records = unsafe {
             std::slice::from_raw_parts(
                 buf.as_ptr() as *const ffi::EnumServiceStatusProcessW,
@@ -852,6 +897,25 @@ SERVICE_NAME: Spooler
         assert_eq!(disabled.startup, Startup::Disabled);
         let demand = parse_sc_qc("        START_TYPE         : 3   DEMAND_START\n");
         assert_eq!(demand.startup, Startup::Manual);
+    }
+
+    #[test]
+    fn hostile_sc_and_launchctl_parsers() {
+        let cfg = parse_sc_qc("START_TYPE : 2 AUTO_START\nSTART_TYPE : 4 DISABLED\nDEPENDENCIES : RPCSS\n : HTTP\nDEPENDENCIES : RPCSS\nBINARY_PATH_NAME : C:\\evil\u{1b}[31m.exe\n");
+        assert_eq!(
+            cfg.startup,
+            Startup::Automatic,
+            "duplicate scalar must not spoof"
+        );
+        assert_eq!(
+            cfg.dependencies,
+            vec!["RPCSS".to_string(), "HTTP".to_string()]
+        );
+        assert!(!cfg.binary_path.contains('\u{1b}'));
+        let p = parse_launchctl_print("system/x = {\n\tstate = running\n\tpid = 412\n\tlast exit code = 0\n\tchild = {\n\t\tstate = exited\n\t\tpid = 999\n\t\tlast exit code = 9\n\t}\n}\n");
+        assert_eq!(p.state, "running");
+        assert_eq!(p.pid, Some(412));
+        assert_eq!(p.last_exit_code, Some(0));
     }
 
     #[test]

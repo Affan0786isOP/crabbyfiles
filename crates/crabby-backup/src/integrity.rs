@@ -279,7 +279,7 @@ pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) 
     let mut size_by_hash: BTreeMap<&str, u64> = BTreeMap::new();
     for snap in snapshots {
         for f in &snap.manifest.files {
-            report.logical_bytes += f.size;
+            report.logical_bytes = report.logical_bytes.saturating_add(f.size);
             match size_by_hash.get(f.sha256_hex.as_str()) {
                 None => {
                     size_by_hash.insert(f.sha256_hex.as_str(), f.size);
@@ -300,7 +300,9 @@ pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) 
         }
     }
     report.distinct_contents = size_by_hash.len();
-    report.unique_content_bytes = size_by_hash.values().sum();
+    report.unique_content_bytes = size_by_hash
+        .values()
+        .fold(0u64, |a, v| a.saturating_add(*v));
     report
 }
 
@@ -549,7 +551,7 @@ fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     }
     let tmp = path.with_extension("crabrepair-tmp");
     {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = crate::create_temp_file(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
@@ -602,15 +604,28 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
         };
         // Re-verify donor bytes at copy time (TOCTOU guard).
         let bytes: Vec<u8> = if fresh_action.donor_chunks.is_empty() {
-            match fs::read(&fresh_action.donor_path) {
-                Ok(b) => b,
+            // Bounded by the recorded size: a donor replaced by
+            // a huge file must not be read whole before the
+            // size/hash check below rejects it.
+            let mut buf = Vec::new();
+            let read = fs::File::open(&fresh_action.donor_path).and_then(|f| {
+                use std::io::Read as _;
+                f.take(fresh_action.size.saturating_add(1))
+                    .read_to_end(&mut buf)
+            });
+            match read {
+                Ok(_) => buf,
                 Err(_) => {
                     report.skipped_stale += 1;
                     continue;
                 }
             }
         } else {
-            let mut buf = Vec::with_capacity(fresh_action.size as usize);
+            // No with_capacity(size): size is manifest-claimed
+            // and a spliced u64::MAX would panic/abort on
+            // allocation before any byte is verified. The
+            // buffer grows only by verified chunk bytes.
+            let mut buf = Vec::new();
             match dedup::assemble_chunks(
                 &fresh_action.donor_path,
                 &fresh_action.donor_chunks,
@@ -642,8 +657,14 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
                 let mut restored = 0usize;
                 let mut bad = false;
                 for chunk in &e.chunks {
-                    let end = offset + chunk.len as usize;
-                    let slice = &bytes[offset..end];
+                    let Some(end) = offset.checked_add(chunk.len as usize) else {
+                        bad = true;
+                        break;
+                    };
+                    let Some(slice) = bytes.get(offset..end) else {
+                        bad = true;
+                        break;
+                    };
                     offset = end;
                     if crate::hex(&foundation::crypto::sha256(slice)) != chunk.sha256_hex {
                         bad = true;
@@ -1094,5 +1115,18 @@ mod tests {
         let report = execute_repair(&job, &plan).unwrap();
         assert_eq!(report.files_repaired, 0);
         assert_eq!(report.skipped_stale, 1);
+    }
+
+    #[test]
+    fn hostile_sizes_saturate_instead_of_overflowing() {
+        let snaps = vec![snap(
+            "s1",
+            100,
+            None,
+            vec![entry("0/a", u64::MAX, "aa"), entry("0/b", u64::MAX, "bb")],
+        )];
+        let r = analyze_chain(&snaps, Some("job"));
+        assert_eq!(r.logical_bytes, u64::MAX);
+        assert_eq!(r.unique_content_bytes, u64::MAX);
     }
 }

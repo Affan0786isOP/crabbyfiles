@@ -100,7 +100,24 @@ pub enum Locale {
 }
 impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
-        match s.to_ascii_lowercase().split(['-', '_']).next()? {
+        // "en", "en-US", "en_US.UTF-8" are locales; "en-", "en-!!"
+        // and other garbage are not.
+        let lower = s.to_ascii_lowercase();
+        let mut parts = lower.split(['-', '_']);
+        let lang = parts.next()?;
+        if lang.len() != 2 || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        for part in parts {
+            if part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'@'))
+            {
+                return None;
+            }
+        }
+        match lang {
             "en" => Some(Locale::En),
             "fr" => Some(Locale::Fr),
             "de" => Some(Locale::De),
@@ -248,8 +265,15 @@ impl Prefs {
     }
     pub fn from_text(s: &str) -> Prefs {
         let mut p = Prefs::default();
+        // First occurrence wins: a duplicated key later in the file
+        // must not silently override the earlier value.
+        let mut seen: Vec<String> = Vec::new();
         for line in s.lines() {
             if let Some((k, v)) = line.split_once('=') {
+                if seen.iter().any(|x| x == k.trim()) {
+                    continue;
+                }
+                seen.push(k.trim().to_string());
                 match (k.trim(), v.trim()) {
                     ("theme", v @ ("light" | "dark" | "glass")) => p.theme = v.into(),
                     ("profile", "home") => p.profile = Profile::Home,
@@ -340,6 +364,18 @@ fn unesc(s: &str) -> String {
     }
     out
 }
+/// Strict u64: digits only, no sign, no leading zeros.
+fn parse_u64_strict(s: &str) -> Option<u64> {
+    if s.is_empty()
+        || s.len() > 20
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 pub fn audit_to_text(entries: &[AuditEntry]) -> String {
     entries
         .iter()
@@ -352,8 +388,10 @@ pub fn audit_to_text(entries: &[AuditEntry]) -> String {
                 esc(&e.target),
                 esc(&e.outcome),
                 esc(&e.detail),
-                e.prev_hash.clone(),
-                e.hash.clone(),
+                // Hash fields are escaped too: a crafted hash with a
+                // tab/newline must not inject extra audit lines.
+                esc(&e.prev_hash),
+                esc(&e.hash),
             ]
             .join("\t")
         })
@@ -377,9 +415,12 @@ pub fn audit_to_text_checkpoint(
     if dropped == 0 && anchor_seq == 0 {
         body
     } else if body.is_empty() {
-        format!("#checkpoint\t{dropped}\t{anchor_seq}\t{anchor_hash}")
+        format!("#checkpoint\t{dropped}\t{anchor_seq}\t{}", esc(anchor_hash))
     } else {
-        format!("#checkpoint\t{dropped}\t{anchor_seq}\t{anchor_hash}\n{body}")
+        format!(
+            "#checkpoint\t{dropped}\t{anchor_seq}\t{}\n{body}",
+            esc(anchor_hash)
+        )
     }
 }
 
@@ -399,12 +440,17 @@ pub fn audit_from_text_checkpoint(
             if f.len() != 3 {
                 return Err("bad audit checkpoint line".into());
             }
-            dropped = f[0].parse().map_err(|_| "bad checkpoint dropped")?;
-            anchor_seq = f[1].parse().map_err(|_| "bad checkpoint anchor seq")?;
-            if f[2].is_empty() || f[2].chars().count() > 128 {
+            dropped = parse_u64_strict(f[0]).ok_or("bad checkpoint dropped")?;
+            anchor_seq = parse_u64_strict(f[1]).ok_or("bad checkpoint anchor seq")?;
+            // dropped counts exactly the entries before the anchor;
+            // disagreement means the checkpoint was tampered with.
+            if dropped != anchor_seq {
+                return Err("audit checkpoint dropped/anchor mismatch".into());
+            }
+            anchor_hash = unesc(f[2]);
+            if anchor_hash.is_empty() || anchor_hash.chars().count() > 128 {
                 return Err("bad checkpoint anchor hash".into());
             }
-            anchor_hash = f[2].to_string();
             continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
@@ -414,16 +460,32 @@ pub fn audit_from_text_checkpoint(
         if out.len() >= crate::AUDIT_CAP {
             return Err("audit log exceeds entry cap".into());
         }
+        // Oversized fields are refused, not silently truncated
+        // (truncation would also break the hash chain confusingly).
+        let field = |raw: &str| -> Result<String, String> {
+            let v = unesc(raw);
+            if v.chars().count() > crate::AUDIT_FIELD_CAP {
+                return Err("audit field exceeds cap".into());
+            }
+            Ok(v)
+        };
+        let hash_field = |raw: &str| -> Result<String, String> {
+            let v = unesc(raw);
+            if v.is_empty() || v.chars().count() > 128 {
+                return Err("bad audit hash field".into());
+            }
+            Ok(v)
+        };
         out.push(AuditEntry {
-            seq: f[0].parse().map_err(|_| "bad seq")?,
-            unix: f[1].parse().map_err(|_| "bad unix")?,
-            actor: unesc(f[2]).chars().take(crate::AUDIT_FIELD_CAP).collect(),
-            action: unesc(f[3]).chars().take(crate::AUDIT_FIELD_CAP).collect(),
-            target: unesc(f[4]).chars().take(crate::AUDIT_FIELD_CAP).collect(),
-            outcome: unesc(f[5]).chars().take(crate::AUDIT_FIELD_CAP).collect(),
-            detail: unesc(f[6]).chars().take(crate::AUDIT_FIELD_CAP).collect(),
-            prev_hash: f[7].into(),
-            hash: f[8].into(),
+            seq: parse_u64_strict(f[0]).ok_or("bad seq")?,
+            unix: parse_u64_strict(f[1]).ok_or("bad unix")?,
+            actor: field(f[2])?,
+            action: field(f[3])?,
+            target: field(f[4])?,
+            outcome: field(f[5])?,
+            detail: field(f[6])?,
+            prev_hash: hash_field(f[7])?,
+            hash: hash_field(f[8])?,
         });
     }
     Ok((out, dropped, anchor_seq, anchor_hash))
@@ -461,7 +523,11 @@ pub fn load_audit_checkpoint(
         audit_from_text_checkpoint(&read_text_bounded(path, 16 * 1024 * 1024)?)?;
     let mut prev = anchor_hash.clone();
     for (i, e) in entries.iter().enumerate() {
-        if e.seq != anchor_seq + i as u64 + 1 {
+        if Some(e.seq)
+            != anchor_seq
+                .checked_add(i as u64)
+                .and_then(|v| v.checked_add(1))
+        {
             return Err(format!("audit seq gap at entry {}", e.seq));
         }
         if e.prev_hash != prev {
@@ -509,7 +575,9 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         let field = |k: &str| {
             line.split_whitespace()
                 .find_map(|w| w.strip_prefix(k))
-                .map(|v| v.to_string())
+                // Cap copied field length: one hostile token must not
+                // become a multi-megabyte "address".
+                .map(|v| v.chars().take(128).collect::<String>())
         };
         // ufw lines carry both IN= and OUT= (one empty): direction is
         // whichever interface field is non-empty, not mere presence.
@@ -531,13 +599,24 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
             src: field("SRC="),
             dst: field("DST="),
             proto: field("PROTO="),
-            spt: field("SPT=").and_then(|v| v.parse().ok()),
-            dpt: field("DPT=").and_then(|v| v.parse().ok()),
+            spt: field("SPT=").and_then(|v| parse_log_port(&v)),
+            dpt: field("DPT=").and_then(|v| parse_log_port(&v)),
             raw: line[..raw_end].to_string(),
         });
     }
     out
 }
+fn parse_log_port(v: &str) -> Option<u16> {
+    if v.is_empty()
+        || v.len() > 5
+        || !v.bytes().all(|b| b.is_ascii_digit())
+        || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 pub fn log_summary(events: &[LogEvent]) -> String {
     let blocked = events
         .iter()
@@ -648,6 +727,18 @@ pub fn analyze(snap: &Snapshot) -> Vec<String> {
         for w in r.warnings() {
             out.push(format!("{}: {w}", r.name));
         }
+    }
+    // Duplicate/shadowed/conflicting rules are exposure-relevant:
+    // analysis must not report a clean set while they exist.
+    for f in crate::analysis::analyze_rules(&snap.rules) {
+        out.push(format!("{}: {}", f.kind.label(), f.message));
+    }
+    if snap.rules.len() > crate::analysis::MAX_ANALYZE_RULES {
+        out.push(format!(
+            "only the first {} of {} rules were analysed for duplicates/conflicts",
+            crate::analysis::MAX_ANALYZE_RULES,
+            snap.rules.len()
+        ));
     }
     out
 }
@@ -815,5 +906,38 @@ mod tests {
         assert_eq!(entries, vec![e]);
         assert_eq!((dropped, anchor_seq, anchor_hash.as_str()), (9, 9, "anchorhash"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostile_audit_hash_injection_and_checkpoint() {
+        let e = AuditEntry {
+            seq: 1, unix: 42, actor: "a".into(), action: "x".into(), target: "-".into(),
+            outcome: "read".into(), detail: "d".into(),
+            prev_hash: "genesis\tx".into(), hash: "abc\n1\tforged".into(),
+        };
+        let text = audit_to_text(&[e.clone()]);
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert_eq!(audit_from_text(&text).unwrap(), vec![e]);
+        let ck = audit_to_text_checkpoint(&[], 9, 9, "anchor\nforged");
+        assert_eq!(ck.lines().count(), 1, "{ck:?}");
+        assert_eq!(audit_from_text_checkpoint(&ck).unwrap().3, "anchor\nforged");
+        // dropped/anchor disagreement is tampering, not a valid checkpoint.
+        assert!(audit_from_text_checkpoint("#checkpoint\t0\t9\tanchorhash").is_err());
+        assert!(audit_from_text_checkpoint("#checkpoint\t9\t0\tanchorhash").is_err());
+    }
+    #[test]
+    fn hostile_prefs_duplicates_locale_and_analyze_findings() {
+        let p = Prefs::from_text("profile=public\nprofile=home\ntheme=dark\ntheme=light\n");
+        assert_eq!(p.profile, Profile::Public, "duplicate prefs key silently overwrote");
+        assert_eq!(p.theme, "dark");
+        assert_eq!(Locale::parse("en-"), None);
+        assert_eq!(Locale::parse("en-!!"), None);
+        assert_eq!(Locale::parse("en_US.UTF-8"), Some(Locale::En));
+        let mut snap = demo_snapshot();
+        let mut dup = snap.rules[1].clone();
+        dup.id = "demo:dup".into();
+        dup.name = "Web server copy".into();
+        snap.rules.push(dup);
+        assert!(analyze(&snap).iter().any(|w| w.to_ascii_lowercase().contains("duplicate") || w.to_ascii_lowercase().contains("covered")), "{:?}", analyze(&snap));
     }
 }

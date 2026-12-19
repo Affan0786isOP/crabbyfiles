@@ -244,7 +244,7 @@ pub fn encrypt_file_with(
     let tmp = temp_sibling(dst);
     let result = (|| -> Result<u64> {
         let mut input = fs::File::open(src)?;
-        let mut out = fs::File::create(&tmp)?;
+        let mut out = crate::create_temp_file(&tmp)?;
         out.write_all(&header_bytes)?;
         let mut counter: u64 = 0;
         let mut total: u64 = 0;
@@ -322,7 +322,7 @@ pub fn decrypt_file(src: &Path, dst: &Path, password: &str) -> Result<u64> {
 
     let tmp = temp_sibling(dst);
     let result = (|| -> Result<u64> {
-        let mut out = fs::File::create(&tmp)?;
+        let mut out = crate::create_temp_file(&tmp)?;
         let mut counter: u64 = 0;
         let mut total: u64 = 0;
         loop {

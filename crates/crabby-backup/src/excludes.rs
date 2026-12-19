@@ -123,6 +123,9 @@ impl ExcludeSet {
     /// whether it excludes, or `None` when no pattern matches the
     /// entry or any ancestor directory of it.
     pub fn decision(&self, rel: &str, is_dir: bool) -> Option<(usize, bool)> {
+        if rel.is_empty() {
+            return None;
+        }
         let segments: Vec<&str> = rel.split('/').collect();
         let mut decided = None;
         for (index, pattern) in self.patterns.iter().enumerate() {
@@ -146,8 +149,13 @@ impl ExcludeSet {
     /// its segments are compatible with `rel` or a path under it.
     pub fn may_reinclude_under(&self, after: usize, rel: &str) -> bool {
         let dir_segments: Vec<&str> = rel.split('/').collect();
-        self.patterns[after + 1..]
-            .iter()
+        let Some(rest) = after
+            .checked_add(1)
+            .and_then(|start| self.patterns.get(start..))
+        else {
+            return false;
+        };
+        rest.iter()
             .filter(|p| p.negated)
             .any(|p| p.could_match_at_or_under(&dir_segments))
     }
@@ -267,53 +275,47 @@ impl ExcludePattern {
 /// once the pattern runs past the directory, its remaining
 /// segments can always name something underneath.
 fn anchored_could_match(pattern: &[Segment], dir: &[&str]) -> bool {
-    if pattern.is_empty() || dir.is_empty() {
-        return true;
-    }
-    match &pattern[0] {
-        Segment::DoubleStar => {
-            anchored_could_match(&pattern[1..], dir) || anchored_could_match(pattern, &dir[1..])
+    // DP over (pattern index, dir index), filled back to
+    // front: the naive recursion is exponential in stacked
+    // `**` segments (a 28-`**` anchored negation against a
+    // 28-deep directory never finishes), and recursion depth
+    // grew with directory depth. f(p, d) = pattern[p..] could
+    // match at/under dir[d..]; empty pattern or dir means the
+    // remaining pattern can name something at/under here.
+    let mut f = vec![vec![true; dir.len() + 1]; pattern.len() + 1];
+    for pi in (0..pattern.len()).rev() {
+        for di in (0..dir.len()).rev() {
+            f[pi][di] = match &pattern[pi] {
+                Segment::DoubleStar => f[pi + 1][di] || f[pi][di + 1],
+                Segment::Glob(tokens) => segment_matches(tokens, dir[di]) && f[pi + 1][di + 1],
+            };
         }
-        Segment::Glob(tokens) => {
-            segment_matches(tokens, dir[0]) && anchored_could_match(&pattern[1..], &dir[1..])
-        }
     }
+    f[0][0]
 }
 
-/// Whole-path segment matching with `**`, memoized on
-/// (pattern index, path index) so stacked `**` segments stay
-/// polynomial.
+/// Whole-path segment matching with `**`.
 fn segments_match(pattern: &[Segment], path: &[&str]) -> bool {
-    fn go(
-        pattern: &[Segment],
-        path: &[&str],
-        pi: usize,
-        si: usize,
-        memo: &mut Vec<Vec<Option<bool>>>,
-    ) -> bool {
-        if let Some(hit) = memo[pi][si] {
-            return hit;
-        }
-        let result = if pi == pattern.len() {
-            si == path.len()
-        } else {
-            match &pattern[pi] {
-                Segment::DoubleStar => {
-                    go(pattern, path, pi + 1, si, memo)
-                        || (si < path.len() && go(pattern, path, pi, si + 1, memo))
-                }
-                Segment::Glob(tokens) => {
-                    si < path.len()
-                        && segment_matches(tokens, path[si])
-                        && go(pattern, path, pi + 1, si + 1, memo)
-                }
+    // DP over (pattern index, path index), filled back to
+    // front, so stacked `**` segments stay polynomial and
+    // neither pattern nor path depth becomes recursion depth.
+    // f(p, s) = pattern[p..] matches path[s..] exactly.
+    let mut f = vec![vec![false; path.len() + 1]; pattern.len() + 1];
+    f[pattern.len()][path.len()] = true;
+    for pi in (0..=pattern.len()).rev() {
+        for si in (0..=path.len()).rev() {
+            if pi == pattern.len() {
+                continue; // only si == path.len() is true, set above
             }
-        };
-        memo[pi][si] = Some(result);
-        result
+            f[pi][si] = match &pattern[pi] {
+                Segment::DoubleStar => f[pi + 1][si] || (si < path.len() && f[pi][si + 1]),
+                Segment::Glob(tokens) => {
+                    si < path.len() && segment_matches(tokens, path[si]) && f[pi + 1][si + 1]
+                }
+            };
+        }
     }
-    let mut memo = vec![vec![None; path.len() + 1]; pattern.len() + 1];
-    go(pattern, path, 0, 0, &mut memo)
+    f[0][0]
 }
 
 /// Tokenize one segment. `[` must open a well-formed class;
@@ -590,5 +592,24 @@ mod tests {
         }
         assert!(set(&["[]a]"]).is_excluded("]", false));
         assert!(set(&["[a-]"]).is_excluded("-", false));
+    }
+
+    #[test]
+    fn hostile_exclude_inputs_do_not_panic_or_blow_up() {
+        // Index past the pattern list (incl. overflow) is "no
+        // later negation", not a panic.
+        let s = set(&["build/", "!build/keep.txt"]);
+        assert!(!s.may_reinclude_under(usize::MAX, "build"));
+        assert!(!s.may_reinclude_under(99, "build"));
+        // Empty rel path matches nothing, even `*`.
+        assert_eq!(set(&["*"]).decision("", false), None);
+        // Stacked `**` in an anchored negation: the could-match
+        // check must be polynomial, not exponential in segments.
+        let pat = format!("!/{}/zzz", vec!["**"; 28].join("/"));
+        let s = set(&["x/", &pat]);
+        let dir = vec!["a"; 28].join("/");
+        assert!(s.may_reinclude_under(0, &dir));
+        let deep = vec!["a"; 200].join("/");
+        assert!(!set(&["/**/zzz"]).is_excluded(&deep, true));
     }
 }

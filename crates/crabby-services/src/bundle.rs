@@ -178,10 +178,16 @@ pub fn serialize_prefs(p: &Prefs) -> String {
 
 pub fn parse_prefs(text: &str) -> Prefs {
     let mut p = Prefs::default();
-    for line in text.lines() {
+    // Bounded scan; first occurrence of each key wins, so an
+    // appended duplicate cannot silently override the real value.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for line in text.lines().take(1024) {
         let Some((k, v)) = line.trim().split_once('=') else {
             continue;
         };
+        if !seen.insert(k.trim()) {
+            continue;
+        }
         match k.trim() {
             "theme" => p.theme = crate::parse_theme(v.trim()),
             "filter" => {
@@ -223,15 +229,24 @@ pub fn load_prefs() -> Prefs {
     let Some(path) = prefs_path() else {
         return Prefs::default();
     };
-    let Ok(meta) = std::fs::metadata(&path) else {
+    // Open nonblocking and fstat the opened file: a stat-then-open
+    // race swapping in a FIFO must not block the UI.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    let Ok(mut f) = opts.open(&path) else {
+        return Prefs::default();
+    };
+    let Ok(meta) = f.metadata() else {
         return Prefs::default();
     };
     if !meta.is_file() || meta.len() > 64 * 1024 {
         return Prefs::default();
     }
-    let Ok(mut f) = std::fs::File::open(&path) else {
-        return Prefs::default();
-    };
     let mut buf = Vec::new();
     if f.by_ref()
         .take(64 * 1024 + 1)
@@ -286,11 +301,27 @@ pub fn save_prefs(p: &Prefs) -> Result<(), String> {
 }
 
 fn csv_field(s: &str) -> String {
+    // Strip terminal-escape/control and bidi chars (keeping the
+    // structural \t/\r/\n, which quoting below neutralises) so an
+    // exported CSV cannot inject escapes when viewed in a terminal.
+    let cleaned: String = s
+        .chars()
+        .filter(|c| {
+            matches!(c, '\t' | '\r' | '\n')
+                || (!c.is_control()
+                    && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
+        })
+        .take(4096)
+        .collect();
+    let s = &cleaned;
     // Formula-injection guard: spreadsheet apps execute leading
     // = + - @ as formulas, and importers may trim leading
     // whitespace (spaces, tabs, CR) first — so `" =cmd"`,
     // `"\t=cmd"` and `"\r=cmd"` are guarded like `"=cmd"`.
-    let guarded = if s.trim_start().starts_with(['=', '+', '-', '@']) {
+    // Detection also skips a leading BOM/zero-width char, which
+    // some importers strip before evaluating a formula.
+    let probe = s.trim_start_matches(['\u{feff}', '\u{200b}', '\u{200e}', '\u{200f}']);
+    let guarded = if probe.trim_start().starts_with(['=', '+', '-', '@', '|']) {
         format!("'{s}")
     } else {
         s.to_string()
@@ -364,8 +395,15 @@ pub fn health(services: &[Service]) -> Health {
         format!("{} failed service(s) need attention", counts.failed)
     } else if unknown > 0 {
         format!("no failures known; {unknown} service(s) have unknown state (offline listing)")
+    } else if services
+        .iter()
+        .any(|s| matches!(s.state, ServiceState::Starting | ServiceState::Stopping))
+    {
+        "no failures known; some services are still starting/stopping".to_string()
     } else {
-        "all discovered services healthy".to_string()
+        // Not "all healthy": stopped/paused/masked services are in
+        // this list too, and state alone does not prove health.
+        "no failed or unknown-state services".to_string()
     };
     Health {
         captured_at: crate::now_unix_secs(),
@@ -416,6 +454,31 @@ mod tests {
         assert_eq!(h.counts.total, svcs.len());
         assert!(h.verdict.contains("failed"));
         assert_eq!(health(&[]).verdict, "no services discovered");
+    }
+
+    #[test]
+    fn health_and_csv_not_false_ready() {
+        let mut svcs = demo_services();
+        for s in &mut svcs {
+            s.state = ServiceState::Stopped;
+        }
+        assert!(
+            !health(&svcs)
+                .verdict
+                .contains("all discovered services healthy"),
+            "{}",
+            health(&svcs).verdict
+        );
+        svcs[0].description = "\u{feff}=cmd".into();
+        assert!(
+            export_csv(&svcs).contains("'=cmd"),
+            "BOM stripped, formula guarded"
+        );
+        svcs[0].description = "\u{1b}[31mred".into();
+        assert!(!export_csv(&svcs).contains('\u{1b}'));
+        let p = parse_prefs("theme=dark\ntheme=light\nquery=first\nquery=second\n");
+        assert_eq!(p.theme, Some(ThemeChoice::Dark));
+        assert_eq!(p.query, "first");
     }
 
     #[test]
