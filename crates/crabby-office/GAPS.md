@@ -406,9 +406,8 @@ external dependencies, no telemetry):
   colour scales/data bars/icon sets/time-period rules are
   reported as warnings, not approximated), and lint findings
   for low-contrast rule styles and rules matching nothing.
-  `.ods` writing omits conditional formatting (no ODF
-  equivalent in this writer; never approximated), ODS import
-  does not read it, and agent/bus verbs are still owed.
+  ODS conditional formatting landed in Leap-24 (below);
+  agent/bus verbs are still owed.
 - **Leap-21 visual/time conditional formatting**: 2/3-stop
   colour scales (min/max/num/percent/percentile/formula
   CFVO thresholds, interpolated fill in priority cascade),
@@ -427,8 +426,8 @@ external dependencies, no telemetry):
   `timePeriod` export and import (priority order; imported
   time-period rules have no anchor and match nothing until
   Data > Re-anchor, which now re-anchors them with dynamic
-  filters; lint names unanchored rules). `.ods` still omits
-  all conditional formatting; icon glyphs are bucket
+  filters; lint names unanchored rules). ODS visual rules
+  landed in Leap-24 (below); icon glyphs are bucket
   shapes, not Excel's artwork; agent/bus verbs still owed.
 
 - **Leap-23 data validation**: whole/decimal/date/time/
@@ -452,11 +451,41 @@ external dependencies, no telemetry):
   ISO date operands written as Excel serials; cross-sheet
   list sources reported, not approximated), and lint
   findings for invalid cells and blank list sources.
-  `.ods` writing omits data validation (no ODF equivalent
-  in this writer; never approximated), ODS import does not
-  read it, there is no in-cell dropdown picker yet (list
-  rules validate typed values), and agent/bus verbs are
-  still owed.
+  ODS data validation landed in Leap-24 (below); there is
+  no in-cell dropdown picker yet (list rules validate typed
+  values), and agent/bus verbs are still owed.
+
+- **Leap-24 ODS conditional formatting + data validation**:
+  `.ods` export writes standard `style:map` conditions
+  (cell-is/between/formula, materialised on the range cells,
+  capped at 100,000 cells per rule) plus LibreOffice
+  `calcext:conditional-formats` inside each table for every
+  rule kind (text, duplicate/unique, top/bottom,
+  above/below-average, colour scales, data bars, icon sets,
+  date-is), and `table:content-validations` for every
+  validation kind (whole/decimal/date/time/text-length,
+  fixed and range lists, custom formula; allow-blank,
+  dropdown display-list, error/prompt title+message+style),
+  with cells referencing their validation by name. Import
+  reads calcext when present, else reconstructs cell-is/
+  between/formula rules from style:map cell groups, and
+  joins validation definitions to the bounding box of
+  referencing cells; unsupported conditions and cross-sheet
+  list sources are warnings, not approximations. Syntax was
+  grounded in LibreOffice's own ODS output and verified
+  2026-12-18 by LibreOffice headless conversion of a
+  Crabby-written `.ods` (11 CF rules incl. scale/bar/icons/
+  time-period and 8 validation rules) to `.xlsx` with all
+  rules surviving; not opened in real Excel. Honest losses:
+  stop-if-true has no ODF carrier (LibreOffice drops it
+  too), time-period anchors do not travel (re-anchor after
+  import, as with .xlsx), equal-text rides as calcext
+  `equal-text` (LibreOffice writes contains-text for it),
+  icon-set reverse/show-value round-trip in Crabby but
+  LibreOffice conversion dropped them, and CF/DV ranges
+  past the materialisation cap keep their calcext/
+  validation definition without per-cell references.
+  Agent/bus verbs still owed.
 
 - **Leap-19 dynamic-filter clock re-anchor**: date-kind
   dynamic filters can be re-anchored to a host-supplied

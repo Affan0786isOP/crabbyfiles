@@ -11,6 +11,8 @@
 //! record*  kind:u8  name_len:u32  name  data_len:u64
 //!          sha256_hex:[u8;64]  data
 //! kind 'M' manifest (name = snapshot id, exactly one, first)
+//! kind 'S' manifest signature sidecar (name = snapshot id,
+//!          at most one, exact `manifest.sig` text; Leap-24)
 //! kind 'C' chunk    (name = chunk SHA-256 hex)
 //! kind 'F' legacy plain file (name = manifest rel_path)
 //! ```
@@ -25,11 +27,26 @@
 //! snapshot id is refused, never overwritten. Empty dirs and
 //! materialized symlinks are recreated from the manifest.
 //!
-//! Honest limits: a bundle is not encrypted or signed (the
-//! manifest chain rules still apply; `.crabenc` is the
-//! encryption layer), not compressed, and carries one snapshot
-//! only — its parent chain link stays a digest reference to a
-//! snapshot the destination may not have.
+//! Signed bundles (Leap-24): when the snapshot carries a
+//! Leap-23 `manifest.sig` sidecar, export carries its exact
+//! bytes as the 'S' record (an invalid sidecar refuses the
+//! export — bad signatures are never propagated). Inspect /
+//! plan / import verify it against the bundled manifest bytes
+//! with the same verdicts as a snapshot directory
+//! (trusted / untrusted / unsigned); an invalid signature
+//! refuses the bundle outright, and a [`BundleTrustPolicy`]
+//! can require signed or trusted. Import lands the sidecar
+//! next to the imported manifest, so the destination snapshot
+//! verifies exactly like the source. Unsigned bundles (every
+//! pre-Leap-24 bundle) still import as unsigned; a signed
+//! bundle read by a pre-Leap-24 reader fails closed on the
+//! unknown 'S' record kind rather than silently dropping the
+//! signature.
+//!
+//! Honest limits: a bundle is not encrypted (`.crabenc` is
+//! the encryption layer) and not compressed, and carries one
+//! snapshot only — its parent chain link stays a digest
+//! reference to a snapshot the destination may not have.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -40,6 +57,10 @@ use foundation::crypto::Sha256;
 
 use crate::dedup::{chunk_path, store_for_snapshot};
 use crate::lock::JobLock;
+use crate::signing::{
+    load_signature_text, verify_signature_text, SignatureVerdict, MAX_SIGNATURE_BYTES,
+    SIGNATURE_NAME,
+};
 use crate::{
     check_case_collisions, check_rel_path, create_symlink, hex, invalid, is_sha256_hex,
     read_manifest_text, BackupError, Result, SnapshotManifest, MANIFEST_NAME,
@@ -63,12 +84,46 @@ pub struct BundleInfo {
     pub content_bytes: u64,
     /// Sum of chunk + legacy record payload bytes in the bundle.
     pub stored_bytes: u64,
+    /// Manifest signature verdict (Leap-24): trusted only
+    /// against a caller-configured trusted key; a valid
+    /// signature with no trusted set is untrusted, an absent
+    /// sidecar is unsigned. Invalid signatures never reach
+    /// here — inspect/import refuse them.
+    pub signature: SignatureVerdict,
+}
+
+/// Trust policy for bundle inspect/plan/import (Leap-24).
+/// Default: no trusted keys, unsigned allowed (a valid
+/// signature still reports untrusted, an invalid one still
+/// refuses). `require_trusted` implies `require_signed`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BundleTrustPolicy {
+    pub trusted_keys: Vec<[u8; 32]>,
+    pub require_signed: bool,
+    pub require_trusted: bool,
+}
+
+impl BundleTrustPolicy {
+    pub fn check(&self, verdict: &SignatureVerdict) -> Result<()> {
+        match verdict {
+            SignatureVerdict::Invalid(why) => {
+                invalid(format!("bundle signature is invalid: {why}"))
+            }
+            SignatureVerdict::Unsigned if self.require_signed || self.require_trusted => {
+                invalid("bundle is unsigned and a signed bundle is required")
+            }
+            SignatureVerdict::Untrusted { key_id, .. } if self.require_trusted => invalid(format!(
+                "bundle is signed by untrusted key {key_id} and a trusted key is required"
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl BundleInfo {
     pub fn summary(&self) -> String {
         format!(
-            "bundle of snapshot {} (job {:?}, {}): {} file(s), {} chunk(s), {} legacy file(s), {} content / {} stored",
+            "bundle of snapshot {} (job {:?}, {}): {} file(s), {} chunk(s), {} legacy file(s), {} content / {} stored, {}", 
             self.snapshot_id,
             self.job_name,
             self.job_id,
@@ -77,6 +132,7 @@ impl BundleInfo {
             self.legacy_files,
             crate::human_bytes(self.content_bytes),
             crate::human_bytes(self.stored_bytes),
+            self.signature.label(),
         )
     }
 }
@@ -131,6 +187,16 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
     }
     let manifest_text = read_manifest_text(snapshot_dir)?;
     let manifest = SnapshotManifest::from_text(&manifest_text)?;
+    // Leap-24: carry the exact sidecar bytes when present; a
+    // sidecar that does not bind this manifest refuses the
+    // export instead of propagating a bad signature.
+    let signature_text = load_signature_text(snapshot_dir)?;
+    let signature = verify_signature_text(&manifest_text, signature_text.as_deref(), &[]);
+    if let SignatureVerdict::Invalid(why) = &signature {
+        return invalid(format!(
+            "snapshot signature is invalid ({why}); refusing to export a signed bundle"
+        ));
+    }
     let store = store_for_snapshot(snapshot_dir).ok_or_else(|| {
         BackupError::Invalid(format!(
             "snapshot {} is not in <job>/snapshots/<id> layout",
@@ -171,6 +237,17 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
             &hex(&foundation::crypto::sha256(mbytes)),
         )?;
         out.write_all(mbytes)?;
+        if let Some(sig) = &signature_text {
+            let sbytes = sig.as_bytes();
+            write_record_header(
+                &mut out,
+                b'S',
+                &manifest.snapshot_id,
+                sbytes.len() as u64,
+                &hex(&foundation::crypto::sha256(sbytes)),
+            )?;
+            out.write_all(sbytes)?;
+        }
         let mut stored = 0u64;
         for (hash, len) in &chunks {
             let path = chunk_path(&store, hash)?;
@@ -220,6 +297,7 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
                 legacy_files: legacy.len(),
                 content_bytes: manifest.total_bytes(),
                 stored_bytes: stored,
+                signature,
             })
         }
         Err(e) => {
@@ -352,9 +430,30 @@ fn valid_component(id: &str) -> bool {
 }
 
 /// Read and fully verify a bundle (every payload re-hashed,
-/// record set cross-checked against the manifest) without
-/// writing anything. Returns the manifest and bundle info.
+/// record set cross-checked against the manifest, signature
+/// record verified) without writing anything.
 pub fn inspect_bundle(path: &Path) -> Result<(SnapshotManifest, BundleInfo)> {
+    inspect_bundle_with_trust(path, &BundleTrustPolicy::default())
+}
+
+/// [`inspect_bundle`] under a trust policy (Leap-24): the
+/// verdict in [`BundleInfo::signature`] is trusted only when
+/// the signing key is in `policy.trusted_keys`, and the
+/// policy's require-signed/trusted gates refuse here.
+pub fn inspect_bundle_with_trust(
+    path: &Path,
+    policy: &BundleTrustPolicy,
+) -> Result<(SnapshotManifest, BundleInfo)> {
+    let (manifest, info, _sig) = inspect_bundle_full(path, policy)?;
+    Ok((manifest, info))
+}
+
+/// Full inspect: also returns the exact signature sidecar
+/// text for import to land next to the manifest.
+fn inspect_bundle_full(
+    path: &Path,
+    policy: &BundleTrustPolicy,
+) -> Result<(SnapshotManifest, BundleInfo, Option<String>)> {
     let mut reader = BundleReader::open(path)?;
     let head = reader
         .next_head()?
@@ -380,10 +479,33 @@ pub fn inspect_bundle(path: &Path) -> Result<(SnapshotManifest, BundleInfo)> {
         return invalid("bundle job/snapshot id is not a safe single path component");
     }
     let (want_chunks, want_legacy) = expected_records(&manifest)?;
+    let mut signature_text: Option<String> = None;
     let mut seen_chunks: BTreeSet<String> = BTreeSet::new();
     let mut seen_legacy: BTreeSet<String> = BTreeSet::new();
     let mut stored = 0u64;
     while let Some(head) = reader.next_head()? {
+        // Signature record (Leap-24): at most one, named for
+        // the snapshot, bounded, payload captured for verdict.
+        if head.kind == b'S' {
+            if signature_text.is_some() {
+                return invalid("bundle carries the signature record twice");
+            }
+            if head.name != manifest.snapshot_id {
+                return invalid("bundle signature record name does not match the snapshot id");
+            }
+            if head.len > MAX_SIGNATURE_BYTES {
+                return invalid("bundle signature record exceeds the sidecar size bound");
+            }
+            let mut bytes = Vec::with_capacity(head.len as usize);
+            let digest = reader.consume(head.len, Some(&mut bytes))?;
+            if digest != head.sha256_hex {
+                return invalid("bundle signature payload does not match its digest");
+            }
+            signature_text = Some(String::from_utf8(bytes).map_err(|_| {
+                BackupError::Invalid("bundle signature record is not UTF-8".into())
+            })?);
+            continue;
+        }
         match head.kind {
             b'C' => {
                 let Some(want_len) = want_chunks.get(&head.name) else {
@@ -437,6 +559,12 @@ pub fn inspect_bundle(path: &Path) -> Result<(SnapshotManifest, BundleInfo)> {
         ));
     }
     check_case_collisions(manifest.files.iter().map(|f| f.rel_path.as_str()))?;
+    let signature = verify_signature_text(
+        &manifest_text,
+        signature_text.as_deref(),
+        &policy.trusted_keys,
+    );
+    policy.check(&signature)?;
     let info = BundleInfo {
         job_id: manifest.job_id.clone(),
         job_name: manifest.job_name.clone(),
@@ -447,8 +575,9 @@ pub fn inspect_bundle(path: &Path) -> Result<(SnapshotManifest, BundleInfo)> {
         legacy_files: seen_legacy.len(),
         content_bytes: manifest.total_bytes(),
         stored_bytes: stored,
+        signature,
     };
-    Ok((manifest, info))
+    Ok((manifest, info, signature_text))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -481,7 +610,18 @@ impl BundleImportPlan {
 /// holds `<job-id>/` directories). Verifies the whole bundle;
 /// writes nothing.
 pub fn plan_bundle_import(bundle: &Path, destination: &Path) -> Result<BundleImportPlan> {
-    let (_manifest, info) = inspect_bundle(bundle)?;
+    plan_bundle_import_with_trust(bundle, destination, &BundleTrustPolicy::default())
+}
+
+/// [`plan_bundle_import`] under a trust policy (Leap-24):
+/// require-signed/trusted refuse at plan time, before any
+/// approval is asked for.
+pub fn plan_bundle_import_with_trust(
+    bundle: &Path,
+    destination: &Path,
+    policy: &BundleTrustPolicy,
+) -> Result<BundleImportPlan> {
+    let (_manifest, info) = inspect_bundle_with_trust(bundle, policy)?;
     let job_dir = destination.join(&info.job_id);
     let snapshot_dir = job_dir.join("snapshots").join(&info.snapshot_id);
     let snapshot_exists = snapshot_dir.exists();
@@ -499,6 +639,10 @@ pub struct BundleImportReport {
     pub new_chunks: usize,
     pub reused_chunks: usize,
     pub legacy_files: usize,
+    /// Signature verdict the import landed under (Leap-24).
+    pub signature: SignatureVerdict,
+    /// The sidecar was written next to the imported manifest.
+    pub signature_imported: bool,
 }
 
 /// Execute a bundle import: re-verifies the bundle while
@@ -508,7 +652,18 @@ pub struct BundleImportReport {
 /// are never overwritten; the snapshot lands via a `.partial-`
 /// directory rename. Refuses when the snapshot already exists.
 pub fn execute_bundle_import(bundle: &Path, destination: &Path) -> Result<BundleImportReport> {
-    let (manifest, info) = inspect_bundle(bundle)?;
+    execute_bundle_import_with_trust(bundle, destination, &BundleTrustPolicy::default())
+}
+
+/// [`execute_bundle_import`] under a trust policy (Leap-24):
+/// the policy gates the fresh inspect and the streamed
+/// re-verification, and the sidecar lands with the snapshot.
+pub fn execute_bundle_import_with_trust(
+    bundle: &Path,
+    destination: &Path,
+    policy: &BundleTrustPolicy,
+) -> Result<BundleImportReport> {
+    let (manifest, info, signature_text) = inspect_bundle_full(bundle, policy)?;
     let job_dir = destination.join(&info.job_id);
     let _lock = JobLock::acquire(&job_dir, "bundle-import")?;
     let snapshots_dir = job_dir.join("snapshots");
@@ -533,19 +688,35 @@ pub fn execute_bundle_import(bundle: &Path, destination: &Path) -> Result<Bundle
         fs::create_dir_all(partial.join("files"))?;
         let mut report = BundleImportReport {
             snapshot_id: info.snapshot_id.clone(),
+            signature: info.signature.clone(),
             ..Default::default()
         };
         let mut reader = BundleReader::open(bundle)?;
         let head = reader.next_head()?.expect("inspect verified manifest");
         let mut manifest_bytes = Vec::new();
         let digest = reader.consume(head.len, Some(&mut manifest_bytes))?;
-        let reparsed = String::from_utf8(manifest_bytes)
+        let reparsed = String::from_utf8(manifest_bytes.clone())
             .ok()
             .and_then(|t| SnapshotManifest::from_text(&t).ok());
         if digest != head.sha256_hex || reparsed.as_ref() != Some(&manifest) {
             return invalid("bundle changed between inspect and import; refusing");
         }
+        let mut streamed_signature: Option<String> = None;
         while let Some(head) = reader.next_head()? {
+            if head.kind == b'S' {
+                if streamed_signature.is_some() || head.len > MAX_SIGNATURE_BYTES {
+                    return invalid("bundle signature record is duplicated or oversized");
+                }
+                let mut bytes = Vec::with_capacity(head.len as usize);
+                let digest = reader.consume(head.len, Some(&mut bytes))?;
+                if digest != head.sha256_hex {
+                    return invalid("bundle signature payload digest mismatch");
+                }
+                streamed_signature = Some(String::from_utf8(bytes).map_err(|_| {
+                    BackupError::Invalid("bundle signature record is not UTF-8".into())
+                })?);
+                continue;
+            }
             match head.kind {
                 b'C' => {
                     let path = chunk_path(&store, &head.name)?;
@@ -632,7 +803,22 @@ pub fn execute_bundle_import(bundle: &Path, destination: &Path) -> Result<Bundle
                 let _ = create_symlink(&link.target, link.target_kind, &path);
             }
         }
-        fs::write(partial.join(MANIFEST_NAME), manifest.to_text())?;
+        if streamed_signature != signature_text {
+            return invalid("bundle signature changed between inspect and import; refusing");
+        }
+        // Exact bundled manifest bytes, not a re-serialisation:
+        // a Leap-24 signature binds these bytes, and any
+        // canonicalisation drift would break it on landing.
+        fs::write(partial.join(MANIFEST_NAME), &manifest_bytes)?;
+        if let Some(sig) = &signature_text {
+            // Exact sidecar bytes, fsynced before the rename so
+            // a crash cannot land a signed-claiming snapshot
+            // without its signature (or vice versa).
+            let mut f = fs::File::create(partial.join(SIGNATURE_NAME))?;
+            f.write_all(sig.as_bytes())?;
+            f.sync_all()?;
+            report.signature_imported = true;
+        }
         fs::rename(&partial, &snapshot_dir)?;
         Ok(report)
     })();
@@ -766,5 +952,180 @@ mod tests {
         let imported = dest.join("job1/snapshots/snap-1/files/0-src/old.txt");
         assert_eq!(fs::read(imported).unwrap(), content);
         let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn signed_bundle_round_trips_with_trust_policy() {
+        use crate::signing::{sign_manifest, verify_manifest_signature};
+        let root = tempdir("signed");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"signed content").unwrap();
+        let job = BackupJob::new("Docs", vec![src], root.join("dest"));
+        run_backup(&job, 1_700_000_000).unwrap();
+        let snap = list_snapshots(&job).pop().unwrap();
+        let seed = [7u8; 32];
+        let sig = sign_manifest(&snap.dir, &job.id, &seed, 1_700_100_000).unwrap();
+        let bundle = root.join("signed.crabbundle");
+        let info = export_bundle(&snap.dir, &bundle).unwrap();
+        // No trusted set at export: valid but untrusted.
+        assert!(matches!(info.signature, SignatureVerdict::Untrusted { .. }));
+        assert!(info.summary().contains("untrusted"), "{}", info.summary());
+        // Inspect: untrusted by default, trusted with the key.
+        let (_m, inspected) = inspect_bundle(&bundle).unwrap();
+        assert!(matches!(
+            inspected.signature,
+            SignatureVerdict::Untrusted { .. }
+        ));
+        let trusted = BundleTrustPolicy {
+            trusted_keys: vec![sig.public_key],
+            require_signed: true,
+            require_trusted: true,
+        };
+        let (_m, inspected) = inspect_bundle_with_trust(&bundle, &trusted).unwrap();
+        assert!(inspected.signature.is_trusted());
+        // Require-trusted without the key refuses; require-signed passes.
+        let strict = BundleTrustPolicy {
+            require_trusted: true,
+            ..Default::default()
+        };
+        assert!(inspect_bundle_with_trust(&bundle, &strict).is_err());
+        let signed_only = BundleTrustPolicy {
+            require_signed: true,
+            ..Default::default()
+        };
+        assert!(inspect_bundle_with_trust(&bundle, &signed_only).is_ok());
+        // Import under the trusted policy lands the sidecar;
+        // the imported snapshot verifies trusted on disk.
+        let dest2 = root.join("dest2");
+        let plan = plan_bundle_import_with_trust(&bundle, &dest2, &trusted).unwrap();
+        assert!(plan.info.signature.is_trusted());
+        let report = execute_bundle_import_with_trust(&bundle, &dest2, &trusted).unwrap();
+        assert!(report.signature.is_trusted());
+        assert!(report.signature_imported);
+        let imported = dest2
+            .join(&info.job_id)
+            .join("snapshots")
+            .join(&info.snapshot_id);
+        assert!(imported.join(SIGNATURE_NAME).is_file());
+        assert!(verify_manifest_signature(&imported, &[sig.public_key]).is_trusted());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unsigned_bundle_refused_only_when_signed_required() {
+        let root = tempdir("unsigned");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"plain").unwrap();
+        let job = BackupJob::new("Docs", vec![src], root.join("dest"));
+        run_backup(&job, 1_700_000_000).unwrap();
+        let snap = list_snapshots(&job).pop().unwrap();
+        let bundle = root.join("plain.crabbundle");
+        let info = export_bundle(&snap.dir, &bundle).unwrap();
+        assert_eq!(info.signature, SignatureVerdict::Unsigned);
+        let signed_only = BundleTrustPolicy {
+            require_signed: true,
+            ..Default::default()
+        };
+        assert!(inspect_bundle_with_trust(&bundle, &signed_only).is_err());
+        assert!(plan_bundle_import_with_trust(&bundle, &root.join("d2"), &signed_only).is_err());
+        assert!(execute_bundle_import_with_trust(&bundle, &root.join("d2"), &signed_only).is_err());
+        let report = execute_bundle_import(&bundle, &root.join("d2")).unwrap();
+        assert_eq!(report.signature, SignatureVerdict::Unsigned);
+        assert!(!report.signature_imported);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_sidecar_refuses_export_and_spliced_bundle_refused() {
+        use crate::signing::sign_manifest;
+        let root = tempdir("splice");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let job = BackupJob::new("Docs", vec![src.clone()], root.join("dest"));
+        fs::write(src.join("a.txt"), b"one").unwrap();
+        run_backup(&job, 1_700_000_000).unwrap();
+        fs::write(src.join("a.txt"), b"two").unwrap();
+        run_backup(&job, 1_700_003_600).unwrap();
+        let snaps = list_snapshots(&job);
+        assert_eq!(snaps.len(), 2);
+        let seed = [7u8; 32];
+        sign_manifest(&snaps[0].dir, &job.id, &seed, 1).unwrap();
+        sign_manifest(&snaps[1].dir, &job.id, &seed, 1).unwrap();
+        // Splice snapshot 1's sidecar onto snapshot 2 on disk:
+        // export must refuse rather than propagate it.
+        let other_sig = fs::read(snaps[0].dir.join(SIGNATURE_NAME)).unwrap();
+        let good_sig = fs::read(snaps[1].dir.join(SIGNATURE_NAME)).unwrap();
+        fs::write(snaps[1].dir.join(SIGNATURE_NAME), &other_sig).unwrap();
+        assert!(export_bundle(&snaps[1].dir, &root.join("bad.crabbundle")).is_err());
+        assert!(!root.join("bad.crabbundle").exists());
+        fs::write(snaps[1].dir.join(SIGNATURE_NAME), &good_sig).unwrap();
+        // Now splice inside the bundle: replace the S payload
+        // with the other snapshot's sidecar and fix the record
+        // digest, so only the signature verdict can catch it.
+        let bundle = root.join("snap2.crabbundle");
+        export_bundle(&snaps[1].dir, &bundle).unwrap();
+        let mut bytes = fs::read(&bundle).unwrap();
+        let payload_at = bytes
+            .windows(b"crabby-backup-manifest-sig v1".len())
+            .position(|w| w == b"crabby-backup-manifest-sig v1")
+            .unwrap();
+        assert_eq!(other_sig.len(), good_sig.len());
+        bytes[payload_at..payload_at + other_sig.len()].copy_from_slice(&other_sig);
+        let digest = hex(&foundation::crypto::sha256(&other_sig));
+        bytes[payload_at - 64..payload_at].copy_from_slice(digest.as_bytes());
+        fs::write(&bundle, &bytes).unwrap();
+        let err = inspect_bundle(&bundle).unwrap_err().to_string();
+        assert!(err.contains("invalid") && err.contains("spliced"), "{err}");
+        assert!(execute_bundle_import(&bundle, &root.join("d2")).is_err());
+        // Duplicate S record also refuses.
+        let bundle2 = root.join("snap2b.crabbundle");
+        export_bundle(&snaps[1].dir, &bundle2).unwrap();
+        let mut bytes = fs::read(&bundle2).unwrap();
+        let mut record = Vec::new();
+        write_record_header(
+            &mut record,
+            b'S',
+            &snaps[1].id,
+            good_sig.len() as u64,
+            &hex(&foundation::crypto::sha256(&good_sig)),
+        )
+        .unwrap();
+        record.extend_from_slice(&good_sig);
+        bytes.extend_from_slice(&record);
+        fs::write(&bundle2, &bytes).unwrap();
+        assert!(inspect_bundle(&bundle2).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trust_policy_check_matrix() {
+        let unsigned = SignatureVerdict::Unsigned;
+        let untrusted = SignatureVerdict::Untrusted {
+            key_id: "k".into(),
+            signed_unix: 1,
+        };
+        let trusted = SignatureVerdict::Trusted {
+            key_id: "k".into(),
+            signed_unix: 1,
+        };
+        let invalid = SignatureVerdict::Invalid("bad".into());
+        let open = BundleTrustPolicy::default();
+        assert!(open.check(&unsigned).is_ok());
+        assert!(open.check(&untrusted).is_ok());
+        assert!(open.check(&invalid).is_err());
+        let signed = BundleTrustPolicy {
+            require_signed: true,
+            ..Default::default()
+        };
+        assert!(signed.check(&unsigned).is_err());
+        assert!(signed.check(&untrusted).is_ok());
+        let strict = BundleTrustPolicy {
+            require_trusted: true,
+            ..Default::default()
+        };
+        assert!(strict.check(&unsigned).is_err());
+        assert!(strict.check(&untrusted).is_err());
+        assert!(strict.check(&trusted).is_ok());
     }
 }

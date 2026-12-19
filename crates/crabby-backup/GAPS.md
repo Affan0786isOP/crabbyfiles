@@ -120,7 +120,8 @@ Honest limits / not yet:
   destinations, no compression. A snapshot folder alone is not
   self-contained: move the whole `<job-id>/` folder including
   `chunks/`, or export a `.crabbundle` (one snapshot, not
-  encrypted/signed/compressed; parent chain link stays a
+  encrypted/compressed; signed when the snapshot carries a
+  Leap-23 sidecar, Leap-24 below; parent chain link stays a
   digest reference). Bundle GUI buttons are not wired yet;
   Leap-6 wired the agent verbs (`inspect_bundle` /
   `plan_bundle_import` read-only, `export_bundle` control +
@@ -151,8 +152,21 @@ Honest limits / not yet:
   valid signature reports untrusted, never trusted. Still
   owed: backups do not auto-sign (no daemon/GUI key custody
   yet — signing is a deliberate CLI act, seed never passes
-  through the agent), no key generation/rotation UI, bundle
-  export does not carry the sidecar, bus registration owed.
+  through the agent), no key generation/rotation UI, bus
+  registration owed. Leap-24 signed bundles: export carries
+  the exact `manifest.sig` bytes as an 'S' record (an invalid
+  sidecar refuses export), inspect/plan/import verify it
+  against the bundled manifest with trusted/untrusted/
+  unsigned verdicts (`--trusted-key`/`--trusted-key-file`/
+  `--require-signed`/`--require-trusted` on
+  `--inspect-bundle`/`--import-bundle`, agent
+  `inspect_bundle_with_trust`/`plan_bundle_import_with_trust`
+  with the policy stored in the pending plan), an invalid
+  signature refuses the bundle, and import lands the sidecar
+  next to the exact bundled manifest bytes. Unsigned bundles
+  still import as unsigned; a signed bundle read by a
+  pre-Leap-24 reader fails closed on the unknown record kind.
+  Bundle GUI buttons are still not wired.
   Snapshot folders are plain; encryption is the `.crabenc`
   export layer only (PBKDF2-HMAC-SHA256, not memory-hard;
   no recovery key).
