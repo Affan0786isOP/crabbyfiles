@@ -2030,3 +2030,33 @@ real-session lock/family enforcement (compositor grab/PAM/
 logind), real login-restore/host launch-wave execution, live
 Quick radio/volume and applet backend (colord/modem/speech/
 remote host) proof, real-host proof in TESTING_BACKLOG.
+
+## Closed 2026-12-19 (Shell sound/power/focus/devices, chief/shell-next17)
+
+Fresh model-only audit: `settings_sound` (6,800 lines),
+`settings_power` (5,526), `settings_notifications` (4,775)
+and `settings_devices` (3,833) were the largest remaining
+shell models with no shared entry point (registry rendered
+default rows + ext overrides; no CLI/agent path, decision
+logic unconsumed). `SoundSurface`/`PowerSurface`/
+`FocusSurface`/`DevicesSurface` in shell_surfaces are the
+single shared entry points for the Settings
+"sound-mic"/"power-battery"/"focus"/"devices" cards, CLI
+`surfaces sound|power|focus|devices ...`, and eight agent
+verbs (catalog 743 to 751; all four state verbs sensitive,
+all apply verbs host-confirmation-only, agent writes
+tighten-only on mic/notification-exposure/autoplay/
+discoverable/sign-in dimensions, no credential/unlock/
+pairing-secret verb). State persists through guarded
+backend state files (SURFACE_BACKEND_MODULES, canonicalized,
+atomic 0600, symlink/corrupt refused, bounds refuse);
+inventory readouts are read-only sysfs with honest
+no-hardware states; pair/test-page/scan and delivery/mic/
+energy outputs are labelled previews. Search corpus +
+Personalization rows deep-link to the cards; chrome i18n
+en/fr/es/de/ar. Remaining: host backend legs
+(PulseAudio/PipeWire + mic portal enforcement,
+power-profiles-daemon/logind profile/timeout/button apply,
+notification daemon delivery/focus enforcement,
+BlueZ/CUPS/SANE pairing/printing/scanning), live
+enforcement and real-host proof in TESTING_BACKLOG.

@@ -631,6 +631,36 @@ pub fn sync_consumers(
                 .push("trim/defrag not run (needs privileged helper); state only (eligibility plan in settings_applet_plans)".into());
             Ok(())
         }
+        // Shell-next17 surfaces: state only here; the surface
+        // outcome says which host backend leg is still owed.
+        "sound" => {
+            report.notes.push(
+                "sound prefs stored; PulseAudio/PipeWire host leg applies volume/mute/spatial, mic privacy enforcement is the portal/backend leg"
+                    .into(),
+            );
+            Ok(())
+        }
+        "power" => {
+            report.notes.push(
+                "power prefs stored; profile/timeout/button host legs (power-profiles-daemon, logind) not driven from here, nothing sleeps or shuts down"
+                    .into(),
+            );
+            Ok(())
+        }
+        "notifications" => {
+            report.notes.push(
+                "notification/focus prefs stored; delivery decision is the shared model, daemon enforcement leg still owed"
+                    .into(),
+            );
+            Ok(())
+        }
+        "devices" => {
+            report.notes.push(
+                "device prefs stored; no pairing/connecting/printing/scanning is performed, inventory is sysfs read-only"
+                    .into(),
+            );
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

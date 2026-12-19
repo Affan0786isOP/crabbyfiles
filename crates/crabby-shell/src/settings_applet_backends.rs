@@ -34,10 +34,11 @@ use std::path::{Path, PathBuf};
 
 use crate::settings;
 use crate::{
-    settings_charmap, settings_color, settings_config_editor, settings_env,
-    settings_explorer_options, settings_family, settings_fonts, settings_optimize,
-    settings_phone_modem, settings_policy, settings_power_plans, settings_remote,
-    settings_scheduler, settings_speech, settings_storage_spaces, settings_troubleshoot,
+    settings_charmap, settings_color, settings_config_editor, settings_devices, settings_env,
+    settings_explorer_options, settings_family, settings_fonts, settings_notifications,
+    settings_optimize, settings_phone_modem, settings_policy, settings_power, settings_power_plans,
+    settings_remote, settings_scheduler, settings_sound, settings_speech, settings_storage_spaces,
+    settings_troubleshoot,
 };
 
 /// Applet modules with a backend state file. `graphics_diag`
@@ -64,6 +65,24 @@ pub const APPLET_BACKEND_MODULES: &[&str] = &[
 
 pub fn has_backend(module: &str) -> bool {
     APPLET_BACKEND_MODULES.contains(&module)
+}
+
+/// Whole-surface modules (shell-next17: sound, power,
+/// notifications/focus, devices) that persist through the same
+/// guarded state files as the applet modules but are NOT
+/// registry-override modules: their ext rows keep their existing
+/// dispatch, and only the shared surface (Settings card / CLI /
+/// agent verbs) writes this state. `has_backend` therefore stays
+/// applet-only so registry override sync never merges row keys
+/// into these models.
+pub const SURFACE_BACKEND_MODULES: &[&str] = &["sound", "power", "notifications", "devices"];
+
+pub fn has_surface_backend(module: &str) -> bool {
+    SURFACE_BACKEND_MODULES.contains(&module)
+}
+
+fn has_state_backend(module: &str) -> bool {
+    has_backend(module) || has_surface_backend(module)
 }
 
 /// Where backend files live. Injectable so tests never touch
@@ -290,6 +309,12 @@ fn default_text(module: &str) -> Option<String> {
         "family" => settings_family::FamilySettings::default().to_text(),
         "explorer_options" => settings_explorer_options::ExplorerSettings::default().to_text(),
         "speech" => settings_speech::SpeechSettings::default().to_text(),
+        "sound" => settings_sound::SoundSettings::default().to_config_text(),
+        "power" => settings_power::PowerSettings::default().to_text(),
+        "notifications" => {
+            settings_notifications::NotificationsSettings::default().to_config_text()
+        }
+        "devices" => settings_devices::DevicesConfig::default().to_text(),
         _ => return None,
     })
 }
@@ -331,6 +356,72 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
         "family" => counted!(settings_family::FamilySettings),
         "explorer_options" => counted!(settings_explorer_options::ExplorerSettings),
         "speech" => counted!(settings_speech::SpeechSettings),
+        // Shell-next17 surfaces: strict parsers, validation
+        // errors refuse (bounds never silently clamp on write).
+        "sound" => {
+            let s = settings_sound::SoundSettings::from_config_text(text)
+                .map_err(|errs| format!("sound state refused: {errs:?}"))?;
+            let errors = s.validate(&[]);
+            if !errors.is_empty() {
+                return Err(format!("sound state refused: {errors:?}"));
+            }
+            (s.to_config_text(), 0)
+        }
+        "power" => {
+            // PowerSettings::parse is lenient (hand-edited files
+            // fall back); the backend is strict: every line must
+            // be a known key=value and validation errors refuse,
+            // so corrupt state is never silently reset.
+            let s = settings_power::PowerSettings::parse(text);
+            let canonical = s.to_text();
+            let known: std::collections::BTreeSet<&str> = canonical
+                .lines()
+                .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim()))
+                .collect();
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let Some((key, _)) = line.split_once('=') else {
+                    return Err(format!("power state refused: malformed line {line:?}"));
+                };
+                // Repeated wake_timer / app_policy rows are in
+                // the canonical key set whenever they parse.
+                let key = key.trim();
+                if !known.contains(key) {
+                    return Err(format!("power state refused: unknown key {key:?}"));
+                }
+            }
+            if s.has_errors() {
+                let errors: Vec<String> = s
+                    .validate()
+                    .into_iter()
+                    .filter(|i| i.severity == settings_power::IssueSeverity::Error)
+                    .map(|i| format!("{}: {}", i.field, i.message))
+                    .collect();
+                return Err(format!("power state refused: {}", errors.join("; ")));
+            }
+            (canonical, 0)
+        }
+        "notifications" => {
+            let s = settings_notifications::NotificationsSettings::from_config_text(text)
+                .map_err(|errs| format!("notifications state refused: {errs:?}"))?;
+            let errors = s.validate();
+            if !errors.is_empty() {
+                return Err(format!("notifications state refused: {errors:?}"));
+            }
+            (s.to_config_text(), 0)
+        }
+        "devices" => {
+            let s = settings_devices::DevicesConfig::parse_checked(text)
+                .map_err(|errs| format!("devices state refused: {errs:?}"))?;
+            let report = s.validate();
+            if !report.is_valid() {
+                return Err(format!("devices state refused: {:?}", report.errors));
+            }
+            (s.to_text(), 0)
+        }
         _ => return Err(format!("{module} has no applet backend")),
     })
 }
@@ -344,7 +435,7 @@ pub fn state_file(roots: &BackendRoots, module: &str) -> PathBuf {
 /// panel falls back to model defaults + overrides; a corrupt
 /// file is never silently treated as authoritative).
 pub fn load_state_text(roots: &BackendRoots, module: &str) -> Option<String> {
-    if !has_backend(module) {
+    if !has_state_backend(module) {
         return None;
     }
     let text = read_bounded_regular(&state_file(roots, module)).ok()??;
@@ -362,7 +453,7 @@ pub fn write_state_text(
     module: &str,
     text: &str,
 ) -> Result<SyncReport, String> {
-    if !has_backend(module) {
+    if !has_state_backend(module) {
         return Err(format!("{module} has no applet backend"));
     }
     let (canonical, skipped) = canonical_text(module, text)?;
@@ -805,6 +896,22 @@ mod tests {
         }
         assert!(!has_backend("graphics_diag"));
         assert!(!has_backend("display"));
+        // Shell-next17 surface modules round-trip the same way
+        // but stay out of the registry-override backend list.
+        for module in SURFACE_BACKEND_MODULES {
+            assert!(!has_backend(module), "{module} must not join registry sync");
+            assert!(has_surface_backend(module));
+            let text = default_text(module).expect("default text");
+            let (canonical, _) = canonical_text(module, &text).expect("canonical");
+            let (again, _) = canonical_text(module, &canonical).expect("re-canonical");
+            assert_eq!(canonical, again, "{module} canonical form must be stable");
+        }
+        // Corrupt surface state refuses instead of resetting.
+        assert!(canonical_text("sound", "master_volume_percent=999\n").is_err());
+        assert!(canonical_text("power", "bogus.key=1\n").is_err());
+        assert!(canonical_text("power", "not a line\n").is_err());
+        assert!(canonical_text("notifications", "global.enabled=maybe\n").is_err());
+        assert!(canonical_text("devices", "devices.bluetooth_scan_timeout_secs=9999\n").is_err());
     }
 
     #[test]

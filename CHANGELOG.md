@@ -7,6 +7,57 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell sound/power/focus/devices surfaces (2026-12-19)
+- **Sound & microphone is a shared surface**: the 6,800-line
+  `settings_sound` model had registry rows over defaults but no
+  shared entry point. `SoundSurface` drives output/input device
+  selection, master/input/per-app volume and mute, spatial,
+  system/alert sounds, mono audio and microphone privacy
+  (access mode, per-app grants, capture indicator, capture
+  decision preview) over the guarded backend state file
+  (canonicalized, atomic 0600, corrupt state refuses, bounds
+  refuse), with the Settings "sound-mic" card, CLI
+  `surfaces sound ...`, and agent `shell.sound_state`
+  (sensitive) / `sound_apply` (mic loosening user-only,
+  host-confirmation-only; no test tone, no capture).
+- **Power & battery is a shared surface**: `PowerSurface`
+  shows the live sysfs battery/AC readout (honest no-battery
+  state), effective profile, AC/battery screen/sleep timeouts,
+  lid/power-button actions, battery-saver threshold/override,
+  critical/charge-limit settings, sign-in/dynamic lock and
+  per-app policies, plus an energy-recommendations audit,
+  behind the Settings "power-battery" card, CLI
+  `surfaces power ...`, and agent `shell.power_state`
+  (sensitive) / `power_apply` (tighten-only; nothing sleeps,
+  hibernates or shuts down).
+- **Notifications & focus is a shared surface**:
+  `FocusSurface` drives global banners/sounds/badges/history/
+  grouping, per-app enabled/banner/breakthrough/minimum
+  priority, lock-screen preview, focus profiles, focus
+  sessions and manual do-not-disturb, with a delivery-decision
+  preview (no notification content read), behind the Settings
+  "focus" card, CLI `surfaces focus ...`, and agent
+  `shell.focus_state` (sensitive) / `focus_apply`
+  (exposure loosening user-only, host-confirmation-only).
+- **Devices & autoplay is a shared surface**:
+  `DevicesSurface` shows read-only sysfs inventory (Bluetooth
+  adapters/radio block, USB/printer/scanner/camera/pen counts,
+  honest no-adapter state) and drives Bluetooth/discoverable/
+  scan timeout, autoplay per media class, default
+  printer/scanner/camera/pen/Bluetooth-audio, pen and camera
+  indicator prefs, with pair/test-page/scan plan previews that
+  refuse without inventory, behind the Settings "devices"
+  card, CLI `surfaces devices ...`, and agent
+  `shell.devices_state` (sensitive) / `devices_apply`
+  (discoverable/autoplay loosening user-only,
+  host-confirmation-only; nothing pairs, connects, prints or
+  scans, no pairing-secret verb).
+- Search/Personalization rows deep-link to the four cards;
+  chrome strings localized en/fr/es/de/ar. Catalog pin
+  743 to 751. Host backend legs (PulseAudio/PipeWire + mic
+  portal, power-profiles-daemon/logind, notification daemon,
+  BlueZ/CUPS/SANE) remain owed and are named in every outcome.
+
 ### Shell family/policy/search/plans surfaces (2026-12-19)
 - **Family safety is a shared surface**: child profiles were
   readable only through the family-gate seam. `FamilySurface`

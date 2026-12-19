@@ -2458,3 +2458,35 @@ app, the testing still owed before the app can be called done.
       speech synthesizer) - previews only here; GUI
       pointer/keyboard, screen reader, native-speaker i18n,
       high-DPI; Windows/macOS/Linux
+
+## Shell sound/power/focus/devices (2026-12-19, chief/shell-next17)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_surfaces,
+      agent::, core::, settings_applet_backends,
+      settings_applet_consumers) 88 passed; shell bin layout
+      18 passed; crabby-agent shell/catalog 13 passed
+      (catalog pin measured 751 = 743 + 8). CLI smoke in an
+      isolated HOME for all four surfaces incl. unconfirmed
+      and out-of-bound refusals, mic/delivery decisions,
+      energy recommendations, pair/test-page preview
+      refusals; state files 0600. 12 screenshots
+      (sound-mic/power-battery/focus/devices x
+      Light/Dark/Glass, seeded state) read visually;
+      gallery exact 2238 (header == refs == disk == TOC);
+      3 pre-existing media-aac sha256 duplicate groups
+      noted, untouched. Pre-existing unrelated
+      crabby-agent lib failures (calculator programmer
+      decimal; live-undo Wi-Fi nmcli/rfkill absent) not
+      chased.
+- [ ] Real-host proof: PulseAudio/PipeWire volume/mute/device
+      apply and mic portal enforcement (capture indicator,
+      per-app grants) on a real audio stack; power-profiles-
+      daemon/logind profile, timeout, lid/power-button and
+      charge-limit apply on real battery hardware;
+      notification daemon delivery/focus/session enforcement
+      live; BlueZ pairing/discoverable, CUPS default printer
+      + test page, SANE scan, pen/camera backends on real
+      devices; GUI pointer/keyboard, screen reader,
+      native-speaker i18n, high-DPI; Windows/macOS/Linux
+      real-host equivalents for every leg above. Previews
+      and stored prefs here claim none of it.

@@ -153,6 +153,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // (catalog + caller-supplied facts only).
                 | "family_state"
                 | "search_prefs_state"
+                // Shell-next17: mic grants/app mixer, battery
+                // routine, focus profiles, device inventory are
+                // personal/device data.
+                | "sound_state"
+                | "power_state"
+                | "focus_state"
+                | "devices_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -211,7 +218,8 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
             | (
                 "shell",
                 "lock_policy_apply" | "window_apply" | "idle_apply" | "policy_audit_apply"
-                        | "family_apply" | "policy_apply"
+                        | "family_apply" | "policy_apply" | "sound_apply" | "power_apply"
+                        | "focus_apply" | "devices_apply"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1512,6 +1520,20 @@ impl SemanticApp for ShellApp {
                             ("extra", "string", false),
                             ("number", "integer", false),
                             ("number2", "integer", false),
+                            ("on", "boolean", false),
+                        ]),
+                    ),
+                    // Shell-next17 surfaces.
+                    "sound_state" | "power_state" | "focus_state" | "devices_state" => {
+                        (false, schema(&[]))
+                    }
+                    "sound_apply" | "power_apply" | "focus_apply" | "devices_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("name", "string", false),
+                            ("value", "string", false),
+                            ("number", "integer", false),
                             ("on", "boolean", false),
                         ]),
                     ),
@@ -3363,6 +3385,86 @@ impl SemanticApp for ShellApp {
                     "rows",
                     Json::Arr(rows.into_iter().map(Json::s).collect()),
                 )]))
+            }
+            "sound_state" => {
+                let rows = self.api.sound_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "sound_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_sound_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.sound_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "mic access/grants are tighten-only for agents; the confirmed user may loosen in Settings; nothing was played or captured")
+            }
+            "power_state" => {
+                let rows = self.api.power_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "power_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_power_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.power_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "power loosening is user-only in Settings; nothing slept, hibernated or shut down")
+            }
+            "focus_state" => {
+                let rows = self.api.focus_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "focus_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_focus_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                    now,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.focus_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "notification exposure loosening is user-only in Settings; no notification content was read")
+            }
+            "devices_state" => {
+                let rows = self.api.devices_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "devices_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_devices_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .devices_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "discoverable/autoplay loosening is user-only in Settings; nothing paired, connected, printed or scanned")
             }
             other => Err(unknown("shell", other)),
         }

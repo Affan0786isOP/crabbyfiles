@@ -88,7 +88,11 @@
 //!     idle state|lock <secs> | audit state|prune <keep> |
 //!     family state|decision|add-child|screen-time|bedtime|... |
 //!     policy state|set|open-scope | search-privacy state|decide|set-bool|set-number |
-//!     plans stored|optimize|pool|remote|dial|speech (preview only)
+//!     plans stored|optimize|pool|remote|dial|speech (preview only) |
+//!     sound state|decision|master-volume|muted|mic-access|... |
+//!     power state|recommendations|profile|timeout|saver-threshold|... |
+//!     focus state|decision|banners|add-profile|start-session|manual-dnd|... |
+//!     devices state|plan|discoverable|autoplay|default-device|...
 //!
 //! Semantic agent CLI (same row ids as the UI; writes need
 //! Privacy > Agent access, consequential ones need --confirm):
@@ -203,13 +207,14 @@ use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
 use crabby_shell::shell_surfaces::{
     desktop_grid, desktop_metas as shared_desktop_metas, DesktopAction, DesktopSurface,
-    DigestAction, FamilyAction, FamilySurface, IdleAction2, IdleSurface, LayoutAction,
-    LayoutSurface, LockSurface, NotificationAction2, NotificationSurface, PlanRequest,
-    PlansSurface, PolicyAction, PolicyAuditAction, PolicyAuditSurface, PolicySurface,
+    DevicesAction, DevicesSurface, DigestAction, FamilyAction, FamilySurface, FocusAction,
+    FocusSurface, IdleAction2, IdleSurface, LayoutAction, LayoutSurface, LockSurface,
+    NotificationAction2, NotificationSurface, PlanRequest, PlansSurface, PolicyAction,
+    PolicyAuditAction, PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface,
     ProgressAction, ProgressSurface, QuickAction, QuickSurface, SearchAction, SearchSurface,
-    SessionAction, SessionSurface, StartAction, StartSurface, StatusInputs, SwitcherAction,
-    SwitcherSurface, TaskbarPinAction, TaskbarSurface, ToastVerdict, TraySurface,
-    TraySurfaceAction, WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
+    SessionAction, SessionSurface, SoundAction, SoundSurface, StartAction, StartSurface,
+    StatusInputs, SwitcherAction, SwitcherSurface, TaskbarPinAction, TaskbarSurface, ToastVerdict,
+    TraySurface, TraySurfaceAction, WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
 };
 use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
@@ -566,6 +571,17 @@ struct Shell {
     policy_lines: Vec<String>,
     search_lines: Vec<String>,
     plans_lines: Vec<String>,
+    /// Sound/power/focus/devices shared surfaces (shell-next17;
+    /// Settings search "sound-mic" / "power-battery" / "focus"
+    /// / "devices").
+    sound: SoundSurface,
+    power: PowerSurface,
+    focus: FocusSurface,
+    devices: DevicesSurface,
+    sound_lines: Vec<String>,
+    power_lines: Vec<String>,
+    focus_lines: Vec<String>,
+    devices_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -809,6 +825,14 @@ impl Shell {
             policy_lines: Vec::new(),
             search_lines: Vec::new(),
             plans_lines: Vec::new(),
+            sound: SoundSurface::load(),
+            power: PowerSurface::load(),
+            focus: FocusSurface::load(),
+            devices: DevicesSurface::load(),
+            sound_lines: Vec::new(),
+            power_lines: Vec::new(),
+            focus_lines: Vec::new(),
+            devices_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -1621,6 +1645,10 @@ impl Shell {
                     "policy",
                     "search-privacy",
                     "plans",
+                    "sound-mic",
+                    "power-battery",
+                    "focus",
+                    "devices",
                 ]
                 .iter()
                 .find(|term| link.contains(&format!("shell.{term}.open")))
@@ -2492,6 +2520,14 @@ impl Shell {
         self.search_prefs.reload();
         self.search_lines = self.search_prefs.state_rows();
         self.plans_lines = self.plans.preview(&PlanRequest::StoredSummary);
+        self.sound.reload();
+        self.sound_lines = self.sound.state_rows();
+        self.power.reload();
+        self.power_lines = self.power.state_rows();
+        self.focus.reload();
+        self.focus_lines = self.focus.state_rows();
+        self.devices.reload();
+        self.devices_lines = self.devices.state_rows();
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -10073,6 +10109,46 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             shell.locale.t("applet_plans").to_string(),
             "Applet plan previews (optimize, pool, remote); search plans - preview only".into(),
         ),
+        (
+            "shell.sound-mic.open",
+            shell.locale.t("sound_mic").to_string(),
+            format!(
+                "Sound and microphone: master {}%, mic {}; search sound-mic for mixer and mic privacy",
+                shell.sound.settings.master_volume.percent,
+                shell.sound.settings.mic_privacy.access_mode.name()
+            ),
+        ),
+        (
+            "shell.power-battery.open",
+            shell.locale.t("power_battery").to_string(),
+            format!(
+                "Power and battery: saver at {}%, battery profile {}; search power-battery for timeouts and recommendations",
+                shell.power.settings.saver.threshold_pct,
+                shell.power.settings.profile.on_battery.name()
+            ),
+        ),
+        (
+            "shell.focus.open",
+            shell.locale.t("notifications_focus").to_string(),
+            format!(
+                "Notifications and focus: {} focus profile(s), {} configured app(s); search focus for banners and do-not-disturb",
+                shell.focus.settings.focus.profiles.len(),
+                shell.focus.settings.apps.len()
+            ),
+        ),
+        (
+            "shell.devices.open",
+            shell.locale.t("devices_autoplay").to_string(),
+            format!(
+                "Devices and autoplay: Bluetooth {}, discoverable {}; search devices for defaults and autoplay",
+                if shell.devices.config.bluetooth_enabled {
+                    "on"
+                } else {
+                    "off"
+                },
+                shell.devices.config.bluetooth_discoverable
+            ),
+        ),
     ] {
         rows.push(settings::Row {
             id: id.into(),
@@ -10727,6 +10803,10 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
         "policy" | "group policy" => Some("policy"),
         "search-privacy" | "search privacy" => Some("search-privacy"),
         "plans" | "applet plans" => Some("plans"),
+        "sound-mic" | "sound" | "microphone" | "mic" => Some("sound-mic"),
+        "power-battery" | "power" | "battery" => Some("power-battery"),
+        "focus" | "notifications-focus" | "notifications and focus" => Some("focus"),
+        "devices" | "autoplay" | "bluetooth devices" => Some("devices"),
         _ => None,
     }
 }
@@ -10812,10 +10892,10 @@ fn humanize_surface_row(row: &str) -> String {
         "tile_preview" => rest.replace(':', " - "),
         "on_ac" => format!(
             "Power: {}",
-            if rest == "true" {
-                "plugged in"
-            } else {
-                "on battery"
+            match rest {
+                "true" => "plugged in",
+                "false" => "on battery",
+                _ => "unknown (no adapter reported)",
             }
         ),
         "session_kind" => format!("Session: {rest}"),
@@ -10919,6 +10999,172 @@ fn humanize_surface_row(row: &str) -> String {
         | "remote_auth_assumption"
         | "optimize_pool_color"
         | "facts" => rest.to_string(),
+        "output_device" => format!("Output device: {}", rest.replace('-', " ")),
+        "input_device" => format!("Input device: {}", rest.replace('-', " ")),
+        "master_volume" => format!("Master volume: {rest}%"),
+        "muted" => format!(
+            "Output muted: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "input_volume" => format!("Input volume: {rest}%"),
+        "input_muted" => format!("Input muted: {}", if rest == "true" { "yes" } else { "no" }),
+        "spatial" => format!("Spatial sound: {}", rest.replace('-', " ")),
+        "system_sounds" => format!(
+            "System sounds: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "alert_sound" => format!("Alert sound: {rest}"),
+        "mono_audio" => format!("Mono audio: {}", if rest == "true" { "on" } else { "off" }),
+        "microphone_enabled" => {
+            format!(
+                "Microphone: {}",
+                if rest == "true" {
+                    "enabled"
+                } else {
+                    "off for all apps"
+                }
+            )
+        }
+        "mic_access" => format!("Mic access: {}", rest.replace('-', " ")),
+        "capture_indicator" => {
+            format!(
+                "Capture indicator: {}",
+                if rest == "true" { "shown" } else { "hidden" }
+            )
+        }
+        "per_app_apps" => format!("Apps in mixer: {rest}"),
+        "app_volume" => {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() >= 3 {
+                format!(
+                    "{} volume: {}%{}",
+                    parts[0],
+                    parts[1],
+                    if parts[2] == "true" { " (muted)" } else { "" }
+                )
+            } else {
+                rest.to_string()
+            }
+        }
+        "mic_app" => format!("Mic grant: {}", rest.replace(':', " ")),
+        "battery" => rest.to_string(),
+        "has_battery" => format!(
+            "Battery present: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "saver_active" => format!(
+            "Battery saver active: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "profile_ac" => format!("Profile plugged in: {rest}"),
+        "profile_battery" => format!("Profile on battery: {rest}"),
+        "effective_profile" => format!("Effective profile: {rest}"),
+        "timeout_ac_screen" => format!("Screen off plugged in: {rest} min"),
+        "timeout_ac_sleep" => format!("Sleep plugged in: {rest} min"),
+        "timeout_battery_screen" => format!("Screen off on battery: {rest} min"),
+        "timeout_battery_sleep" => format!("Sleep on battery: {rest} min"),
+        "lid_ac" => format!("Lid close plugged in: {}", rest.replace('-', " ")),
+        "lid_battery" => format!("Lid close on battery: {}", rest.replace('-', " ")),
+        "power_button" => format!("Power button: {}", rest.replace('-', " ")),
+        "saver_threshold" => format!("Battery saver at: {rest}%"),
+        "saver_auto" => format!(
+            "Saver auto-enable: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "saver_override" => format!("Saver override: {rest}"),
+        "critical_low" => format!("Low battery warning: {rest}%"),
+        "critical_pct" => format!("Critical battery: {rest}%"),
+        "critical_action" => format!("Critical action: {rest}"),
+        "charge_limit_enabled" => format!(
+            "Charge limit: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "charge_limit_pct" => format!("Charge limit level: {rest}%"),
+        "require_sign_in_on_wake" => {
+            format!(
+                "Sign-in on wake: {}",
+                if rest == "true" {
+                    "required"
+                } else {
+                    "not required"
+                }
+            )
+        }
+        "dynamic_lock" => format!(
+            "Dynamic lock: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "app_policies" => format!("Per-app battery policies: {rest}"),
+        "app_policy" => format!("App policy: {}", rest.replace(':', " ")),
+        "global_enabled" => format!(
+            "Notifications: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "banners" => format!("Banners: {}", if rest == "true" { "on" } else { "off" }),
+        "sounds" => format!(
+            "Notification sounds: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "badges" => format!("Badges: {}", if rest == "true" { "on" } else { "off" }),
+        "history" => format!("History: {}", if rest == "true" { "on" } else { "off" }),
+        "history_retention_days" => format!("History retention: {rest} days"),
+        "group_by_app" => format!(
+            "Group by app: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "allow_critical_in_dnd" => {
+            format!(
+                "Critical in do-not-disturb: {}",
+                if rest == "true" { "allowed" } else { "blocked" }
+            )
+        }
+        "new_app_policy" => format!("New apps: {rest}"),
+        "lock_preview" => format!("Lock screen preview: {}", rest.replace('-', " ")),
+        "configured_apps" => format!("Configured apps: {rest}"),
+        "focus_profiles" => format!("Focus profiles: {rest}"),
+        "focus_session" => format!("Focus session: {rest}"),
+        "manual_dnd_until" => format!("Do not disturb until: {rest}"),
+        "app" => format!("App: {}", rest.replace(':', " - ")),
+        "focus_profile" => {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() >= 4 {
+                format!(
+                    "Focus profile: {} ({}, critical {}, {} allowed apps)",
+                    parts[0],
+                    parts[1],
+                    if parts[2].ends_with("true") {
+                        "allowed"
+                    } else {
+                        "silenced"
+                    },
+                    parts[3].trim_start_matches("allowed_apps=")
+                )
+            } else {
+                format!("Focus profile: {}", rest.replace(':', " - "))
+            }
+        }
+        "bluetooth_enabled" => format!("Bluetooth: {}", if rest == "true" { "on" } else { "off" }),
+        "bluetooth_discoverable" => {
+            format!(
+                "Discoverable: {}",
+                if rest == "true" { "yes" } else { "no" }
+            )
+        }
+        "bluetooth_adapters" => format!("Bluetooth adapters: {rest}"),
+        "bluetooth_blocked" => format!("Bluetooth radio blocked: {rest}"),
+        "scan_timeout_secs" => format!("Scan timeout: {rest}s"),
+        "usb_devices" => format!("USB devices: {rest}"),
+        "printers" => format!("Printers: {rest}"),
+        "scanners" => format!("Scanners: {rest}"),
+        "cameras" => format!("Cameras: {rest}"),
+        "pens" => format!("Pens: {rest}"),
+        "default_printer" => format!("Default printer: {}", rest.replace('-', " ")),
+        "default_scanner" => format!("Default scanner: {}", rest.replace('-', " ")),
+        "default_camera" => format!("Default camera: {}", rest.replace('-', " ")),
+        "default_pen" => format!("Default pen: {}", rest.replace('-', " ")),
+        "autoplay_enabled" => format!("Autoplay: {}", if rest == "true" { "on" } else { "off" }),
+        "autoplay" => format!("Autoplay: {}", rest.replace(':', " - ").replace('_', " ")),
+        "inventory_note" => rest.to_string(),
         "load_error" => format!("State file problem: {rest}"),
         _ => row.replace('_', " "),
     }
@@ -11109,6 +11355,178 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                     "Stored summary".into(),
                     "Optimize preview".into(),
                     "Remote preview".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "sound-mic" => {
+            let lines: Vec<String> = if shell.sound_lines.is_empty() {
+                vec!["Sound state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .sound_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "output_device:",
+                            "master_volume:",
+                            "muted:",
+                            "spatial:",
+                            "microphone_enabled:",
+                            "mic_access:",
+                            "capture_indicator:",
+                            "per_app_apps:",
+                            "app_volume:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; host audio leg applies them, mic enforcement is the portal leg.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("sound_mic").into(),
+                lines,
+                vec![
+                    if shell.sound.settings.muted {
+                        "Unmute".into()
+                    } else {
+                        "Mute".into()
+                    },
+                    "Mic deny all".into(),
+                    "Spatial toggle".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "power-battery" => {
+            let lines: Vec<String> = if shell.power_lines.is_empty() {
+                vec!["Power state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .power_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "battery:",
+                            "on_ac:",
+                            "saver_active:",
+                            "profile_battery:",
+                            "effective_profile:",
+                            "timeout_battery_sleep:",
+                            "saver_threshold:",
+                            "critical_pct:",
+                            "charge_limit_pct:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; host power leg applies them, nothing sleeps or shuts down here.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("power_battery").into(),
+                lines,
+                vec![
+                    "Saver at 20%".into(),
+                    "Battery balanced".into(),
+                    "Sleep 15 min".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "focus" => {
+            let lines: Vec<String> = if shell.focus_lines.is_empty() {
+                vec!["Focus state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .focus_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "global_enabled:",
+                            "banners:",
+                            "badges:",
+                            "history:",
+                            "group_by_app:",
+                            "lock_preview:",
+                            "focus_profiles:",
+                            "focus_session:",
+                            "focus_profile:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; daemon leg enforces delivery, no notification content is read.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("notifications_focus").into(),
+                lines,
+                vec![
+                    "DND 1 hour".into(),
+                    if shell.focus.settings.global.banners_enabled {
+                        "Banners off".into()
+                    } else {
+                        "Banners on".into()
+                    },
+                    "Group by app".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "devices" => {
+            let lines: Vec<String> = if shell.devices_lines.is_empty() {
+                vec!["Devices state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .devices_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "bluetooth_enabled:",
+                            "bluetooth_discoverable:",
+                            "bluetooth_adapters:",
+                            "printers:",
+                            "scanners:",
+                            "cameras:",
+                            "default_printer:",
+                            "autoplay_enabled:",
+                            "autoplay:removable_drive:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs plus read-only inventory; nothing pairs, prints or scans here.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("devices_autoplay").into(),
+                lines,
+                vec![
+                    if shell.devices.config.bluetooth_discoverable {
+                        "Discoverable off".into()
+                    } else {
+                        "Discoverable on".into()
+                    },
+                    "Autoplay ask".into(),
+                    "USB notices".into(),
                     shell.locale.t("refresh").into(),
                 ],
             )
@@ -13518,6 +13936,136 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.refresh_surface_caches();
                                     shell.status = "Applet plans refreshed".into();
                                 }
+                                ("sound-mic", 0) => {
+                                    let on = !shell.sound.settings.muted;
+                                    let out = shell.sound.apply(SoundAction::SetMuted { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("sound-mic", 1) => {
+                                    let out = shell.sound.apply(
+                                        SoundAction::SetMicAccess {
+                                            mode: crabby_shell::settings_sound::MicAccessMode::DenyAll,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("sound-mic", 2) => {
+                                    use crabby_shell::settings_sound::SpatialMode;
+                                    let mode = if shell.sound.settings.enhancements.spatial
+                                        == SpatialMode::Off
+                                    {
+                                        SpatialMode::Spatial
+                                    } else {
+                                        SpatialMode::Off
+                                    };
+                                    let out =
+                                        shell.sound.apply(SoundAction::SetSpatial { mode }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("sound-mic", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Sound refreshed".into();
+                                }
+                                ("power-battery", 0) => {
+                                    let out = shell.power.apply(
+                                        PowerAction::SetSaverThreshold { percent: 20 },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("power-battery", 1) => {
+                                    let out = shell.power.apply(
+                                        PowerAction::SetProfile {
+                                            source: crabby_shell::settings_power::PowerSource::Battery,
+                                            profile: crabby_shell::settings_power::PowerProfile::Balanced,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("power-battery", 2) => {
+                                    let out = shell.power.apply(
+                                        PowerAction::SetTimeout {
+                                            source:
+                                                crabby_shell::settings_power::PowerSource::Battery,
+                                            field: "sleep".into(),
+                                            minutes: Some(15),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("power-battery", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Power refreshed".into();
+                                }
+                                ("focus", 0) => {
+                                    let out = shell.focus.apply(
+                                        FocusAction::SetManualDnd {
+                                            minutes: Some(60),
+                                            now_unix: unix_now(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("focus", 1) => {
+                                    let on = !shell.focus.settings.global.banners_enabled;
+                                    let out =
+                                        shell.focus.apply(FocusAction::SetBanners { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("focus", 2) => {
+                                    let on = !shell.focus.settings.global.group_by_app;
+                                    let out =
+                                        shell.focus.apply(FocusAction::SetGroupByApp { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("focus", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Focus refreshed".into();
+                                }
+                                ("devices", 0) => {
+                                    let on = !shell.devices.config.bluetooth_discoverable;
+                                    let out = shell
+                                        .devices
+                                        .apply(DevicesAction::SetDiscoverable { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("devices", 1) => {
+                                    let out = shell.devices.apply(
+                                        DevicesAction::SetAutoplay {
+                                            media: crabby_shell::settings_devices::AutoplayMedia::RemovableDrive,
+                                            action: crabby_shell::settings_devices::AutoplayAction::Ask,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("devices", 2) => {
+                                    let on = !shell.devices.config.show_usb_notifications;
+                                    let out = shell
+                                        .devices
+                                        .apply(DevicesAction::SetUsbNotifications { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("devices", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Devices refreshed".into();
+                                }
                                 _ => {
                                     shell.refresh_surface_caches();
                                     shell.status = "Policy audit refreshed".into();
@@ -13570,6 +14118,10 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             "policy",
                             "search-privacy",
                             "plans",
+                            "sound-mic",
+                            "power-battery",
+                            "focus",
+                            "devices",
                         ]
                         .iter()
                         .find(|term| row.id == format!("shell.{term}.open"))
@@ -16197,7 +16749,36 @@ fn surfaces_cli(args: &[String]) -> i32 {
         plans optimize <mount> <filesystem:media> <size> <free> | \
         plans pool <simple|mirror|parity> <id:size:media:flags,...> [ack] | \
         plans remote <peer-ip> <key|password|key+password> [active] | \
-        plans dial <number> | plans speech <voice> <rate> <pitch>";
+        plans dial <number> | plans speech <voice> <rate> <pitch> | \
+        sound state | sound decision <app> | \
+        sound master-volume|input-volume <pct> --confirm | sound muted|input-muted <on|off> --confirm | \
+        sound output-device|input-device <id|default> --confirm | sound app-volume <app> <pct> --confirm | \
+        sound app-muted <app> <on|off> --confirm | sound spatial <off|spatial|spatial-head-tracking> --confirm | \
+        sound system-sounds|mono-audio|mic-enabled|capture-indicator <on|off> --confirm | \
+        sound alert-sound <name> --confirm | sound mic-access <allow-per-app|ask-each-time|deny-all> --confirm | \
+        sound mic-app <app> <on|off> --confirm | power state | power recommendations | \
+        power profile <ac|battery> <saver|balanced|performance> --confirm | \
+        power timeout <ac|battery> <dim|screen|lock|sleep|hibernate> <mins|never> --confirm | \
+        power button <lid-ac|lid-battery|power|sleep> <action> --confirm | \
+        power saver-threshold <pct> --confirm | power saver-auto <on|off> --confirm | \
+        power saver-override <auto|on|off> --confirm | power critical <low> <critical> --confirm | \
+        power charge-limit <on|off> <pct> --confirm | power require-sign-in|dynamic-lock <on|off> --confirm | \
+        power app-policy <app> <optimized|restricted|unrestricted> --confirm | \
+        focus state | focus decision <app> [priority] [locked] | \
+        focus global-enabled|banners|sounds|badges|group-by-app|allow-critical-dnd <on|off> --confirm | \
+        focus history <on|off> <days> --confirm | focus new-app-policy <allow|deny> --confirm | \
+        focus lock-preview <always|when-unlocked|never> --confirm | \
+        focus app-enabled|app-breakthrough <app> <on|off> --confirm | \
+        focus app-banner <app> <none|temporary|persistent> --confirm | \
+        focus app-min-priority <app> <low|normal|high|critical> --confirm | \
+        focus add-profile <id> <kind> --confirm | focus focus-allow-critical <id> <on|off> --confirm | \
+        focus focus-allow-app <id> <app> --confirm | focus start-session <id> <mins> --confirm | \
+        focus end-session --confirm | focus manual-dnd <mins|off> --confirm | \
+        devices state | devices plan <pair|test-page|scan> [id] | \
+        devices bluetooth-enabled|discoverable|autoplay-enabled <on|off> --confirm | \
+        devices scan-timeout <secs> --confirm | devices autoplay <media> <action> --confirm | \
+        devices default-device <printer|scanner|camera|pen|bluetooth-audio> <id|default> --confirm | \
+        devices system-manage-printer|usb-notifications|pen-pressure|pen-left-handed|camera-indicator <on|off> --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -17383,6 +17964,292 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 println!("{row}");
             }
             0
+        }
+        ["sound", "state"] => {
+            for row in SoundSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["sound", "decision", app] => {
+            for row in SoundSurface::load().decision_rows(app) {
+                println!("{row}");
+            }
+            0
+        }
+        ["sound", op, rest @ ..] => {
+            if let Some(code) = need_confirm("sound") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("master-volume", [n]) => {
+                    n.parse().ok().map(|n| ("master_volume", "", "", n, false))
+                }
+                ("muted", [v]) => on_off(v).map(|on| ("muted", "", "", 0, on)),
+                ("input-volume", [n]) => n.parse().ok().map(|n| ("input_volume", "", "", n, false)),
+                ("input-muted", [v]) => on_off(v).map(|on| ("input_muted", "", "", 0, on)),
+                ("output-device", [id]) => Some(("output_device", "", *id, 0, false)),
+                ("input-device", [id]) => Some(("input_device", "", *id, 0, false)),
+                ("app-volume", [app, n]) => {
+                    n.parse().ok().map(|n| ("app_volume", *app, "", n, false))
+                }
+                ("app-muted", [app, v]) => on_off(v).map(|on| ("app_muted", *app, "", 0, on)),
+                ("spatial", [mode]) => Some(("spatial", "", *mode, 0, false)),
+                ("system-sounds", [v]) => on_off(v).map(|on| ("system_sounds", "", "", 0, on)),
+                ("alert-sound", [sound]) => Some(("alert_sound", "", *sound, 0, false)),
+                ("mono-audio", [v]) => on_off(v).map(|on| ("mono_audio", "", "", 0, on)),
+                ("mic-enabled", [v]) => on_off(v).map(|on| ("mic_enabled", "", "", 0, on)),
+                ("mic-access", [mode]) => Some(("mic_access", "", *mode, 0, false)),
+                ("mic-app", [app, v]) => on_off(v).map(|on| ("mic_app", *app, "", 0, on)),
+                ("capture-indicator", [v]) => {
+                    on_off(v).map(|on| ("capture_indicator", "", "", 0, on))
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_sound_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces sound: {e}");
+                    return 2;
+                }
+            };
+            // Confirmed user CLI may loosen, like Settings;
+            // the agent verb is tighten-only.
+            outcome_code(&SoundSurface::load().apply(action, true))
+        }
+        ["power", "state"] => {
+            for row in PowerSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["power", "recommendations"] => {
+            let surface = PowerSurface::load();
+            let snapshot = crabby_shell::settings_power::read_power_snapshot(None);
+            for row in surface.recommendation_rows(&snapshot) {
+                println!("{row}");
+            }
+            0
+        }
+        ["power", op, rest @ ..] => {
+            if let Some(code) = need_confirm("power") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("profile", [source, profile]) => Some(("profile", *source, *profile, 0, false)),
+                ("timeout", [source, field, mins]) => {
+                    if *mins == "never" {
+                        Some(("timeout", *source, *field, 0, true))
+                    } else {
+                        mins.parse()
+                            .ok()
+                            .map(|n| ("timeout", *source, *field, n, false))
+                    }
+                }
+                ("button", [which, action]) => Some(("button", *which, *action, 0, false)),
+                ("saver-threshold", [n]) => n
+                    .parse()
+                    .ok()
+                    .map(|n| ("saver_threshold", "", "", n, false)),
+                ("saver-auto", [v]) => on_off(v).map(|on| ("saver_auto", "", "", 0, on)),
+                ("saver-override", [v]) => Some(("saver_override", "", *v, 0, false)),
+                ("critical", [low, crit]) => {
+                    low.parse().ok().map(|n| ("critical", "", *crit, n, false))
+                }
+                ("charge-limit", [v, n]) => match (on_off(v), n.parse::<u64>()) {
+                    (Some(on), Ok(n)) => Some(("charge_limit", "", "", n, on)),
+                    _ => None,
+                },
+                ("require-sign-in", [v]) => on_off(v).map(|on| ("require_sign_in", "", "", 0, on)),
+                ("dynamic-lock", [v]) => on_off(v).map(|on| ("dynamic_lock", "", "", 0, on)),
+                ("app-policy", [app, policy]) => Some(("app_policy", *app, *policy, 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_power_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces power: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&PowerSurface::load().apply(action, true))
+        }
+        ["focus", "state"] => {
+            for row in FocusSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["focus", "decision", app, rest @ ..] => {
+            let priority = rest
+                .first()
+                .and_then(|v| crabby_shell::settings_notifications::Priority::from_name(v))
+                .unwrap_or(crabby_shell::settings_notifications::Priority::Normal);
+            let locked = rest.get(1).is_some_and(|v| *v == "locked");
+            for row in FocusSurface::load().decision_rows(app, priority, locked, now) {
+                println!("{row}");
+            }
+            0
+        }
+        ["focus", op, rest @ ..] => {
+            if let Some(code) = need_confirm("focus") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("global-enabled", [v]) => on_off(v).map(|on| ("global_enabled", "", "", 0, on)),
+                ("banners", [v]) => on_off(v).map(|on| ("banners", "", "", 0, on)),
+                ("sounds", [v]) => on_off(v).map(|on| ("sounds", "", "", 0, on)),
+                ("badges", [v]) => on_off(v).map(|on| ("badges", "", "", 0, on)),
+                ("history", [v, days]) => match (on_off(v), days.parse::<u64>()) {
+                    (Some(on), Ok(n)) => Some(("history", "", "", n, on)),
+                    _ => None,
+                },
+                ("group-by-app", [v]) => on_off(v).map(|on| ("group_by_app", "", "", 0, on)),
+                ("allow-critical-dnd", [v]) => {
+                    on_off(v).map(|on| ("allow_critical_dnd", "", "", 0, on))
+                }
+                ("new-app-policy", [v]) => Some(("new_app_policy", "", *v, 0, false)),
+                ("lock-preview", [v]) => Some(("lock_preview", "", *v, 0, false)),
+                ("app-enabled", [app, v]) => on_off(v).map(|on| ("app_enabled", *app, "", 0, on)),
+                ("app-banner", [app, style]) => Some(("app_banner", *app, *style, 0, false)),
+                ("app-breakthrough", [app, v]) => {
+                    on_off(v).map(|on| ("app_breakthrough", *app, "", 0, on))
+                }
+                ("app-min-priority", [app, priority]) => {
+                    Some(("app_min_priority", *app, *priority, 0, false))
+                }
+                ("add-profile", [id, kind]) => Some(("add_profile", *id, *kind, 0, false)),
+                ("focus-allow-critical", [id, v]) => {
+                    on_off(v).map(|on| ("focus_allow_critical", *id, "", 0, on))
+                }
+                ("focus-allow-app", [id, app]) => Some(("focus_allow_app", *id, *app, 0, false)),
+                ("start-session", [id, mins]) => mins
+                    .parse()
+                    .ok()
+                    .map(|n| ("start_session", *id, "", n, false)),
+                ("end-session", []) => Some(("end_session", "", "", 0, false)),
+                ("manual-dnd", [v]) => {
+                    if *v == "off" {
+                        Some(("manual_dnd", "", "", 0, true))
+                    } else {
+                        v.parse().ok().map(|n| ("manual_dnd", "", "", n, false))
+                    }
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_focus_action(
+                op2, name, value, number, on, now,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces focus: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&FocusSurface::load().apply(action, true))
+        }
+        ["devices", "state"] => {
+            for row in DevicesSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["devices", "plan", what, rest @ ..] => {
+            // Preview only: no --confirm, nothing executes.
+            let surface = DevicesSurface::load();
+            let rows = surface.plan_rows(
+                what,
+                rest.first().copied().unwrap_or(""),
+                &crabby_shell::settings_devices::snapshot(),
+            );
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["devices", op, rest @ ..] => {
+            if let Some(code) = need_confirm("devices") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("bluetooth-enabled", [v]) => {
+                    on_off(v).map(|on| ("bluetooth_enabled", "", "", 0, on))
+                }
+                ("discoverable", [v]) => on_off(v).map(|on| ("discoverable", "", "", 0, on)),
+                ("scan-timeout", [n]) => n.parse().ok().map(|n| ("scan_timeout", "", "", n, false)),
+                ("autoplay-enabled", [v]) => {
+                    on_off(v).map(|on| ("autoplay_enabled", "", "", 0, on))
+                }
+                ("autoplay", [media, action]) => Some(("autoplay", *media, *action, 0, false)),
+                ("default-device", [kind, id]) => Some(("default_device", *kind, *id, 0, false)),
+                ("system-manage-printer", [v]) => {
+                    on_off(v).map(|on| ("system_manage_printer", "", "", 0, on))
+                }
+                ("usb-notifications", [v]) => {
+                    on_off(v).map(|on| ("usb_notifications", "", "", 0, on))
+                }
+                ("pen-pressure", [v]) => on_off(v).map(|on| ("pen_pressure", "", "", 0, on)),
+                ("pen-left-handed", [v]) => on_off(v).map(|on| ("pen_left_handed", "", "", 0, on)),
+                ("camera-indicator", [v]) => {
+                    on_off(v).map(|on| ("camera_indicator", "", "", 0, on))
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_devices_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces devices: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&DevicesSurface::load().apply(action, true))
         }
         _ => {
             eprintln!("{USAGE}");
@@ -18878,10 +19745,11 @@ mod layout_tests {
         // Shortcut header/rows + reset + profiles header (+ one
         // apply row per saved profile) + layouts header/open +
         // session + quick/switcher/idle/audit + family/policy/
-        // search-privacy/plans + clear launch history.
+        // search-privacy/plans + sound-mic/power-battery/focus/
+        // devices + clear launch history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 15 + shell.profiles.len()
+            ShellAction::all().len() + 19 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));

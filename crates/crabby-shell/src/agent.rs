@@ -43,12 +43,13 @@ use crate::session_restore::{
     SessionRestorePlan, SessionRestorePolicy,
 };
 use crate::shell_surfaces::{
-    DesktopAction, DesktopSurface, DigestAction, FamilyAction, FamilySurface, IdleAction2,
-    IdleSurface, LayoutAction, LayoutSurface, LockAction, LockSurface, NotificationAction2,
-    NotificationSurface, PlanRequest, PlansSurface, PolicyAction, PolicyAuditAction,
-    PolicyAuditSurface, PolicySurface, ProgressAction, ProgressSurface, QuickAction, QuickSurface,
-    SearchAction, SearchSurface, SessionAction, SessionSurface, StartAction, StartSurface,
-    StatusInputs, SurfaceOutcome, SwitcherAction, SwitcherSurface, TaskbarPinAction,
+    DesktopAction, DesktopSurface, DevicesAction, DevicesSurface, DigestAction, FamilyAction,
+    FamilySurface, FocusAction, FocusSurface, IdleAction2, IdleSurface, LayoutAction,
+    LayoutSurface, LockAction, LockSurface, NotificationAction2, NotificationSurface, PlanRequest,
+    PlansSurface, PolicyAction, PolicyAuditAction, PolicyAuditSurface, PolicySurface, PowerAction,
+    PowerSurface, ProgressAction, ProgressSurface, QuickAction, QuickSurface, SearchAction,
+    SearchSurface, SessionAction, SessionSurface, SoundAction, SoundSurface, StartAction,
+    StartSurface, StatusInputs, SurfaceOutcome, SwitcherAction, SwitcherSurface, TaskbarPinAction,
     TaskbarSurface, TraySurface, TraySurfaceAction, WindowAction, WindowSurface,
 };
 use crate::start_menu_model::{GridCell, RecentKind, StartLayout};
@@ -302,6 +303,15 @@ pub struct AgentApi {
     pub policy: PolicySurface,
     pub search_prefs: SearchSurface,
     pub plans: PlansSurface,
+    /// Sound / power / notifications-focus / devices
+    /// (shell-next17 shared surfaces). Agent writes are
+    /// tighten-only on access/privacy dimensions; sound, focus
+    /// and devices state are sensitive at the bus; nothing
+    /// pairs, plays, sleeps or shuts down.
+    pub sound: SoundSurface,
+    pub power: PowerSurface,
+    pub focus: FocusSurface,
+    pub devices: DevicesSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -341,6 +351,10 @@ impl AgentApi {
             policy: PolicySurface::in_memory(),
             search_prefs: SearchSurface::in_memory(),
             plans: PlansSurface::in_memory(),
+            sound: SoundSurface::in_memory(),
+            power: PowerSurface::in_memory(),
+            focus: FocusSurface::in_memory(),
+            devices: DevicesSurface::in_memory(),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -370,6 +384,10 @@ impl AgentApi {
         self.policy = PolicySurface::load();
         self.search_prefs = SearchSurface::load();
         self.plans = PlansSurface::load();
+        self.sound = SoundSurface::load();
+        self.power = PowerSurface::load();
+        self.focus = FocusSurface::load();
+        self.devices = DevicesSurface::load();
     }
 
     /// True when surfaces are attached to persisted stores
@@ -759,6 +777,41 @@ impl AgentApi {
             "Applet plan preview: optimize/pool/remote/dial/speech planning over caller-supplied facts (preview only; nothing spawns or connects)",
         ));
         v.last_mut().unwrap().name = "plans_preview";
+        // Shell-next17 surfaces: sound, power, notifications/
+        // focus, devices (stored prefs + decision previews;
+        // host backend legs owed, nothing executes).
+        v.push(read(
+            "Sound state: output/input device selection, master/input/per-app volume and mute, spatial, system/alert sounds, mono, microphone privacy (sensitive read; no capture)",
+        ));
+        v.last_mut().unwrap().name = "sound_state";
+        v.push(control(
+            "Apply a sound action: volume/mute, device selection, per-app mixer, spatial, alert/mono, mic access/grants (tighten-only for agents; confirmation-gated; no test tone)",
+        ));
+        v.last_mut().unwrap().name = "sound_apply";
+        v.push(read(
+            "Power and battery state: live battery/AC readout where present, profiles, AC/battery timeouts, lid/power-button actions, saver/critical/charge-limit settings, energy recommendations",
+        ));
+        v.last_mut().unwrap().name = "power_state";
+        v.push(control(
+            "Apply a power action: profile, timeouts, button actions, saver threshold/override, critical/charge limits, sign-in/dynamic lock, per-app policy (tighten-only for agents; confirmation-gated; nothing sleeps or shuts down)",
+        ));
+        v.last_mut().unwrap().name = "power_apply";
+        v.push(read(
+            "Notifications and focus state: global banners/sounds/badges/history, per-app priority/banners/breakthrough, focus profiles/session/do-not-disturb (sensitive read; no notification content)",
+        ));
+        v.last_mut().unwrap().name = "focus_state";
+        v.push(control(
+            "Apply a notifications/focus action: global and per-app prefs, focus profiles, focus session, manual do-not-disturb (tighten-only for agents; confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "focus_apply";
+        v.push(read(
+            "Devices state: Bluetooth adapter/radio inventory, USB/printer/scanner/camera/pen counts, default devices, autoplay per media class (sensitive read; sysfs read-only)",
+        ));
+        v.last_mut().unwrap().name = "devices_state";
+        v.push(control(
+            "Apply a devices action: Bluetooth/discoverable/scan timeout, autoplay, default printer/scanner/camera/pen, pen/camera prefs, pair/test-page/scan plan preview (tighten-only for agents; confirmation-gated; nothing pairs, connects, prints or scans)",
+        ));
+        v.last_mut().unwrap().name = "devices_apply";
         v
     }
 
@@ -2791,6 +2844,358 @@ impl AgentApi {
         Ok(self.plans.preview(&request))
     }
 
+    // ----- shell-next17 surfaces -----
+
+    pub fn sound_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("sound state")?;
+        self.sound.reload();
+        Ok(self.sound.state_rows())
+    }
+
+    pub fn sound_apply(
+        &mut self,
+        action: SoundAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("sound_apply", confirmed, now)?;
+        self.sound.reload();
+        // Agent path is tighten-only for mic access/grants.
+        let out = self.sound.apply(action, false);
+        self.log(
+            now,
+            "sound_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "sound prefs can be changed again from Settings or this verb (mic loosening is user-only)",
+        );
+        Ok(out)
+    }
+
+    pub fn power_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("power state")?;
+        self.power.reload();
+        Ok(self.power.state_rows())
+    }
+
+    pub fn power_apply(
+        &mut self,
+        action: PowerAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("power_apply", confirmed, now)?;
+        self.power.reload();
+        let out = self.power.apply(action, false);
+        self.log(
+            now,
+            "power_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "power prefs can be changed again from Settings or this verb (loosening is user-only; nothing slept or shut down)",
+        );
+        Ok(out)
+    }
+
+    pub fn focus_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("notifications focus state")?;
+        self.focus.reload();
+        Ok(self.focus.state_rows())
+    }
+
+    pub fn focus_apply(
+        &mut self,
+        action: FocusAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("focus_apply", confirmed, now)?;
+        self.focus.reload();
+        let out = self.focus.apply(action, false);
+        self.log(
+            now,
+            "focus_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "notification/focus prefs can be changed again from Settings or this verb (exposure loosening is user-only)",
+        );
+        Ok(out)
+    }
+
+    pub fn devices_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("devices state")?;
+        self.devices.reload();
+        Ok(self.devices.state_rows())
+    }
+
+    pub fn devices_apply(
+        &mut self,
+        action: DevicesAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("devices_apply", confirmed, now)?;
+        self.devices.reload();
+        let out = self.devices.apply(action, false);
+        self.log(
+            now,
+            "devices_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "device prefs can be changed again from Settings or this verb (discoverable/autoplay loosening is user-only; nothing paired or connected)",
+        );
+        Ok(out)
+    }
+
+    /// Shared op parsing for GUI/CLI/agent (one grammar).
+    pub fn parse_sound_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+    ) -> Result<SoundAction, String> {
+        use crate::settings_sound::{AlertSound, MicAccessMode, SpatialMode};
+        let pct = u16::try_from(number).map_err(|_| "percent too large".to_string())?;
+        Ok(match op {
+            "master_volume" => SoundAction::SetMasterVolume { percent: pct },
+            "muted" => SoundAction::SetMuted { on },
+            "input_volume" => SoundAction::SetInputVolume { percent: pct },
+            "input_muted" => SoundAction::SetInputMuted { on },
+            "output_device" => SoundAction::SetOutputDevice {
+                id: (value != "default" && !value.is_empty()).then(|| value.to_string()),
+            },
+            "input_device" => SoundAction::SetInputDevice {
+                id: (value != "default" && !value.is_empty()).then(|| value.to_string()),
+            },
+            "app_volume" => SoundAction::SetPerAppVolume {
+                app_id: name.to_string(),
+                percent: pct,
+            },
+            "app_muted" => SoundAction::SetPerAppMuted {
+                app_id: name.to_string(),
+                on,
+            },
+            "spatial" => SoundAction::SetSpatial {
+                mode: SpatialMode::from_name(value)
+                    .ok_or_else(|| format!("spatial must be off, spatial or spatial-head-tracking, not {value:?}"))?,
+            },
+            "system_sounds" => SoundAction::SetSystemSounds { on },
+            "alert_sound" => SoundAction::SetAlertSound {
+                sound: AlertSound::from_name(value)
+                    .ok_or_else(|| format!("unknown alert sound {value:?}"))?,
+            },
+            "mono_audio" => SoundAction::SetMonoAudio { on },
+            "mic_enabled" => SoundAction::SetMicEnabled { on },
+            "mic_access" => SoundAction::SetMicAccess {
+                mode: MicAccessMode::from_name(value)
+                    .ok_or_else(|| format!("mic access must be allow-per-app, ask-each-time or deny-all, not {value:?}"))?,
+            },
+            "mic_app" => SoundAction::SetMicAppAllowed {
+                app_id: name.to_string(),
+                allowed: on,
+            },
+            "capture_indicator" => SoundAction::SetCaptureIndicator { on },
+            other => return Err(format!("unknown sound action {other:?}")),
+        })
+    }
+
+    pub fn parse_power_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+    ) -> Result<PowerAction, String> {
+        use crate::settings_power::{
+            BackgroundPolicy, ButtonAction, PowerProfile, PowerSource, SaverOverride,
+        };
+        let source = || {
+            PowerSource::from_name(name)
+                .ok_or_else(|| format!("power source must be ac or battery, not {name:?}"))
+        };
+        let pct = || u8::try_from(number).map_err(|_| "percent too large".to_string());
+        Ok(match op {
+            "profile" => PowerAction::SetProfile {
+                source: source()?,
+                profile: PowerProfile::from_name(value).ok_or_else(|| {
+                    format!("profile must be saver, balanced or performance, not {value:?}")
+                })?,
+            },
+            // on=true means "never".
+            "timeout" => PowerAction::SetTimeout {
+                source: source()?,
+                field: value.to_string(),
+                minutes: if on {
+                    None
+                } else {
+                    Some(u32::try_from(number).map_err(|_| "minutes too large".to_string())?)
+                },
+            },
+            "button" => PowerAction::SetButton {
+                which: name.to_string(),
+                action: ButtonAction::from_name(value)
+                    .ok_or_else(|| format!("unknown button action {value:?}"))?,
+            },
+            "saver_threshold" => PowerAction::SetSaverThreshold { percent: pct()? },
+            "saver_auto" => PowerAction::SetSaverAuto { on },
+            "saver_override" => PowerAction::SetSaverOverride {
+                value: SaverOverride::from_name(value).ok_or_else(|| {
+                    format!("saver override must be auto, on or off, not {value:?}")
+                })?,
+            },
+            // number = low pct, value = critical pct.
+            "critical" => PowerAction::SetCritical {
+                low_pct: pct()?,
+                critical_pct: value
+                    .parse()
+                    .map_err(|_| "critical percent must be an integer".to_string())?,
+            },
+            "charge_limit" => PowerAction::SetChargeLimit {
+                on,
+                percent: pct()?,
+            },
+            "require_sign_in" => PowerAction::SetRequireSignInOnWake { on },
+            "dynamic_lock" => PowerAction::SetDynamicLock { on },
+            "app_policy" => PowerAction::SetAppPolicy {
+                app_id: name.to_string(),
+                policy: BackgroundPolicy::from_name(value).ok_or_else(|| {
+                    format!(
+                        "app policy must be optimized, restricted or unrestricted, not {value:?}"
+                    )
+                })?,
+            },
+            other => return Err(format!("unknown power action {other:?}")),
+        })
+    }
+
+    pub fn parse_focus_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+        now_unix: i64,
+    ) -> Result<FocusAction, String> {
+        use crate::settings_notifications::{BannerStyle, FocusKind, PreviewVisibility, Priority};
+        Ok(match op {
+            "global_enabled" => FocusAction::SetGlobalEnabled { on },
+            "banners" => FocusAction::SetBanners { on },
+            "sounds" => FocusAction::SetSounds { on },
+            "badges" => FocusAction::SetBadges { on },
+            "history" => FocusAction::SetHistory {
+                on,
+                retention_days: u16::try_from(number)
+                    .map_err(|_| "retention days too large".to_string())?,
+            },
+            "group_by_app" => FocusAction::SetGroupByApp { on },
+            "allow_critical_dnd" => FocusAction::SetAllowCriticalInDnd { on },
+            "new_app_policy" => FocusAction::SetNewAppPolicy {
+                deny: match value {
+                    "deny" => true,
+                    "allow" => false,
+                    other => {
+                        return Err(format!(
+                            "new app policy must be allow or deny, not {other:?}"
+                        ))
+                    }
+                },
+            },
+            "lock_preview" => FocusAction::SetLockPreview {
+                preview: PreviewVisibility::from_name(value).ok_or_else(|| {
+                    format!("lock preview must be always, when-unlocked or never, not {value:?}")
+                })?,
+            },
+            "app_enabled" => FocusAction::SetAppEnabled {
+                app_id: name.to_string(),
+                on,
+            },
+            "app_banner" => FocusAction::SetAppBanner {
+                app_id: name.to_string(),
+                style: BannerStyle::from_name(value).ok_or_else(|| {
+                    format!("banner style must be none, temporary or persistent, not {value:?}")
+                })?,
+            },
+            "app_breakthrough" => FocusAction::SetAppBreakthrough {
+                app_id: name.to_string(),
+                on,
+            },
+            "app_min_priority" => FocusAction::SetAppMinPriority {
+                app_id: name.to_string(),
+                priority: Priority::from_name(value).ok_or_else(|| {
+                    format!("priority must be low, normal, high or critical, not {value:?}")
+                })?,
+            },
+            "add_profile" => FocusAction::AddFocusProfile {
+                id: name.to_string(),
+                kind: FocusKind::from_name(value)
+                    .ok_or_else(|| format!("unknown focus kind {value:?}"))?,
+            },
+            "focus_allow_critical" => FocusAction::SetFocusAllowCritical {
+                id: name.to_string(),
+                on,
+            },
+            "focus_allow_app" => FocusAction::AllowFocusApp {
+                id: name.to_string(),
+                app_id: value.to_string(),
+            },
+            "start_session" => FocusAction::StartFocusSession {
+                id: name.to_string(),
+                minutes: u32::try_from(number).map_err(|_| "minutes too large".to_string())?,
+                now_unix,
+            },
+            "end_session" => FocusAction::EndFocusSession,
+            // on=true clears manual do-not-disturb.
+            "manual_dnd" => FocusAction::SetManualDnd {
+                minutes: if on {
+                    None
+                } else {
+                    Some(u32::try_from(number).map_err(|_| "minutes too large".to_string())?)
+                },
+                now_unix,
+            },
+            other => return Err(format!("unknown focus action {other:?}")),
+        })
+    }
+
+    pub fn parse_devices_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+    ) -> Result<DevicesAction, String> {
+        use crate::settings_devices::{AutoplayAction, AutoplayMedia};
+        Ok(match op {
+            "bluetooth_enabled" => DevicesAction::SetBluetoothEnabled { on },
+            "discoverable" => DevicesAction::SetDiscoverable { on },
+            "scan_timeout" => DevicesAction::SetScanTimeout {
+                secs: u16::try_from(number).map_err(|_| "seconds too large".to_string())?,
+            },
+            "autoplay_enabled" => DevicesAction::SetAutoplayEnabled { on },
+            "autoplay" => DevicesAction::SetAutoplay {
+                media: AutoplayMedia::from_id(name)
+                    .ok_or_else(|| format!("unknown autoplay media {name:?}"))?,
+                action: AutoplayAction::parse(value)
+                    .ok_or_else(|| format!("unknown autoplay action {value:?}"))?,
+            },
+            "default_device" => DevicesAction::SetDefaultDevice {
+                kind: name.to_string(),
+                id: (value != "default" && !value.is_empty()).then(|| value.to_string()),
+            },
+            "system_manage_printer" => DevicesAction::SetLetSystemManagePrinter { on },
+            "usb_notifications" => DevicesAction::SetUsbNotifications { on },
+            "pen_pressure" => DevicesAction::SetPenPressure { on },
+            "pen_left_handed" => DevicesAction::SetPenLeftHanded { on },
+            "camera_indicator" => DevicesAction::SetCameraIndicator { on },
+            "plan" => DevicesAction::Plan {
+                what: name.to_string(),
+                id: value.to_string(),
+            },
+            other => return Err(format!("unknown devices action {other:?}")),
+        })
+    }
+
     /// Shared op parsing for GUI/CLI/agent (one grammar).
     pub fn parse_family_action(
         op: &str,
@@ -3979,6 +4384,123 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("unlock") || n.contains("credential")),
             "no credential/unlock verb may exist"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sound_power_focus_devices_verbs_gate_and_tighten() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-agent17-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo(perms);
+        let roots = crate::settings_applet_backends::BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.join("config"),
+        };
+        api.sound = SoundSurface::with_roots(roots.clone());
+        api.power = PowerSurface::with_roots(roots.clone());
+        api.focus = FocusSurface::with_roots(roots.clone());
+        api.devices = DevicesSurface::with_roots(roots);
+        assert!(api
+            .sound_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("master_volume:")));
+        assert!(api
+            .power_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("battery:")));
+        assert!(api
+            .focus_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("global_enabled:")));
+        assert!(api
+            .devices_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("bluetooth_enabled:")));
+        // Unconfirmed write refuses.
+        assert!(api
+            .sound_apply(
+                AgentApi::parse_sound_action("muted", "", "", 0, true).unwrap(),
+                false,
+                1000,
+            )
+            .is_err());
+        // Tightening applies; loosening refuses per surface.
+        let out = api
+            .sound_apply(
+                AgentApi::parse_sound_action("mic_access", "", "deny-all", 0, false).unwrap(),
+                true,
+                1001,
+            )
+            .unwrap();
+        assert!(out.is_applied(), "{}", out.message);
+        let out = api
+            .sound_apply(
+                AgentApi::parse_sound_action("mic_app", "mail", "", 0, true).unwrap(),
+                true,
+                1002,
+            )
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+        let out = api
+            .power_apply(
+                AgentApi::parse_power_action("dynamic_lock", "", "", 0, false).unwrap(),
+                true,
+                1003,
+            )
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+        let out = api
+            .focus_apply(
+                AgentApi::parse_focus_action("app_breakthrough", "mail", "", 0, true, 1004)
+                    .unwrap(),
+                true,
+                1004,
+            )
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+        let out = api
+            .devices_apply(
+                AgentApi::parse_devices_action("discoverable", "", "", 0, true).unwrap(),
+                true,
+                1005,
+            )
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "sound_state",
+            "sound_apply",
+            "power_state",
+            "power_apply",
+            "focus_state",
+            "focus_apply",
+            "devices_state",
+            "devices_apply",
+        ] {
+            assert!(names.contains(&verb), "missing action {verb}");
+        }
+        assert!(
+            !names.iter().any(|n| n.contains("unlock")
+                || n.contains("credential")
+                || n.contains("pairing_secret")),
+            "no credential/unlock/pairing-secret verb may exist"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -5616,6 +5616,1587 @@ impl PlansSurface {
     }
 }
 
+// ---- Sound / power / notifications-focus / devices ----
+//
+// Shell-next17 model-only audit: settings_sound (6,800 lines),
+// settings_power (5,526), settings_notifications (4,775) and
+// settings_devices (3,833) were the largest remaining shell
+// models with no shared entry point. The registry rendered
+// default rows and stored ext overrides, but nothing could read
+// or write the models themselves through one surface, no CLI or
+// agent verb reached them, and their decision logic (mic
+// capture, battery saver, notification delivery/focus, autoplay
+// + default-device resolution) had no consumer. The surfaces
+// below are their single shared entry points for the Settings
+// cards, CLI and agent verbs.
+//
+// Safety: state persists through the applet-backend guarded
+// state files (canonicalized, atomic 0600, symlink/corrupt
+// refused; see SURFACE_BACKEND_MODULES). Bounds refuse, never
+// clamp. Agent writes are tighten-only where an access/privacy
+// dimension exists (mic access, notification exposure, focus
+// breakthrough, autoplay/discoverable, sign-in/dynamic lock,
+// saver/critical thresholds); the confirmed user in
+// Settings/CLI may loosen. Nothing here spawns, pairs,
+// connects, prints, scans, plays a test tone, sleeps, or shuts
+// down: host backend legs are named as owed in every outcome,
+// and inventory readouts (sysfs power/devices) are read-only
+// with honest no-hardware states. No credential, unlock, or
+// pairing-secret verb exists anywhere here.
+use crate::settings_devices::{
+    valid_device_id, AutoplayAction, AutoplayMedia, DevicesConfig, Snapshot as DevicesSnapshot,
+};
+use crate::settings_notifications::{
+    AppNotificationSettings, BannerStyle, FocusKind, FocusProfile, FocusSession,
+    NotificationRequest, NotificationsSettings, PreviewVisibility, Priority, TimeOfDay,
+};
+use crate::settings_power::{
+    read_power_snapshot, BackgroundPolicy, ButtonAction, PowerProfile, PowerSettings,
+    PowerSnapshot, PowerSource, SaverOverride,
+};
+use crate::settings_sound::{
+    sanitize_app_id, AlertSound, MicAccessMode, PerAppVolume, SoundSettings, SpatialMode, Volume,
+};
+
+fn refuse_loosen(surface: &str, what: &str) -> SurfaceOutcome {
+    SurfaceOutcome::refused(format!(
+        "{surface} {what} refused: loosening needs the confirmed user in Settings"
+    ))
+}
+
+fn valid_token(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+}
+
+// ---- Sound ----
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SoundAction {
+    SetMasterVolume { percent: u16 },
+    SetMuted { on: bool },
+    SetInputVolume { percent: u16 },
+    SetInputMuted { on: bool },
+    SetOutputDevice { id: Option<String> },
+    SetInputDevice { id: Option<String> },
+    SetPerAppVolume { app_id: String, percent: u16 },
+    SetPerAppMuted { app_id: String, on: bool },
+    SetSpatial { mode: SpatialMode },
+    SetSystemSounds { on: bool },
+    SetAlertSound { sound: AlertSound },
+    SetMonoAudio { on: bool },
+    SetMicEnabled { on: bool },
+    SetMicAccess { mode: MicAccessMode },
+    SetMicAppAllowed { app_id: String, allowed: bool },
+    SetCaptureIndicator { on: bool },
+}
+
+pub struct SoundSurface {
+    roots: Option<BackendRoots>,
+    pub settings: SoundSettings,
+    pub load_error: Option<String>,
+}
+
+impl SoundSurface {
+    pub fn load() -> SoundSurface {
+        SoundSurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> SoundSurface {
+        let (settings, load_error) = match load_module_state(
+            &roots,
+            "sound",
+            |t| {
+                SoundSettings::from_config_text(t)
+                    .map_err(|errs| format!("sound state refused: {errs:?}"))
+            },
+            SoundSettings::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (SoundSettings::default(), Some(e)),
+        };
+        SoundSurface {
+            roots: Some(roots),
+            settings,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> SoundSurface {
+        SoundSurface {
+            roots: None,
+            settings: SoundSettings::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = SoundSurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    /// Mic capture decision preview for one app; enforcement is
+    /// the audio portal/backend leg, never claimed here.
+    pub fn decision_rows(&self, app_id: &str) -> Vec<String> {
+        vec![
+            format!(
+                "mic_decision:{}:{}",
+                sanitize_app_id(app_id),
+                self.settings.mic_privacy.app_may_capture(app_id).label()
+            ),
+            "enforcement:audio portal/backend leg; this preview captures nothing".into(),
+        ]
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        let s = &self.settings;
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!(
+                "output_device:{}",
+                s.output_device_id.as_deref().unwrap_or("backend-default")
+            ),
+            format!(
+                "input_device:{}",
+                s.input_device_id.as_deref().unwrap_or("backend-default")
+            ),
+            format!("master_volume:{}", s.master_volume.percent),
+            format!("muted:{}", s.muted),
+            format!("input_volume:{}", s.input_volume.percent),
+            format!("input_muted:{}", s.input_muted),
+            format!("spatial:{}", s.enhancements.spatial.name()),
+            format!("system_sounds:{}", s.system_sounds.enabled),
+            format!("alert_sound:{}", s.system_sounds.alert_sound.name()),
+            format!("mono_audio:{}", s.system_sounds.mono_audio),
+            format!("microphone_enabled:{}", s.mic_privacy.microphone_enabled),
+            format!("mic_access:{}", s.mic_privacy.access_mode.name()),
+            format!("capture_indicator:{}", s.mic_privacy.show_capture_indicator),
+            format!("per_app_apps:{}", s.per_app.len()),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for app in &s.per_app {
+            out.push(format!(
+                "app_volume:{}:{}:{}",
+                app.app_id, app.volume.percent, app.muted
+            ));
+        }
+        for (app_id, allowed) in &s.mic_privacy.per_app_allowed {
+            out.push(format!("mic_app:{app_id}:{allowed}"));
+        }
+        out.push(
+            "backend:stored preference; PulseAudio/PipeWire host leg applies volume/mute/spatial, mic enforcement is the portal leg; no test tone is played here"
+                .into(),
+        );
+        out
+    }
+    pub fn apply(&mut self, action: SoundAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("sound write refused: {e}"));
+        }
+        let mut next = self.settings.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            SoundAction::SetMasterVolume { percent } => {
+                let max = if next.allow_overamplification {
+                    150
+                } else {
+                    100
+                };
+                if *percent > max {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "master volume {percent}% refused: bound is 0..={max} (never clamped)"
+                    )));
+                }
+                next.master_volume = Volume::new(*percent);
+                Ok(format!("master volume stored: {percent}%"))
+            }
+            SoundAction::SetMuted { on } => {
+                next.muted = *on;
+                Ok(format!("output mute stored: {on}"))
+            }
+            SoundAction::SetInputVolume { percent } => {
+                if *percent > 100 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "input volume {percent}% refused: bound is 0..=100 (never clamped)"
+                    )));
+                }
+                next.input_volume = Volume::new(*percent);
+                Ok(format!("input volume stored: {percent}%"))
+            }
+            SoundAction::SetInputMuted { on } => {
+                next.input_muted = *on;
+                Ok(format!("input mute stored: {on}"))
+            }
+            SoundAction::SetOutputDevice { id } | SoundAction::SetInputDevice { id } => {
+                if let Some(id) = id {
+                    if !valid_token(id, 128) {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "device id {id:?} refused: not a plain device token"
+                        )));
+                    }
+                }
+                let output = matches!(action, SoundAction::SetOutputDevice { .. });
+                if output {
+                    next.output_device_id = id.clone();
+                } else {
+                    next.input_device_id = id.clone();
+                }
+                Ok(format!(
+                    "{} device stored: {} (backend inventory not probed here; unknown ids fall back to the backend default at apply time)",
+                    if output { "output" } else { "input" },
+                    id.as_deref().unwrap_or("backend-default")
+                ))
+            }
+            SoundAction::SetPerAppVolume { app_id, percent } => {
+                if *percent > 100 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "per-app volume {percent}% refused: bound is 0..=100 (never clamped)"
+                    )));
+                }
+                let id = sanitize_app_id(app_id);
+                if id.is_empty() {
+                    return Err(SurfaceOutcome::refused(
+                        "per-app volume refused: empty app id",
+                    ));
+                }
+                let mut entry = next
+                    .per_app(&id)
+                    .cloned()
+                    .unwrap_or_else(|| PerAppVolume::new(&id, &id));
+                entry.volume = Volume::new(*percent);
+                next.upsert_per_app(entry);
+                Ok(format!("per-app volume stored: {id} {percent}%"))
+            }
+            SoundAction::SetPerAppMuted { app_id, on } => {
+                let id = sanitize_app_id(app_id);
+                if id.is_empty() {
+                    return Err(SurfaceOutcome::refused(
+                        "per-app mute refused: empty app id",
+                    ));
+                }
+                let mut entry = next
+                    .per_app(&id)
+                    .cloned()
+                    .unwrap_or_else(|| PerAppVolume::new(&id, &id));
+                entry.muted = *on;
+                next.upsert_per_app(entry);
+                Ok(format!("per-app mute stored: {id} {on}"))
+            }
+            SoundAction::SetSpatial { mode } => {
+                next.enhancements.spatial = *mode;
+                Ok(format!(
+                    "spatial sound stored: {} (stored only where no DSP backend exists)",
+                    mode.name()
+                ))
+            }
+            SoundAction::SetSystemSounds { on } => {
+                next.system_sounds.enabled = *on;
+                Ok(format!("system sounds stored: {on}"))
+            }
+            SoundAction::SetAlertSound { sound } => {
+                next.system_sounds.alert_sound = *sound;
+                Ok(format!("alert sound stored: {}", sound.name()))
+            }
+            SoundAction::SetMonoAudio { on } => {
+                next.system_sounds.mono_audio = *on;
+                Ok(format!("mono audio stored: {on}"))
+            }
+            SoundAction::SetMicEnabled { on } => {
+                if *on && !next.mic_privacy.microphone_enabled && !allow_loosen {
+                    return Err(refuse_loosen("sound", "microphone enable"));
+                }
+                next.mic_privacy.microphone_enabled = *on;
+                Ok(format!("microphone enabled stored: {on}"))
+            }
+            SoundAction::SetMicAccess { mode } => {
+                if mode.is_loosening_from(next.mic_privacy.access_mode) && !allow_loosen {
+                    return Err(refuse_loosen("sound", "mic access"));
+                }
+                next.mic_privacy.access_mode = *mode;
+                Ok(format!("mic access stored: {}", mode.name()))
+            }
+            SoundAction::SetMicAppAllowed { app_id, allowed } => {
+                let id = sanitize_app_id(app_id);
+                if id.is_empty() {
+                    return Err(SurfaceOutcome::refused(
+                        "mic app grant refused: empty app id",
+                    ));
+                }
+                if *allowed && !allow_loosen {
+                    return Err(refuse_loosen("sound", "mic app grant"));
+                }
+                next.mic_privacy
+                    .per_app_allowed
+                    .insert(id.clone(), *allowed);
+                Ok(format!("mic app grant stored: {id} {allowed}"))
+            }
+            SoundAction::SetCaptureIndicator { on } => {
+                if !*on && !allow_loosen {
+                    return Err(refuse_loosen("sound", "capture indicator off"));
+                }
+                next.mic_privacy.show_capture_indicator = *on;
+                Ok(format!("capture indicator stored: {on}"))
+            }
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        let errors = next.validate(&[]);
+        if !errors.is_empty() {
+            return SurfaceOutcome::refused(format!("sound write refused: {errors:?}"));
+        }
+        match &self.roots {
+            None => {
+                self.settings = next;
+                SurfaceOutcome::applied(format!(
+                    "{message}; host audio backend leg owed (nothing was played or captured)"
+                ))
+            }
+            Some(roots) => match write_state_text(roots, "sound", &next.to_config_text()) {
+                Ok(report) => {
+                    self.settings = next;
+                    SurfaceOutcome::applied(format!(
+                        "{message}; saved to {} (atomic, 0600); host audio backend leg owed",
+                        report.state_file.display()
+                    ))
+                }
+                Err(e) => SurfaceOutcome::refused(format!("sound write refused: {e}")),
+            },
+        }
+    }
+}
+
+// ---- Power & battery ----
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PowerAction {
+    SetProfile {
+        source: PowerSource,
+        profile: PowerProfile,
+    },
+    SetTimeout {
+        source: PowerSource,
+        field: String,
+        minutes: Option<u32>,
+    },
+    SetButton {
+        which: String,
+        action: ButtonAction,
+    },
+    SetSaverThreshold {
+        percent: u8,
+    },
+    SetSaverAuto {
+        on: bool,
+    },
+    SetSaverOverride {
+        value: SaverOverride,
+    },
+    SetCritical {
+        low_pct: u8,
+        critical_pct: u8,
+    },
+    SetChargeLimit {
+        on: bool,
+        percent: u8,
+    },
+    SetRequireSignInOnWake {
+        on: bool,
+    },
+    SetDynamicLock {
+        on: bool,
+    },
+    SetAppPolicy {
+        app_id: String,
+        policy: BackgroundPolicy,
+    },
+}
+
+pub struct PowerSurface {
+    roots: Option<BackendRoots>,
+    pub settings: PowerSettings,
+    pub load_error: Option<String>,
+}
+
+impl PowerSurface {
+    pub fn load() -> PowerSurface {
+        PowerSurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> PowerSurface {
+        let (settings, load_error) = match load_module_state(
+            &roots,
+            "power",
+            |t| {
+                let s = PowerSettings::parse(t);
+                if s.has_errors() {
+                    Err("power state refused: validation errors".to_string())
+                } else {
+                    Ok(s)
+                }
+            },
+            PowerSettings::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (PowerSettings::default(), Some(e)),
+        };
+        PowerSurface {
+            roots: Some(roots),
+            settings,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> PowerSurface {
+        PowerSurface {
+            roots: None,
+            settings: PowerSettings::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = PowerSurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    /// Energy recommendations audit over a caller-supplied or
+    /// live snapshot: plain findings, nothing is changed.
+    pub fn recommendation_rows(&self, snapshot: &PowerSnapshot) -> Vec<String> {
+        let s = &self.settings;
+        let mut out = vec![format!("battery:{}", snapshot.summary())];
+        if !snapshot.has_battery() {
+            out.push("recommendation:no battery detected; saver and charge-limit settings are stored for when one is present".into());
+        }
+        if s.profile.on_battery == PowerProfile::Performance {
+            out.push(
+                "recommendation:battery profile is Performance; Balanced or Saver extends runtime"
+                    .into(),
+            );
+        }
+        if !s.saver.auto_enable {
+            out.push("recommendation:battery saver auto-enable is off".into());
+        }
+        if s.timeouts.on_battery.sleep_min.is_none() {
+            out.push("recommendation:sleep on battery is set to never".into());
+        }
+        if !s.charge_limit.enabled {
+            out.push("recommendation:charge limit is off; enabling it can slow battery wear on mostly-plugged-in machines".into());
+        }
+        if out.len() == 1 {
+            out.push("recommendation:none; current settings already favour battery life".into());
+        }
+        out.push(
+            "execution:preview only; no profile, timeout or charge setting was applied to the host"
+                .into(),
+        );
+        out
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        self.state_rows_with_snapshot(&read_power_snapshot(None))
+    }
+    pub fn state_rows_with_snapshot(&self, snapshot: &PowerSnapshot) -> Vec<String> {
+        let s = &self.settings;
+        let fmt_timeout =
+            |v: Option<u32>| v.map(|m| m.to_string()).unwrap_or_else(|| "never".into());
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("battery:{}", snapshot.summary()),
+            format!("has_battery:{}", snapshot.has_battery()),
+            format!(
+                "on_ac:{}",
+                snapshot
+                    .on_ac()
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            ),
+            format!("saver_active:{}", s.saver_active(snapshot)),
+            format!("profile_ac:{}", s.profile.on_ac.name()),
+            format!("profile_battery:{}", s.profile.on_battery.name()),
+            format!(
+                "effective_profile:{}",
+                s.profile
+                    .effective(snapshot.on_ac(), s.saver_active(snapshot))
+                    .name()
+            ),
+            format!(
+                "timeout_ac_screen:{}",
+                fmt_timeout(s.timeouts.on_ac.screen_off_min)
+            ),
+            format!(
+                "timeout_ac_sleep:{}",
+                fmt_timeout(s.timeouts.on_ac.sleep_min)
+            ),
+            format!(
+                "timeout_battery_screen:{}",
+                fmt_timeout(s.timeouts.on_battery.screen_off_min)
+            ),
+            format!(
+                "timeout_battery_sleep:{}",
+                fmt_timeout(s.timeouts.on_battery.sleep_min)
+            ),
+            format!("lid_ac:{}", s.buttons.lid_close_ac.name()),
+            format!("lid_battery:{}", s.buttons.lid_close_battery.name()),
+            format!("power_button:{}", s.buttons.power_button.name()),
+            format!("saver_threshold:{}", s.saver.threshold_pct),
+            format!("saver_auto:{}", s.saver.auto_enable),
+            format!("saver_override:{}", s.saver.manual_override.name()),
+            format!("critical_low:{}", s.critical.low_pct),
+            format!("critical_pct:{}", s.critical.critical_pct),
+            format!("critical_action:{}", s.critical.critical_action.name()),
+            format!("charge_limit_enabled:{}", s.charge_limit.enabled),
+            format!("charge_limit_pct:{}", s.charge_limit.limit_pct),
+            format!(
+                "require_sign_in_on_wake:{}",
+                s.timeouts.require_sign_in_on_wake
+            ),
+            format!("dynamic_lock:{}", s.timeouts.dynamic_lock),
+            format!("app_policies:{}", s.app_policies.len()),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for p in &s.app_policies {
+            out.push(format!("app_policy:{}:{}", p.app_id, p.background.name()));
+        }
+        out.push(
+            "backend:stored preference; profile/timeout/button host legs (power-profiles-daemon, logind) are owed, nothing sleeps, hibernates or shuts down here"
+                .into(),
+        );
+        out
+    }
+    pub fn apply(&mut self, action: PowerAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("power write refused: {e}"));
+        }
+        let mut next = self.settings.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            PowerAction::SetProfile { source, profile } => {
+                match source {
+                    PowerSource::Ac => next.profile.on_ac = *profile,
+                    PowerSource::Battery => next.profile.on_battery = *profile,
+                }
+                Ok(format!(
+                    "power profile stored: {} {}",
+                    source.name(),
+                    profile.name()
+                ))
+            }
+            PowerAction::SetTimeout {
+                source,
+                field,
+                minutes,
+            } => {
+                if let Some(m) = minutes {
+                    if !(1..=1440).contains(m) {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "timeout {m} min refused: bound is 1..=1440 or never (never clamped)"
+                        )));
+                    }
+                }
+                let current = next
+                    .timeouts
+                    .for_source(*source)
+                    .get(field)
+                    .ok_or_else(|| {
+                        SurfaceOutcome::refused(format!(
+                            "timeout field {field:?} refused: use dim, screen, lock, sleep or hibernate"
+                        ))
+                    })?;
+                // Longer (or never) is a loosening for lock/screen.
+                let loosens = match (current, minutes) {
+                    (Some(old), Some(new)) => *new > old,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if loosens && !allow_loosen {
+                    return Err(refuse_loosen("power", "timeout lengthen"));
+                }
+                next.timeouts.for_source_mut(*source).set(field, *minutes);
+                Ok(format!(
+                    "timeout stored: {} {field} {}",
+                    source.name(),
+                    minutes
+                        .map(|m| format!("{m} min"))
+                        .unwrap_or_else(|| "never".into())
+                ))
+            }
+            PowerAction::SetButton { which, action } => {
+                match which.as_str() {
+                    "lid-ac" => next.buttons.lid_close_ac = *action,
+                    "lid-battery" => next.buttons.lid_close_battery = *action,
+                    "power" => next.buttons.power_button = *action,
+                    "sleep" => next.buttons.sleep_button = *action,
+                    other => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "button {other:?} refused: use lid-ac, lid-battery, power or sleep"
+                        )))
+                    }
+                }
+                Ok(format!(
+                    "button action stored: {which} {} (logind host leg owed; nothing was triggered)",
+                    action.name()
+                ))
+            }
+            PowerAction::SetSaverThreshold { percent } => {
+                if !(5..=95).contains(percent) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "saver threshold {percent}% refused: bound is 5..=95 (never clamped)"
+                    )));
+                }
+                if *percent < next.saver.threshold_pct && !allow_loosen {
+                    return Err(refuse_loosen("power", "saver threshold lower"));
+                }
+                next.saver.threshold_pct = *percent;
+                Ok(format!("battery saver threshold stored: {percent}%"))
+            }
+            PowerAction::SetSaverAuto { on } => {
+                if !*on && !allow_loosen {
+                    return Err(refuse_loosen("power", "saver auto-enable off"));
+                }
+                next.saver.auto_enable = *on;
+                Ok(format!("battery saver auto-enable stored: {on}"))
+            }
+            PowerAction::SetSaverOverride { value } => {
+                if *value == SaverOverride::ForceOff && !allow_loosen {
+                    return Err(refuse_loosen("power", "saver force-off"));
+                }
+                next.saver.manual_override = *value;
+                Ok(format!("battery saver override stored: {}", value.name()))
+            }
+            PowerAction::SetCritical {
+                low_pct,
+                critical_pct,
+            } => {
+                if !(5..=50).contains(low_pct) || !(2..=20).contains(critical_pct) {
+                    return Err(SurfaceOutcome::refused(
+                        "critical battery percents refused: low 5..=50, critical 2..=20 (never clamped)",
+                    ));
+                }
+                if critical_pct >= low_pct {
+                    return Err(SurfaceOutcome::refused(
+                        "critical battery percent must be below the low percent",
+                    ));
+                }
+                if *critical_pct < next.critical.critical_pct && !allow_loosen {
+                    return Err(refuse_loosen("power", "critical threshold lower"));
+                }
+                next.critical.low_pct = *low_pct;
+                next.critical.critical_pct = *critical_pct;
+                Ok(format!(
+                    "critical battery stored: low {low_pct}%, critical {critical_pct}%"
+                ))
+            }
+            PowerAction::SetChargeLimit { on, percent } => {
+                if !(50..=100).contains(percent) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "charge limit {percent}% refused: bound is 50..=100 (never clamped)"
+                    )));
+                }
+                next.charge_limit.enabled = *on;
+                next.charge_limit.limit_pct = *percent;
+                if next
+                    .charge_limit
+                    .start_threshold_pct
+                    .is_some_and(|start| start >= *percent)
+                {
+                    next.charge_limit.start_threshold_pct = None;
+                }
+                Ok(format!(
+                    "charge limit stored: {on} at {percent}% (firmware/sysfs host leg owed)"
+                ))
+            }
+            PowerAction::SetRequireSignInOnWake { on } => {
+                if !*on && !allow_loosen {
+                    return Err(refuse_loosen("power", "sign-in on wake off"));
+                }
+                next.timeouts.require_sign_in_on_wake = *on;
+                Ok(format!("require sign-in on wake stored: {on}"))
+            }
+            PowerAction::SetDynamicLock { on } => {
+                if !*on && !allow_loosen {
+                    return Err(refuse_loosen("power", "dynamic lock off"));
+                }
+                next.timeouts.dynamic_lock = *on;
+                Ok(format!("dynamic lock stored: {on}"))
+            }
+            PowerAction::SetAppPolicy { app_id, policy } => {
+                if !valid_token(app_id, 128) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "app id {app_id:?} refused: not a plain app token"
+                    )));
+                }
+                if *policy == BackgroundPolicy::Unrestricted && !allow_loosen {
+                    return Err(refuse_loosen("power", "app unrestricted"));
+                }
+                next.set_app_policy(app_id, *policy);
+                Ok(format!(
+                    "app battery policy stored: {app_id} {}",
+                    policy.name()
+                ))
+            }
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        if next.has_errors() {
+            let errors: Vec<String> = next
+                .validate()
+                .into_iter()
+                .filter(|i| i.severity == crate::settings_power::IssueSeverity::Error)
+                .map(|i| format!("{}: {}", i.field, i.message))
+                .collect();
+            return SurfaceOutcome::refused(format!("power write refused: {}", errors.join("; ")));
+        }
+        match &self.roots {
+            None => {
+                self.settings = next;
+                SurfaceOutcome::applied(format!(
+                    "{message}; host power backend leg owed (nothing slept or shut down)"
+                ))
+            }
+            Some(roots) => match write_state_text(roots, "power", &next.to_text()) {
+                Ok(report) => {
+                    self.settings = next;
+                    SurfaceOutcome::applied(format!(
+                        "{message}; saved to {} (atomic, 0600); host power backend leg owed",
+                        report.state_file.display()
+                    ))
+                }
+                Err(e) => SurfaceOutcome::refused(format!("power write refused: {e}")),
+            },
+        }
+    }
+}
+
+// ---- Notifications & focus ----
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FocusAction {
+    SetGlobalEnabled {
+        on: bool,
+    },
+    SetBanners {
+        on: bool,
+    },
+    SetSounds {
+        on: bool,
+    },
+    SetBadges {
+        on: bool,
+    },
+    SetHistory {
+        on: bool,
+        retention_days: u16,
+    },
+    SetGroupByApp {
+        on: bool,
+    },
+    SetAllowCriticalInDnd {
+        on: bool,
+    },
+    SetNewAppPolicy {
+        deny: bool,
+    },
+    SetLockPreview {
+        preview: PreviewVisibility,
+    },
+    SetAppEnabled {
+        app_id: String,
+        on: bool,
+    },
+    SetAppBanner {
+        app_id: String,
+        style: BannerStyle,
+    },
+    SetAppBreakthrough {
+        app_id: String,
+        on: bool,
+    },
+    SetAppMinPriority {
+        app_id: String,
+        priority: Priority,
+    },
+    AddFocusProfile {
+        id: String,
+        kind: FocusKind,
+    },
+    SetFocusAllowCritical {
+        id: String,
+        on: bool,
+    },
+    AllowFocusApp {
+        id: String,
+        app_id: String,
+    },
+    StartFocusSession {
+        id: String,
+        minutes: u32,
+        now_unix: i64,
+    },
+    EndFocusSession,
+    SetManualDnd {
+        minutes: Option<u32>,
+        now_unix: i64,
+    },
+}
+
+pub struct FocusSurface {
+    roots: Option<BackendRoots>,
+    pub settings: NotificationsSettings,
+    pub load_error: Option<String>,
+}
+
+impl FocusSurface {
+    pub fn load() -> FocusSurface {
+        FocusSurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> FocusSurface {
+        let (settings, load_error) = match load_module_state(
+            &roots,
+            "notifications",
+            |t| {
+                NotificationsSettings::from_config_text(t)
+                    .map_err(|errs| format!("notifications state refused: {errs:?}"))
+            },
+            NotificationsSettings::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (NotificationsSettings::default(), Some(e)),
+        };
+        FocusSurface {
+            roots: Some(roots),
+            settings,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> FocusSurface {
+        FocusSurface {
+            roots: None,
+            settings: NotificationsSettings::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = FocusSurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    /// Delivery decision preview for one caller-supplied
+    /// notification; no notification content is read or stored.
+    pub fn decision_rows(
+        &self,
+        app_id: &str,
+        priority: Priority,
+        locked: bool,
+        now_unix: i64,
+    ) -> Vec<String> {
+        let (weekday, minute) = weekday_minute(now_unix, local_tz_offset_secs(now_unix));
+        let weekday = [
+            Weekday::Monday,
+            Weekday::Tuesday,
+            Weekday::Wednesday,
+            Weekday::Thursday,
+            Weekday::Friday,
+            Weekday::Saturday,
+            Weekday::Sunday,
+        ][weekday as usize];
+        let decision = self.settings.evaluate(&NotificationRequest {
+            app_id: app_id.to_string(),
+            priority,
+            unread_count: 1,
+            locked,
+            now_unix,
+            weekday,
+            time: TimeOfDay::from_minutes(minute).unwrap_or(TimeOfDay::new(0, 0).unwrap()),
+        });
+        vec![
+            format!(
+                "delivery:{}:banner={} sound={} badge={} center={} lock={}",
+                app_id,
+                decision.show_banner,
+                decision.play_sound,
+                decision.update_badge,
+                decision.store_in_center,
+                decision.show_on_lock_screen
+            ),
+            format!(
+                "focus:{}",
+                decision
+                    .active_focus_profile_id
+                    .as_deref()
+                    .unwrap_or("none")
+            ),
+            format!(
+                "suppressed:{}",
+                if decision.suppressed.is_empty() {
+                    "none".to_string()
+                } else {
+                    decision
+                        .suppressed
+                        .iter()
+                        .map(|r| r.label())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ),
+            "enforcement:notification daemon leg; this preview delivers nothing".into(),
+        ]
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        let s = &self.settings;
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("global_enabled:{}", s.global.enabled),
+            format!("banners:{}", s.global.banners_enabled),
+            format!("sounds:{}", s.global.sounds_enabled),
+            format!("badges:{}", s.global.badges_enabled),
+            format!("history:{}", s.global.history_enabled),
+            format!("history_retention_days:{}", s.global.history_retention_days),
+            format!("group_by_app:{}", s.global.group_by_app),
+            format!("allow_critical_in_dnd:{}", s.global.allow_critical_in_dnd),
+            format!("new_app_policy:{}", s.global.new_app_policy.label()),
+            format!("lock_preview:{}", s.lock_screen.preview.label()),
+            format!("configured_apps:{}", s.apps.len()),
+            format!("focus_profiles:{}", s.focus.profiles.len()),
+            format!(
+                "focus_session:{}",
+                s.focus
+                    .active_session
+                    .as_ref()
+                    .map(|session| session.profile_id.as_str())
+                    .unwrap_or("none")
+            ),
+            format!(
+                "manual_dnd_until:{}",
+                s.focus
+                    .manual_dnd_until_unix
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "none".into())
+            ),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for app in &s.apps {
+            out.push(format!(
+                "app:{}:{}:{}:breakthrough={}:min={}",
+                app.app_id,
+                app.enabled,
+                app.banner_style.label(),
+                app.breakthrough,
+                app.min_priority.label()
+            ));
+        }
+        for profile in &s.focus.profiles {
+            out.push(format!(
+                "focus_profile:{}:{}:allow_critical={}:allowed_apps={}",
+                profile.id,
+                profile.kind.label(),
+                profile.allow_critical,
+                profile.allowed_app_ids.len()
+            ));
+        }
+        out.push(
+            "backend:stored preference; delivery/focus enforcement is the notification daemon leg, history content is never read here"
+                .into(),
+        );
+        out
+    }
+    pub fn apply(&mut self, action: FocusAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("focus write refused: {e}"));
+        }
+        let mut next = self.settings.clone();
+        let ensure_app =
+            |next: &mut NotificationsSettings, app_id: &str| -> Result<String, SurfaceOutcome> {
+                let id = app_id.trim().to_ascii_lowercase();
+                if !valid_token(&id, 128) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "app id {app_id:?} refused: not a plain app token"
+                    )));
+                }
+                if next.app(&id).is_none() {
+                    next.upsert_app(AppNotificationSettings::new(&id, &id));
+                }
+                Ok(id)
+            };
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            FocusAction::SetGlobalEnabled { on } => {
+                if *on && !next.global.enabled && !allow_loosen {
+                    return Err(refuse_loosen("focus", "notifications enable"));
+                }
+                next.global.enabled = *on;
+                Ok(format!("notifications enabled stored: {on}"))
+            }
+            FocusAction::SetBanners { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("focus", "banners on"));
+                }
+                next.global.banners_enabled = *on;
+                Ok(format!("banners stored: {on}"))
+            }
+            FocusAction::SetSounds { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("focus", "sounds on"));
+                }
+                next.global.sounds_enabled = *on;
+                Ok(format!("notification sounds stored: {on}"))
+            }
+            FocusAction::SetBadges { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("focus", "badges on"));
+                }
+                next.global.badges_enabled = *on;
+                Ok(format!("badges stored: {on}"))
+            }
+            FocusAction::SetHistory { on, retention_days } => {
+                if *retention_days > 365 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "history retention {retention_days} days refused: bound is 0..=365 (never clamped)"
+                    )));
+                }
+                if (*on && !next.global.history_enabled
+                    || *retention_days > next.global.history_retention_days)
+                    && !allow_loosen
+                {
+                    return Err(refuse_loosen("focus", "history widen"));
+                }
+                next.global.history_enabled = *on;
+                next.global.history_retention_days = *retention_days;
+                Ok(format!(
+                    "notification history stored: {on}, retention {retention_days} days (content never read here)"
+                ))
+            }
+            FocusAction::SetGroupByApp { on } => {
+                next.global.group_by_app = *on;
+                Ok(format!("group by app stored: {on}"))
+            }
+            FocusAction::SetAllowCriticalInDnd { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("focus", "critical in do-not-disturb"));
+                }
+                next.global.allow_critical_in_dnd = *on;
+                Ok(format!("critical in do-not-disturb stored: {on}"))
+            }
+            FocusAction::SetNewAppPolicy { deny } => {
+                if !*deny && !allow_loosen {
+                    return Err(refuse_loosen("focus", "new apps allow"));
+                }
+                next.global.new_app_policy = if *deny {
+                    crate::settings_notifications::NewAppPolicy::DenyUntilConfigured
+                } else {
+                    crate::settings_notifications::NewAppPolicy::AllowWithDefaults
+                };
+                Ok(format!(
+                    "new app policy stored: {}",
+                    next.global.new_app_policy.label()
+                ))
+            }
+            FocusAction::SetLockPreview { preview } => {
+                let rank = |p: PreviewVisibility| match p {
+                    PreviewVisibility::Never => 0,
+                    PreviewVisibility::WhenUnlocked => 1,
+                    PreviewVisibility::Always => 2,
+                };
+                if rank(*preview) > rank(next.lock_screen.preview) && !allow_loosen {
+                    return Err(refuse_loosen("focus", "lock preview widen"));
+                }
+                next.lock_screen.preview = *preview;
+                Ok(format!("lock screen preview stored: {}", preview.label()))
+            }
+            FocusAction::SetAppEnabled { app_id, on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("focus", "app notifications enable"));
+                }
+                let id = ensure_app(&mut next, app_id)?;
+                next.app_mut(&id).unwrap().enabled = *on;
+                Ok(format!("app notifications stored: {id} {on}"))
+            }
+            FocusAction::SetAppBanner { app_id, style } => {
+                if *style != BannerStyle::None && !allow_loosen {
+                    return Err(refuse_loosen("focus", "app banner widen"));
+                }
+                let id = ensure_app(&mut next, app_id)?;
+                next.app_mut(&id).unwrap().banner_style = *style;
+                Ok(format!("app banner stored: {id} {}", style.label()))
+            }
+            FocusAction::SetAppBreakthrough { app_id, on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("focus", "app breakthrough"));
+                }
+                let id = ensure_app(&mut next, app_id)?;
+                next.app_mut(&id).unwrap().breakthrough = *on;
+                Ok(format!("app breakthrough stored: {id} {on}"))
+            }
+            FocusAction::SetAppMinPriority { app_id, priority } => {
+                let rank = |p: Priority| match p {
+                    Priority::Low => 0,
+                    Priority::Normal => 1,
+                    Priority::High => 2,
+                    Priority::Critical => 3,
+                };
+                let id = ensure_app(&mut next, app_id)?;
+                if rank(*priority) < rank(next.app(&id).unwrap().min_priority) && !allow_loosen {
+                    return Err(refuse_loosen("focus", "app minimum priority lower"));
+                }
+                next.app_mut(&id).unwrap().min_priority = *priority;
+                Ok(format!(
+                    "app minimum priority stored: {id} {}",
+                    priority.label()
+                ))
+            }
+            FocusAction::AddFocusProfile { id, kind } => {
+                let id = id.trim().to_ascii_lowercase();
+                if !valid_token(&id, 64) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "focus profile id {id:?} refused: not a plain token"
+                    )));
+                }
+                if next.focus.profile(&id).is_some() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "focus profile {id} already exists"
+                    )));
+                }
+                next.focus.profiles.push(FocusProfile::new(&id, &id, *kind));
+                Ok(format!("focus profile stored: {id} {}", kind.label()))
+            }
+            FocusAction::SetFocusAllowCritical { id, on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("focus", "focus allow critical"));
+                }
+                let profile = next
+                    .focus
+                    .profile_mut(id)
+                    .ok_or_else(|| SurfaceOutcome::refused(format!("no focus profile {id:?}")))?;
+                profile.allow_critical = *on;
+                Ok(format!("focus allow-critical stored: {id} {on}"))
+            }
+            FocusAction::AllowFocusApp { id, app_id } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("focus", "focus allowed app"));
+                }
+                let app = app_id.trim().to_ascii_lowercase();
+                if !valid_token(&app, 128) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "app id {app_id:?} refused: not a plain app token"
+                    )));
+                }
+                let profile = next
+                    .focus
+                    .profile_mut(id)
+                    .ok_or_else(|| SurfaceOutcome::refused(format!("no focus profile {id:?}")))?;
+                if !profile.allowed_app_ids.contains(&app) {
+                    profile.allowed_app_ids.push(app.clone());
+                }
+                Ok(format!("focus allowed app stored: {id} {app}"))
+            }
+            FocusAction::StartFocusSession {
+                id,
+                minutes,
+                now_unix,
+            } => {
+                if !(1..=1440).contains(minutes) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "focus session {minutes} min refused: bound is 1..=1440 (never clamped)"
+                    )));
+                }
+                if next.focus.profile(id).is_none() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "no focus profile {id:?}; add one first"
+                    )));
+                }
+                next.focus.active_session = Some(FocusSession {
+                    profile_id: id.trim().to_ascii_lowercase(),
+                    started_unix: *now_unix,
+                    ends_unix: Some(now_unix + i64::from(*minutes) * 60),
+                });
+                Ok(format!(
+                    "focus session stored: {id} for {minutes} min (daemon enforcement leg owed)"
+                ))
+            }
+            FocusAction::EndFocusSession => {
+                if next.focus.active_session.is_some() && !allow_loosen {
+                    return Err(refuse_loosen("focus", "end focus session"));
+                }
+                next.focus.active_session = None;
+                Ok("focus session ended (stored state)".into())
+            }
+            FocusAction::SetManualDnd { minutes, now_unix } => match minutes {
+                Some(m) => {
+                    if !(1..=1440).contains(m) {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "do-not-disturb {m} min refused: bound is 1..=1440 (never clamped)"
+                        )));
+                    }
+                    next.focus.manual_dnd_until_unix = Some(now_unix + i64::from(*m) * 60);
+                    Ok(format!("do not disturb stored: {m} min"))
+                }
+                None => {
+                    if next.focus.manual_dnd_until_unix.is_some() && !allow_loosen {
+                        return Err(refuse_loosen("focus", "do-not-disturb off"));
+                    }
+                    next.focus.manual_dnd_until_unix = None;
+                    Ok("do not disturb cleared (stored state)".into())
+                }
+            },
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        let errors = next.validate();
+        if !errors.is_empty() {
+            return SurfaceOutcome::refused(format!("focus write refused: {errors:?}"));
+        }
+        match &self.roots {
+            None => {
+                self.settings = next;
+                SurfaceOutcome::applied(format!(
+                    "{message}; notification daemon enforcement leg owed"
+                ))
+            }
+            Some(roots) => match write_state_text(roots, "notifications", &next.to_config_text()) {
+                Ok(report) => {
+                    self.settings = next;
+                    SurfaceOutcome::applied(format!(
+                        "{message}; saved to {} (atomic, 0600); daemon enforcement leg owed",
+                        report.state_file.display()
+                    ))
+                }
+                Err(e) => SurfaceOutcome::refused(format!("focus write refused: {e}")),
+            },
+        }
+    }
+}
+
+// ---- Devices ----
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DevicesAction {
+    SetBluetoothEnabled {
+        on: bool,
+    },
+    SetDiscoverable {
+        on: bool,
+    },
+    SetScanTimeout {
+        secs: u16,
+    },
+    SetAutoplayEnabled {
+        on: bool,
+    },
+    SetAutoplay {
+        media: AutoplayMedia,
+        action: AutoplayAction,
+    },
+    SetDefaultDevice {
+        kind: String,
+        id: Option<String>,
+    },
+    SetLetSystemManagePrinter {
+        on: bool,
+    },
+    SetUsbNotifications {
+        on: bool,
+    },
+    SetPenPressure {
+        on: bool,
+    },
+    SetPenLeftHanded {
+        on: bool,
+    },
+    SetCameraIndicator {
+        on: bool,
+    },
+    /// Preview-only plan (pair / test page / scan): never runs.
+    Plan {
+        what: String,
+        id: String,
+    },
+}
+
+pub struct DevicesSurface {
+    roots: Option<BackendRoots>,
+    pub config: DevicesConfig,
+    pub load_error: Option<String>,
+}
+
+impl DevicesSurface {
+    pub fn load() -> DevicesSurface {
+        DevicesSurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> DevicesSurface {
+        let (config, load_error) = match load_module_state(
+            &roots,
+            "devices",
+            |t| {
+                DevicesConfig::parse_checked(t)
+                    .map_err(|errs| format!("devices state refused: {errs:?}"))
+            },
+            DevicesConfig::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (DevicesConfig::default(), Some(e)),
+        };
+        DevicesSurface {
+            roots: Some(roots),
+            config,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> DevicesSurface {
+        DevicesSurface {
+            roots: None,
+            config: DevicesConfig::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = DevicesSurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    /// Preview-only plan rows for pair/test-page/scan. Refuses
+    /// honestly when the inventory has no such device; nothing
+    /// pairs, connects, prints or scans.
+    pub fn plan_rows(&self, what: &str, id: &str, snapshot: &DevicesSnapshot) -> Vec<String> {
+        let known = match what {
+            "pair" => !snapshot.adapters.is_empty(),
+            "test-page" => snapshot.printers.iter().any(|d| d.id == id),
+            "scan" => snapshot.scanners.iter().any(|d| d.id == id),
+            _ => false,
+        };
+        if !matches!(what, "pair" | "test-page" | "scan") {
+            return vec![
+                format!("plan_refused:unknown plan {what:?}; use pair, test-page or scan"),
+                "execution:preview only; nothing paired, printed or scanned".into(),
+            ];
+        }
+        if what == "pair" && snapshot.adapters.is_empty() {
+            return vec![
+                "plan_refused:no Bluetooth adapter in inventory; pairing unavailable (no radio state invented)".into(),
+                "execution:preview only; nothing paired, printed or scanned".into(),
+            ];
+        }
+        if !known {
+            return vec![
+                format!("plan_refused:{what} target {id:?} is not in the device inventory"),
+                "execution:preview only; nothing paired, printed or scanned".into(),
+            ];
+        }
+        vec![
+            format!(
+                "plan:{what} {id} would run through the host device backend with user confirmation (pairing secrets are host-only and never pass through this surface)"
+            ),
+            "execution:preview only; nothing paired, printed or scanned".into(),
+        ]
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        self.state_rows_with_snapshot(&crate::settings_devices::snapshot())
+    }
+    pub fn state_rows_with_snapshot(&self, snapshot: &DevicesSnapshot) -> Vec<String> {
+        let c = &self.config;
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("bluetooth_enabled:{}", c.bluetooth_enabled),
+            format!("bluetooth_discoverable:{}", c.bluetooth_discoverable),
+            format!("bluetooth_adapters:{}", snapshot.adapters.len()),
+            format!("bluetooth_blocked:{}", snapshot.bluetooth_blocked()),
+            format!("scan_timeout_secs:{}", c.bluetooth_scan_timeout_secs),
+            format!("usb_devices:{}", snapshot.usb_devices.len()),
+            format!("printers:{}", snapshot.printers.len()),
+            format!("scanners:{}", snapshot.scanners.len()),
+            format!("cameras:{}", snapshot.cameras.len()),
+            format!("pens:{}", snapshot.pens.len()),
+            format!(
+                "default_printer:{}",
+                c.default_printer_id.as_deref().unwrap_or("system")
+            ),
+            format!(
+                "default_scanner:{}",
+                c.default_scanner_id.as_deref().unwrap_or("first-available")
+            ),
+            format!(
+                "default_camera:{}",
+                c.default_camera_id.as_deref().unwrap_or("first-available")
+            ),
+            format!(
+                "default_pen:{}",
+                c.default_pen_id.as_deref().unwrap_or("first-available")
+            ),
+            format!("autoplay_enabled:{}", c.autoplay_enabled),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for media in AutoplayMedia::ALL {
+            out.push(format!(
+                "autoplay:{}:{}",
+                media.id(),
+                c.autoplay_for(media).id()
+            ));
+        }
+        for note in snapshot.notes.iter().take(3) {
+            out.push(format!("inventory_note:{note}"));
+        }
+        out.push(
+            "backend:stored preference plus read-only sysfs inventory; no pairing, connecting, printing, scanning or ejecting happens here"
+                .into(),
+        );
+        out
+    }
+    pub fn apply(&mut self, action: DevicesAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("devices write refused: {e}"));
+        }
+        if let DevicesAction::Plan { what, id } = &action {
+            let rows = self.plan_rows(what, id, &crate::settings_devices::snapshot());
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            return if refused {
+                SurfaceOutcome::refused(rows.join("; "))
+            } else {
+                SurfaceOutcome::applied(rows.join("; "))
+            };
+        }
+        let mut next = self.config.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            DevicesAction::SetBluetoothEnabled { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("devices", "bluetooth enable"));
+                }
+                next.bluetooth_enabled = *on;
+                if !*on {
+                    next.bluetooth_discoverable = false;
+                }
+                Ok(format!(
+                    "bluetooth enabled stored: {on} (radio host leg owed; nothing was powered or paired)"
+                ))
+            }
+            DevicesAction::SetDiscoverable { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("devices", "discoverable on"));
+                }
+                if *on && !next.bluetooth_enabled {
+                    return Err(SurfaceOutcome::refused(
+                        "discoverable refused: Bluetooth is stored off",
+                    ));
+                }
+                next.bluetooth_discoverable = *on;
+                Ok(format!("bluetooth discoverable stored: {on}"))
+            }
+            DevicesAction::SetScanTimeout { secs } => {
+                if !(10..=120).contains(secs) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "scan timeout {secs}s refused: bound is 10..=120 (never clamped)"
+                    )));
+                }
+                next.bluetooth_scan_timeout_secs = *secs;
+                Ok(format!("bluetooth scan timeout stored: {secs}s"))
+            }
+            DevicesAction::SetAutoplayEnabled { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("devices", "autoplay enable"));
+                }
+                next.autoplay_enabled = *on;
+                Ok(format!("autoplay enabled stored: {on}"))
+            }
+            DevicesAction::SetAutoplay { media, action } => {
+                if action.runs_without_asking() && !allow_loosen {
+                    return Err(refuse_loosen("devices", "autoplay run-without-asking"));
+                }
+                next.set_autoplay(*media, *action);
+                Ok(format!("autoplay stored: {} {}", media.id(), action.id()))
+            }
+            DevicesAction::SetDefaultDevice { kind, id } => {
+                if let Some(id) = id {
+                    if !valid_device_id(id) {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "device id {id:?} refused: not a plain device id"
+                        )));
+                    }
+                }
+                match kind.as_str() {
+                    "printer" => next.default_printer_id = id.clone(),
+                    "scanner" => next.default_scanner_id = id.clone(),
+                    "camera" => next.default_camera_id = id.clone(),
+                    "pen" => next.default_pen_id = id.clone(),
+                    "bluetooth-audio" => next.default_bluetooth_audio_id = id.clone(),
+                    other => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "default kind {other:?} refused: use printer, scanner, camera, pen or bluetooth-audio"
+                        )))
+                    }
+                }
+                Ok(format!(
+                    "default {kind} stored: {} (inventory not probed for the write; a missing device falls back at use time)",
+                    id.as_deref().unwrap_or("system/first-available")
+                ))
+            }
+            DevicesAction::SetLetSystemManagePrinter { on } => {
+                next.let_system_manage_printer = *on;
+                Ok(format!("let system manage printer stored: {on}"))
+            }
+            DevicesAction::SetUsbNotifications { on } => {
+                next.show_usb_notifications = *on;
+                Ok(format!("usb notifications stored: {on}"))
+            }
+            DevicesAction::SetPenPressure { on } => {
+                next.pen_pressure_enabled = *on;
+                Ok(format!("pen pressure stored: {on}"))
+            }
+            DevicesAction::SetPenLeftHanded { on } => {
+                next.pen_left_handed = *on;
+                Ok(format!("pen left-handed stored: {on}"))
+            }
+            DevicesAction::SetCameraIndicator { on } => {
+                if !*on && !allow_loosen {
+                    return Err(refuse_loosen("devices", "camera indicator off"));
+                }
+                next.camera_privacy_indicator = *on;
+                Ok(format!("camera privacy indicator stored: {on}"))
+            }
+            DevicesAction::Plan { .. } => unreachable!("handled above"),
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        let report = next.validate();
+        if !report.is_valid() {
+            return SurfaceOutcome::refused(format!("devices write refused: {:?}", report.errors));
+        }
+        match &self.roots {
+            None => {
+                self.config = next;
+                SurfaceOutcome::applied(format!(
+                    "{message}; host device backend leg owed (nothing paired or connected)"
+                ))
+            }
+            Some(roots) => match write_state_text(roots, "devices", &next.to_text()) {
+                Ok(report) => {
+                    self.config = next;
+                    SurfaceOutcome::applied(format!(
+                        "{message}; saved to {} (atomic, 0600); host device backend leg owed",
+                        report.state_file.display()
+                    ))
+                }
+                Err(e) => SurfaceOutcome::refused(format!("devices write refused: {e}")),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6824,6 +8405,212 @@ mod tests {
             number: "555-0100".into(),
         });
         assert!(rows.iter().any(|r| r.starts_with("dial_refused:")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sound_power_focus_devices_surfaces_persist_and_tighten_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-surfaces-next17-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let roots = BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.join("config"),
+        };
+        // Sound: bounds refuse, mic loosening is user-only.
+        let mut sound = SoundSurface::with_roots(roots.clone());
+        assert!(sound
+            .apply(SoundAction::SetMasterVolume { percent: 55 }, true)
+            .is_applied());
+        assert_eq!(
+            sound
+                .apply(SoundAction::SetMasterVolume { percent: 101 }, true)
+                .status,
+            SurfaceStatus::Refused,
+            "bounds refused, not clamped"
+        );
+        assert!(sound
+            .apply(
+                SoundAction::SetMicAccess {
+                    mode: MicAccessMode::DenyAll
+                },
+                false
+            )
+            .is_applied());
+        assert_eq!(
+            sound
+                .apply(
+                    SoundAction::SetMicAccess {
+                        mode: MicAccessMode::AllowWithPerAppPermission
+                    },
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not loosen mic access"
+        );
+        assert!(sound
+            .decision_rows("mail")
+            .iter()
+            .any(|r| r.contains("denied by policy")));
+        assert_eq!(
+            SoundSurface::with_roots(roots.clone())
+                .settings
+                .master_volume
+                .percent,
+            55,
+            "persisted through backend state file"
+        );
+        // Power: saver threshold tighten-only, timeout bounds.
+        let mut power = PowerSurface::with_roots(roots.clone());
+        assert!(power
+            .apply(PowerAction::SetSaverThreshold { percent: 30 }, false)
+            .is_applied());
+        assert_eq!(
+            power
+                .apply(PowerAction::SetSaverThreshold { percent: 10 }, false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert_eq!(
+            power
+                .apply(
+                    PowerAction::SetTimeout {
+                        source: PowerSource::Battery,
+                        field: "sleep".into(),
+                        minutes: Some(9999),
+                    },
+                    true
+                )
+                .status,
+            SurfaceStatus::Refused
+        );
+        let no_battery = PowerSnapshot::unavailable("test fixture");
+        assert!(power
+            .recommendation_rows(&no_battery)
+            .iter()
+            .any(|r| r.contains("no battery")));
+        assert_eq!(
+            PowerSurface::with_roots(roots.clone())
+                .settings
+                .saver
+                .threshold_pct,
+            30
+        );
+        // Focus: breakthrough/session rules, decision preview.
+        let mut focus = FocusSurface::with_roots(roots.clone());
+        assert!(focus
+            .apply(
+                FocusAction::AddFocusProfile {
+                    id: "work".into(),
+                    kind: FocusKind::Work
+                },
+                true
+            )
+            .is_applied());
+        assert!(focus
+            .apply(
+                FocusAction::StartFocusSession {
+                    id: "work".into(),
+                    minutes: 45,
+                    now_unix: 1_800_000_000,
+                },
+                false
+            )
+            .is_applied());
+        assert_eq!(
+            focus.apply(FocusAction::EndFocusSession, false).status,
+            SurfaceStatus::Refused,
+            "agent may not end a focus session"
+        );
+        assert_eq!(
+            focus
+                .apply(
+                    FocusAction::SetAppBreakthrough {
+                        app_id: "mail".into(),
+                        on: true
+                    },
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert!(focus
+            .decision_rows("mail", Priority::Normal, false, 1_800_000_100)
+            .iter()
+            .any(|r| r.starts_with("delivery:mail:")));
+        assert_eq!(
+            FocusSurface::with_roots(roots.clone())
+                .settings
+                .focus
+                .profiles
+                .len(),
+            1
+        );
+        // Devices: autoplay/discoverable tighten-only, plan honesty.
+        let mut devices = DevicesSurface::with_roots(roots.clone());
+        assert_eq!(
+            devices
+                .apply(DevicesAction::SetDiscoverable { on: true }, false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert_eq!(
+            devices
+                .apply(
+                    DevicesAction::SetAutoplay {
+                        media: AutoplayMedia::RemovableDrive,
+                        action: AutoplayAction::OpenFolder,
+                    },
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not set run-without-asking autoplay"
+        );
+        assert!(devices
+            .apply(
+                DevicesAction::SetAutoplay {
+                    media: AutoplayMedia::RemovableDrive,
+                    action: AutoplayAction::DoNothing,
+                },
+                false
+            )
+            .is_applied());
+        let empty = DevicesSnapshot::default();
+        assert!(devices
+            .plan_rows("pair", "", &empty)
+            .iter()
+            .any(|r| r.starts_with("plan_refused:no Bluetooth adapter")));
+        assert!(devices
+            .plan_rows("test-page", "ghost", &empty)
+            .iter()
+            .any(|r| r.starts_with("plan_refused:")));
+        assert_eq!(
+            DevicesSurface::with_roots(roots.clone())
+                .config
+                .autoplay_removable_drive,
+            AutoplayAction::DoNothing
+        );
+        // Corrupt state refuses writes and is preserved.
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "sound"),
+            "master_volume_percent=999\n",
+        )
+        .unwrap();
+        let mut corrupt = SoundSurface::with_roots(roots.clone());
+        assert!(corrupt.load_error.is_some());
+        assert_eq!(
+            corrupt
+                .apply(SoundAction::SetMuted { on: true }, true)
+                .status,
+            SurfaceStatus::Refused
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
