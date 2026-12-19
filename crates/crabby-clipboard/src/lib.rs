@@ -108,7 +108,20 @@
 //! Sensitive entries are excluded from every Leap-19
 //! subsystem before any scanning, with no withheld count
 //! reported and sensitivity/parse work charged against
-//! byte budgets before scanning.
+//! byte budgets before scanning, and Leap-20 depth:
+//! git-log inventory (subjects/authors never stored),
+//! Dockerfile lint (RUN bodies and ENV/ARG values never
+//! stored, secret-shaped keys refuse the input),
+//! semantic-version range algebra (caret/tilde/x/hyphen
+//! ranges, intersection, prerelease admission), SPDX
+//! license-expression parsing with minimal satisfying
+//! sets and allow-list evaluation, SVG inventory (text
+//! and reference values never stored), and BibTeX
+//! inventory (titles/authors/identifier values never
+//! stored). Sensitive entries are excluded from every
+//! Leap-20 subsystem before any scanning, with no
+//! withheld count reported and sensitivity/parse work
+//! charged against byte budgets before scanning.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -151,6 +164,7 @@ pub mod leap16;
 pub mod leap17;
 pub mod leap18;
 pub mod leap19;
+pub mod leap20;
 pub mod lineage;
 pub mod markdown;
 pub mod metrics;
@@ -499,4 +513,22 @@ pub use leap19::{
     MAX_LEAP19_ENTRIES, MAX_LEAP19_EXAMINED, MAX_LEAP19_LISTED, MAX_LEAP19_PARSE_BYTES,
     MAX_LEAP19_SCAN_BYTES, MAX_LEAP19_SENSITIVITY_SCAN_BYTES, MAX_MANIFEST_DEPS,
     MAX_NGRAM_DISTINCT, MAX_NGRAM_TOKENS, MAX_REGEX_CHARS, MAX_REGEX_DEPTH, MAX_SHORTCUT_CHORDS,
+};
+
+pub use leap20::{
+    bib_census_history, bib_report_entry, bib_report_text, bib_summary_lines,
+    docker_census_history, docker_report_entry, docker_report_text, docker_summary_lines,
+    git_log_census_history, git_log_report_entry, git_log_report_text, git_log_summary_lines,
+    parse_sem_version, semver_census_history, semver_range_intersect_text,
+    semver_range_report_entry, semver_range_report_text, semver_satisfies_text,
+    semver_summary_lines, spdx_census_history, spdx_evaluate_text, spdx_report_entry,
+    spdx_report_text, spdx_summary_lines, svg_census_history, svg_report_entry, svg_report_text,
+    svg_summary_lines, BibCensus, BibFindingKind, BibHit, BibReport, DockerCensus,
+    DockerFindingKind, DockerHit, DockerReport, DockerStage, GitCensus, GitFindingKind, GitHit,
+    GitLogReport, SemVersion, SemverCensus, SemverHit, SemverRangeReport, SpdxCensus, SpdxClass,
+    SpdxHit, SpdxReport, SvgCensus, SvgFindingKind, SvgHit, SvgReport, MAX_BIB_ENTRIES,
+    MAX_DOCKER_INSTRUCTIONS, MAX_GIT_COMMITS, MAX_LEAP20_ENTRIES, MAX_LEAP20_EXAMINED,
+    MAX_LEAP20_LISTED, MAX_LEAP20_PARSE_BYTES, MAX_LEAP20_SCAN_BYTES,
+    MAX_LEAP20_SENSITIVITY_SCAN_BYTES, MAX_RANGE_ALTERNATIVES, MAX_RANGE_COMPARATORS,
+    MAX_SPDX_CHOICES, MAX_SPDX_NODES, MAX_SVG_ELEMENTS, MAX_SVG_PATH_COMMANDS,
 };
