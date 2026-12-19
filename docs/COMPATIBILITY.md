@@ -31,7 +31,7 @@ gaming import <settings.txt> [--program <exe>] |
   vm guest <registry.txt> <name> plan |
   status [--status-file PATH] |
   serve [--execute] [guest-agent serve flags...] |
-  learn show|consent|record-failure|record-success|recommend|
+  learn show|status|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
 spawns. `open --execute` (the `.desktop` association target)
@@ -76,7 +76,24 @@ refuse to launch, and `assoc decide` stays decision-only.
   recording is opt-in (`learn consent <store> on`; a missing
   store records nothing and `record-*` exits 1 saying so),
   per-program exclusion, forget/prune erasure, and `recommend`
-  ranking detected runtimes from the recorded history. Saves are
+  ranking detected runtimes from the recorded history.
+  `learn status <store> [--program KEY]` is the read-only
+  consistency check `show` is not: it flags history retained
+  while consent is off, future/pre-epoch timestamps, exact
+  duplicate records, duplicate success entries, excluded
+  programs still holding history, and stored keys no lookup can
+  match as problems, and very stale records (365+ days, with the
+  `prune` remedy), mixed success+failure history, and bare
+  exclusions as warnings. With `--program` it also resolves that
+  program's per-runtime failures/successes/score and the
+  recommendation summary; an unknown program is rc1 with the
+  `learn show` remedy. A missing store is rc1 and never created,
+  corrupt lines are warned and block readiness, malformed
+  arguments are rc2 before the file is read, and rc0 means
+  exactly the final `learn status: ready` line — stored text is
+  control-escaped so it cannot forge that line, and stderr
+  signatures are reported as counts/lengths only, never printed.
+  Saves are
   atomic (temp file + rename), owner-only (0600), refuse a
   symlinked target or symlinked parent directory (shared guard
   across the compat text stores: learning, profiles, gaming,

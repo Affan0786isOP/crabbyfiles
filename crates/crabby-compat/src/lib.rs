@@ -41,6 +41,7 @@ pub mod guest_serve_status;
 pub mod guest_transport;
 pub mod hyprland_window_control;
 pub mod launch;
+pub mod learn_status;
 pub mod learning;
 pub mod lifecycle;
 pub mod looking_glass;
@@ -109,9 +110,13 @@ pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
     RuntimeChoice,
 };
+pub use learn_status::{
+    assess_learn_status, escape_stored_text, LearnStatus, ProgramStatus, RuntimeHistory,
+    STALE_AFTER_DAYS,
+};
 pub use learning::{
     classify_failure, load_store_file, program_key, save_store_file, FailureKind, FailureRecord,
-    FailureStore, LearningConsent, Recommendation, Suggestion, MAX_STORE_BYTES,
+    FailureStore, LearningConsent, Recommendation, Suggestion, MAX_SIGNATURE_LEN, MAX_STORE_BYTES,
 };
 pub use lifecycle::{
     load_ledger_file, observed_state, save_ledger_file, LifecycleLedger, LifecycleState,
