@@ -10,7 +10,7 @@ prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
 assoc status|install|uninstall --config-dir DIR [--execute] |
 image inspect <disk> | media inspect <install.iso> |
-profile templates | profile list|resolve|add-template|remove <store.txt> |
+profile templates | profile list|show|resolve|add-template|remove <store.txt> |
 vm registry list|add|remove|show <registry.txt> |
 vm-plan [name] [--guest windows|linux] | vm-plan --registry <registry.txt> <name>
 [--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
@@ -252,6 +252,19 @@ refuse to launch, and `assoc decide` stays decision-only.
   symlink/non-file refused); `profile list|resolve` are read-only
   and never create the file, `add-template` copies a template in
   under an optional new id/name, `remove` edits the store only.
+  `profile show <store.txt> <id> [--prefix-registry FILE]` is
+  likewise read-only: arguments are validated before either file
+  is read, a missing store or registry exits 1 and is never
+  created, and corrupt lines are warned and skipped. It prints
+  one profile's readiness — its pinned runtime checked against
+  filesystem detection, its managed prefix checked against the
+  registry when one is named (present with its inspected health,
+  or missing from the registry; without `--prefix-registry` a
+  pinned prefix is reported as not checked) — ending
+  `ready: yes|no`, with exit 0 only when ready. Honest limits:
+  detection is presence-only (an executable exists; nothing is
+  run), so `ready: yes` is not proof the program launches, and
+  env values are withheld from the output, never printed.
   Resolution prints provenance and launches nothing on its
   own; `run`/`open --profile-store` apply the resolved
   profile as described above.
