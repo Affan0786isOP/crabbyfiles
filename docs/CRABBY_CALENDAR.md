@@ -13,10 +13,22 @@ grant read directly from the shared OS keychain
 Mail; rotation written back, revoked grants deleted, env
 refresh token only as session fallback), cached with
 rotation tracking; Microsoft accounts sync over Microsoft
-Graph instead (`src/graph.rs`: calendarView window merge by
-Graph id, no CalDAV endpoint exists for Microsoft 365, no
-delta token persisted yet); mock/loopback-tested, no live
-provider proof yet),
+Graph instead (`src/graph.rs`: no CalDAV endpoint exists for
+Microsoft 365; Leap-22 delta sync persists the
+`@odata.deltaLink` bound to account + Graph calendar +
+local calendar + window, spends it host-pinned for
+changes/`@removed` tombstones only, and falls back to an
+honest full resync with in-window pruning on token expiry
+(410/`syncStateNotFound`), window roll, or binding
+mismatch; GUI create/edit/delete in the Microsoft-mapped
+calendar queues persisted pending writes — delete needs a
+confirming second click — replayed in order at the start
+of a sync round, re-keying created events to `graph:<id>`,
+keeping the queue intact on 401/403/429/5xx/transport
+failure with the server delay surfaced, and dropping
+already-gone 404 writes with a warning; a write is only
+reported sent after Graph accepts it); mock-tested, no
+live provider proof yet),
 scheduling
 assistant, availability and conflict planning, sharing/RSVP,
 and a semantic agent facade. Pure Rust; the binary renders
@@ -89,4 +101,4 @@ PARTICIPANT: `crates/crabby-calendar/src/participant.rs` parses/writes RFC 9073 
 
 VALARM extensions: `crates/crabby-calendar/src/alarm_ext.rs` parses/writes RFC 9074 ACKNOWLEDGED, PROXIMITY and RELATED-TO (snooze) alarms and plans delivery (acknowledged never re-fires, proximity never fires on time alone, snooze cycles invalid). Library/planner only; no location source, OS notification, GUI surface, or CalDAV server proof yet.
 
-JSCalendar: `crates/crabby-calendar/src/jscalendar.rs` converts RFC 8984 Event/Task/Group JSON to and from the local event model (recurrence rules/overrides, participants with participation status, locations, links, keywords, alerts, free/busy, all-day), with an explicit loss list for fields with no local equivalent (privacy, color, relatedTo, rscale/skip, task progress, extra locations/rules) and a top-level patch planner for JMAP-for-Calendars style updates. Library only: no transport, GUI import/export surface, or real-server proof yet.
+JSCalendar: `crates/crabby-calendar/src/jscalendar.rs` converts RFC 8984 Event/Task/Group JSON to and from the local event model (recurrence rules/overrides, participants with participation status, locations, links, keywords, alerts, free/busy, all-day), with an explicit loss list for fields with no local equivalent (privacy, color, relatedTo, rscale/skip, task progress, extra locations/rules) and a top-level patch planner for JMAP-for-Calendars style updates. Leap-22 surfaces it: `--jscalendar in.json` imports (bounded, dedupe by id, losses printed; merges+persist with `--store`, in-memory alone), `--export-jscalendar out.json` exports per-calendar Groups, and the agent facade gains gated `import_jscalendar` (always confirms, additive, losses as warnings) / `export_jscalendar` (details grant, audited) verbs. Still no JMAP transport or real-server proof.

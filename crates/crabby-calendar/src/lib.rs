@@ -184,10 +184,14 @@ pub use exceptions::{
 };
 pub use graph::{
     create_event as graph_create_event, delete_event as graph_delete_event,
-    fetch_calendar_view as graph_fetch_calendar_view, graph_error,
-    list_calendars as graph_list_calendars, merge_graph_fetch, update_event as graph_update_event,
-    GraphCalendar, GraphFetch, GraphMergeReport, GraphResponse, GraphTransport,
-    HttpsGraphTransport, GRAPH_BASE, GRAPH_CALENDAR_SCOPE,
+    fetch_calendar_delta as graph_fetch_calendar_delta,
+    fetch_calendar_view as graph_fetch_calendar_view, graph_error, is_delta_expired_response,
+    list_calendars as graph_list_calendars, local_event_to_graph_json, merge_graph_fetch,
+    merge_graph_fetch_full, replay_graph_writes, update_event as graph_update_event, GraphCalendar,
+    GraphDeltaFetch, GraphDeltaState, GraphEnqueueOutcome, GraphFetch, GraphMergeReport,
+    GraphPendingWrite, GraphReplayReport, GraphResponse, GraphTransport, GraphWriteError,
+    GraphWriteQueue, HttpsGraphTransport, GRAPH_BASE, GRAPH_CALENDAR_SCOPE,
+    MAX_GRAPH_PENDING_WRITES,
 };
 pub use i18n::LocaleNames;
 pub use ics::{

@@ -238,6 +238,16 @@ app, the testing still owed before the app can be called done.
 
 ### Calendar (chief)
 
+- [ ] Mail/Calendar Leap-22 live proof: real Microsoft
+      account delta sync (initial + incremental +
+      tombstone + expired-token resync), GUI
+      create/edit/delete replay incl. offline queue across
+      restart, 429 throttling behavior; JSCalendar
+      import/export against a real JMAP-for-Calendars
+      server file. VM proof: scripted-transport tests
+      only (crabby-calendar 333 lib + 21 bin + 3
+      integration), graph-queue screenshots
+      Light/Dark/Glass.
 - [ ] Standard end gate for the completed app (whole-app run
       2026-12-17: gate evidence in its PR; this box checks
       only when CI + cross-review land)
