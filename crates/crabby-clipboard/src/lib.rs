@@ -27,7 +27,12 @@
 //! index (shingling, SimHash, MinHash, LSH), interchange
 //! formats (CF_HTML, uri-list, image containers), and a
 //! redaction vault (checksum-validated spans, reversible
-//! tokens that never store originals).
+//! tokens that never store originals), and Leap-9 depth:
+//! smart paste planning per destination (terminal/formula/
+//! tracking/bidi safety, multi-entry sequences), grid
+//! profiling/rendering/reshaping over structured tables,
+//! and value conversion (colours with WCAG contrast,
+//! dates/durations, URL dissection, unit quantities).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -44,15 +49,18 @@ pub mod announce;
 pub mod bundle;
 pub mod codec;
 pub mod collections;
+pub mod convert;
 pub mod exchange;
 pub mod fingerprint;
 pub mod forensics;
+pub mod grid;
 pub mod i18n;
 pub mod insights;
 pub mod interchange;
 pub mod metrics;
 pub mod mime;
 pub mod model;
+pub mod paste;
 pub mod persist;
 pub mod rich;
 pub mod share;
@@ -62,9 +70,22 @@ pub mod vault;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, EntryView, InsightsBundle};
+pub use convert::{
+    color_report, color_report_for_entry, contrast_ratio, convert_entry_value, convert_quantity,
+    datetime_report, datetime_report_for_entry, detect_value_kind, format_duration,
+    format_duration_iso8601, format_iso8601, format_long_date, parse_color, parse_datetime,
+    parse_duration, parse_quantity, parse_url, quantity_report, quantity_report_for_entry,
+    url_report, url_report_for_entry, wcag_grade, ColorReport, DatetimeReport, Dimension, Quantity,
+    QuantityReport, Rgba, UrlParts, UrlReport, ValueKind, MAX_VALUE_BYTES,
+};
 pub use exchange::{
     export_history, import_into, ExportFormat, ExportOutcome, ImportReport, MAX_IMPORT_BYTES,
     MAX_IMPORT_ENTRIES,
+};
+pub use grid::{
+    convert_entry_grid, dedupe_grid, grid_to_aligned_text, grid_to_html, grid_to_json_records,
+    parse_grid_number, profile_grid, render_grid, select_grid_columns, sort_grid, transpose_grid,
+    GridColumnProfile, GridColumnType, GridConversion, GridFormat, MAX_GRID_OUTPUT_BYTES,
 };
 pub use insights::{
     conversion_report_for_entry, explain_match, explain_query, history_report,
@@ -78,6 +99,11 @@ pub use model::{
     classify, demo_history, looks_sensitive, masked_preview, relative_time, AddOutcome, Entry,
     EntryKind, History, HistoryStats, RetentionPolicy, Source, DEFAULT_BYTE_BUDGET,
     MAX_ENTRY_BYTES,
+};
+pub use paste::{
+    plan_paste, plan_paste_sequence, plan_paste_text, strip_ansi_escapes, strip_tracking_params,
+    PastePlan, PasteRisk, PasteSequenceOptions, PasteSequencePlan, PasteTarget, PasteWarning,
+    SequenceSeparator, MAX_PASTE_BYTES, MAX_SEQUENCE_ENTRIES,
 };
 pub use persist::{
     backup_path, deserialize_history, deserialize_history_with_report, load_history,
