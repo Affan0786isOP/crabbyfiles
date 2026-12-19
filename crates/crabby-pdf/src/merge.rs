@@ -623,6 +623,11 @@ pub fn parse_page_groups(text: &str, page_count: usize) -> Result<Vec<Vec<usize>
         return err("document has no pages");
     }
     let mut groups = Vec::new();
+    // Aggregate selected pages across all groups: per-group
+    // and per-output caps alone still allow 1000 groups of
+    // 10000 repeated pages from a short range string, and
+    // split would build every one of those outputs.
+    let mut total_selected = 0usize;
     for term in text.split(',') {
         let term = term.trim();
         if term.is_empty() {
@@ -643,6 +648,13 @@ pub fn parse_page_groups(text: &str, page_count: usize) -> Result<Vec<Vec<usize>
             if a == 0 || b == 0 || a > page_count || b > page_count {
                 return err(format!("page range {term:?} outside 1..={page_count}"));
             }
+            let count = a.abs_diff(b) + 1;
+            total_selected = total_selected.saturating_add(count);
+            if total_selected > MAX_MERGE_PAGES {
+                return err(format!(
+                    "split selection exceeds {MAX_MERGE_PAGES} total pages"
+                ));
+            }
             if a <= b {
                 (a - 1..b).collect()
             } else {
@@ -654,6 +666,12 @@ pub fn parse_page_groups(text: &str, page_count: usize) -> Result<Vec<Vec<usize>
                 .map_err(|_| MergeError(format!("bad page number {term:?}")))?;
             if p == 0 || p > page_count {
                 return err(format!("page {p} outside 1..={page_count}"));
+            }
+            total_selected = total_selected.saturating_add(1);
+            if total_selected > MAX_MERGE_PAGES {
+                return err(format!(
+                    "split selection exceeds {MAX_MERGE_PAGES} total pages"
+                ));
             }
             vec![p - 1]
         };
@@ -826,5 +844,24 @@ mod tests {
         assert!(out.contains("(see 3 0 R)"), "{out}");
         assert!(out.contains("/Next 9 0 R"), "{out}");
         assert!(out.contains("stream\n3 0 R\nendstream"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+
+    #[test]
+    fn proof5_split_groups_aggregate_page_cap() {
+        // Each group is individually at the per-group cap, but
+        // repeating it multiplies selected pages (and split
+        // output work) far past any single-document bound.
+        let text = vec!["1-10000"; 20].join(",");
+        assert!(
+            parse_page_groups(&text, 10_000).is_err(),
+            "aggregate split selection unbounded"
+        );
+        // A legitimate full split at the cap still parses.
+        assert!(parse_page_groups("1-5000,5001-10000", 10_000).is_ok());
     }
 }

@@ -12,7 +12,8 @@
 //! Design constraints, matching the rest of this crate:
 //!
 //! * `no_std`, allocation-free, `forbid(unsafe_code)`. The buddy tree
-//!   metadata (2 bits per tree node) lives in caller-provided storage
+//!   metadata (2 state bits plus a 5-bit subtree-maximum-free-order
+//!   summary per tree node) lives in caller-provided storage
 //!   (`&mut [u64]`), because at the point a kernel needs a frame
 //!   allocator it cannot allocate its own metadata, and writing free
 //!   lists into the frames themselves would need raw pointers. The
@@ -34,10 +35,11 @@
 //!   layout; that is follow-up work, not done here).
 //! * **No locking.** Single-CPU prototype; interrupt-context
 //!   allocation would need a lock or a per-CPU cache first.
-//! * **Metadata cost** is 2 bits per tree node, i.e. roughly 4 bits
-//!   per managed frame (~0.012% of RAM): a 256 MiB span (order 16)
-//!   needs 32 KiB of storage, a 1 GiB span (order 18, the maximum)
-//!   needs 128 KiB.
+//! * **Metadata cost** is 7 bits per tree node, i.e. roughly 14 bits
+//!   per managed frame (~0.04% of RAM): a 256 MiB span (order 16)
+//!   needs 112 KiB of storage, a 1 GiB span (order 18, the maximum)
+//!   needs 448 KiB. The summary is what makes `allocate`'s
+//!   first-fit search O(MAX_ORDER) instead of a tree walk.
 
 use crate::memmap::{align_up, MemoryKind, MemoryRegion, LOW_MEMORY_RESERVE_END, PAGE_SIZE};
 
@@ -53,16 +55,26 @@ pub const MAX_ORDER: u32 = 18;
 /// first (see [`crate::memmap::sanitize`]).
 pub const MAX_MEMORY_REGIONS: usize = 4096;
 
+/// Words of 2-bit node states for a span of `2^order` frames.
+const fn state_words(order: u32) -> usize {
+    let nodes = (1usize << (order + 1)) - 1;
+    nodes.div_ceil(32)
+}
+
 /// Number of `u64` storage words needed to manage a span of
-/// `2^order` frames. Returns 0 for `order > MAX_ORDER`.
+/// `2^order` frames: 2-bit node states followed by a 5-bit
+/// per-node summary of the largest free block order in that
+/// node's subtree (stored as order+1, 0 = none). The summary
+/// guides `allocate` straight to the first-fit block in
+/// O(MAX_ORDER) node visits; without it a fragmented tree
+/// makes the left-first search visit O(tree nodes).
+/// Returns 0 for `order > MAX_ORDER`.
 pub const fn storage_words(order: u32) -> usize {
     if order > MAX_ORDER {
         return 0;
     }
-    // Nodes in a full binary tree of depth `order`: 2^(order+1) - 1.
-    // Two bits per node, 32 nodes per word.
     let nodes = (1usize << (order + 1)) - 1;
-    nodes.div_ceil(32)
+    state_words(order) + (nodes * 5).div_ceil(64)
 }
 
 /// Which memory-map kinds the caller asserts are safe to reclaim.
@@ -134,8 +146,9 @@ const RESERVED: u64 = 3;
 pub struct BuddyFrameAllocator<'a> {
     base: u64,
     order: u32,
-    /// 2 bits per tree node, heap indexing: node 0 is the root,
-    /// children of `i` are `2i+1` and `2i+2`.
+    /// Caller storage: 2-bit node states (heap indexing: node
+    /// 0 is the root, children of `i` are `2i+1` and `2i+2`),
+    /// then the 5-bit subtree-max summaries.
     bits: &'a mut [u64],
     /// Maximal free blocks per order, maintained on every state
     /// transition. This is what bounds the scans: feasibility,
@@ -145,6 +158,10 @@ pub struct BuddyFrameAllocator<'a> {
     /// 524k nodes a time at MAX_ORDER.
     free_blocks: [u32; (MAX_ORDER + 1) as usize],
     allocated: u64,
+    /// Test-only count of tree nodes visited by the most recent
+    /// `allocate` search: the observable worst-case bound.
+    #[cfg(test)]
+    alloc_visits: usize,
 }
 
 impl<'a> BuddyFrameAllocator<'a> {
@@ -172,16 +189,20 @@ impl<'a> BuddyFrameAllocator<'a> {
             return Err(BuddyError::BaseMisaligned { base });
         }
         let bits = &mut storage[..needed];
-        bits.fill(0); // every node FREE
+        bits.fill(0); // every node FREE, summaries empty
         let mut free_blocks = [0u32; (MAX_ORDER + 1) as usize];
         free_blocks[order as usize] = 1; // the root block
-        Ok(BuddyFrameAllocator {
+        let mut alloc = BuddyFrameAllocator {
             base,
             order,
             bits,
             free_blocks,
             allocated: 0,
-        })
+            #[cfg(test)]
+            alloc_visits: 0,
+        };
+        alloc.set_summary(0, Some(order));
+        Ok(alloc)
     }
 
     /// Carve the largest aligned span (up to `max_order`) out of the
@@ -212,8 +233,10 @@ impl<'a> BuddyFrameAllocator<'a> {
         if max_order > MAX_ORDER {
             return Err(BuddyError::OrderTooLarge { order: max_order });
         }
-        if storage.is_empty() {
-            return Err(BuddyError::StorageTooSmall { needed_words: 1 });
+        if storage.len() < storage_words(0) {
+            return Err(BuddyError::StorageTooSmall {
+                needed_words: storage_words(0),
+            });
         }
         if regions.len() > MAX_MEMORY_REGIONS {
             return Err(BuddyError::NoSuitableRegion);
@@ -254,9 +277,9 @@ impl<'a> BuddyFrameAllocator<'a> {
         let max_order = (0..=max_order)
             .rev()
             .find(|&o| storage_words(o) <= storage.len())
-            .unwrap_or(0);
-        // Largest order first; within an order, the lowest base, so
-        // the choice is deterministic for a given map.
+            .unwrap_or(0); // storage_words(0) fits, checked above
+                           // Largest order first; within an order, the lowest base, so
+                           // the choice is deterministic for a given map.
         for order in (0..=max_order).rev() {
             let span_bytes = PAGE_SIZE << order;
             let mut best: Option<u64> = None;
@@ -339,9 +362,72 @@ impl<'a> BuddyFrameAllocator<'a> {
         }
     }
 
+    /// Largest free block order in `node`'s subtree, from the
+    /// maintained summary. Descendants of a non-SPLIT node
+    /// hold stale summaries and are never consulted: a FREE
+    /// node's summary is its own order, ALLOCATED/RESERVED
+    /// have none, SPLIT takes the max of its children.
+    fn subtree_max(&self, node: usize) -> Option<u32> {
+        let bit = node * 5;
+        let word = state_words(self.order) + bit / 64;
+        let shift = bit % 64;
+        let mut value = (self.bits[word] >> shift) & 0b1_1111;
+        if shift > 59 {
+            value |= (self.bits[word + 1] << (64 - shift)) & 0b1_1111;
+        }
+        if value == 0 {
+            None
+        } else {
+            Some(value as u32 - 1)
+        }
+    }
+
+    fn set_summary(&mut self, node: usize, max: Option<u32>) {
+        let value = max.map_or(0, |o| o as u64 + 1);
+        let bit = node * 5;
+        let word = state_words(self.order) + bit / 64;
+        let shift = bit % 64;
+        self.bits[word] =
+            (self.bits[word] & !(0b1_1111u64 << shift)) | ((value << shift) & (0b1_1111 << shift));
+        if shift > 59 {
+            let hi_bits = shift - 59;
+            let mask = (1u64 << hi_bits) - 1;
+            self.bits[word + 1] = (self.bits[word + 1] & !mask) | ((value >> (64 - shift)) & mask);
+        }
+    }
+
+    /// Recompute `node`'s summary from its state/children and
+    /// propagate to ancestors while values change: O(depth).
+    fn refresh_summaries(&mut self, node: usize) {
+        let mut node = node;
+        loop {
+            let want = match self.state(node) {
+                FREE => Some(self.node_order(node)),
+                SPLIT if self.node_order(node) > 0 => {
+                    let left = self.subtree_max(2 * node + 1);
+                    let right = self.subtree_max(2 * node + 2);
+                    left.max(right)
+                }
+                _ => None,
+            };
+            if self.subtree_max(node) == want {
+                return;
+            }
+            self.set_summary(node, want);
+            if node == 0 {
+                return;
+            }
+            node = (node - 1) / 2;
+        }
+    }
+
     fn set_state(&mut self, node: usize, state: u64) {
         let old = self.state(node);
         if old == state {
+            // A stale descendant re-marked FREE/SPLIT by a
+            // split must still refresh its summary: the state
+            // bits alone do not prove the summary is current.
+            self.refresh_summaries(node);
             return;
         }
         // Maintain free_blocks/allocated around the transition.
@@ -375,6 +461,7 @@ impl<'a> BuddyFrameAllocator<'a> {
         if self.is_counted_free(node) {
             self.adjust_free(node, 1);
         }
+        self.refresh_summaries(node);
     }
 
     /// Node index for the block starting at frame offset `offset`
@@ -402,6 +489,10 @@ impl<'a> BuddyFrameAllocator<'a> {
         if self.free_blocks[order as usize..].iter().all(|&n| n == 0) {
             return None;
         }
+        #[cfg(test)]
+        {
+            self.alloc_visits = 0;
+        }
         let node = self.alloc_from(0, order)?;
         Some(self.base + self.node_offset_frames(node) * PAGE_SIZE)
     }
@@ -418,7 +509,18 @@ impl<'a> BuddyFrameAllocator<'a> {
         self.allocate(order).map(|addr| (addr, order))
     }
 
+    /// Guided first-fit descent: at a SPLIT node, go left iff
+    /// the left subtree's summary proves a block of `order`
+    /// exists there, else right. That is exactly the block a
+    /// left-first tree walk would find (lowest address), in
+    /// O(MAX_ORDER) node visits on any fragmentation pattern
+    /// instead of O(tree nodes) when the only fitting block
+    /// sits at the far right of a fragmented tree.
     fn alloc_from(&mut self, node: usize, order: u32) -> Option<usize> {
+        #[cfg(test)]
+        {
+            self.alloc_visits += 1;
+        }
         match self.state(node) {
             FREE => {
                 if self.node_order(node) < order {
@@ -427,18 +529,25 @@ impl<'a> BuddyFrameAllocator<'a> {
                     self.set_state(node, ALLOCATED);
                     Some(node)
                 } else {
-                    // Split and take from the left (lowest address)
-                    // child first, keeping allocations deterministic.
+                    // Split and take from the left (lowest
+                    // address) child: both children are free
+                    // blocks of order-1 >= order.
                     self.set_state(node, SPLIT);
                     self.set_state(2 * node + 1, FREE);
                     self.set_state(2 * node + 2, FREE);
                     self.alloc_from(2 * node + 1, order)
-                        .or_else(|| self.alloc_from(2 * node + 2, order))
                 }
             }
-            SPLIT => self
-                .alloc_from(2 * node + 1, order)
-                .or_else(|| self.alloc_from(2 * node + 2, order)),
+            SPLIT => {
+                let left = 2 * node + 1;
+                if self.subtree_max(left).is_some_and(|m| m >= order) {
+                    self.alloc_from(left, order)
+                } else if self.subtree_max(left + 1).is_some_and(|m| m >= order) {
+                    self.alloc_from(left + 1, order)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -626,10 +735,11 @@ mod tests {
 
     #[test]
     fn storage_sizing() {
-        assert_eq!(storage_words(0), 1); // 1 node
-        assert_eq!(storage_words(4), 1); // 31 nodes fit one word
-        assert_eq!(storage_words(5), 2); // 63 nodes
-        assert_eq!(storage_words(MAX_ORDER), 16_384); // 128 KiB
+        // State words + 5-bit summary words.
+        assert_eq!(storage_words(0), 2); // 1 node: 1 + 1
+        assert_eq!(storage_words(4), 4); // 31 nodes: 1 + 3
+        assert_eq!(storage_words(5), 7); // 63 nodes: 2 + 5
+        assert_eq!(storage_words(MAX_ORDER), 57_344); // 448 KiB
         assert_eq!(storage_words(MAX_ORDER + 1), 0);
     }
 
@@ -832,7 +942,7 @@ mod tests {
             region(0x60_0000, 0x10_0000, MemoryKind::Mmio),
         ];
         let n = sanitize(&mut regions).unwrap();
-        let mut buf = [0u64; 64];
+        let mut buf = [0u64; 128];
         assert_eq!(
             BuddyFrameAllocator::from_regions(
                 &mut buf,
@@ -866,9 +976,9 @@ mod tests {
             BuddyFrameAllocator::from_regions(&mut buf, &regions[..n], 6, ReclaimPolicy::default())
                 .unwrap();
         assert_eq!(a.order(), 6);
-        // One word of storage caps the span at order 4 (31 nodes),
+        // Four words of storage cap the span at order 4,
         // however much RAM the map offers.
-        let mut tiny = [0u64; 1];
+        let mut tiny = [0u64; 4];
         let a = BuddyFrameAllocator::from_regions(
             &mut tiny,
             &regions[..n],
@@ -877,8 +987,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(a.order(), 4);
-        // No storage at all is the only StorageTooSmall case here.
-        let mut none: [u64; 0] = [];
+        // Below the order-0 minimum is StorageTooSmall.
+        let mut none: [u64; 1] = [0];
         assert!(matches!(
             BuddyFrameAllocator::from_regions(
                 &mut none,
@@ -886,7 +996,7 @@ mod tests {
                 10,
                 ReclaimPolicy::default()
             ),
-            Err(BuddyError::StorageTooSmall { needed_words: 1 })
+            Err(BuddyError::StorageTooSmall { needed_words: 2 })
         ));
     }
 }
@@ -983,7 +1093,7 @@ mod hostile_round4_tests {
         // stale counts would report free frames that allocate()
         // then cannot find (false-ready accounting).
         let base = 0x40_0000u64;
-        let mut buf = [0u64; 8];
+        let mut buf = [0u64; 16];
         let mut a = BuddyFrameAllocator::new(&mut buf, base, 6).unwrap();
         let x = a.allocate(0).unwrap();
         let y = a.allocate(2).unwrap();
@@ -1013,7 +1123,7 @@ mod hostile_round4_tests {
             state
         };
         let base = 0x40_0000u64;
-        let mut buf = [0u64; 8];
+        let mut buf = [0u64; 16];
         let mut a = BuddyFrameAllocator::new(&mut buf, base, 6).unwrap();
         // frame -> 0 free, 1 allocated, 2 reserved
         let mut model = [0u8; 64];
@@ -1022,7 +1132,22 @@ mod hostile_round4_tests {
             match next() % 4 {
                 0 => {
                     let order = (next() % 8) as u32; // sometimes > span order
-                    if let Some(addr) = a.allocate(order) {
+                                                     // Brute-force first-fit expectation from
+                                                     // the model before allocating: the lowest
+                                                     // aligned all-free block of this order.
+                    let want = if order <= 6 {
+                        let n = 1usize << order;
+                        (0..64)
+                            .step_by(n)
+                            .find(|&f| model[f..f + n].iter().all(|&s| s == 0))
+                            .map(|f| base + f as u64 * PAGE_SIZE)
+                    } else {
+                        None
+                    };
+                    let got = a.allocate(order);
+                    assert_eq!(got, want, "first-fit order {order}");
+                    assert!(a.alloc_visits <= 4 * (MAX_ORDER as usize + 1));
+                    if let Some(addr) = got {
                         assert!(order <= 6);
                         assert_eq!(addr % (PAGE_SIZE << order), 0);
                         let first = ((addr - base) / PAGE_SIZE) as usize;
@@ -1108,5 +1233,38 @@ mod hostile_round4_tests {
             }
             assert_eq!(a.largest_free_order(), want);
         }
+    }
+
+    #[test]
+    fn allocate_first_fit_search_is_depth_bounded() {
+        // Fragmented span where the only free block is the very
+        // last frame: a left-first tree walk visits O(nodes)
+        // before finding it. The search must be guided so the
+        // visit count is O(MAX_ORDER), while still returning
+        // the lowest-address (first-fit) block.
+        let base = 0x100_0000u64;
+        let order = 12u32;
+        let mut buf = std::vec![0u64; storage_words(order)];
+        let mut a = BuddyFrameAllocator::new(&mut buf, base, order).unwrap();
+        let mut frames = std::vec::Vec::new();
+        while let Some(addr) = a.allocate(0) {
+            frames.push(addr);
+        }
+        assert_eq!(frames.len(), 1 << order);
+        let last = *frames.last().unwrap();
+        a.free(last, 0).unwrap();
+        assert_eq!(a.allocate(0), Some(last));
+        assert!(
+            a.alloc_visits <= 4 * (MAX_ORDER as usize + 1),
+            "allocate visited {} nodes on an order-{order} tree",
+            a.alloc_visits
+        );
+        // First-fit preserved with several free blocks: lowest
+        // address wins, and a larger request skips too-small
+        // fragments without walking them all.
+        a.free(frames[100], 0).unwrap();
+        a.free(frames[50], 0).unwrap();
+        assert_eq!(a.allocate(0), Some(frames[50]));
+        assert!(a.alloc_visits <= 4 * (MAX_ORDER as usize + 1));
     }
 }

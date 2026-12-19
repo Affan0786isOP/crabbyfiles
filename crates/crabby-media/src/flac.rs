@@ -174,6 +174,7 @@ impl FlacDecoder {
         let mut pos = 4usize;
         let mut streaminfo: Option<(AudioFormat, u32, Option<u64>)> = None;
         let mut seek_table = Vec::new();
+        let mut saw_seek_table = false;
         let mut block_count = 0usize;
         loop {
             block_count += 1;
@@ -239,6 +240,21 @@ impl FlacDecoder {
                     ));
                 }
                 3 => {
+                    // At most one SEEKTABLE, of whole 18-byte
+                    // points: a ragged tail or a second table
+                    // is corrupt metadata, not points to drop
+                    // silently. Sorting once after the metadata
+                    // loop also keeps many planted tables from
+                    // re-sorting the accumulated points each time.
+                    if saw_seek_table {
+                        return Err(DecodeError::Invalid("FLAC has duplicate SEEKTABLE".into()));
+                    }
+                    saw_seek_table = true;
+                    if body.len() % 18 != 0 {
+                        return Err(DecodeError::Invalid(
+                            "FLAC SEEKTABLE is not a multiple of 18 bytes".into(),
+                        ));
+                    }
                     for point in body.chunks_exact(18) {
                         if seek_table.len() >= 100_000 {
                             break;
@@ -259,7 +275,6 @@ impl FlacDecoder {
                             frame_samples: u16::from_be_bytes([point[16], point[17]]),
                         });
                     }
-                    seek_table.sort_by_key(|p| p.sample);
                 }
                 127 => return Err(DecodeError::Invalid("FLAC metadata type 127".into())),
                 _ => {}
@@ -269,6 +284,7 @@ impl FlacDecoder {
                 break;
             }
         }
+        seek_table.sort_by_key(|p| p.sample);
         let (format, bps, total) =
             streaminfo.ok_or_else(|| DecodeError::Invalid("FLAC has no STREAMINFO".into()))?;
         Ok(Self {
@@ -510,6 +526,22 @@ impl FlacDecoder {
         Ok(samples)
     }
 
+    /// Clean EOF only when the declared total (if any) was
+    /// actually decoded; a stream that stops short is
+    /// truncated, not finished.
+    fn end_of_stream(&mut self) -> DecodeResult<usize> {
+        if let Some(total) = self.total_samples {
+            if self.position < total {
+                return Err(DecodeError::Invalid(format!(
+                    "FLAC stream truncated: {} of {total} declared samples decoded",
+                    self.position
+                )));
+            }
+        }
+        self.eof = true;
+        Ok(0)
+    }
+
     /// Decode one frame at `cursor` into `pending` (interleaved f32).
     /// Returns frames decoded, 0 at end of stream.
     fn decode_next_frame(&mut self) -> DecodeResult<usize> {
@@ -527,8 +559,7 @@ impl FlacDecoder {
                         "FLAC stream has no audio frames".into(),
                     ));
                 }
-                self.eof = true;
-                return Ok(0);
+                return self.end_of_stream();
             }
             if self.data[at] == 0xFF && (self.data[at + 1] & 0xFE) == 0xF8 {
                 break;
@@ -538,11 +569,34 @@ impl FlacDecoder {
                 if never_decoded {
                     return Err(DecodeError::Invalid("FLAC frame sync not found".into()));
                 }
-                self.eof = true;
-                return Ok(0);
+                return self.end_of_stream();
             }
         }
         let header = self.parse_header(at)?;
+        // A frame running past the declared total means the
+        // total (or the frame sequence) is forged; decoding it
+        // would report samples the stream claims do not exist.
+        // `position` is the decoded-frame count here because
+        // callers only decode with an empty pending buffer.
+        // Variable blocking codes the frame's first sample
+        // number: it must continue exactly where decoding left
+        // off (or where an honest seektable point landed). A
+        // gap, replay, or forged seek point is corrupt, not
+        // audio to concatenate silently at a false position.
+        if header.variable_blocking && header.coded_number != self.position {
+            return Err(DecodeError::Invalid(format!(
+                "FLAC frame coded sample {} does not continue at {}",
+                header.coded_number, self.position
+            )));
+        }
+        if let Some(total) = self.total_samples {
+            if self.position + header.block_size as u64 > total {
+                return Err(DecodeError::Invalid(format!(
+                    "FLAC frame at sample {} runs past declared total {total}",
+                    self.position
+                )));
+            }
+        }
         if header.sample_rate != self.format.sample_rate {
             // Mid-stream rate changes are legal FLAC but our output
             // format is fixed per track; surface it honestly.
@@ -625,8 +679,6 @@ impl FlacDecoder {
                 }
             }
         }
-        let _ = header.coded_number;
-        let _ = header.variable_blocking;
         Ok(header.block_size)
     }
 }
@@ -1076,5 +1128,76 @@ mod tests {
         let mut dec = FlacDecoder::new(bytes).unwrap();
         let mut out = Vec::new();
         assert!(dec.read_frames(&mut out, 16).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::test_fixtures::*;
+    use super::*;
+
+    fn const_frame(sample_number: u64, value: i64) -> Vec<u8> {
+        frame(16, 0, sample_number, |bw| {
+            bw.bits(0, 1);
+            bw.bits(0b000000, 6);
+            bw.bits(0, 1);
+            bw.signed(value, 16);
+        })
+    }
+
+    #[test]
+    fn proof5_truncated_against_declared_total_is_not_clean_eof() {
+        // STREAMINFO declares 32 samples, only one 16-sample
+        // frame exists: the second read must error, not report
+        // a clean end of stream at half the declared total.
+        let mut bytes = streaminfo(44100, 1, 16, 32, &[]);
+        bytes.extend(const_frame(0, 100));
+        let mut dec = FlacDecoder::new(bytes).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(dec.read_frames(&mut out, 16).unwrap(), 16);
+        assert!(
+            dec.read_frames(&mut out, 16).is_err(),
+            "truncated FLAC read as clean EOF"
+        );
+    }
+
+    #[test]
+    fn proof5_frames_past_declared_total_are_rejected() {
+        let mut bytes = streaminfo(44100, 1, 16, 16, &[]);
+        bytes.extend(const_frame(0, 100));
+        bytes.extend(const_frame(16, 200));
+        let mut dec = FlacDecoder::new(bytes).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(dec.read_frames(&mut out, 16).unwrap(), 16);
+        assert!(
+            dec.read_frames(&mut out, 16).is_err(),
+            "frame past declared total accepted"
+        );
+    }
+
+    #[test]
+    fn proof5_duplicate_and_ragged_seektable_rejected() {
+        // Ragged: seektable length 19 (not a multiple of 18).
+        let mut bytes = streaminfo(44100, 1, 16, 16, &[(0, 0, 16)]);
+        let table_header = 4 + 4 + 34;
+        assert_eq!(bytes[table_header], 0x80 | 3);
+        bytes[table_header + 3] = 19;
+        bytes.push(0xFF);
+        bytes.extend(const_frame(0, 100));
+        assert!(
+            FlacDecoder::new(bytes).is_err(),
+            "ragged seektable accepted"
+        );
+        // Duplicate: two SEEKTABLE metadata blocks.
+        let mut bytes = streaminfo(44100, 1, 16, 16, &[(0, 0, 16)]);
+        bytes[table_header] = 3; // not last
+        bytes.push(0x80 | 3);
+        bytes.extend_from_slice(&[0, 0, 18]);
+        bytes.extend_from_slice(&[0u8; 18]);
+        bytes.extend(const_frame(0, 100));
+        assert!(
+            FlacDecoder::new(bytes).is_err(),
+            "duplicate seektable accepted"
+        );
     }
 }
