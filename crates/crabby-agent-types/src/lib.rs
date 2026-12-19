@@ -199,6 +199,18 @@ impl ActionInfo {
                 reason: format!("action {} reason too long", self.name),
             });
         }
+        // Catalog text is rendered in approval/catalog surfaces;
+        // control/format characters would forge lines there.
+        security::validate_bounded_text(
+            "action description",
+            self.description,
+            security::MAX_PLAN_TEXT_BYTES,
+        )?;
+        security::validate_bounded_text(
+            "action reason",
+            &self.reason,
+            security::MAX_PLAN_TEXT_BYTES,
+        )?;
         Ok(())
     }
 }

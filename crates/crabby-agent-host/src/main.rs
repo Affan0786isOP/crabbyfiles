@@ -2032,7 +2032,19 @@ fn main() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        std::fs::write(path, png).expect("write screenshot png");
+        // Never write through a planted symlink at the render
+        // destination, and never panic on an unwritable path.
+        if std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            eprintln!("crabby-agent-host: refusing to render through symlinked path {path}");
+            std::process::exit(2);
+        }
+        if let Err(e) = std::fs::write(path, png) {
+            eprintln!("crabby-agent-host: cannot write screenshot {path}: {e}");
+            std::process::exit(2);
+        }
         eprintln!("rendered {path} ({w}x{h})");
         return;
     }

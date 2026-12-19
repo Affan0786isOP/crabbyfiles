@@ -453,20 +453,26 @@ impl TotpAccount {
         };
         // Label is a path segment: '+' is a literal plus there,
         // not a space (that rule is for query values only).
-        let label = percent_decode_plus(label, false)?;
+        // Split issuer/account on the RAW ':' before decoding:
+        // an encoded %3A is part of a name, not a separator an
+        // attacker can use to forge the displayed issuer.
         if label.starts_with(':') {
             return Err(TotpError::InvalidUri("label issuer is empty".into()));
         }
         let (label_issuer, account) = match label.split_once(':') {
-            Some((issuer, account)) => {
-                (Some(issuer.trim().to_string()), account.trim().to_string())
-            }
-            None => (None, label.trim().to_string()),
+            Some((issuer, account)) => (
+                Some(percent_decode_plus(issuer, false)?.trim().to_string()),
+                percent_decode_plus(account, false)?.trim().to_string(),
+            ),
+            None => (None, percent_decode_plus(label, false)?.trim().to_string()),
         };
         let mut secret_b32: Option<String> = None;
         let mut seen_keys: Vec<&str> = Vec::new();
         let mut issuer: Option<String> = None;
-        let mut algorithm = TotpAlgorithm::Sha256;
+        // Key URI Format default is SHA1 when `algorithm` is
+        // absent; defaulting to SHA256 silently enrolls a
+        // different code generator than the issuer intended.
+        let mut algorithm = TotpAlgorithm::Sha1;
         let mut digits = 6u32;
         let mut period_secs = 30u64;
         for pair in query.split('&').filter(|p| !p.is_empty()) {
@@ -826,6 +832,24 @@ mod tests {
             account.verify(&"1".repeat(10_000), 59, 1),
             VerifyOutcome::Rejected
         );
+    }
+
+    #[test]
+    fn otpauth_absent_algorithm_defaults_to_sha1() {
+        // Key URI Format: algorithm defaults to SHA1.
+        let acct = TotpAccount::from_otpauth_uri(
+            "otpauth://totp/Issuer:acct?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8",
+        )
+        .unwrap();
+        assert_eq!(acct.algorithm, TotpAlgorithm::Sha1);
+        assert_eq!(acct.code_at(59).unwrap(), "94287082");
+        // Encoded colon in account name is not an issuer separator.
+        let acct = TotpAccount::from_otpauth_uri(
+            "otpauth://totp/Evil%3Aacct?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        )
+        .unwrap();
+        assert_eq!(acct.issuer, "");
+        assert_eq!(acct.account, "Evil:acct");
     }
 
     #[test]

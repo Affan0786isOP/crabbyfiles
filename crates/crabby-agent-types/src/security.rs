@@ -300,8 +300,8 @@ fn is_secret_value_char(c: char) -> bool {
 /// Consume one secret value at `chars[*i..]`, appending
 /// `[REDACTED]` (preserving surrounding quotes) to `out`.
 fn redact_value(chars: &[char], i: &mut usize, out: &mut String) {
-    while *i < chars.len() && chars[*i] == ' ' {
-        out.push(' ');
+    while *i < chars.len() && matches!(chars[*i], ' ' | '\t') {
+        out.push(chars[*i]);
         *i += 1;
     }
     if *i < chars.len() && (chars[*i] == '"' || chars[*i] == '\'') {
@@ -389,6 +389,13 @@ pub fn redact_secrets(text: &str) -> String {
             if sep_at < chars.len() && (chars[sep_at] == '"' || chars[sep_at] == '\'') {
                 sep_at += 1;
             }
+            // `password = value`, `"password" : "value"` and
+            // `api_key\t:\tvalue` are the same assignment with
+            // spacing; requiring the separator immediately after
+            // the key leaked exactly those spellings.
+            while sep_at < chars.len() && matches!(chars[sep_at], ' ' | '\t') {
+                sep_at += 1;
+            }
             let sep = if sep_at < chars.len() && (chars[sep_at] == '=' || chars[sep_at] == ':') {
                 Some(chars[sep_at])
             } else {
@@ -404,7 +411,7 @@ pub fn redact_secrets(text: &str) -> String {
                 // word is not the secret; keep it visible and
                 // redact the credential after it.
                 let mut probe = i;
-                while probe < chars.len() && chars[probe] == ' ' {
+                while probe < chars.len() && matches!(chars[probe], ' ' | '\t') {
                     probe += 1;
                 }
                 let scheme: String = chars[probe..]
@@ -421,7 +428,7 @@ pub fn redact_secrets(text: &str) -> String {
             }
             if (key == "bearer" || key == "basic")
                 && i < chars.len()
-                && chars[i] == ' '
+                && matches!(chars[i], ' ' | '\t')
                 && chars[i..].iter().any(|c| !c.is_whitespace())
             {
                 out.push_str(&token);
@@ -501,7 +508,14 @@ fn token_is_secret(token: &str) -> bool {
 
 fn redact_home_paths(text: &str) -> String {
     let mut out = text.to_string();
-    for prefix in ["/home/", "/Users/", "\\Users\\", "/root/"] {
+    for prefix in [
+        "/home/",
+        "/Users/",
+        "/users/",
+        "\\Users\\",
+        "\\users\\",
+        "/root/",
+    ] {
         // Scan with an offset so one malformed occurrence
         // (`/home//x`) cannot shield a later real home path.
         let mut from = 0;
@@ -614,8 +628,11 @@ impl AuditEntry {
                 MAX_AUDIT_DETAIL_BYTES,
             )
             .0,
-            undo_note: truncate_labelled(&redact_secrets(&self.undo_note), MAX_AUDIT_DETAIL_BYTES)
-                .0,
+            undo_note: truncate_labelled(
+                &escape_audit_text(&redact_secrets(&self.undo_note)),
+                MAX_AUDIT_DETAIL_BYTES,
+            )
+            .0,
             // A chain hash is short hex; anything else is hostile
             // or corrupt and must not ride unbounded into a sink.
             hash: self.hash.clone().filter(|h| {
@@ -750,6 +767,18 @@ impl Plan {
                 reason: "plan contains an empty path".into(),
             });
         }
+        if self.paths.iter().any(|p| {
+            p.to_string_lossy().chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+            })
+        }) {
+            // A path shown to an approver must not forge extra
+            // prompt lines or reorder its own spelling.
+            return Err(AgentError::InvalidInput {
+                reason: "plan path contains control/format characters".into(),
+            });
+        }
         if self
             .paths
             .iter()
@@ -827,7 +856,9 @@ impl AgentPermissions {
 /// Fields are private: a holder cannot widen the level, extend
 /// the expiry, or refill the use budget after issue; narrowing
 /// (`narrowed_by`) and spending (`consume`) are the only moves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Deliberately not Clone/Copy: copying a stateful budget would
+// clone its remaining uses and defeat single-spend accounting.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ScopedGrant {
     level: PermissionLevel,
     expires_at_unix: Option<i64>,
@@ -1174,7 +1205,9 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// count a denied request). Counters saturate instead of wrapping.
 /// Counters are private: a holder cannot reset them to mint
 /// fresh budget; `admit` is the only way they move.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Deliberately not Clone/Copy: copying a stateful budget would
+// clone its remaining uses and defeat single-spend accounting.
+#[derive(Debug, PartialEq, Eq)]
 pub struct QuotaCounter {
     quota: SessionQuota,
     requests_done: u64,
@@ -1255,7 +1288,9 @@ impl QuotaCounter {
 /// Fixed-window rate limiter for one session/actor. A backwards
 /// clock never resets the window early (that would let clock skew
 /// mint fresh budget); it is treated as still inside the window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Deliberately not Clone/Copy: copying a stateful budget would
+// clone its remaining uses and defeat single-spend accounting.
+#[derive(Debug, PartialEq, Eq)]
 pub struct RateWindow {
     window_secs: i64,
     max_per_window: u64,
@@ -1499,6 +1534,32 @@ mod tests {
         // Bounded scan: huge input is truncated, not scanned whole.
         let big = redact_secrets(&"x".repeat(200_000));
         assert!(big.len() < MAX_REDACT_SCAN_BYTES + 64);
+    }
+
+    #[test]
+    fn redaction_spaced_assignments_and_tabs() {
+        for (input, secret) in [
+            ("password = hunter2 done", "hunter2"),
+            ("api_key\t:\tabcdef123456", "abcdef123456"),
+            ("{\"password\" : \"jsonsecret1\"}", "jsonsecret1"),
+            ("Authorization: Bearer\tabc.def.ghi", "abc.def.ghi"),
+            ("Bearer\tabc.def.ghi", "abc.def.ghi"),
+            ("path c:/users/alice/x.txt", "alice"),
+        ] {
+            let shown = redact_secrets(input);
+            assert!(!shown.contains(secret), "{input:?} -> {shown:?}");
+        }
+        let mut e = AuditEntry::new(7, "files.copy", "ok".into(), true, "line1\nline2");
+        e.undo_note = "line1\nline2".into();
+        assert!(!e.redacted().undo_note.contains('\n'));
+        let plan = Plan {
+            action: "files.copy".into(),
+            description: "copy".into(),
+            mutates: true,
+            requires_confirmation: true,
+            paths: vec![PathBuf::from("a\nb")],
+        };
+        assert!(plan.validate().is_err());
     }
 
     #[test]

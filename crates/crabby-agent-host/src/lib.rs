@@ -199,15 +199,40 @@ impl<R: std::io::BufRead> std::io::BufRead for BoundedLineReader<R> {
 /// cannot offer Approve for text that is not on screen even
 /// when the text is inside the static approvable budgets.
 pub fn fully_shown(original: &str, shown_lines: &[String]) -> bool {
-    let mut want = original.chars().filter(|c| !c.is_whitespace());
-    for line in shown_lines {
-        for c in line.chars().filter(|c| !c.is_whitespace()) {
-            if want.next() != Some(c) {
-                return false;
+    // Exact reconstruction: lines joined with "" (hard break)
+    // or one space (wrap point) must reproduce the original
+    // byte-for-byte. Ignoring whitespace entirely would vouch
+    // for a rendering that collapsed spaces inside a JSON
+    // string value ("a  b" shown as "a b").
+    if shown_lines.is_empty() {
+        return original.is_empty();
+    }
+    // Set of byte offsets in `original` reachable after each line.
+    let mut reachable = vec![0usize];
+    for (idx, line) in shown_lines.iter().enumerate() {
+        let mut next = Vec::new();
+        for pos in reachable {
+            let starts: &[usize] = if idx == 0 {
+                &[pos]
+            } else if original[pos..].starts_with(' ') {
+                &[pos, pos + 1]
+            } else {
+                &[pos]
+            };
+            for &start in starts {
+                if original[start..].starts_with(line.as_str()) {
+                    next.push(start + line.len());
+                }
             }
         }
+        next.sort_unstable();
+        next.dedup();
+        if next.is_empty() {
+            return false;
+        }
+        reachable = next;
     }
-    want.next().is_none()
+    reachable.contains(&original.len())
 }
 
 /// Fully-visible budgets for the detail panel: description and
@@ -712,6 +737,9 @@ mod tests {
         assert!(!fully_shown("copy a to b", &["copy a to...".into()]));
         assert!(!fully_shown("copy a to b", &["copy a".into()]));
         assert!(fully_shown("", &[]));
+        // Collapsed whitespace inside a string value is not shown.
+        assert!(!fully_shown("\"a  b\"", &["\"a b\"".into()]));
+        assert!(fully_shown("xxxx", &["xx".into(), "xx".into()]));
     }
 
     #[test]
@@ -843,7 +871,7 @@ impl AuditViewState {
     /// Append one typed character to the search query, bounded so
     /// a stuck key or paste cannot grow it without limit.
     pub fn push_query_char(&mut self, c: char) {
-        if self.query.chars().count() < MAX_AUDIT_QUERY_CHARS && !c.is_control() {
+        if self.query.chars().count() < MAX_AUDIT_QUERY_CHARS && !is_display_forgery(c) {
             self.query.push(c);
             self.selected = 0;
         }
@@ -855,12 +883,16 @@ impl AuditViewState {
     /// and export still cover the full filtered set.
     pub fn rows(&self, entries: &[AuditEntry]) -> Vec<AuditRow> {
         let filter = self.filter();
-        let matched: Vec<&AuditEntry> = entries.iter().filter(|e| filter.matches(e)).collect();
-        let start = matched.len().saturating_sub(MAX_AUDIT_ROWS);
-        let mut rows: Vec<AuditRow> = matched[start..]
+        // Bounded allocation: keep only the most recent
+        // MAX_AUDIT_ROWS matches, never collect the whole trail.
+        let mut matched: Vec<&AuditEntry> = entries
             .iter()
-            .map(|e| AuditRow::from_entry(e))
+            .rev()
+            .filter(|e| filter.matches(e))
+            .take(MAX_AUDIT_ROWS)
             .collect();
+        matched.reverse();
+        let mut rows: Vec<AuditRow> = matched.iter().map(|e| AuditRow::from_entry(e)).collect();
         if self.newest_first {
             rows.reverse();
         }
@@ -874,8 +906,7 @@ impl AuditViewState {
 
     pub fn timeline(&self, entries: &[AuditEntry], max_buckets: usize) -> Vec<TimelineBucket> {
         let filter = self.filter();
-        let selected: Vec<&AuditEntry> = entries.iter().filter(|e| filter.matches(e)).collect();
-        timeline(selected.into_iter(), max_buckets)
+        timeline(entries.iter().filter(|e| filter.matches(e)), max_buckets)
     }
 
     /// Keep selection inside the filtered row count.
@@ -928,7 +959,7 @@ impl AuditRow {
                 .as_ref()
                 .map(|u| sanitize_display_bounded(u, 128).0),
             hash_short: entry.hash.as_ref().map(|h| {
-                if h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if h.len() <= 128 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
                     h.chars().take(12).collect()
                 } else {
                     "<invalid>".into()

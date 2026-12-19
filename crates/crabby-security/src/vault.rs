@@ -982,6 +982,31 @@ impl UnlockedVault {
     /// Seal to bytes with a fresh nonce. The header (including KDF
     /// parameters) is authenticated as AEAD additional data.
     pub fn seal(&mut self, rng: &mut dyn RandomSource) -> VaultResult<Vec<u8>> {
+        // Never seal a payload our own unlock parser would reject
+        // (public entry fields can be mutated between add/update
+        // and seal through a cloned entry reinserted by update,
+        // and timestamps can move backwards).
+        if self.entries.len() > MAX_ENTRIES
+            || self.next_id == 0
+            || self.next_id == u64::MAX
+            || self
+                .entries
+                .iter()
+                .any(|e| e.id == 0 || e.id >= self.next_id)
+        {
+            return Err(VaultError::Validation(
+                "vault entry ids are inconsistent; refusing to seal".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for entry in &self.entries {
+            entry.validate()?;
+            if !seen.insert(entry.id) {
+                return Err(VaultError::Validation(
+                    "duplicate vault entry id; refusing to seal".into(),
+                ));
+            }
+        }
         let mut nonce = [0u8; NONCE_LEN];
         // AEAD nonce reuse under one key is catastrophic: refuse
         // a repeated nonce from a broken RNG instead of sealing.
@@ -1176,7 +1201,10 @@ impl UnlockedVault {
         if entry.created_unix == 0 {
             entry.created_unix = now_unix;
         }
-        entry.modified_unix = now_unix;
+        // Clock rollback / future created time must not mint an
+        // entry the payload parser itself rejects on unlock
+        // (modified < created), which would brick the vault.
+        entry.modified_unix = now_unix.max(entry.created_unix);
         let id = entry.id;
         self.entries.push(entry);
         self.touch(now_unix);
@@ -1193,7 +1221,7 @@ impl UnlockedVault {
         slot.wipe_secrets();
         *slot = entry;
         slot.created_unix = created;
-        slot.modified_unix = now_unix;
+        slot.modified_unix = now_unix.max(created);
         self.touch(now_unix);
         Ok(())
     }
@@ -1823,6 +1851,24 @@ mod tests {
         // Fresh nonce per seal: same vault seals differently.
         let sealed2 = vault.seal(&mut rng).unwrap();
         assert_ne!(sealed, sealed2);
+    }
+
+    #[test]
+    fn clock_rollback_entry_still_round_trips() {
+        let mut vault = sample_vault();
+        // Created in the future, added/updated after a rollback:
+        // modified must not precede created or unlock rejects
+        // the vault the app itself sealed.
+        let mut e = VaultEntry::new_login("Future", "u", "s3cret!x", 10_000);
+        e.modified_unix = 10_000;
+        let id = vault.add(e, 100).unwrap();
+        let mut updated = vault.get(id).unwrap().clone();
+        updated.title = "Future 2".into();
+        vault.update(updated, 50).unwrap();
+        let mut rng = SeqRandom(42);
+        let sealed = vault.seal(&mut rng).unwrap();
+        let unlocked = UnlockedVault::unlock(&sealed, b"correct horse battery", 60).unwrap();
+        assert_eq!(unlocked.get(id).unwrap().title, "Future 2");
     }
 
     #[test]
