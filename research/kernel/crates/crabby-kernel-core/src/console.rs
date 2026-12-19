@@ -507,3 +507,71 @@ mod tests {
         c3.write_char('A');
     }
 }
+
+#[cfg(test)]
+mod hostile_round4_tests {
+    extern crate std;
+    use super::*;
+
+    #[test]
+    fn seeded_geometry_and_text_corpus_never_panics() {
+        // Hostile geometry (zero/tiny/stride>width/short buffer)
+        // and hostile text (controls, unicode, tabs, newlines):
+        // construction either refuses or every write stays
+        // inside the supplied slice.
+        let mut state = 0x1357_9BDF_2468_ACE0u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..800 {
+            let width = (next() % 200) as usize;
+            let height = (next() % 120) as usize;
+            let stride = width + (next() % 20) as usize;
+            let cells = stride.saturating_mul(height);
+            // Sometimes hand over a short buffer on purpose.
+            let give = if next() % 4 == 0 { cells / 2 } else { cells };
+            let mut buf = std::vec![0xDEAD_BEEFu32; give];
+            let fmt = if next() % 2 == 0 {
+                PixelFormat::Rgbx
+            } else {
+                PixelFormat::Bgrx
+            };
+            match FramebufferConsole::new(&mut buf, width, height, stride, fmt) {
+                Some(mut c) => {
+                    assert!(width > 0 && height > 0 && give >= cells);
+                    for _ in 0..300 {
+                        let ch = match next() % 8 {
+                            0 => '\n',
+                            1 => '\t',
+                            2 => '\r',
+                            3 => char::from_u32((next() % 0x300) as u32).unwrap_or('?'),
+                            4 => '\u{1b}',
+                            _ => (b' ' + (next() % 95) as u8) as char,
+                        };
+                        c.write_char(ch);
+                    }
+                    c.clear();
+                    assert!(c.col < c.cols().max(1));
+                    assert!(c.row < c.rows().max(1));
+                }
+                None => {
+                    assert!(width == 0 || height == 0 || give < cells || stride < width);
+                }
+            }
+        }
+        // Absurd geometry must refuse, not overflow stride*height.
+        let mut buf = [0u32; 16];
+        assert!(FramebufferConsole::new(
+            &mut buf,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            PixelFormat::Bgrx
+        )
+        .is_none());
+        assert!(FramebufferConsole::new(&mut buf, 4, 4, usize::MAX, PixelFormat::Bgrx).is_none());
+    }
+}

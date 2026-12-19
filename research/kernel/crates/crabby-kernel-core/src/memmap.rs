@@ -341,7 +341,9 @@ impl<'a> FrameAllocator<'a> {
 }
 
 pub fn align_up(v: u64, align: u64) -> u64 {
-    debug_assert!(align.is_power_of_two());
+    // No debug_assert: a hostile alignment (0, non-power-of-two)
+    // must take the guard below in every build profile, not
+    // panic in debug and silently pass in release.
     if !align.is_power_of_two() {
         return v;
     }
@@ -558,5 +560,106 @@ mod hostile_round3_tests {
         let n = decode_uefi_memory_map(&bytes, 40, &mut out).unwrap();
         assert_eq!(n, 3);
         assert_eq!(out[1].kind, MemoryKind::Reserved);
+    }
+}
+
+#[cfg(test)]
+mod hostile_round4_tests {
+    extern crate std;
+    use super::*;
+
+    #[test]
+    fn align_up_hostile_alignment_never_panics() {
+        // The release guard returned `v`, but a debug_assert!
+        // panicked first in debug builds on align 0 / non-power
+        // of two — exactly the hostile value the guard exists for.
+        assert_eq!(align_up(0x1234, 0), 0x1234);
+        assert_eq!(align_up(0x1234, 3), 0x1234);
+        assert_eq!(align_up(0x1234, 6), 0x1234);
+        assert_eq!(align_up(u64::MAX, 0), u64::MAX);
+        assert_eq!(align_up(0x1234, 1), 0x1234);
+        assert_eq!(align_up(0x1234, PAGE_SIZE), 0x2000);
+    }
+
+    #[test]
+    fn seeded_sanitize_and_allocator_invariants() {
+        // Random region soup: sanitize either errors (overlap /
+        // overflow) or yields sorted, non-overlapping output, and
+        // the frame allocator over it never repeats a frame and
+        // never hands out low memory or a non-usable frame.
+        let mut state = 0xDEAD_BEEF_CAFE_F00Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let kinds = [
+            MemoryKind::Usable,
+            MemoryKind::Reserved,
+            MemoryKind::Mmio,
+            MemoryKind::ReservedRuntime,
+            MemoryKind::ReclaimableAfterBoot,
+            MemoryKind::AcpiReclaimable,
+        ];
+        for _ in 0..600 {
+            let mut regions = [MemoryRegion {
+                start: 0,
+                len: 0,
+                kind: MemoryKind::Reserved,
+            }; 8];
+            for r in regions.iter_mut() {
+                // Page-ish starts/lengths in a small window so
+                // overlaps and adjacencies actually occur; the
+                // odd huge length exercises the overflow path.
+                r.start = (next() % 32) * PAGE_SIZE;
+                r.len = if next() % 16 == 0 {
+                    u64::MAX - (next() % 8192)
+                } else {
+                    (next() % 8) * PAGE_SIZE
+                };
+                r.kind = kinds[(next() % 6) as usize];
+            }
+            let snapshot = regions;
+            match sanitize(&mut regions) {
+                Ok(n) => {
+                    let live = &regions[..n];
+                    for w in live.windows(2) {
+                        assert!(w[0].start < w[1].start || w[0].end() <= w[1].start);
+                        assert!(w[0].end() <= w[1].start, "overlap in {live:?}");
+                    }
+                    for r in live {
+                        assert!(r.len > 0);
+                        assert!(r.start.checked_add(r.len).is_some());
+                    }
+                    let mut alloc = FrameAllocator::new(live);
+                    let mut seen: std::vec::Vec<u64> = std::vec::Vec::new();
+                    while let Some(frame) = alloc.allocate_frame() {
+                        assert!(frame >= LOW_MEMORY_RESERVE_END);
+                        assert_eq!(frame % PAGE_SIZE, 0);
+                        assert!(!seen.contains(&frame), "double alloc {frame:#x}");
+                        assert!(live.iter().any(|r| {
+                            r.kind == MemoryKind::Usable
+                                && frame >= r.start
+                                && frame + PAGE_SIZE <= r.end()
+                        }));
+                        seen.push(frame);
+                        assert!(seen.len() <= 512);
+                    }
+                    assert_eq!(alloc.allocated_frames(), seen.len() as u64);
+                }
+                Err(_) => {
+                    // Error leaves every original entry present
+                    // (sorted), per the retry contract.
+                    let mut a: std::vec::Vec<_> =
+                        snapshot.iter().map(|r| (r.start, r.len)).collect();
+                    let mut b: std::vec::Vec<_> =
+                        regions.iter().map(|r| (r.start, r.len)).collect();
+                    a.sort();
+                    b.sort();
+                    assert_eq!(a, b);
+                }
+            }
+        }
     }
 }
