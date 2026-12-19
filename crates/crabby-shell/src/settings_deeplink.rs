@@ -182,10 +182,18 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
     if text.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("settings link contains whitespace or control characters".into());
     }
-    let rest = text
-        .strip_prefix("crabby-settings://")
-        .or_else(|| text.strip_prefix("settings://"))
-        .or_else(|| text.strip_prefix("settings:"))
+    // Scheme is case-insensitive (URI rule) and both spellings
+    // in circulation resolve: `crabby-settings://` (search
+    // catalog / CLI) and `settings://` (the registry's
+    // `deep_link` form the shell status line and agent verbs
+    // emit), plus the bare `settings:<slug>` item id. Without
+    // this a link the shell itself printed was rejected by
+    // `--open-settings`.
+    let lower = text.to_ascii_lowercase();
+    let rest = ["crabby-settings://", "settings://", "settings:"]
+        .iter()
+        .find(|scheme| lower.starts_with(**scheme))
+        .map(|scheme| &text[scheme.len()..])
         .unwrap_or(text);
     if rest.contains(['?', '#', '\\', '@']) {
         return Err("settings link must be crabby-settings://<page>[/<row>]".into());
@@ -357,6 +365,40 @@ mod tests {
         }
         assert!(parse_settings_deeplink(&"x".repeat(300)).is_err());
     }
+
+    #[test]
+    fn registry_and_uppercase_schemes_resolve() {
+        // The registry's deep_link form and URI case-insensitive
+        // schemes must land on the same page as the canonical
+        // crabby-settings:// form.
+        for link in [
+            "settings://display/display.brightness",
+            "SETTINGS://Display/display.brightness",
+            "Crabby-Settings://display/display.brightness",
+            "settings:display",
+        ] {
+            let parsed = parse_settings_deeplink(link).unwrap_or_else(|e| panic!("{link}: {e}"));
+            assert_eq!(parsed.category, Category::Display, "{link}");
+        }
+        assert_eq!(
+            parse_settings_deeplink("settings://display/display.brightness")
+                .unwrap()
+                .row
+                .as_deref(),
+            Some("display.brightness")
+        );
+        for bad in [
+            "settings://display/.hidden",
+            "settings://display/trail.",
+            "settings://display/a..b",
+            "settings://display/%2e%2e",
+            "crabby-settings://display\\brightness",
+            "crabby-settings://display@evil",
+        ] {
+            assert!(parse_settings_deeplink(bad).is_err(), "{bad:?} must fail");
+        }
+    }
+
     #[test]
     fn chunk3_registry_and_agent_spellings_round_trip() {
         // settings://<category>/<row> as the registry and agent

@@ -483,6 +483,160 @@ pub fn validate_arguments(args: &Json) -> Result<(), BusError> {
     Ok(())
 }
 
+/// Enforce one verb's declared `input_schema` against `args`.
+///
+/// The schema is the contract agents code against, so the bus
+/// — not each handler's defaults — decides what a well-formed
+/// call is, uniformly for every verb:
+///
+/// - an argument the schema does not declare is refused,
+///   never silently ignored (a typo'd `include_hiden` or a
+///   `conflict` sent to a read verb must not run with the
+///   default the caller thought they had overridden);
+/// - a present argument must match its declared type
+///   (`integer` means an exact JSON integer, not `1.5`);
+/// - a required argument must be present and non-`null`:
+///   missing is refused, never defaulted (a missing firewall
+///   `action` must not plan an allow rule, a missing widget
+///   `index` must not mutate the first widget).
+///
+/// An absent optional argument, or an explicit `null` for
+/// one, still means "not supplied" and the handler's
+/// documented default applies — the same convention the
+/// `opt_*` helpers use. A schema with no `properties` object
+/// is unstructured (test doubles) and is not enforced; every
+/// shipped descriptor declares one (the verb-schema audit
+/// test enumerates the registry and asserts it). Error
+/// reasons name the key and the expected type, never the
+/// value. Checked after the grant gate (an ungranted caller
+/// learns nothing about the schema) and before confirmation,
+/// so a confirmation token never binds to a malformed call.
+pub fn validate_against_schema(desc: &ActionDescriptor, args: &Json) -> Result<(), BusError> {
+    let Some(Json::Obj(properties)) = desc.input_schema.get("properties") else {
+        return Ok(());
+    };
+    let Json::Obj(supplied) = args else {
+        return Err(BusError::InvalidInput {
+            reason: "arguments must be a JSON object".into(),
+        });
+    };
+    let invalid = |reason: String| BusError::InvalidInput { reason };
+    for key in supplied.keys() {
+        if !properties.contains_key(key) {
+            // Bound the echoed key: it is caller-supplied.
+            let shown: String = key.chars().take(64).collect();
+            return Err(invalid(format!(
+                "argument {shown:?} is not declared in the {} schema",
+                desc.id
+            )));
+        }
+    }
+    for (key, prop_schema) in properties {
+        if let Some(value) = supplied.get(key).filter(|v| !v.is_null()) {
+            if !value_matches_schema(value, prop_schema) {
+                // Surface a declared description (e.g. the
+                // programmer operand's decimal-string form
+                // above 2^53) so the refusal says how to fix
+                // the call, not just that it is wrong.
+                let hint = schema_description(prop_schema)
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                return Err(invalid(format!(
+                    "argument {key:?} must be {}, got {}{hint}",
+                    schema_type_label(prop_schema),
+                    json_kind(value)
+                )));
+            }
+        }
+    }
+    if let Some(Json::Arr(required)) = desc.input_schema.get("required") {
+        for name in required.iter().filter_map(Json::as_str) {
+            if supplied.get(name).is_none_or(Json::is_null) {
+                return Err(invalid(format!(
+                    "missing required argument {name:?} for {}",
+                    desc.id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn schema_description(prop_schema: &Json) -> Option<&str> {
+    if let Some(d) = prop_schema.get("description").and_then(Json::as_str) {
+        return Some(d);
+    }
+    if let Some(Json::Arr(branches)) = prop_schema.get("anyOf") {
+        return branches.iter().find_map(schema_description);
+    }
+    None
+}
+
+fn schema_type_label(prop_schema: &Json) -> String {
+    if let Some(Json::Arr(branches)) = prop_schema.get("anyOf") {
+        let labels: Vec<String> = branches.iter().map(schema_type_label).collect();
+        return labels.join(" or ");
+    }
+    match prop_schema.get("type").and_then(Json::as_str) {
+        Some("string") => "a string".into(),
+        Some("boolean") => "a boolean".into(),
+        Some("integer") => "an integer".into(),
+        Some("number") => "a number".into(),
+        Some("array") => "an array".into(),
+        Some("object") => "an object".into(),
+        _ => "the declared type".into(),
+    }
+}
+
+fn value_matches_schema(value: &Json, prop_schema: &Json) -> bool {
+    if let Some(Json::Arr(branches)) = prop_schema.get("anyOf") {
+        return branches.iter().any(|b| value_matches_schema(value, b));
+    }
+    let type_ok = match prop_schema.get("type").and_then(Json::as_str) {
+        Some("string") => {
+            // The one pattern the catalog declares (decimal
+            // u64 operands); unknown patterns are not guessed.
+            let pattern_ok = match prop_schema.get("pattern").and_then(Json::as_str) {
+                Some("^[0-9]+$") => value
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())),
+                _ => true,
+            };
+            matches!(value, Json::Str(_)) && pattern_ok
+        }
+        Some("boolean") => matches!(value, Json::Bool(_)),
+        // Exact JSON integers only; 2^53 itself is exact
+        // (handlers that need a narrower range refuse it
+        // themselves with their own reason).
+        Some("integer") => value.as_f64().is_some_and(|n| {
+            n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0
+        }),
+        Some("number") => value.as_f64().is_some_and(f64::is_finite),
+        Some("array") => matches!(value, Json::Arr(_)),
+        Some("object") => matches!(value, Json::Obj(_)),
+        // An undeclared/unknown type in a shipped schema is a
+        // catalog bug the audit test catches; do not invent a
+        // meaning for it here.
+        _ => true,
+    };
+    if !type_ok {
+        return false;
+    }
+    if let Some(n) = value.as_f64() {
+        if let Some(min) = prop_schema.get("minimum").and_then(Json::as_f64) {
+            if n < min {
+                return false;
+            }
+        }
+        if let Some(max) = prop_schema.get("maximum").and_then(Json::as_f64) {
+            if n > max {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Grant grammar, shared by the registry, host sessions, and
 /// policy simulation: `*`, `readonly`, an exact action id
 /// (`files.copy`), or an app wildcard (`files.*`). Anything
@@ -1106,12 +1260,18 @@ impl Registry {
                         reason: "bus.audit is not granted to this caller".into(),
                     });
                 }
+                validate_against_schema(&desc, args)?;
                 return Ok(PlannedAction {
                     plan: desc.description.clone(),
                     descriptor: desc,
                 });
             }
             "bus.undo" => {
+                let desc = bus_descriptors()
+                    .into_iter()
+                    .find(|d| d.id == "bus.undo")
+                    .expect("bus meta descriptor");
+                validate_against_schema(&desc, args)?;
                 let undo_id = args.get("undo_id").and_then(Json::as_str).ok_or_else(|| {
                     BusError::InvalidInput {
                         reason: "bus.undo requires undo_id".into(),
@@ -1173,6 +1333,7 @@ impl Registry {
                 reason: format!("{action_id} is not granted to this caller"),
             });
         }
+        validate_against_schema(&desc, args)?;
         let plan = self.apps[app_idx].plan(&desc.name, args)?;
         Ok(PlannedAction {
             descriptor: desc,
@@ -1271,6 +1432,7 @@ impl Registry {
         }
         match action_id {
             "bus.actions" => {
+                validate_against_schema(&meta_descriptor("bus.actions"), args)?;
                 // Granted actions only: ungranted, sensitive,
                 // host-only, and unavailable verbs are not
                 // disclosed to a caller that cannot use them
@@ -1292,15 +1454,13 @@ impl Registry {
                 return Ok(Json::obj(vec![("actions", Json::Arr(actions))]));
             }
             "bus.session" => {
+                validate_against_schema(&meta_descriptor("bus.session"), args)?;
                 // In-process scope: this registry's grants.
                 // Behind the host gate, `Host::request`
                 // intercepts this action and reports the
                 // session-effective view instead, so an agent
                 // never sees registry grants it cannot use.
-                let include_actions = args
-                    .get("include_actions")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(true);
+                let include_actions = opt_bool(args, "include_actions", true)?;
                 let result = introspection_json(
                     "registry",
                     actor,
@@ -1344,12 +1504,9 @@ impl Registry {
                     );
                     return Err(err);
                 }
+                validate_against_schema(&desc, args)?;
                 let see_all = self.grants.iter().any(|g| g == "*");
-                let limit = args
-                    .get("limit")
-                    .and_then(Json::as_u64)
-                    .unwrap_or(100)
-                    .min(1000) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(100).min(1000) as usize;
                 let entries: Vec<Json> = self
                     .audit
                     .iter()
@@ -1363,6 +1520,7 @@ impl Registry {
                 return Ok(Json::obj(vec![("entries", Json::Arr(entries))]));
             }
             "bus.undo" => {
+                validate_against_schema(&meta_descriptor("bus.undo"), args)?;
                 let undo_id = args
                     .get("undo_id")
                     .and_then(Json::as_str)
@@ -1422,6 +1580,22 @@ impl Registry {
                 now_unix,
             );
             return Err(err);
+        }
+
+        if let Err(e) = validate_against_schema(&desc, args) {
+            self.record(
+                actor,
+                action_id,
+                AuditOutcome::Failed,
+                if redact {
+                    e.code().into()
+                } else {
+                    e.to_string()
+                },
+                None,
+                now_unix,
+            );
+            return Err(e);
         }
 
         let confirmed = match self.confirm(actor, &desc, args, opts, app_idx, host_approved) {
@@ -1872,11 +2046,14 @@ pub(crate) fn introspection_json(
     Json::obj(pairs)
 }
 
+fn meta_descriptor(id: &str) -> ActionDescriptor {
+    bus_descriptors()
+        .into_iter()
+        .find(|d| d.id == id)
+        .expect("bus meta descriptor")
+}
+
 fn bus_descriptors() -> Vec<ActionDescriptor> {
-    let empty = Json::obj(vec![
-        ("type", Json::s("object")),
-        ("properties", Json::obj(vec![])),
-    ]);
     vec![
         ActionDescriptor {
             id: "bus.actions".into(),
@@ -1888,7 +2065,7 @@ fn bus_descriptors() -> Vec<ActionDescriptor> {
             available: true,
             sensitive: false,
             host_confirmation_only: false,
-            input_schema: empty.clone(),
+            input_schema: schema(&[]),
         },
         ActionDescriptor {
             id: "bus.audit".into(),
@@ -1901,16 +2078,7 @@ fn bus_descriptors() -> Vec<ActionDescriptor> {
             available: true,
             sensitive: true,
             host_confirmation_only: false,
-            input_schema: Json::obj(vec![
-                ("type", Json::s("object")),
-                (
-                    "properties",
-                    Json::obj(vec![(
-                        "limit",
-                        Json::obj(vec![("type", Json::s("integer"))]),
-                    )]),
-                ),
-            ]),
+            input_schema: schema(&[("limit", "integer", false)]),
         },
         ActionDescriptor {
             id: "bus.session".into(),
@@ -1922,16 +2090,7 @@ fn bus_descriptors() -> Vec<ActionDescriptor> {
             available: true,
             sensitive: false,
             host_confirmation_only: false,
-            input_schema: Json::obj(vec![
-                ("type", Json::s("object")),
-                (
-                    "properties",
-                    Json::obj(vec![(
-                        "include_actions",
-                        Json::obj(vec![("type", Json::s("boolean"))]),
-                    )]),
-                ),
-            ]),
+            input_schema: schema(&[("include_actions", "boolean", false)]),
         },
         ActionDescriptor {
             id: "bus.undo".into(),
@@ -1943,17 +2102,7 @@ fn bus_descriptors() -> Vec<ActionDescriptor> {
             available: true,
             sensitive: false,
             host_confirmation_only: false,
-            input_schema: Json::obj(vec![
-                ("type", Json::s("object")),
-                (
-                    "properties",
-                    Json::obj(vec![(
-                        "undo_id",
-                        Json::obj(vec![("type", Json::s("string"))]),
-                    )]),
-                ),
-                ("required", Json::Arr(vec![Json::s("undo_id")])),
-            ]),
+            input_schema: schema(&[("undo_id", "string", true)]),
         },
     ]
 }
@@ -1977,33 +2126,175 @@ pub fn schema(props: &[(&str, &str, bool)]) -> Json {
 }
 
 /// Adapter argument helpers with typed invalid-input errors.
+///
+/// Fail-closed typing rule for every helper below: an absent key
+/// (or an explicit JSON `null`, which undo payloads use for
+/// "no value", e.g. a cleared hotkey) means "not supplied" and
+/// the caller's default applies. A present value of the wrong
+/// JSON type is always `InvalidInput`, never the default:
+/// defaulting `enabled: "yes"`, `action: 123`, or
+/// `private_mode: "on"` silently flips the option the caller
+/// asked for (a firewall rule planned as allow, private mode
+/// off, cookies not cleared), which is exactly the failure
+/// these helpers exist to prevent. Error reasons name the key
+/// and the JSON kind received, never the value itself, so a
+/// mistyped secret-bearing argument is not echoed into audit.
+fn json_kind(value: &Json) -> &'static str {
+    match value {
+        Json::Null => "null",
+        Json::Bool(_) => "boolean",
+        Json::Num(_) => "number",
+        Json::Str(_) => "string",
+        Json::Arr(_) => "array",
+        Json::Obj(_) => "object",
+    }
+}
+
+fn wrong_type(key: &str, expected: &str, value: &Json) -> BusError {
+    BusError::InvalidInput {
+        reason: format!(
+            "argument {key:?} must be {expected}, got {}",
+            json_kind(value)
+        ),
+    }
+}
+
+fn missing(key: &str, expected: &str) -> BusError {
+    BusError::InvalidInput {
+        reason: format!("missing {expected} argument {key:?}"),
+    }
+}
+
+/// The supplied value, or `None` when absent/`null`.
+fn supplied<'a>(args: &'a Json, key: &str) -> Option<&'a Json> {
+    args.get(key).filter(|v| !v.is_null())
+}
+
 pub fn arg_str<'a>(args: &'a Json, key: &str) -> Result<&'a str, BusError> {
-    args.get(key)
-        .and_then(Json::as_str)
-        .ok_or_else(|| BusError::InvalidInput {
-            reason: format!("missing string argument {key:?}"),
-        })
+    match supplied(args, key) {
+        None => Err(missing(key, "string")),
+        Some(v) => v.as_str().ok_or_else(|| wrong_type(key, "a string", v)),
+    }
 }
-pub fn opt_str<'a>(args: &'a Json, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Json::as_str)
+
+/// Required boolean argument. A missing or non-boolean value
+/// is `InvalidInput`, never a default: defaulting `pinned`
+/// to false turned a malformed `clipboard.pin` call into a
+/// silent unpin, and defaulting firewall `enabled` to false
+/// would plan disabling the firewall.
+pub fn arg_bool(args: &Json, key: &str) -> Result<bool, BusError> {
+    match supplied(args, key) {
+        None => Err(missing(key, "boolean")),
+        Some(v) => v.as_bool().ok_or_else(|| wrong_type(key, "a boolean", v)),
+    }
 }
-pub fn opt_bool(args: &Json, key: &str, default: bool) -> bool {
-    args.get(key).and_then(Json::as_bool).unwrap_or(default)
-}
-pub fn opt_u64(args: &Json, key: &str) -> Option<u64> {
-    args.get(key).and_then(Json::as_u64)
-}
+
 pub fn arg_u64(args: &Json, key: &str) -> Result<u64, BusError> {
-    opt_u64(args, key).ok_or_else(|| BusError::InvalidInput {
-        reason: format!("missing integer argument {key:?}"),
-    })
+    match supplied(args, key) {
+        None => Err(missing(key, "integer")),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| wrong_type(key, "a non-negative integer", v)),
+    }
 }
+
 pub fn arg_f64(args: &Json, key: &str) -> Result<f64, BusError> {
-    args.get(key)
-        .and_then(Json::as_f64)
-        .ok_or_else(|| BusError::InvalidInput {
-            reason: format!("missing number argument {key:?}"),
-        })
+    match supplied(args, key) {
+        None => Err(missing(key, "number")),
+        Some(v) => v.as_f64().ok_or_else(|| wrong_type(key, "a number", v)),
+    }
+}
+
+pub fn opt_str<'a>(args: &'a Json, key: &str) -> Result<Option<&'a str>, BusError> {
+    match supplied(args, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| wrong_type(key, "a string", v)),
+    }
+}
+
+pub fn opt_bool(args: &Json, key: &str, default: bool) -> Result<bool, BusError> {
+    match supplied(args, key) {
+        None => Ok(default),
+        Some(v) => v.as_bool().ok_or_else(|| wrong_type(key, "a boolean", v)),
+    }
+}
+
+/// Optional boolean with no default: `None` stays distinguishable
+/// from both `true` and `false` (e.g. migration flags where
+/// "unknown" must not collapse into either answer).
+pub fn opt_bool_opt(args: &Json, key: &str) -> Result<Option<bool>, BusError> {
+    match supplied(args, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| wrong_type(key, "a boolean", v)),
+    }
+}
+
+pub fn opt_u64(args: &Json, key: &str) -> Result<Option<u64>, BusError> {
+    match supplied(args, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| wrong_type(key, "a non-negative integer", v)),
+    }
+}
+
+pub fn opt_i64(args: &Json, key: &str) -> Result<Option<i64>, BusError> {
+    match supplied(args, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| wrong_type(key, "an integer", v)),
+    }
+}
+
+pub fn opt_f64(args: &Json, key: &str) -> Result<Option<f64>, BusError> {
+    match supplied(args, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| wrong_type(key, "a number", v)),
+    }
+}
+
+/// Optional array argument. A present non-array (e.g. a single
+/// object or a string) is an error, never an empty list:
+/// dropping a smart-folder `criteria` array or digest
+/// `app_rules` widens what matches / what is shown.
+pub fn opt_arr<'a>(args: &'a Json, key: &str) -> Result<Option<&'a [Json]>, BusError> {
+    match supplied(args, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_arr()
+            .map(Some)
+            .ok_or_else(|| wrong_type(key, "an array", v)),
+    }
+}
+
+/// Optional string-array argument; absent/`null` is empty, a
+/// present non-array or non-string element is an error (never
+/// silently dropped, which would widen/narrow the caller's
+/// stated scope without telling them).
+pub fn opt_str_arr(args: &Json, key: &str) -> Result<Vec<String>, BusError> {
+    match opt_arr(args, key)? {
+        None => Ok(Vec::new()),
+        Some(items) => items
+            .iter()
+            .map(|i| {
+                i.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| wrong_type(key, "an array of strings", i))
+            })
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -2206,5 +2497,83 @@ mod tests {
         assert!(!entry.detail.contains('\u{202e}'));
         assert!(entry.detail.contains("[truncated:"));
         assert!(entry.detail.chars().count() < 2200);
+    }
+
+    #[test]
+    fn wrong_typed_optional_args_fail_closed_not_default() {
+        // A present-but-wrong-typed optional argument must be
+        // refused, never silently replaced by its default:
+        // "no" for include_actions used to include actions, and
+        // "5" for the audit limit used to mean 100.
+        let mut reg = Registry::new();
+        reg.grant("*");
+        for (action, args) in [
+            (
+                "bus.session",
+                Json::obj(vec![("include_actions", Json::s("no"))]),
+            ),
+            ("bus.audit", Json::obj(vec![("limit", Json::s("5"))])),
+            ("bus.audit", Json::obj(vec![("limit", Json::Num(-1.0))])),
+        ] {
+            let err = reg
+                .call("agent", action, &args, CallOptions::default(), 1)
+                .unwrap_err();
+            assert_eq!(err.code(), "invalid_input", "{action} {args:?}");
+        }
+        // Absent and explicit null still mean "use the default".
+        for args in [
+            Json::obj(vec![]),
+            Json::obj(vec![("include_actions", Json::Null)]),
+        ] {
+            reg.call("agent", "bus.session", &args, CallOptions::default(), 1)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn opt_helpers_refuse_wrong_types_and_keep_absent_defaults() {
+        let args = Json::obj(vec![
+            ("flag", Json::s("yes")),
+            ("name", Json::Num(3.0)),
+            ("count", Json::Num(-1.0)),
+            ("ratio", Json::s("1.5")),
+            ("items", Json::s("a,b")),
+            ("tags", Json::Arr(vec![Json::s("a"), Json::Num(1.0)])),
+            ("nothing", Json::Null),
+        ]);
+        for err in [
+            opt_bool(&args, "flag", false).unwrap_err(),
+            opt_bool_opt(&args, "flag").unwrap_err(),
+            opt_str(&args, "name").unwrap_err(),
+            opt_u64(&args, "count").unwrap_err(),
+            opt_i64(&args, "ratio").unwrap_err(),
+            opt_f64(&args, "ratio").unwrap_err(),
+            opt_arr(&args, "items").unwrap_err(),
+            opt_str_arr(&args, "tags").unwrap_err(),
+            arg_bool(&args, "flag").unwrap_err(),
+            arg_str(&args, "name").unwrap_err(),
+        ] {
+            assert_eq!(err.code(), "invalid_input", "{err}");
+            // The offending value is never echoed.
+            assert!(!err.to_string().contains("yes"), "{err}");
+        }
+        // Absent and explicit null keep the caller's default.
+        for key in ["absent", "nothing"] {
+            assert!(opt_bool(&args, key, true).unwrap());
+            assert_eq!(opt_bool_opt(&args, key).unwrap(), None);
+            assert_eq!(opt_str(&args, key).unwrap(), None);
+            assert_eq!(opt_u64(&args, key).unwrap(), None);
+            assert_eq!(opt_arr(&args, key).unwrap(), None);
+            assert!(opt_str_arr(&args, key).unwrap().is_empty());
+        }
+        // Correct types pass through unchanged.
+        let ok = Json::obj(vec![
+            ("flag", Json::Bool(true)),
+            ("name", Json::s("x")),
+            ("count", Json::Num(2.0)),
+        ]);
+        assert!(opt_bool(&ok, "flag", false).unwrap());
+        assert_eq!(opt_str(&ok, "name").unwrap(), Some("x"));
+        assert_eq!(opt_u64(&ok, "count").unwrap(), Some(2));
     }
 }

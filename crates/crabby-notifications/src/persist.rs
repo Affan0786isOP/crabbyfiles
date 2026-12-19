@@ -4,8 +4,30 @@
 //! human-inspectable, zero dependencies, atomic
 //! write-temp-then-rename. Malformed lines are skipped, never
 //! fatal, so a hand-edited or truncated store still loads.
+//!
+//! Long-lived holders of a center (the GUI, `--serve-dbus`)
+//! must not `load` once and later `save` blindly: that clobbers
+//! every concurrent `--post`/GUI/server write made in between.
+//! They use [`StoreSync`], which fingerprints the file,
+//! three-way merges newer on-disk state into the local center
+//! before any save, and fails closed (no save, local state
+//! untouched) when the newer state is unreadable or corrupt.
+//! Writers serialize on an advisory lock file
+//! (`<store>.lock`, [`acquire_store_lock`]) held across the
+//! whole fingerprint-check/merge/rename sequence, so the
+//! former check-to-rename race window is closed between
+//! cooperating writers. Honest limits: the lock is advisory
+//! (a non-cooperating writer — an old binary, a hand edit —
+//! can still rename underneath us, which the fingerprint
+//! re-check then detects and merges on retry), it relies on
+//! the filesystem honouring `flock`/`LockFileEx` (local
+//! filesystems do; some network shares are best-effort), and
+//! a same-user process that unlinks/recreates the lock file
+//! can split the lock domain, so the lock is mutual
+//! exclusion between cooperating Crabby writers, not a
+//! security boundary against a hostile same-user process.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::model::{
     clamp_timestamp, sanitize_text, AppPermission, Center, CloseReason, FocusMode, HistoryEntry,
@@ -30,6 +52,10 @@ fn esc(s: &str) -> String {
         .replace('\t', "\\t")
         .replace('\n', "\\n")
         .replace('\r', "\\r")
+        // Action lists are comma-joined id=label pairs; escape
+        // the separators so a label cannot inject phantom actions.
+        .replace(',', "\\,")
+        .replace('=', "\\=")
 }
 
 /// Unescape at most `max_chars` output characters, so a hostile
@@ -86,6 +112,52 @@ fn reason_tag(r: &CloseReason) -> String {
         CloseReason::Replaced => "replaced".into(),
         CloseReason::ActionInvoked(id) => format!("action:{}", esc(id)),
         CloseReason::Suppressed(why) => format!("suppressed:{}", esc(why)),
+    }
+}
+
+/// Split on unescaped `sep` (backslash escapes the next char),
+/// so escaped separators inside a field do not split it.
+fn split_escaped(s: &str, sep: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == sep {
+            out.push(&s[start..i]);
+            start = i + c.len_utf8();
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+fn split_once_escaped(s: &str, sep: char) -> Option<(&str, &str)> {
+    let parts = split_escaped(s, sep);
+    if parts.len() < 2 {
+        return None;
+    }
+    let first = parts[0];
+    Some((first, &s[first.len() + sep.len_utf8()..]))
+}
+
+fn parse_source(s: &str) -> Option<Source> {
+    match s {
+        "local" => Some(Source::Local),
+        "dbus" => Some(Source::DBus),
+        "windows" => Some(Source::WindowsToast),
+        "macos" => Some(Source::MacToast),
+        "demo" => Some(Source::Demo),
+        _ => None,
+    }
+}
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
     }
 }
 
@@ -213,6 +285,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut focus = FocusMode::Off;
     let mut quiet = QuietHours::default();
     let mut schedules = ScheduleSet::new();
+    let mut seen_focus = false;
     for line in lines {
         if line.len() > MAX_STORE_LINE_BYTES {
             continue; // hostile/corrupt line: skip, never split it
@@ -220,15 +293,27 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
         // Bounded field count: legit lines have at most 15.
         let f: Vec<&str> = line.split('\t').take(20).collect();
         match f.first().copied() {
-            Some("focus") if f.len() >= 5 => {
-                focus = FocusMode::parse(f[1]).unwrap_or(FocusMode::Off);
-                quiet = QuietHours {
-                    start_min: f[2].parse::<u16>().unwrap_or(22 * 60) % 1440,
-                    end_min: f[3].parse::<u16>().unwrap_or(7 * 60) % 1440,
-                    enabled: f[4] == "1",
-                };
+            Some("focus") if f.len() == 5 && !seen_focus => {
+                // First focus line wins; a later duplicate must
+                // not turn DND off. Malformed rows are skipped.
+                if let (Some(mode), Ok(start), Ok(end), Some(enabled)) = (
+                    FocusMode::parse(f[1]),
+                    f[2].parse::<u16>(),
+                    f[3].parse::<u16>(),
+                    parse_bool(f[4]),
+                ) {
+                    if start < 1440 && end < 1440 {
+                        seen_focus = true;
+                        focus = mode;
+                        quiet = QuietHours {
+                            start_min: start,
+                            end_min: end,
+                            enabled,
+                        };
+                    }
+                }
             }
-            Some("schedule") if f.len() >= 7 => {
+            Some("schedule") if f.len() == 7 => {
                 // Invalid rows (bad mode/days/times, duplicate
                 // name, over cap) are skipped, never fatal,
                 // like every other malformed line.
@@ -240,14 +325,14 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     let mut schedule =
                         FocusSchedule::new(unesc_bounded(f[1], 256), mode, days, start, end)
                             .ok()?;
-                    schedule.enabled = f[6] == "1";
+                    schedule.enabled = parse_bool(f[6])?;
                     Some(schedule)
                 })();
                 if let Some(schedule) = parsed {
                     let _ = schedules.add(schedule);
                 }
             }
-            Some("app") if f.len() >= 7 && permissions.len() < MAX_PERMISSIONS => {
+            Some("app") if f.len() == 7 && permissions.len() < MAX_PERMISSIONS => {
                 let app_id = sanitize_text(&unesc_bounded(f[1], 512), 128, false);
                 // Empty/duplicate permission rows are dropped: a
                 // later duplicate must not shadow the stored
@@ -259,23 +344,32 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 {
                     continue;
                 }
+                let (Some(allowed), Some(banners), Some(allow_in_focus), Some(keep_history)) = (
+                    parse_bool(f[3]),
+                    parse_bool(f[4]),
+                    parse_bool(f[5]),
+                    parse_bool(f[6]),
+                ) else {
+                    continue;
+                };
                 permissions.push(AppPermission {
                     app_id,
                     app_name: sanitize_text(&unesc_bounded(f[2], 256), 60, false),
-                    allowed: f[3] == "1",
-                    banners: f[4] == "1",
-                    allow_in_focus: f[5] == "1",
-                    keep_history: f[6] == "1",
+                    allowed,
+                    banners,
+                    allow_in_focus,
+                    keep_history,
                 })
             }
-            Some("item") if f.len() >= 15 && items.len() < DEFAULT_MAX_ITEMS => {
+            Some("item") if f.len() == 15 && items.len() < DEFAULT_MAX_ITEMS => {
                 let actions = if f[9].is_empty() {
                     Vec::new()
                 } else {
-                    f[9].split(',')
+                    split_escaped(f[9], ',')
+                        .into_iter()
                         .take(32)
                         .filter_map(|pair| {
-                            let (id, label) = pair.split_once('=')?;
+                            let (id, label) = split_once_escaped(pair, '=')?;
                             Some(NotificationAction::new(
                                 sanitize_text(&unesc_bounded(id, 256), 64, false),
                                 sanitize_text(&unesc_bounded(label, 256), 40, false),
@@ -291,13 +385,30 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     {
                         continue;
                     }
+                    let (Ok(urgency_byte), Some(source), Some(read), Some(created)) = (
+                        f[6].parse::<u8>(),
+                        parse_source(f[14]),
+                        parse_bool(f[12]),
+                        parse_ts(f[10]),
+                    ) else {
+                        continue;
+                    };
+                    if urgency_byte > 2
+                        || sanitize_text(&unesc_bounded(f[2], 512), 128, false).is_empty()
+                        || sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false)
+                            .is_empty()
+                        || (!f[11].is_empty() && parse_ts(f[11]).is_none())
+                        || (!f[13].is_empty() && parse_ts(f[13]).is_none())
+                    {
+                        continue;
+                    }
                     items.push(Notification {
                         id,
                         app_id: sanitize_text(&unesc_bounded(f[2], 512), 128, false),
                         app_name: sanitize_text(&unesc_bounded(f[3], 256), 60, false),
                         title: sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false),
                         body: sanitize_text(&unesc_bounded(f[5], 8192), MAX_BODY_CHARS, true),
-                        urgency: Urgency::from_dbus_byte(f[6].parse().unwrap_or(1)),
+                        urgency: Urgency::from_dbus_byte(urgency_byte),
                         category: parse_opt(f[7])
                             .map(|v| sanitize_text(&v, 128, false))
                             .filter(|v| !v.is_empty()),
@@ -305,17 +416,35 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                             .map(|v| sanitize_text(&v, 128, false))
                             .filter(|v| !v.is_empty()),
                         actions,
-                        created_unix: parse_ts(f[10]).unwrap_or(0),
+                        created_unix: created,
                         expires_unix: parse_ts(f[11]),
-                        read: f[12] == "1",
+                        read,
                         snoozed_until_unix: parse_ts(f[13]),
-                        source: Source::from_tag(f[14]),
+                        source,
                     });
                 }
             }
-            Some("hist") if f.len() >= 11 && history.len() < DEFAULT_MAX_HISTORY => {
+            Some("hist") if f.len() == 11 && history.len() < DEFAULT_MAX_HISTORY => {
                 if let Ok(id) = f[1].parse::<u64>() {
-                    if id == 0 || id > MAX_NOTIFICATION_ID {
+                    if id == 0
+                        || id > MAX_NOTIFICATION_ID
+                        || history.iter().any(|h: &HistoryEntry| h.id == id)
+                    {
+                        continue;
+                    }
+                    let (Ok(urgency_byte), Some(source), Some(created), Some(closed)) = (
+                        f[6].parse::<u8>(),
+                        parse_source(f[10]),
+                        parse_ts(f[7]),
+                        parse_ts(f[8]),
+                    ) else {
+                        continue;
+                    };
+                    if urgency_byte > 2
+                        || sanitize_text(&unesc_bounded(f[2], 512), 128, false).is_empty()
+                        || sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false)
+                            .is_empty()
+                    {
                         continue;
                     }
                     history.push(HistoryEntry {
@@ -324,11 +453,11 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         app_name: sanitize_text(&unesc_bounded(f[3], 256), 60, false),
                         title: sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false),
                         body: sanitize_text(&unesc_bounded(f[5], 8192), MAX_BODY_CHARS, true),
-                        urgency: Urgency::from_dbus_byte(f[6].parse().unwrap_or(1)),
-                        created_unix: parse_ts(f[7]).unwrap_or(0),
-                        closed_unix: parse_ts(f[8]).unwrap_or(0),
+                        urgency: Urgency::from_dbus_byte(urgency_byte),
+                        created_unix: created,
+                        closed_unix: closed,
                         reason: parse_reason(f[9]),
-                        source: Source::from_tag(f[10]),
+                        source,
                     });
                 }
             }
@@ -341,11 +470,227 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     Ok(center)
 }
 
+/// Every existing component of `parent` must be a plain
+/// directory (macOS canonical /tmp, /var, /etc links exempt),
+/// so temp+rename cannot be redirected through a symlink.
+fn check_parent_components(parent: &Path) -> Result<(), String> {
+    let mut cur = std::path::PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp.as_os_str());
+        let Ok(md) = std::fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if md.file_type().is_symlink() {
+            let exempt = matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc"))
+                && std::fs::read_link(&cur)
+                    .map(|t| {
+                        matches!(
+                            t.to_str(),
+                            Some("private/tmp" | "private/var" | "private/etc")
+                        )
+                    })
+                    .unwrap_or(false);
+            if exempt {
+                continue;
+            }
+            return Err(format!(
+                "store directory component is a symlink: {}",
+                cur.display()
+            ));
+        }
+        if !md.is_dir() {
+            return Err(format!(
+                "store directory component is not a directory: {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// How long a writer waits for the store lock before failing
+/// closed (no write) instead of overwriting. Holders keep the
+/// lock for one load/merge/save (milliseconds, plus fsync),
+/// so this is generous; a wedged or hostile holder surfaces
+/// as an error, never as a silent clobber or an unbounded hang.
+pub const STORE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The advisory lock file beside a store: `<store>.lock`.
+/// It is never read, renamed, or deleted by Crabby writers
+/// (deleting it while a holder has it open would let a third
+/// writer lock a fresh inode and split the lock domain); the
+/// kernel releases the lock when the holder's handle closes,
+/// including on process death, so a crash leaves no stale lock.
+pub fn store_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// RAII guard for the store lock; dropping it (closing the
+/// handle) releases the lock.
+pub struct StoreLock {
+    _file: std::fs::File,
+}
+
+/// Acquire the exclusive store lock with [`STORE_LOCK_TIMEOUT`].
+pub fn acquire_store_lock(path: &Path) -> Result<StoreLock, String> {
+    acquire_store_lock_with_timeout(path, STORE_LOCK_TIMEOUT)
+}
+
+/// Acquire the exclusive store lock, waiting at most `timeout`
+/// for a current holder. Fail-closed: on timeout, a symlinked
+/// or non-regular lock file, or a symlinked store parent, this
+/// errors and the caller must not write. The lock file is
+/// created 0600 with no-follow/non-blocking opens (a planted
+/// symlink or fifo is refused, never followed or blocked on),
+/// and after locking we verify the path still names the inode
+/// we locked, retrying if it was swapped underneath us.
+pub fn acquire_store_lock_with_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<StoreLock, String> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        check_parent_components(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        check_parent_components(parent)?;
+    }
+    let lock_path = store_lock_path(path);
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(std::time::Instant::now);
+    loop {
+        // Pre-checks (the no-follow open below closes the race
+        // for the final component; these give precise errors).
+        match std::fs::symlink_metadata(&lock_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "store lock {} is a symlink; refusing to follow it",
+                    lock_path.display()
+                ));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!(
+                    "store lock {} is not a regular file; refusing",
+                    lock_path.display()
+                ));
+            }
+            _ => {}
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            // O_NOFOLLOW | O_NONBLOCK (same flag values as
+            // `open_store_file`): never follow a planted
+            // symlink, never block opening a planted fifo.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let flags = 0o400000 | 0o4000;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let flags = 0x0100 | 0x0004;
+            opts.custom_flags(flags);
+        }
+        let file = opts
+            .open(&lock_path)
+            .map_err(|e| format!("open store lock {}: {e}", lock_path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat store lock {}: {e}", lock_path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "store lock {} is not a regular file; refusing",
+                lock_path.display()
+            ));
+        }
+        match file.try_lock() {
+            Ok(()) => {
+                // The path must still name the inode we locked.
+                // If it was unlinked/replaced while we waited, a
+                // writer opening the new path would lock a
+                // different inode and neither of us would exclude
+                // the other; drop and retry on the current path.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let still_ours = std::fs::symlink_metadata(&lock_path)
+                        .map(|m| {
+                            !m.file_type().is_symlink()
+                                && m.dev() == meta.dev()
+                                && m.ino() == meta.ino()
+                        })
+                        .unwrap_or(false);
+                    if !still_ours {
+                        drop(file);
+                        if std::time::Instant::now() >= deadline {
+                            return Err(format!(
+                                "store lock {} kept being replaced; retry",
+                                lock_path.display()
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                }
+                return Ok(StoreLock { _file: file });
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                drop(file);
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "notification store {} is locked by another writer;                          not overwriting it (retry)",
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("lock {}: {e}", lock_path.display()));
+            }
+        }
+    }
+}
+
+/// Save under the store lock. Serializes the rename against
+/// cooperating writers; callers doing load-modify-save must
+/// hold [`acquire_store_lock`] across the whole sequence and
+/// use the locked path internally (as [`StoreSync::save`] and
+/// `post_to_store` do), or a stale load can still overwrite a
+/// newer store even though each individual rename is atomic.
 pub fn save(center: &Center, path: &Path) -> Result<(), String> {
+    // Refuse an unsaveable center before creating the parent
+    // directory or lock file as a side effect.
+    if center.items().len() > DEFAULT_MAX_ITEMS
+        || center.history().len() > DEFAULT_MAX_HISTORY
+        || center.permissions.len() > MAX_PERMISSIONS
+        || center.schedules.len() > 16
+    {
+        return Err(
+            "center exceeds store format caps; refusing to save with silent truncation".into(),
+        );
+    }
+    let _lock = acquire_store_lock(path)?;
+    save_locked(center, path)
+}
+
+/// [`save`] with the store lock already held by the caller.
+pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
     use std::io::Write;
     // Never write a store `load` would refuse, and never
     // clobber the existing store with one: check before any
     // temp file is created.
+    if center.items().len() > DEFAULT_MAX_ITEMS
+        || center.history().len() > DEFAULT_MAX_HISTORY
+        || center.permissions.len() > MAX_PERMISSIONS
+        || center.schedules.len() > 16
+    {
+        return Err(
+            "center exceeds store format caps; refusing to save with silent truncation".into(),
+        );
+    }
     let text = serialize(center);
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
@@ -357,6 +702,12 @@ pub fn save(center: &Center, path: &Path) -> Result<(), String> {
     // symlink at a predictable .tmp path cannot redirect the
     // write; rename replaces the store path itself.
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        check_parent_components(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        check_parent_components(parent)?;
+    }
     let stem = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -388,8 +739,10 @@ pub fn save(center: &Center, path: &Path) -> Result<(), String> {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(format!("write {}: {e}", tmp.display()));
                 }
-                std::fs::rename(&tmp, path)
-                    .map_err(|e| format!("rename to {}: {e}", path.display()))?;
+                std::fs::rename(&tmp, path).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    format!("rename to {}: {e}", path.display())
+                })?;
                 #[cfg(unix)]
                 if let Some(dir) = parent {
                     if let Ok(d) = std::fs::File::open(dir) {
@@ -408,9 +761,73 @@ pub fn save(center: &Center, path: &Path) -> Result<(), String> {
     Err(format!("could not create temp store file: {last_err}"))
 }
 
+/// Why opening the store failed: genuinely absent (callers may
+/// start empty) versus present-but-unreadable (fail closed;
+/// never treat a dangling symlink, fifo, or permission error
+/// as "no store" and then overwrite it).
+enum StoreOpenError {
+    Absent,
+    Other(String),
+}
+
+fn open_store_file(path: &Path) -> Result<std::fs::File, StoreOpenError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        check_parent_components(parent).map_err(StoreOpenError::Other)?;
+    }
+    // No-follow/non-blocking: a symlinked store is not read
+    // through and a fifo refuses instead of blocking.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        options.custom_flags(flags);
+    }
+    let file = options.open(path).map_err(|e| {
+        // A dangling symlink reports NotFound on some platforms
+        // even with O_NOFOLLOW; only a path with no directory
+        // entry at all counts as absent.
+        if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() {
+            StoreOpenError::Absent
+        } else {
+            StoreOpenError::Other(format!("read {}: {e}", path.display()))
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| StoreOpenError::Other(format!("read {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(StoreOpenError::Other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_STORE_BYTES {
+        return Err(StoreOpenError::Other(format!(
+            "store {} exceeds {MAX_STORE_BYTES} byte cap",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// True when any directory entry (including a dangling
+/// symlink) exists at `path`; `Path::exists` follows links
+/// and would call a dangling symlink absent.
+pub fn store_entry_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 pub fn load(path: &Path) -> Result<Center, String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let file = open_store_file(path).map_err(|e| match e {
+        StoreOpenError::Absent => format!("read {}: no such file", path.display()),
+        StoreOpenError::Other(m) => m,
+    })?;
     let mut text = String::new();
     file.take(MAX_STORE_BYTES + 1)
         .read_to_string(&mut text)
@@ -422,6 +839,412 @@ pub fn load(path: &Path) -> Result<Center, String> {
         ));
     }
     deserialize(&text)
+}
+
+/// Content fingerprint of a store file: `(byte_len, FNV-1a)`.
+/// Content, not mtime, so a same-mtime/same-length external
+/// rewrite is still detected.
+pub type StoreFingerprint = (u64, u64);
+
+fn fingerprint_bytes(bytes: &[u8]) -> StoreFingerprint {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (bytes.len() as u64, hash)
+}
+
+/// Fingerprint the current store bytes. `Ok(None)` only when
+/// the store is genuinely absent; a symlink, fifo, oversized,
+/// or unreadable store is an error, never "absent".
+pub fn store_fingerprint(path: &Path) -> Result<Option<StoreFingerprint>, String> {
+    use std::io::Read;
+    let file = match open_store_file(path) {
+        Ok(f) => f,
+        Err(StoreOpenError::Absent) => return Ok(None),
+        Err(StoreOpenError::Other(m)) => return Err(m),
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_STORE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!(
+            "store {} exceeds {MAX_STORE_BYTES} byte cap",
+            path.display()
+        ));
+    }
+    Ok(Some(fingerprint_bytes(&buf)))
+}
+
+fn stricter_focus(a: FocusMode, b: FocusMode) -> FocusMode {
+    match (a, b) {
+        (FocusMode::DoNotDisturb, _) | (_, FocusMode::DoNotDisturb) => FocusMode::DoNotDisturb,
+        (FocusMode::Focus, _) | (_, FocusMode::Focus) => FocusMode::Focus,
+        _ => FocusMode::Off,
+    }
+}
+
+/// Generic three-way merge of keyed rows. Only-one-side-changed
+/// takes that side (including its deletion); delete-vs-modify
+/// deletes; both-changed-differently goes to `conflict`.
+fn merge_keyed<T: Clone + PartialEq>(
+    base: &[T],
+    local: &[T],
+    disk: &[T],
+    key: impl Fn(&T) -> String,
+    conflict: impl Fn(&T, &T) -> T,
+) -> Vec<T> {
+    let mut keys: Vec<String> = Vec::new();
+    for row in disk.iter().chain(local.iter()).chain(base.iter()) {
+        let k = key(row);
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    fn find<'a, T>(rows: &'a [T], k: &str, key: &impl Fn(&T) -> String) -> Option<&'a T> {
+        rows.iter().find(|r| key(r) == k)
+    }
+    let mut out = Vec::new();
+    for k in &keys {
+        let (b, l, d) = (
+            find(base, k, &key),
+            find(local, k, &key),
+            find(disk, k, &key),
+        );
+        let chosen = match (b, l, d) {
+            _ if l == d => l.cloned(),
+            _ if b == l => d.cloned(),
+            _ if b == d => l.cloned(),
+            (Some(_), None, Some(_)) | (Some(_), Some(_), None) => None,
+            (_, Some(l), Some(d)) => Some(conflict(l, d)),
+            _ => None,
+        };
+        if let Some(row) = chosen {
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// Three-way merge of two centers that both diverged from
+/// `base` (the last state known to be on disk): `local` is
+/// this process's center, `disk` is the newer file content.
+/// Neither side's additions are dropped. Rules, chosen to fail
+/// toward privacy/restriction on true conflicts:
+/// - an item/history row deleted on one side stays deleted
+///   even if the other side modified it;
+/// - both sides adding different rows under the same id (both
+///   allocated from the same base) keeps both: the disk row
+///   keeps the id it was already published under, the local
+///   row is reassigned a free id;
+/// - both sides modifying one live item keeps the newer
+///   content (disk on a tie), with read/snooze merged;
+/// - permission conflicts merge restrictively (a block on
+///   either side wins); focus conflicts take the stricter
+///   mode; a schedule enabled on either side stays enabled.
+/// Merged counts are capped to the store format (newest /
+/// most restrictive rows kept), so the result always saves.
+pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
+    // Live items, with id-collision reassignment deferred
+    // until history ids are known (one shared id space).
+    let mut items: Vec<Notification> = Vec::new();
+    let mut reassign_items: Vec<Notification> = Vec::new();
+    let mut ids: Vec<u64> = Vec::new();
+    for n in disk.items().iter().chain(local.items()).chain(base.items()) {
+        if !ids.contains(&n.id) {
+            ids.push(n.id);
+        }
+    }
+    for id in ids {
+        let b = base.items().iter().find(|n| n.id == id);
+        let l = local.items().iter().find(|n| n.id == id);
+        let d = disk.items().iter().find(|n| n.id == id);
+        match (b, l, d) {
+            _ if l == d => {
+                if let Some(n) = l {
+                    items.push(n.clone());
+                }
+            }
+            _ if b == l => {
+                if let Some(n) = d {
+                    items.push(n.clone());
+                }
+            }
+            _ if b == d => {
+                if let Some(n) = l {
+                    items.push(n.clone());
+                }
+            }
+            (Some(_), None, Some(_)) | (Some(_), Some(_), None) => {}
+            (None, Some(l), Some(d)) => {
+                items.push(d.clone());
+                reassign_items.push(l.clone());
+            }
+            (Some(_), Some(l), Some(d)) => {
+                let mut chosen = if l.created_unix > d.created_unix {
+                    l.clone()
+                } else {
+                    d.clone()
+                };
+                if l.created_unix == d.created_unix {
+                    chosen.read = l.read || d.read;
+                    chosen.snoozed_until_unix = l.snoozed_until_unix.max(d.snoozed_until_unix);
+                }
+                items.push(chosen);
+            }
+            _ => {}
+        }
+    }
+    let mut history: Vec<HistoryEntry> = Vec::new();
+    let mut reassign_history: Vec<HistoryEntry> = Vec::new();
+    let mut hids: Vec<u64> = Vec::new();
+    for h in disk
+        .history()
+        .iter()
+        .chain(local.history())
+        .chain(base.history())
+    {
+        if !hids.contains(&h.id) {
+            hids.push(h.id);
+        }
+    }
+    for id in hids {
+        let b = base.history().iter().find(|h| h.id == id);
+        let l = local.history().iter().find(|h| h.id == id);
+        let d = disk.history().iter().find(|h| h.id == id);
+        match (b, l, d) {
+            _ if l == d => {
+                if let Some(h) = l {
+                    history.push(h.clone());
+                }
+            }
+            _ if b == l => {
+                if let Some(h) = d {
+                    history.push(h.clone());
+                }
+            }
+            _ if b == d => {
+                if let Some(h) = l {
+                    history.push(h.clone());
+                }
+            }
+            (Some(_), None, Some(_)) | (Some(_), Some(_), None) => {}
+            (None, Some(l), Some(d)) => {
+                history.push(d.clone());
+                reassign_history.push(l.clone());
+            }
+            (Some(_), Some(_), Some(d)) => history.push(d.clone()),
+            _ => {}
+        }
+    }
+    // Reassign colliding local rows to free ids.
+    let mut used: Vec<u64> = items
+        .iter()
+        .map(|n| n.id)
+        .chain(history.iter().map(|h| h.id))
+        .collect();
+    let mut fresh_id = || {
+        let mut candidate = 1u64;
+        while used.contains(&candidate) {
+            candidate = candidate.saturating_add(1);
+        }
+        used.push(candidate);
+        candidate
+    };
+    for mut n in reassign_items {
+        n.id = fresh_id();
+        items.push(n);
+    }
+    for mut h in reassign_history {
+        h.id = fresh_id();
+        history.push(h);
+    }
+    items.sort_by(|a, b| {
+        b.created_unix
+            .cmp(&a.created_unix)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    items.truncate(DEFAULT_MAX_ITEMS);
+    history.sort_by(|a, b| {
+        b.closed_unix
+            .cmp(&a.closed_unix)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    history.truncate(DEFAULT_MAX_HISTORY);
+
+    let mut permissions = merge_keyed(
+        &base.permissions,
+        &local.permissions,
+        &disk.permissions,
+        |p| p.app_id.clone(),
+        |l, d| AppPermission {
+            app_id: d.app_id.clone(),
+            app_name: d.app_name.clone(),
+            allowed: l.allowed && d.allowed,
+            banners: l.banners && d.banners,
+            allow_in_focus: l.allow_in_focus && d.allow_in_focus,
+            keep_history: l.keep_history && d.keep_history,
+        },
+    );
+    if permissions.len() > MAX_PERMISSIONS {
+        // Keep the most restrictive rows: dropping a blocked
+        // row would silently unblock that app.
+        permissions.sort_by_key(|p| (p.allowed, p.banners, p.allow_in_focus));
+        permissions.truncate(MAX_PERMISSIONS);
+    }
+    permissions.sort_by(|a, b| {
+        a.app_name
+            .cmp(&b.app_name)
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    });
+
+    let focus = if local.focus == disk.focus || base.focus == disk.focus {
+        local.focus
+    } else if base.focus == local.focus {
+        disk.focus
+    } else {
+        stricter_focus(local.focus, disk.focus)
+    };
+    let quiet = if local.quiet_hours == disk.quiet_hours || base.quiet_hours == disk.quiet_hours {
+        local.quiet_hours
+    } else if base.quiet_hours == local.quiet_hours {
+        disk.quiet_hours
+    } else if local.quiet_hours.enabled != disk.quiet_hours.enabled {
+        // One side turned quiet hours on, the other changed
+        // the window: the enabled side wins.
+        if local.quiet_hours.enabled {
+            local.quiet_hours
+        } else {
+            disk.quiet_hours
+        }
+    } else {
+        disk.quiet_hours
+    };
+    let schedules = merge_keyed(
+        base.schedules.schedules(),
+        local.schedules.schedules(),
+        disk.schedules.schedules(),
+        |s| s.name.to_ascii_lowercase(),
+        |l, d| {
+            let mut chosen = d.clone();
+            chosen.enabled = l.enabled || d.enabled;
+            chosen.mode = stricter_focus(l.mode, d.mode);
+            if chosen.mode == FocusMode::Off {
+                chosen.mode = d.mode;
+            }
+            chosen
+        },
+    );
+
+    let mut merged = local.clone();
+    merged.restore(items, history, permissions, focus, quiet);
+    let mut set = ScheduleSet::new();
+    for schedule in schedules.into_iter().take(16) {
+        let _ = set.add(schedule);
+    }
+    merged.schedules = set;
+    merged
+}
+
+/// A shared store held by a long-lived process. Tracks the
+/// last on-disk state (`base`) and its fingerprint so external
+/// writes are merged in instead of clobbered, and corrupt
+/// newer state fails closed instead of being overwritten.
+pub struct StoreSync {
+    path: PathBuf,
+    base: Center,
+    fingerprint: Option<StoreFingerprint>,
+}
+
+impl StoreSync {
+    /// Open the store: absent starts empty, present-but-
+    /// unreadable/corrupt is an error (never silently empty).
+    pub fn open(path: &Path) -> Result<(Center, StoreSync), String> {
+        // Consistent fingerprint+load pair: no cooperating
+        // writer renames the store between the two reads.
+        let _lock = acquire_store_lock(path)?;
+        for _ in 0..3 {
+            let fingerprint = store_fingerprint(path)?;
+            let center = match fingerprint {
+                None => Center::default(),
+                Some(_) => load(path)?,
+            };
+            if store_fingerprint(path)? == fingerprint {
+                let sync = StoreSync {
+                    path: path.to_path_buf(),
+                    base: center.clone(),
+                    fingerprint,
+                };
+                return Ok((center, sync));
+            }
+        }
+        Err("notification store kept changing while opening; retry".into())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// If the file changed since the last sync, three-way
+    /// merge the newer disk state into `local` (preserving
+    /// unsaved local edits) and return true. On unreadable or
+    /// corrupt newer state, returns an error and leaves both
+    /// `local` and the sync state untouched, so the caller
+    /// must not save and can retry on the next cycle.
+    pub fn reload_if_changed(&mut self, local: &mut Center) -> Result<bool, String> {
+        let _lock = acquire_store_lock(&self.path)?;
+        self.reload_if_changed_locked(local)
+    }
+
+    /// [`StoreSync::reload_if_changed`] with the lock held.
+    fn reload_if_changed_locked(&mut self, local: &mut Center) -> Result<bool, String> {
+        let fingerprint = store_fingerprint(&self.path)?;
+        if fingerprint == self.fingerprint {
+            return Ok(false);
+        }
+        let disk = match fingerprint {
+            None => Center::default(),
+            Some(_) => load(&self.path)?,
+        };
+        if store_fingerprint(&self.path)? != fingerprint {
+            return Err("notification store changed while reloading; retry".into());
+        }
+        *local = merge_centers(&self.base, local, &disk);
+        self.base = disk;
+        self.fingerprint = fingerprint;
+        Ok(true)
+    }
+
+    /// Merge any newer disk state, then save. Refuses (leaving
+    /// the file untouched) when the newer state is unreadable
+    /// or corrupt, or when the file keeps changing under us.
+    pub fn save(&mut self, local: &mut Center) -> Result<(), String> {
+        // One lock hold across merge + fingerprint re-check +
+        // rename: the check-to-rename window a racing writer
+        // used to slip through no longer exists for cooperating
+        // writers. The retry loop remains as defence against
+        // non-cooperating writers (old binary, hand edit).
+        let _lock = acquire_store_lock(&self.path)?;
+        for attempt in 0..3 {
+            match self.reload_if_changed_locked(local) {
+                Ok(_) => {}
+                Err(e) if attempt < 2 && e.contains("changed while reloading") => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if store_fingerprint(&self.path)? != self.fingerprint {
+                continue; // raced an external writer; merge again
+            }
+            save_locked(local, &self.path)?;
+            self.fingerprint = Some(fingerprint_bytes(serialize(local).as_bytes()));
+            self.base = local.clone();
+            return Ok(());
+        }
+        Err("notification store kept changing under concurrent writers; retry".into())
+    }
 }
 
 #[cfg(test)]
@@ -517,7 +1340,7 @@ mod tests {
              app\t\tNo Id\t1\t1\t1\t1\n\
              item\t0\tapp\tApp\tZero id\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n\
              item\t4294967296\tapp\tApp\tHuge id\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n\
-             item\t7\tapp\tApp\t{big}\t{big}\t9\t\t\t\t-999999999999\t999999999999\t0\t\tlocal\n\
+             item\t7\tapp\tApp\t{big}\t{big}\t2\t\t\t\t-999999999999\t999999999999\t0\t\tlocal\n\
              hist\t8\tapp\tApp\tOld\t{big}\t1\t-5\t999999999999\taction:{big}\tlocal\n"
         );
         let c = deserialize(&text).unwrap();
@@ -567,6 +1390,69 @@ mod tests {
     }
 
     #[test]
+    fn depth_duplicate_focus_unknown_source_and_symlinks_fail_closed() {
+        // Later duplicate focus line must not turn DND off.
+        let text = format!("{HEADER}\nfocus\tdnd\t1320\t420\t1\nfocus\toff\t1320\t420\t0\n");
+        assert_eq!(deserialize(&text).unwrap().focus, FocusMode::DoNotDisturb);
+        // Unknown source provenance is dropped, never relabelled Local;
+        // empty history rows are dropped too.
+        let text = format!("{HEADER}\nitem\t1\tapp\tApp\tHi\tbody\t9\t\t\t\t{NOW}\t\t0\t\tevil-source\nhist\t2\t\t\t\tbody\t1\t{NOW}\t{NOW}\tdismissed\tlocal\nhist\t2\tapp\tApp\tOld\tbody\t1\t{NOW}\t{NOW}\tdismissed\tlocal\nhist\t2\tapp\tApp\tDup\tbody\t1\t{NOW}\t{NOW}\tdismissed\tlocal\n");
+        let c = deserialize(&text).unwrap();
+        assert!(c.items().is_empty(), "{:?}", c.items());
+        assert_eq!(c.history().len(), 1);
+        #[cfg(unix)]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("crabby-notify-depth-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("real")).unwrap();
+            let store = dir.join("real/notifications.crabby");
+            save(&Center::default(), &store).unwrap();
+            let link = dir.join("link.crabby");
+            std::os::unix::fs::symlink(&store, &link).unwrap();
+            assert!(
+                load(&link).is_err(),
+                "symlinked store must not be read through"
+            );
+            std::os::unix::fs::symlink(dir.join("real"), dir.join("linkdir")).unwrap();
+            assert!(save(&Center::default(), &dir.join("linkdir/other.crabby")).is_err());
+            assert!(!dir.join("real/other.crabby").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn depth_action_separators_roundtrip_and_save_refuses_truncation() {
+        let mut c = Center::default();
+        c.post(
+            NewNotification::new("mail", "Mail", "Hi", "b").action("a,b", "x=y,z=w"),
+            NOW,
+        )
+        .unwrap();
+        let back = deserialize(&serialize(&c)).unwrap();
+        assert_eq!(back.items()[0].actions.len(), 1);
+        assert_eq!(back.items()[0].actions[0].id, "a,b");
+        assert_eq!(back.items()[0].actions[0].label, "x=y,z=w");
+        // Oversized center: save refuses instead of silently truncating.
+        let mut big = Center::default();
+        big.max_items = 10_000;
+        for i in 0..(DEFAULT_MAX_ITEMS + 1) {
+            big.post(
+                NewNotification::new("mail", "Mail", format!("n{i}"), ""),
+                NOW,
+            )
+            .unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("crabby-notify-trunc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("notifications.crabby");
+        std::fs::write(&store, "keep").unwrap();
+        assert!(save(&big, &store).is_err());
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn load_caps_counts_and_text_and_save_is_0600() {
         let mut text = format!("{HEADER}\n");
         for i in 0..(DEFAULT_MAX_ITEMS + 50) {
@@ -600,5 +1486,246 @@ mod tests {
         save(&c, &store).unwrap();
         assert_eq!(load(&store).unwrap().items().len(), DEFAULT_MAX_ITEMS);
         std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn depth_store_sync_merges_external_writes_and_fails_closed_on_corrupt() {
+        let dir = std::env::temp_dir().join(format!("crabby-notify-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("notifications.crabby");
+        // Server/GUI opens first and holds its center.
+        let (mut local, mut sync) = StoreSync::open(&store).unwrap();
+        local
+            .post(NewNotification::new("mail", "Mail", "Local", "b"), NOW)
+            .unwrap();
+        sync.save(&mut local).unwrap();
+        // External writer (--post/GUI) adds one and blocks an app.
+        let mut external = load(&store).unwrap();
+        external
+            .post(NewNotification::new("cal", "Cal", "External", "b"), NOW + 1)
+            .unwrap();
+        external.permission_mut("spam", "Spam").allowed = false;
+        save(&external, &store).unwrap();
+        // Unsaved local edit, then save: neither side is lost.
+        assert!(local.mark_read(1));
+        local.focus = FocusMode::Focus;
+        sync.save(&mut local).unwrap();
+        let on_disk = load(&store).unwrap();
+        assert_eq!(on_disk.items().len(), 2, "external post not clobbered");
+        assert!(on_disk.items().iter().any(|n| n.title == "External"));
+        assert!(on_disk.get(1).unwrap().read, "local edit kept");
+        assert_eq!(on_disk.focus, FocusMode::Focus);
+        assert!(!on_disk.permission("spam").unwrap().allowed);
+        // Reload path: external dismissal merges, local focus stays.
+        let mut external = load(&store).unwrap();
+        assert!(external.dismiss(2, NOW + 2));
+        save(&external, &store).unwrap();
+        assert!(sync.reload_if_changed(&mut local).unwrap());
+        assert!(local.get(2).is_none(), "external dismissal merged");
+        assert_eq!(local.focus, FocusMode::Focus);
+        assert!(!sync.reload_if_changed(&mut local).unwrap());
+        // Corrupt newer state: save and reload both fail closed,
+        // file and local state untouched.
+        std::fs::write(&store, "corrupt").unwrap();
+        let before = local.items().len();
+        assert!(sync.save(&mut local).is_err());
+        assert!(sync.reload_if_changed(&mut local).is_err());
+        assert_eq!(local.items().len(), before);
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "corrupt");
+        // Repair with the pre-corruption state: sync recovers.
+        save(&on_disk, &store).unwrap();
+        assert!(sync.reload_if_changed(&mut local).unwrap());
+        sync.save(&mut local).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn depth_merge_id_collision_keeps_both_and_deletion_wins() {
+        let mut base = Center::default();
+        base.post(NewNotification::new("mail", "Mail", "Base", "b"), NOW)
+            .unwrap();
+        // Both sides allocate id 2 for different notifications.
+        let mut local = base.clone();
+        local
+            .post(
+                NewNotification::new("mail", "Mail", "Local two", "b"),
+                NOW + 1,
+            )
+            .unwrap();
+        let mut disk = base.clone();
+        disk.post(NewNotification::new("cal", "Cal", "Disk two", "b"), NOW + 1)
+            .unwrap();
+        // Local dismisses base item; disk marks it read.
+        assert!(local.dismiss(1, NOW + 2));
+        assert!(disk.mark_read(1));
+        let merged = merge_centers(&base, &local, &disk);
+        let titles: Vec<&str> = merged.items().iter().map(|n| n.title.as_str()).collect();
+        assert!(titles.contains(&"Local two"), "{titles:?}");
+        assert!(titles.contains(&"Disk two"), "{titles:?}");
+        assert!(!titles.contains(&"Base"), "deletion wins: {titles:?}");
+        let ids: std::collections::HashSet<u64> = merged.items().iter().map(|n| n.id).collect();
+        assert_eq!(ids.len(), merged.items().len(), "ids unique after merge");
+        assert_eq!(
+            merged.get(2).unwrap().title,
+            "Disk two",
+            "disk keeps its id"
+        );
+        assert!(
+            merged.history().iter().any(|h| h.title == "Base"),
+            "dismissal history merged"
+        );
+        // Permission conflict: block on either side wins.
+        let mut l2 = base.clone();
+        l2.permission_mut("spam", "Spam").allowed = true;
+        let mut d2 = base.clone();
+        d2.permission_mut("spam", "Spam").allowed = false;
+        let merged = merge_centers(&base, &l2, &d2);
+        assert!(!merged.permission("spam").unwrap().allowed);
+        // Focus conflict: stricter wins.
+        let mut l3 = base.clone();
+        l3.focus = FocusMode::Focus;
+        let mut d3 = base.clone();
+        d3.focus = FocusMode::DoNotDisturb;
+        assert_eq!(
+            merge_centers(&base, &l3, &d3).focus,
+            FocusMode::DoNotDisturb
+        );
+        // Dangling symlink is present-but-unreadable, not absent.
+        #[cfg(unix)]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("crabby-notify-dangle-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let link = dir.join("notifications.crabby");
+            std::os::unix::fs::symlink(dir.join("missing-target"), &link).unwrap();
+            assert!(store_entry_exists(&link));
+            assert!(store_fingerprint(&link).is_err());
+            assert!(StoreSync::open(&link).is_err());
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "link itself untouched"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    #[test]
+    fn depth_store_lock_excludes_writers_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("crabby-notify-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("notifications.crabby");
+        save(&Center::default(), &store).unwrap();
+        assert!(
+            store_lock_path(&store).exists(),
+            "lock file created beside store"
+        );
+        // While the lock is held, a second acquisition times
+        // out fail-closed instead of writing through.
+        let held = acquire_store_lock(&store).unwrap();
+        let err = acquire_store_lock_with_timeout(&store, std::time::Duration::from_millis(50))
+            .err()
+            .expect("second lock acquisition must fail while held");
+        assert!(err.contains("locked by another writer"), "{err}");
+        drop(held);
+        // Released on drop: the next writer proceeds.
+        let _again =
+            acquire_store_lock_with_timeout(&store, std::time::Duration::from_millis(50)).unwrap();
+        drop(_again);
+        #[cfg(unix)]
+        {
+            // A planted symlink at the lock path is refused,
+            // never followed onto its target.
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, "keep").unwrap();
+            std::fs::remove_file(store_lock_path(&store)).unwrap();
+            std::os::unix::fs::symlink(&victim, store_lock_path(&store)).unwrap();
+            assert!(acquire_store_lock(&store).is_err());
+            assert!(
+                save(&Center::default(), &store).is_err(),
+                "save fails closed"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+            std::fs::remove_file(store_lock_path(&store)).unwrap();
+            // Lock file itself is 0600.
+            let _lock = acquire_store_lock(&store).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store_lock_path(&store))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn depth_concurrent_posters_and_sync_writers_lose_nothing() {
+        // The former check-to-rename race: many writers doing
+        // load-modify-save at once must all land, because the
+        // lock is held across the whole sequence.
+        let dir = std::env::temp_dir().join(format!("crabby-notify-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("notifications.crabby");
+        save(&Center::default(), &store).unwrap();
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let store = store.clone();
+            handles.push(std::thread::spawn(move || {
+                crate::post::post_to_store(
+                    &store,
+                    NewNotification::new(
+                        format!("app{i}"),
+                        format!("App {i}"),
+                        format!("Post {i}"),
+                        "b",
+                    ),
+                    NOW + i,
+                )
+                .unwrap()
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let center = load(&store).unwrap();
+        assert_eq!(center.items().len(), 8, "every concurrent post landed");
+        for i in 0..8 {
+            assert!(
+                center
+                    .items()
+                    .iter()
+                    .any(|n| n.title == format!("Post {i}")),
+                "post {i} lost"
+            );
+        }
+        // A StoreSync holder racing posters merges instead of
+        // clobbering, and its own edit survives too.
+        let (mut local, mut sync) = StoreSync::open(&store).unwrap();
+        let poster_store = store.clone();
+        let poster = std::thread::spawn(move || {
+            crate::post::post_to_store(
+                &poster_store,
+                NewNotification::new("late", "Late", "Late post", "b"),
+                NOW + 100,
+            )
+            .unwrap()
+        });
+        local.focus = FocusMode::Focus;
+        sync.save(&mut local).unwrap();
+        poster.join().unwrap();
+        // One more sync save merges the poster in if it landed
+        // after ours; either way nothing is lost.
+        sync.save(&mut local).unwrap();
+        let center = load(&store).unwrap();
+        assert_eq!(center.items().len(), 9);
+        assert!(center.items().iter().any(|n| n.title == "Late post"));
+        assert_eq!(center.focus, FocusMode::Focus);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

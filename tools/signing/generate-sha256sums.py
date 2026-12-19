@@ -70,6 +70,10 @@ class _OnceTrue(_Once):
 
 
 MAX_SUMS_BYTES = 1024 * 1024
+# Parity with verify-release.sh's entry cap: a release lists
+# dozens of assets; an unbounded directory listing would load
+# every name (and hash every file) before refusing anything.
+MAX_ASSETS = 1024
 
 
 def open_regular(path, nofollow=False):
@@ -110,10 +114,26 @@ def read_bounded_text(path, cap=MAX_SUMS_BYTES, nofollow=False):
 
 
 def digest(path):
+    """Hash exactly the bytes present at open.
+
+    A file that grows while hashing (a swapped-in log, a writer
+    still appending) would otherwise hash an unbounded,
+    never-published byte stream; growth past the fstat size
+    refuses instead.
+    """
     h = hashlib.sha256()
     with open_regular(path) as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+        size = os.fstat(fh.fileno()).st_size
+        remaining = size
+        while remaining:
+            chunk = fh.read(min(1024 * 1024, remaining))
+            if not chunk:
+                raise ValueError(f"{path} shrank while hashing")
             h.update(chunk)
+            remaining -= len(chunk)
+        if fh.read(1):
+            raise ValueError(f"{path} grew while hashing; "
+                             "refusing to hash a moving target")
     return h.hexdigest()
 
 
@@ -138,12 +158,34 @@ def collect(inputs, directory, out_path):
                              "hash the real release directory")
         if not directory.is_dir():
             raise ValueError(f"--dir {directory} is not a directory")
-        candidates += sorted(directory.iterdir(),
-                             key=lambda p: p.name)
+        entries = []
+        for entry in directory.iterdir():
+            entries.append(entry)
+            if len(entries) > MAX_ASSETS + 1:
+                raise ValueError(
+                    f"--dir {directory} has more than {MAX_ASSETS} "
+                    "entries; refusing an unbounded release set")
+        candidates += sorted(entries, key=lambda p: p.name)
     candidates += list(inputs)
-    out_resolved = out_path.resolve() if out_path else None
+    if len(candidates) > MAX_ASSETS + 1:
+        raise ValueError(
+            f"more than {MAX_ASSETS} assets; refusing an "
+            "unbounded release set")
+    try:
+        out_resolved = out_path.resolve() if out_path else None
+    except RuntimeError as exc:
+        # Path.resolve() raises RuntimeError (not OSError) on a
+        # symlink loop; that must be a listed refusal, never a
+        # traceback.
+        raise ValueError(f"cannot resolve sums path {out_path}: "
+                         f"{exc}") from exc
     for path in candidates:
-        if out_resolved is not None and path.resolve() == out_resolved:
+        try:
+            resolved = path.resolve()
+        except RuntimeError as exc:
+            raise ValueError(
+                f"{path} cannot be resolved (symlink loop?)") from exc
+        if out_resolved is not None and resolved == out_resolved:
             if directory is not None and not inputs:
                 continue  # the sums file inside --dir excludes itself
             raise ValueError(f"{path} is the output sums file; "
@@ -312,7 +354,7 @@ def main(argv=None):
                                      allow_abbrev=False)
     parser.add_argument("inputs", nargs="*", type=pathlib.Path,
                         help="asset files to hash")
-    parser.add_argument("--dir", action=_Once, type=pathlib.Path,
+    parser.add_argument("--dir", action=_Once, type=str,
                         default=None,
                         help="hash every regular file in this "
                              "directory (non-recursive)")
@@ -327,6 +369,15 @@ def main(argv=None):
     parser.add_argument("--force", action=_OnceTrue,
                         help="overwrite an existing sums file")
     args = parser.parse_args(argv)
+    # An explicit empty --dir/--out must refuse, never fall
+    # through to the cwd/default sums file (Path("") is ".",
+    # which hashed and wrote into the current directory).
+    if args.dir == "" or args.out == "":
+        print("generate-sha256sums: --dir/--out must not be empty",
+              file=sys.stderr)
+        return 2
+    if args.dir is not None:
+        args.dir = pathlib.Path(args.dir)
     if args.check and args.force:
         parser.error("--check and --force conflict "
                      "(check verifies, force overwrites)")

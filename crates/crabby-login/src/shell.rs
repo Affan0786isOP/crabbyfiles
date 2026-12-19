@@ -24,6 +24,20 @@ use crate::model::{
 /// Longest label announced for any single greeter element.
 pub const MAX_LABEL_CHARS: usize = 80;
 
+/// Readout-size bounds matching discovery's caps
+/// (`MAX_PASSWD_USERS` / `MAX_SESSIONS`): the tree and
+/// diagnostics refuse to build unbounded node lists or run
+/// quadratic duplicate scans over a hostile readout that
+/// bypassed discovery.
+const MAX_TREE_USERS: usize = 512;
+const MAX_TREE_SESSIONS: usize = 128;
+
+/// Hard bound on how much input the sanitiser will scan.
+/// Labels are capped at `max_chars`, but without a scan bound
+/// a hostile string of stripped/whitespace characters would
+/// be walked in full looking for real text.
+const MAX_SANITIZE_SCAN_CHARS: usize = 8192;
+
 /// Strip control characters, bidi overrides/isolates and
 /// zero-width characters, collapse whitespace runs to one
 /// space, and cap the result at `max_chars` characters
@@ -33,7 +47,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut chars = 0usize;
     let mut pending_space = false;
-    for c in text.chars() {
+    for c in text.chars().take(MAX_SANITIZE_SCAN_CHARS) {
         let hostile = c.is_control()
             || matches!(
                 c,
@@ -45,6 +59,17 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     // Zero-width space/joiners and BOM.
                     | '\u{200B}'..='\u{200D}'
                     | '\u{FEFF}'
+                    // Word joiner, soft hyphen, combining grapheme
+                    // joiner, Mongolian vowel separator, variation
+                    // selectors, tag characters, object replacement
+                    // and Hangul fillers: all invisible spoofing kit.
+                    | '\u{2060}' | '\u{00AD}' | '\u{034F}' | '\u{180E}'
+                    | '\u{17B4}' | '\u{17B5}'
+                    | '\u{FE00}'..='\u{FE0F}'
+                    | '\u{E0100}'..='\u{E01EF}'
+                    | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
+                    | '\u{FFFC}' | '\u{115F}' | '\u{1160}'
+                    | '\u{3164}' | '\u{FFA0}'
             );
         if c.is_whitespace() {
             pending_space = !out.is_empty();
@@ -192,7 +217,7 @@ pub fn accessibility_tree(
         true,
         false,
     )];
-    for (i, user) in controller.users.iter().enumerate() {
+    for (i, user) in controller.users.iter().take(MAX_TREE_USERS).enumerate() {
         nodes.push(node(
             format!("user:{i}"),
             AccessRole::Radio,
@@ -211,7 +236,7 @@ pub fn accessibility_tree(
             true,
         ));
     }
-    for (i, session) in controller.sessions.iter().enumerate() {
+    for (i, session) in controller.sessions.iter().take(MAX_TREE_SESSIONS).enumerate() {
         nodes.push(node(
             format!("session:{i}"),
             AccessRole::Radio,
@@ -484,7 +509,7 @@ pub fn diagnose(
     }
     let mut seen_users: Vec<&str> = Vec::new();
     let mut seen_uids: Vec<u32> = Vec::new();
-    for user in &controller.users {
+    for user in controller.users.iter().take(MAX_TREE_USERS) {
         if seen_users.contains(&user.username.as_str()) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
@@ -495,7 +520,7 @@ pub fn diagnose(
         }
         seen_users.push(&user.username);
     }
-    for user in &controller.users {
+    for user in controller.users.iter().take(MAX_TREE_USERS) {
         if seen_uids.contains(&user.uid) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
@@ -507,7 +532,7 @@ pub fn diagnose(
         seen_uids.push(user.uid);
     }
     let mut seen_sessions: Vec<&str> = Vec::new();
-    for session in &controller.sessions {
+    for session in controller.sessions.iter().take(MAX_TREE_SESSIONS) {
         if seen_sessions.contains(&session.id.as_str()) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
@@ -535,10 +560,12 @@ pub fn diagnose(
     if controller
         .users
         .iter()
+        .take(MAX_TREE_USERS)
         .any(|u| !is_clean_label(&u.display_name, MAX_LABEL_CHARS))
         || controller
             .sessions
             .iter()
+            .take(MAX_TREE_SESSIONS)
             .any(|s| !is_clean_label(&s.name, MAX_LABEL_CHARS))
     {
         out.push(diag(
@@ -614,6 +641,57 @@ mod tests {
         assert!(is_clean_label("Crabby Shell", 80));
         assert!(!is_clean_label("a\u{202E}b", 80));
         assert!(!is_clean_label("two  spaces", 80));
+    }
+
+    #[test]
+    fn sanitize_scan_is_bounded_and_format_chars_stripped() {
+        // Invisible format characters beyond the classic bidi
+        // set must not survive into a label.
+        assert_eq!(
+            sanitize_display_text("a\u{2060}b\u{00ad}c\u{180e}d\u{fe0f}e\u{e0041}f", 80),
+            "abcdef"
+        );
+        // Scanning stops at a fixed bound: a hostile prefix of
+        // stripped characters cannot make the sanitiser walk
+        // an unbounded string looking for real text.
+        let hostile = format!("{}x", "\u{202e}".repeat(100_000));
+        assert_eq!(sanitize_display_text(&hostile, 80), "");
+        let hostile = format!("{}x", " ".repeat(100_000));
+        assert_eq!(sanitize_display_text(&hostile, 80), "");
+    }
+
+    #[test]
+    fn tree_and_diagnostics_bound_hostile_readout_size() {
+        let users: Vec<crate::model::LoginUser> = (0..5000)
+            .map(|i| {
+                crate::model::LoginUser::new(
+                    format!("user{i}"),
+                    format!("User {i}"),
+                    1000 + i as u32,
+                    "/bin/bash",
+                    "",
+                    false,
+                )
+            })
+            .collect();
+        let sessions: Vec<crate::model::DesktopSession> = (0..5000)
+            .map(|i| {
+                crate::model::DesktopSession::sample(
+                    &format!("s{i}"),
+                    &format!("Session {i}"),
+                    crate::model::SessionKind::Wayland,
+                )
+            })
+            .collect();
+        let c = GreeterController::new(users, sessions, "s".into(), "s".into());
+        let tree = accessibility_tree(
+            &c,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            1_000,
+        );
+        assert!(tree.len() < 800, "tree bounded: {}", tree.len());
     }
 
     #[test]

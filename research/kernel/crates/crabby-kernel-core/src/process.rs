@@ -94,6 +94,7 @@ impl AddressSpace {
         // trusted, or a hand-built image could vouch for kernel
         // ranges, W+X pages, or a brk heap over the stack.
         let stack_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+        let guard_start = stack_start - PAGE_SIZE;
         let mut space = AddressSpace {
             vmas: [None; MAX_VMAS],
             vma_count: 0,
@@ -113,9 +114,9 @@ impl AddressSpace {
                 flags: seg.flags,
                 kind: VmaKind::Image,
             };
-            // Skip a segment overlapping the stack reservation or
-            // unioning with an earlier VMA into W+X at page level.
-            let bad_overlap = vma.start < USER_STACK_TOP && stack_start < vma.end
+            // Skip a segment overlapping the stack/guard reservation
+            // or unioning with an earlier VMA into W+X at page level.
+            let bad_overlap = vma.start < USER_STACK_TOP && guard_start < vma.end
                 || space.vmas[..space.vma_count].iter().flatten().any(|v| {
                     vma.start < v.end
                         && v.start < vma.end
@@ -129,13 +130,13 @@ impl AddressSpace {
             space.push(vma);
         }
         space.brk_current = space.brk_start;
-        // Clamp: brk must never grow into the user stack or past
-        // the user-space ceiling.
-        space.brk_max = if space.brk_start <= stack_start {
+        // Clamp: brk must never grow into the guard page, the user
+        // stack, or past the user-space ceiling.
+        space.brk_max = if space.brk_start <= guard_start {
             space
                 .brk_start
                 .saturating_add(BRK_MAX_GROWTH)
-                .min(stack_start)
+                .min(guard_start)
         } else {
             space.brk_start
         };
@@ -199,20 +200,29 @@ impl AddressSpace {
     /// ceiling — Linux brk semantics: failure returns old break).
     /// The shell maps/unmaps pages to match `brk_current` after a
     /// successful change; page granularity is the shell's concern.
-    pub fn brk(&mut self, requested: u64) -> u64 {
-        if requested == 0 {
-            return self.brk_current;
-        }
-        // Forged brk fields must not let the shell map pages
-        // over the stack or in kernel space.
-        let stack_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
-        let invariants_ok = self.brk_start.is_multiple_of(PAGE_SIZE)
+    /// Are the brk fields self-consistent and inside user space?
+    /// The shell checks this before syncing mappings to
+    /// `brk_current`: a forged break must never drive map/unmap.
+    pub fn brk_invariants_ok(&self) -> bool {
+        let guard_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE - PAGE_SIZE;
+        self.brk_start.is_multiple_of(PAGE_SIZE)
             && self.brk_start >= USER_VA_MIN
             && self.brk_start <= self.brk_current
             && self.brk_current <= self.brk_max
             && self.brk_max - self.brk_start <= BRK_MAX_GROWTH
-            && (self.brk_max <= stack_start || self.brk_max == self.brk_start);
-        if !invariants_ok || requested < self.brk_start || requested > self.brk_max {
+            && (self.brk_max <= guard_start || self.brk_max == self.brk_start)
+    }
+
+    pub fn brk(&mut self, requested: u64) -> u64 {
+        if !self.brk_invariants_ok() {
+            // Report the (clamped) start, never the forged current:
+            // the shell syncs mappings to the returned value.
+            return self.brk_start.clamp(USER_VA_MIN, USER_STACK_TOP);
+        }
+        if requested == 0 {
+            return self.brk_current;
+        }
+        if requested < self.brk_start || requested > self.brk_max {
             return self.brk_current;
         }
         let page_end = requested
@@ -254,6 +264,30 @@ impl AddressSpace {
         }
         self.brk_current
     }
+}
+
+/// Does any live, valid image segment page overlap the user
+/// stack, its guard page, or a caller-reserved range (e.g. the
+/// LAPIC/IOAPIC MMIO pages mapped UC in the process root)?
+/// The shell maps image pages first and stack/MMIO pages around
+/// them; a segment claiming those pages would be silently
+/// overwritten (stack) or would replace the MMIO mapping with a
+/// user page (timer EOI into a user frame). Refuse the image.
+pub fn image_conflicts_with_reserved(image: &ElfImage, reserved: &[(u64, u64)]) -> bool {
+    let stack_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+    let guard_start = stack_start - PAGE_SIZE;
+    let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+    image.segments[..live]
+        .iter()
+        .flatten()
+        .filter(|s| segment_is_valid(s))
+        .any(|s| {
+            let (start, end) = (s.page_start(), s.page_end());
+            (start < USER_STACK_TOP && guard_start < end)
+                || reserved
+                    .iter()
+                    .any(|&(rstart, rend)| rstart < rend && start < rend && rstart < end)
+        })
 }
 
 // ---- saved ring-3 context ----
@@ -596,10 +630,12 @@ mod hostile_tests {
     }
     #[test]
     fn brk_cannot_grow_into_stack_or_past_user_max() {
-        // Image ends one page below the stack bottom.
+        // Image ends at the guard page below the stack bottom:
+        // brk may not grow into the guard or stack.
         let stack_bottom = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
-        let mut space = AddressSpace::from_image(&image_at(stack_bottom));
-        assert_eq!(space.brk(stack_bottom + 0x1000), stack_bottom);
+        let guard_start = stack_bottom - PAGE_SIZE;
+        let mut space = AddressSpace::from_image(&image_at(guard_start));
+        assert_eq!(space.brk(stack_bottom), guard_start);
         // Image at the very top of user space.
         let mut space = AddressSpace::from_image(&image_at(USER_VA_MAX));
         assert_eq!(space.brk(USER_VA_MAX + 0x1000), USER_VA_MAX);
@@ -640,5 +676,73 @@ mod hostile_tests {
         space.vma_count = MAX_VMAS;
         let cur = space.brk_current;
         assert_eq!(space.brk(cur + 0x1000), cur);
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    use crate::elf;
+    fn image_at(vaddr: u64) -> elf::ElfImage {
+        let mut segments = [None; elf::MAX_LOAD_SEGMENTS];
+        segments[0] = Some(elf::LoadSegment {
+            vaddr,
+            memsz: 0x1000,
+            file_offset: 0,
+            filesz: 0x1000,
+            flags: pf::R | pf::X,
+        });
+        elf::ElfImage {
+            entry: vaddr,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 1,
+            map_start: vaddr,
+            map_end: vaddr + 0x1000,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 1,
+        }
+    }
+    #[test]
+    fn image_overlapping_stack_guard_or_mmio_is_conflict() {
+        let stack_bottom = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+        // Segment in the stack, in the guard page, and over the
+        // LAPIC MMIO page the shell maps UC in the process root.
+        assert!(image_conflicts_with_reserved(&image_at(stack_bottom), &[]));
+        assert!(image_conflicts_with_reserved(
+            &image_at(stack_bottom - PAGE_SIZE),
+            &[]
+        ));
+        assert!(image_conflicts_with_reserved(
+            &image_at(0xFEE0_0000),
+            &[(0xFEE0_0000, 0xFEE0_1000)]
+        ));
+        assert!(!image_conflicts_with_reserved(
+            &image_at(0x400000),
+            &[(0xFEE0_0000, 0xFEE0_1000)]
+        ));
+    }
+    #[test]
+    fn forged_brk_fields_report_no_growth_and_no_query_lie() {
+        let mut space = AddressSpace::from_image(&image_at(0x401000));
+        space.brk_current = u64::MAX - 0xFFF;
+        space.brk_max = u64::MAX - 0xFFF;
+        // Query must not hand the shell a forged break to sync
+        // mappings to (overflow / map-over-stack).
+        assert!(space.brk(0) <= USER_STACK_TOP);
+        assert!(!space.brk_invariants_ok());
+
+        // The guard page is not brk heap: an image ending exactly
+        // at the guard must not grow into it, and a forged ceiling
+        // at the stack bottom is not a valid invariant state.
+        let stack_bottom = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+        let guard_start = stack_bottom - PAGE_SIZE;
+        let mut space = AddressSpace::from_image(&image_at(guard_start - PAGE_SIZE));
+        assert_eq!(space.brk_start, guard_start);
+        assert_eq!(space.brk(guard_start + PAGE_SIZE), guard_start);
+        space.brk_max = stack_bottom;
+        assert!(!space.brk_invariants_ok());
     }
 }

@@ -788,7 +788,7 @@ fn write_chunk_atomic(store: &Path, hash: &str, bytes: &[u8]) -> Result<()> {
     fs::create_dir_all(fanout)?;
     let temp = fanout.join(format!(".tmp-shared-{hash}-{}", std::process::id()));
     {
-        let mut f = fs::File::create(&temp)?;
+        let mut f = crate::create_temp_file(&temp)?;
         if bytes.iter().all(|&b| b == 0) {
             f.set_len(bytes.len() as u64)?;
         } else {
@@ -822,7 +822,7 @@ fn write_marker(
     );
     let temp = job_dir.join(format!(".tmp-shared-store-{}", std::process::id()));
     {
-        let mut f = fs::File::create(&temp)?;
+        let mut f = crate::create_temp_file(&temp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
     }

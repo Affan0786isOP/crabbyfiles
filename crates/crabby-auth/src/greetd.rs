@@ -89,6 +89,8 @@ impl SecretAnswer {
                 break;
             }
         }
+        // Popped secret bytes live on in spare capacity.
+        wipe_spare(&mut self.bytes);
         true
     }
     pub fn clear(&mut self) {
@@ -331,6 +333,18 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
     {
         return Err(GreetdError::Invalid("bad start_session arguments".into()));
     }
+    // Individually-legal entries can still overflow the frame
+    // cap in total (with JSON escaping); refuse up front so
+    // encode cannot fail after the state machine advanced.
+    let escaped_len = cmd
+        .iter()
+        .chain(env.iter())
+        .fold(0usize, |acc, s| acc.saturating_add(2 * s.len() + 3));
+    if escaped_len > MAX_PAYLOAD {
+        return Err(GreetdError::Invalid(
+            "start_session frame exceeds payload cap".into(),
+        ));
+    }
     let mut seen_keys: Vec<&str> = Vec::new();
     for entry in env {
         // Env values can carry tokens: never echo an entry into
@@ -416,6 +430,11 @@ fn encode_request(req: &GreetdRequest) -> Result<Vec<u8>> {
         }
     }
     if json.len() > MAX_PAYLOAD {
+        // The frame may carry a secret/env token: wipe before
+        // returning, as on the success path below.
+        let mut json_bytes = json.into_bytes();
+        wipe(&mut json_bytes);
+        wipe_spare(&mut json_bytes);
         return Err(GreetdError::Invalid("request exceeds payload cap".into()));
     }
     let mut frame = Vec::with_capacity(4 + json.len());
@@ -594,7 +613,9 @@ pub fn decode_response(payload: &[u8]) -> Result<GreetdResponse> {
                 return Err(GreetdError::Protocol("too many response fields".into()));
             }
             if fields.iter().any(|(k, _)| *k == key) {
-                return Err(GreetdError::Protocol(format!("duplicate field {key:?}")));
+                // Do not echo the peer-controlled key into an
+                // error that may be logged (unbounded, spoofing).
+                return Err(GreetdError::Protocol("duplicate response field".into()));
             }
             fields.push((key, value));
             p.ws();
@@ -762,9 +783,14 @@ impl GreetdConversation {
     pub fn begin(&mut self, username: &str) -> Result<()> {
         validate_username(username)?;
         match self.state {
+            // Not Failed: a protocol/transport failure desyncs
+            // the stream, and a stale queued response (e.g. a
+            // success) could otherwise be read as the answer to
+            // a new create_session, authenticating without PAM.
+            // Reconnect instead. AuthFailed/Cancelled are clean:
+            // their final response was consumed.
             ConversationState::Idle
             | ConversationState::AuthFailed
-            | ConversationState::Failed
             | ConversationState::Cancelled => {
                 self.state = ConversationState::Authenticating { pending: None };
                 self.prompts = 0;
@@ -785,6 +811,19 @@ impl GreetdConversation {
                 )))
             }
         };
+        // Validate content here, not only in encode: an answer
+        // refused after mark_answer_sent would consume the
+        // prompt with nothing sent, wedging the conversation.
+        if let AuthAnswer::Visible(s) = answer {
+            if s.len() > MAX_ANSWER
+                || s.chars()
+                    .any(|c| c.is_control() || crate::is_format_spoof(c))
+            {
+                return Err(GreetdError::Invalid(
+                    "visible answer too long or contains control/format characters".into(),
+                ));
+            }
+        }
         let ok = matches!(
             (pending, answer),
             (Some(AuthMessageKind::Secret), AuthAnswer::Secret(_))
@@ -1035,12 +1074,25 @@ impl<S: Read + Write> GreetdClient<S> {
             .write_all(&frame)
             .and_then(|_| self.stream.flush());
         wipe(&mut frame);
-        result?;
-        match self.read_response()? {
-            GreetdResponse::Success => Ok(ConversationEvent::Cancelled),
-            _other => Err(GreetdError::Protocol(
-                "cancel_session was not answered with success".into(),
-            )),
+        // Any failure here leaves the cancel reply unconsumed:
+        // the stream is desynced, so mark Failed (begin()
+        // refuses reuse) rather than cleanly Cancelled.
+        if let Err(e) = result {
+            self.conversation.state = ConversationState::Failed;
+            return Err(GreetdError::from(e));
+        }
+        match self.read_response() {
+            Ok(GreetdResponse::Success) => Ok(ConversationEvent::Cancelled),
+            Ok(_other) => {
+                self.conversation.state = ConversationState::Failed;
+                Err(GreetdError::Protocol(
+                    "cancel_session was not answered with success".into(),
+                ))
+            }
+            Err(e) => {
+                self.conversation.state = ConversationState::Failed;
+                Err(e)
+            }
         }
     }
 }
@@ -1392,6 +1444,85 @@ mod tests {
                 let _ = decode_response(&mutated);
             }
         }
+    }
+
+    #[test]
+    fn desynced_conversation_cannot_restart_or_answer() {
+        // Protocol failure desyncs the stream: begin() must
+        // refuse reuse (a stale queued success could otherwise
+        // authenticate the next username without PAM).
+        let mut conv = GreetdConversation::new();
+        conv.begin("user").unwrap();
+        conv.on_response(GreetdResponse::AuthMessage {
+            kind: AuthMessageKind::Secret,
+            message: "Password:".into(),
+        })
+        .unwrap();
+        assert!(conv.on_response(GreetdResponse::Success).is_err());
+        assert_eq!(conv.state(), ConversationState::Failed);
+        assert!(conv.begin("user").is_err(), "Failed must not restart");
+
+        // An invalid visible answer is refused by check_answer
+        // with the prompt still outstanding, not consumed.
+        let mut conv = GreetdConversation::new();
+        conv.begin("user").unwrap();
+        conv.on_response(GreetdResponse::AuthMessage {
+            kind: AuthMessageKind::Visible,
+            message: "Username:".into(),
+        })
+        .unwrap();
+        for bad in ["x".repeat(MAX_ANSWER + 1), "a\u{202e}b".to_string()] {
+            assert!(conv.check_answer(&AuthAnswer::Visible(bad)).is_err());
+            assert_eq!(
+                conv.state(),
+                ConversationState::Authenticating {
+                    pending: Some(AuthMessageKind::Visible)
+                }
+            );
+        }
+        assert!(conv
+            .check_answer(&AuthAnswer::Visible("roshan".into()))
+            .is_ok());
+
+        // Individually-legal cmd/env entries whose total frame
+        // exceeds the payload cap are refused up front.
+        let cmd: Vec<String> = std::iter::once("/bin/sh".to_string())
+            .chain((0..63).map(|_| "a".repeat(4096)))
+            .collect();
+        assert!(validate_start(&cmd, &[]).is_err());
+
+        // Duplicate-field errors do not echo peer-controlled keys.
+        let key = "k".repeat(10_000);
+        let payload = format!("{{\"{key}\":\"1\",\"{key}\":\"2\"}}");
+        let err = decode_response(payload.as_bytes()).unwrap_err().to_string();
+        assert!(err.len() < 200 && !err.contains(&key), "{err}");
+
+        // Backspace wipes the popped bytes from spare capacity.
+        let mut secret = SecretAnswer::new();
+        for ch in "hunter2".chars() {
+            assert!(secret.push(ch));
+        }
+        assert!(secret.backspace());
+        assert!(secret
+            .bytes
+            .spare_capacity_mut()
+            .iter()
+            .all(|slot| unsafe { *slot.as_ptr() } == 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_transport_failure_marks_failed_not_cancelled() {
+        // Peer answers the prompt, then the stream ends: the
+        // cancel reply is never consumed, so the conversation
+        // is desynced (Failed), not cleanly Cancelled.
+        let mut c = scripted(&[
+            r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#,
+        ]);
+        c.create_session("roshan").unwrap();
+        assert!(c.cancel_session().is_err());
+        assert_eq!(c.state(), ConversationState::Failed);
+        assert!(c.create_session("roshan").is_err());
     }
 
     #[test]

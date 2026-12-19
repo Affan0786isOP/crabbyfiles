@@ -206,12 +206,17 @@ pub fn instantiate_template(
     validate_service_id(&id)?;
     let stem = format!("{tpl}@{instance}");
     let unescaped = unescape_instance(instance);
-    let mut out = String::with_capacity(text.len());
+    // Cap the pre-allocation too: output over the cap is refused
+    // below, so reserving the full hostile input size is waste.
+    let mut out = String::with_capacity(text.len().min(512 * 1024));
     let mut unexpanded: BTreeSet<String> = BTreeSet::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '%' {
             out.push(c);
+            if out.len() > 512 * 1024 {
+                return Err("instantiated unit text exceeds the size cap".into());
+            }
             continue;
         }
         match chars.next() {
@@ -272,8 +277,13 @@ pub fn user_unit_dirs(
     xdg_data_home: Option<&str>,
     xdg_runtime_dir: Option<&str>,
 ) -> Vec<PathBuf> {
-    let abs =
-        |v: Option<&str>| -> Option<PathBuf> { v.map(PathBuf::from).filter(|p| p.is_absolute()) };
+    let abs = |v: Option<&str>| -> Option<PathBuf> {
+        v.filter(|v| v.len() <= 4096)
+            .map(PathBuf::from)
+            .filter(|p| {
+                p.is_absolute() && !p.components().any(|c| c == std::path::Component::ParentDir)
+            })
+    };
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
         if !out.contains(&p) {
@@ -330,6 +340,15 @@ pub struct GraphReport {
 }
 
 pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
+    // Duplicate ids: first definition wins (systemd precedence).
+    // Analysing both would double-count edges and let the later
+    // copy silently overwrite the earlier one's dependencies.
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let units: Vec<&UnitFile> = units
+        .iter()
+        .filter(|u| seen_ids.insert(u.id.as_str()))
+        .collect();
+    let units: &[&UnitFile] = &units;
     let present: HashSet<&str> = units.iter().map(|u| u.id.as_str()).collect();
     let mut report = GraphReport::default();
     let mut seen_missing: BTreeSet<(String, String)> = BTreeSet::new();
@@ -355,7 +374,7 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             }
         }
         for c in &u.conflicts {
-            if present.contains(c.as_str()) && u.id.as_str() < c.as_str() {
+            if present.contains(c.as_str()) && u.id.as_str() <= c.as_str() {
                 report.conflicts.push((u.id.clone(), c.clone()));
             }
         }
@@ -368,7 +387,10 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         v.dedup();
     }
 
-    // Cycle detection over After+Requires edges (unit -> prerequisite).
+    // Cycle detection over ordering edges (unit -> prerequisite):
+    // After/Requires name prerequisites directly; `a Before=b`
+    // makes `a` a prerequisite of `b`. Omitting Before (or self
+    // edges) reported cyclic sets as orderable.
     let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
     for u in units {
         let mut deps: Vec<&str> = u
@@ -382,47 +404,65 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         deps.dedup();
         edges.insert(u.id.as_str(), deps);
     }
+    for u in units {
+        for dep in &u.before {
+            if present.contains(dep.as_str()) {
+                edges.entry(dep.as_str()).or_default().push(u.id.as_str());
+            }
+        }
+    }
+    for deps in edges.values_mut() {
+        deps.sort();
+        deps.dedup();
+    }
     #[derive(Clone, Copy, PartialEq)]
     enum Mark {
         Visiting,
         Done,
     }
     let mut marks: HashMap<&str, Mark> = HashMap::new();
-    let mut stack: Vec<&str> = Vec::new();
-    fn dfs<'a>(
-        node: &'a str,
-        edges: &HashMap<&'a str, Vec<&'a str>>,
-        marks: &mut HashMap<&'a str, Mark>,
-        stack: &mut Vec<&'a str>,
-        cycles: &mut Vec<Vec<String>>,
-    ) {
-        marks.insert(node, Mark::Visiting);
-        stack.push(node);
-        for &dep in edges.get(node).map(Vec::as_slice).unwrap_or(&[]) {
-            match marks.get(dep) {
-                Some(Mark::Visiting) => {
-                    if let Some(pos) = stack.iter().position(|n| *n == dep) {
-                        let mut cycle: Vec<String> =
-                            stack[pos..].iter().map(|s| s.to_string()).collect();
-                        cycle.push(dep.to_string());
-                        if cycles.len() < 64 && !cycles.contains(&cycle) {
-                            cycles.push(cycle);
-                        }
-                    }
-                }
-                Some(Mark::Done) => {}
-                None => dfs(dep, edges, marks, stack, cycles),
-            }
-        }
-        stack.pop();
-        marks.insert(node, Mark::Done);
-    }
+    let mut seen_cycles: HashSet<Vec<String>> = HashSet::new();
     let mut ids: Vec<&str> = units.iter().map(|u| u.id.as_str()).collect();
     ids.sort();
     ids.dedup();
-    for id in &ids {
-        if !marks.contains_key(id) {
-            dfs(id, &edges, &mut marks, &mut stack, &mut report.cycles);
+    // Iterative DFS: deep chains must not overflow the call stack,
+    // and cycle extraction uses a position map, not a linear scan.
+    for &root in &ids {
+        if marks.contains_key(root) {
+            continue;
+        }
+        let mut stack: Vec<(&str, usize)> = vec![(root, 0)];
+        let mut pos: HashMap<&str, usize> = HashMap::new();
+        pos.insert(root, 0);
+        marks.insert(root, Mark::Visiting);
+        while let Some(&(node, idx)) = stack.last() {
+            let deps = edges.get(node).map(Vec::as_slice).unwrap_or(&[]);
+            if idx < deps.len() {
+                stack.last_mut().expect("stack non-empty").1 += 1;
+                let dep = deps[idx];
+                match marks.get(dep) {
+                    Some(Mark::Visiting) => {
+                        if let Some(&p) = pos.get(dep) {
+                            let mut cycle: Vec<String> =
+                                stack[p..].iter().map(|(n, _)| n.to_string()).collect();
+                            cycle.push(dep.to_string());
+                            if report.cycles.len() < 64 && seen_cycles.insert(cycle.clone()) {
+                                report.cycles.push(cycle);
+                            }
+                        }
+                    }
+                    Some(Mark::Done) => {}
+                    None => {
+                        pos.insert(dep, stack.len());
+                        marks.insert(dep, Mark::Visiting);
+                        stack.push((dep, 0));
+                    }
+                }
+            } else {
+                stack.pop();
+                pos.remove(node);
+                marks.insert(node, Mark::Done);
+            }
         }
     }
 
@@ -431,25 +471,22 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         // lexicographic tie-break for determinism.
         let mut indeg: BTreeMap<&str, usize> = ids.iter().map(|id| (*id, 0)).collect();
         let mut followers: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut kahn_edges: BTreeSet<(&str, &str)> = BTreeSet::new();
         for u in units {
             for dep in &u.after {
-                if present.contains(dep.as_str()) && dep != &u.id {
-                    followers
-                        .entry(dep.as_str())
-                        .or_default()
-                        .push(u.id.as_str());
-                    *indeg.entry(u.id.as_str()).or_default() += 1;
+                if present.contains(dep.as_str()) {
+                    kahn_edges.insert((dep.as_str(), u.id.as_str()));
                 }
             }
             for dep in &u.before {
-                if present.contains(dep.as_str()) && dep != &u.id {
-                    followers
-                        .entry(u.id.as_str())
-                        .or_default()
-                        .push(dep.as_str());
-                    *indeg.entry(dep.as_str()).or_default() += 1;
+                if present.contains(dep.as_str()) {
+                    kahn_edges.insert((u.id.as_str(), dep.as_str()));
                 }
             }
+        }
+        for (from, to) in kahn_edges {
+            followers.entry(from).or_default().push(to);
+            *indeg.entry(to).or_default() += 1;
         }
         let mut ready: BTreeSet<&str> = indeg
             .iter()
@@ -608,6 +645,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 fn expand_field(field: &str, lo: u32, hi: u32) -> Option<BTreeSet<u32>> {
+    if field.len() > 4096 {
+        return None;
+    }
     let mut out = BTreeSet::new();
     for part in field.split(',') {
         let (range, step) = match part.split_once('/') {
@@ -625,10 +665,10 @@ fn expand_field(field: &str, lo: u32, hi: u32) -> Option<BTreeSet<u32>> {
         if a < lo || b > hi || a > b {
             return None;
         }
-        let mut v = a;
-        while v <= b {
-            out.insert(v);
-            v = v.checked_add(step)?;
+        let mut v = a as u64;
+        while v <= b as u64 {
+            out.insert(v as u32);
+            v += step as u64;
             if out.len() > 4096 {
                 return None;
             }
@@ -684,6 +724,9 @@ fn parse_weekdays(field: &str) -> Option<BTreeSet<u32>> {
 /// lists, `a..b` ranges and `/step`, and `HH:MM[:SS]` likewise.
 /// Timezone suffixes are refused rather than silently treated as UTC.
 pub fn parse_on_calendar(spec: &str) -> Result<CalendarSpec, String> {
+    if spec.len() > 512 {
+        return Err("calendar spec is too long".into());
+    }
     let spec = spec.trim();
     let alias = match spec {
         "minutely" => Some("*-*-* *:*:00"),
@@ -907,7 +950,18 @@ pub struct JournalEntry {
 
 fn json_string_field(line: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
-    let at = line.find(&needle)?;
+    // The key must start an object member (preceded by `{` or `,`),
+    // not appear inside an earlier string value, where a crafted
+    // message could spoof MESSAGE/PRIORITY for the real fields.
+    let mut search_from = 0;
+    let at = loop {
+        let found = line[search_from..].find(&needle)? + search_from;
+        let before = line[..found].trim_end();
+        if before.ends_with('{') || before.ends_with(',') {
+            break found;
+        }
+        search_from = found + needle.len();
+    };
     let rest = line[at + needle.len()..]
         .trim_start()
         .strip_prefix(':')?
@@ -922,6 +976,13 @@ fn json_string_field(line: &str, key: &str) -> Option<String> {
                     Some('n') => out.push('\n'),
                     Some('t') => out.push('\t'),
                     Some('r') => out.push('\r'),
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                            Some(c) => out.push(c),
+                            None => out.push('\u{fffd}'),
+                        }
+                    }
                     Some(other) => out.push(other),
                     None => return None,
                 },
@@ -946,6 +1007,9 @@ fn json_string_field(line: &str, key: &str) -> Option<String> {
 pub fn parse_journal_json(text: &str) -> Vec<JournalEntry> {
     let mut out = Vec::new();
     for line in text.lines().take(20_000) {
+        if line.len() > 65_536 {
+            continue;
+        }
         let Some(message) = json_string_field(line, "MESSAGE") else {
             continue;
         };
@@ -1161,6 +1225,64 @@ mod tests {
             "out-of-range priority folds to info"
         );
         assert!(entries[0].time_utc().unwrap().ends_with("UTC"));
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    use crate::unitfiles::parse_unit_file;
+    #[test]
+    fn before_self_conflict_and_duplicate_units_are_not_false_ready() {
+        let units = vec![
+            parse_unit_file(
+                "a.service",
+                "/x",
+                "[Unit]\nBefore=b.service\nConflicts=a.service\n",
+            ),
+            parse_unit_file("b.service", "/x", "[Unit]\nBefore=a.service\n"),
+            parse_unit_file("a.service", "/y", "[Unit]\nDescription=dupe\n"),
+        ];
+        let r = analyse_graph(&units);
+        assert!(
+            !r.cycles.is_empty(),
+            "Before cycle/self-conflict missed: {r:?}"
+        );
+        assert!(r.start_order.is_empty());
+        assert!(r
+            .conflicts
+            .contains(&("a.service".into(), "a.service".into())));
+        let self_before = vec![parse_unit_file(
+            "s.service",
+            "/x",
+            "[Unit]\nBefore=s.service\n",
+        )];
+        assert!(!analyse_graph(&self_before).cycles.is_empty());
+    }
+    #[test]
+    fn deep_graph_and_instantiate_cap() {
+        let n = 20_000;
+        let units: Vec<UnitFile> = (0..n)
+            .map(|i| {
+                let mut u = UnitFile {
+                    id: format!("s{i}.service"),
+                    ..Default::default()
+                };
+                if i + 1 < n {
+                    u.after = vec![format!("s{}.service", i + 1)];
+                }
+                u
+            })
+            .collect();
+        let r = analyse_graph(&units);
+        assert_eq!(r.start_order.len(), n);
+        assert!(instantiate_template("w@.service", "x", &"a".repeat(600_000)).is_err());
+        assert!(parse_on_calendar("*-*-* 00:00/4294967295").is_ok());
+        assert!(parse_journal_json(
+            "{\"x\":\"\\\"MESSAGE\\\":\\\"evil\\\"\",\"MESSAGE\":\"real\"}"
+        )[0]
+        .message
+        .contains("real"));
     }
 }
 

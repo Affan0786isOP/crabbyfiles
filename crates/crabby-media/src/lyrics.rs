@@ -8,6 +8,16 @@
 use std::path::{Path, PathBuf};
 
 pub const MAX_LYRIC_LINES: usize = 2000;
+/// Per-line stamp cap: a line repeating one chorus stamp a
+/// few times is real; thousands of stamps on one line is a
+/// flood that must not allocate unboundedly.
+const MAX_STAMPS_PER_LINE: usize = 64;
+const MAX_LYRIC_TEXT_CHARS: usize = 4096;
+const MAX_LYRIC_META_CHARS: usize = 512;
+
+fn cap_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LyricLine {
@@ -45,10 +55,21 @@ impl Lyrics {
 }
 
 fn parse_timestamp(tag: &str) -> Option<f64> {
-    // [mm:ss.xx] or [mm:ss]
+    // [mm:ss.xx] or [mm:ss], strict digits: float
+    // expressions ("1.5:30", "1e2:00") are not stamps.
     let (mm, rest) = tag.split_once(':')?;
-    let mins: f64 = mm.trim().parse().ok()?;
-    let secs: f64 = rest.trim().parse().ok()?;
+    let mm = mm.trim();
+    let rest = rest.trim();
+    if mm.is_empty()
+        || !mm.bytes().all(|b| b.is_ascii_digit())
+        || rest.is_empty()
+        || !rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || rest.matches('.').count() > 1
+    {
+        return None;
+    }
+    let mins: f64 = mm.parse().ok()?;
+    let secs: f64 = rest.parse().ok()?;
     if !(0.0..=599.0).contains(&mins) || !(0.0..60.0).contains(&secs) {
         return None;
     }
@@ -62,14 +83,18 @@ pub fn parse_lrc(text: &str) -> Lyrics {
         let mut rest = raw.trim();
         let mut stamps = Vec::new();
         while rest.starts_with('[') {
+            // Linear overall: each search either consumes
+            // past the ']' it found or breaks the loop.
             let Some(end) = rest.find(']') else { break };
             let tag = &rest[1..end];
             if let Some(t) = parse_timestamp(tag) {
-                stamps.push(t);
+                if stamps.len() < MAX_STAMPS_PER_LINE {
+                    stamps.push(t);
+                }
             } else if let Some((k, v)) = tag.split_once(':') {
                 match k.trim().to_ascii_lowercase().as_str() {
-                    "ti" => out.title = Some(v.trim().to_string()),
-                    "ar" => out.artist = Some(v.trim().to_string()),
+                    "ti" => out.title = Some(cap_chars(v.trim(), MAX_LYRIC_META_CHARS)),
+                    "ar" => out.artist = Some(cap_chars(v.trim(), MAX_LYRIC_META_CHARS)),
                     "offset" => offset_ms = v.trim().parse().unwrap_or(0).clamp(-60_000, 60_000),
                     _ => {}
                 }
@@ -83,7 +108,7 @@ pub fn parse_lrc(text: &str) -> Lyrics {
             if out.lines.len() < MAX_LYRIC_LINES {
                 out.lines.push(LyricLine {
                     at_secs: None,
-                    text: rest.to_string(),
+                    text: cap_chars(rest, MAX_LYRIC_TEXT_CHARS),
                 });
             }
         } else {
@@ -91,7 +116,7 @@ pub fn parse_lrc(text: &str) -> Lyrics {
                 if out.lines.len() < MAX_LYRIC_LINES {
                     out.lines.push(LyricLine {
                         at_secs: Some(t),
-                        text: rest.to_string(),
+                        text: cap_chars(rest, MAX_LYRIC_TEXT_CHARS),
                     });
                 }
             }

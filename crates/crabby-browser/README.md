@@ -164,7 +164,9 @@ Real today:
   engine (`src/regex.rs`; literals, `RegExp`, named groups
   with `match.groups`/`$<name>`/`\k<name>`, lookahead and
   lookbehind, string
-  match/replace/split/search, ReDoS step cap), and
+  match/replace/split/search, ReDoS step cap, group-nesting
+  and matcher-frame caps; char/class/literal repeats scan
+  iteratively over long text), and
   **async/await** over the synchronous drain. Byte/text web
   APIs (`src/webapi.rs` pure rules + `js.rs` wiring):
   `atob`/`btoa` (WHATWG forgiving base64, Latin-1 checks),
@@ -478,7 +480,8 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/webapi.rs` -- pure byte/text web-platform rules
   (base64, encoding, typed arrays, Blob, DOMException,
   UUID/random) behind the JS globals.
-- `src/regex.rs` -- own backtracking regex engine (step-capped).
+- `src/regex.rs` -- own backtracking regex engine (step-,
+  nesting- and frame-capped; iterative simple repeats).
 - `src/webfonts.rs` -- `@font-face` parsing/matching, WOFF
   decode, loaded-face model.
 - `WEBFONTS.md` -- webfont design + remaining WOFF2 decision.

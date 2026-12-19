@@ -1873,9 +1873,13 @@ impl<T: Transport> ImapClient<T> {
         for line in &lines {
             let upper = line.text.to_ascii_uppercase();
             if upper.ends_with(" EXISTS") {
-                info.exists = nth_number(&line.text).unwrap_or(0) as u32;
+                info.exists = nth_number(&line.text)
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                    .unwrap_or(0);
             } else if upper.ends_with(" RECENT") {
-                info.recent = nth_number(&line.text).unwrap_or(0) as u32;
+                info.recent = nth_number(&line.text)
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                    .unwrap_or(0);
             } else if upper.contains("UIDVALIDITY") {
                 info.uid_validity = bracket_number(&line.text, "UIDVALIDITY");
             } else if upper.contains("UIDNEXT") {
@@ -3499,7 +3503,11 @@ fn parse_fetch_line(line: ImapLine) -> Option<RemoteMessage> {
         // message record.
         return None;
     }
-    let seq = nth_number(&line.text).unwrap_or(0) as u32;
+    // Saturate, never wrap: a hostile sequence number above
+    // u32::MAX must not alias a real low sequence number.
+    let seq = nth_number(&line.text)
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        .unwrap_or(0);
     let uid = {
         let mut found = None;
         let words: Vec<&str> = line.text.split_whitespace().collect();

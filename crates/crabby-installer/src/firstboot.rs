@@ -234,9 +234,17 @@ impl FirstBootState {
     /// Cycle one locale group to its next entry (GUI rows).
     pub fn cycle_locale(&mut self, group: &str) {
         match group {
-            "language" => self.language = (self.language + 1) % crate::model::LANGUAGES.len(),
-            "keyboard" => self.keyboard = (self.keyboard + 1) % crate::model::KEYBOARDS.len(),
-            "timezone" => self.timezone = (self.timezone + 1) % crate::model::TIMEZONES.len(),
+            // wrapping_add: a hostile out-of-range index
+            // (usize::MAX) cycles to 0, never overflows.
+            "language" => {
+                self.language = self.language.wrapping_add(1) % crate::model::LANGUAGES.len()
+            }
+            "keyboard" => {
+                self.keyboard = self.keyboard.wrapping_add(1) % crate::model::KEYBOARDS.len()
+            }
+            "timezone" => {
+                self.timezone = self.timezone.wrapping_add(1) % crate::model::TIMEZONES.len()
+            }
             _ => {}
         }
     }
@@ -937,5 +945,17 @@ mod tests {
         assert!(FirstBootState::default()
             .apply(Path::new("relative/config"))
             .is_err());
+    }
+
+    #[test]
+    fn cycle_locale_hostile_index_does_not_overflow() {
+        let mut s = FirstBootState::default();
+        s.language = usize::MAX;
+        s.keyboard = usize::MAX;
+        s.timezone = usize::MAX;
+        s.cycle_locale("language");
+        s.cycle_locale("keyboard");
+        s.cycle_locale("timezone");
+        assert_eq!((s.language, s.keyboard, s.timezone), (0, 0, 0));
     }
 }

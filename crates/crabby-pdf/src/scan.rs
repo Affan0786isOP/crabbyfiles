@@ -249,7 +249,7 @@ fn scan_inner(
 
     if let Some(pages_ref) = dict_ref(&catalog.dict, "Pages") {
         let mut visited = HashSet::new();
-        let mut truncated = false;
+        let mut page_warnings: Vec<String> = Vec::new();
         collect_pages(
             pages_ref,
             objects,
@@ -257,14 +257,10 @@ fn scan_inner(
             &mut out.page_objects,
             0,
             MAX_SCANNED_PAGES,
-            &mut truncated,
+            &mut page_warnings,
         );
-        if truncated {
-            let msg = format!(
-                "page tree exceeds the {MAX_SCANNED_PAGES}-page scan cap; \
-                 only the first {} pages were scanned",
-                out.page_objects.len()
-            );
+        if !page_warnings.is_empty() {
+            let msg = page_warnings.join("; ");
             out.error = Some(match out.error.take() {
                 Some(prev) => format!("{prev}; {msg}"),
                 None => msg,
@@ -479,25 +475,24 @@ fn embedded_files_with_budgets(
                 file.error = Some("embedded-file object has no stream".into());
                 return file;
             };
-            match decode_stream_strict(&stream_obj.dict, raw) {
-                Ok(data) if data.len() > max_per_file => {
-                    file.error = Some(format!(
-                        "embedded file is {} bytes, over the {max_per_file}-byte cap",
-                        data.len()
-                    ))
-                }
-                Ok(data) if retained_total.saturating_add(data.len()) > max_total => {
-                    file.error = Some(format!(
-                        "embedded file is {} bytes but only {} of the \
-                         {max_total}-byte aggregate embedded-file budget remains; \
-                         not retained",
-                        data.len(),
-                        max_total.saturating_sub(retained_total)
-                    ))
-                }
+            // Decode under the tighter of the per-file cap and
+            // the remaining aggregate budget: decoding every
+            // file to the full per-file cap first would let 256
+            // planted streams each expand to 64 MiB of CPU work
+            // long after the retained budget was spent.
+            let decode_cap = max_per_file.min(max_total.saturating_sub(retained_total));
+            match decode_stream_strict_capped(&stream_obj.dict, raw, decode_cap) {
                 Ok(data) => {
                     retained_total += data.len();
                     file.data = data;
+                }
+                Err(e) if e.contains("exceeds the") => {
+                    file.error = Some(format!(
+                        "embedded file exceeds the {max_per_file}-byte cap (per-file) \
+                         or the remaining {} bytes of the {max_total}-byte \
+                         aggregate embedded-file budget; not retained",
+                        max_total.saturating_sub(retained_total)
+                    ))
                 }
                 Err(e) => file.error = Some(e),
             }
@@ -512,8 +507,7 @@ fn subdict(dict: &str, key: &str, objects: &HashMap<u32, Object>) -> Option<Stri
     if let Some(r) = dict_ref(dict, key) {
         return objects.get(&r).map(|o| o.dict.clone());
     }
-    let pos = find_key(dict, &format!("/{key}"))?;
-    let rest = dict[pos + key.len() + 1..].trim_start();
+    let rest = key_value_rest(dict, key)?.trim_start();
     let inner = rest.strip_prefix("<<")?;
     // Balanced << >> scan, literal strings skipped.
     let bytes = inner.as_bytes();
@@ -546,8 +540,7 @@ fn subdict(dict: &str, key: &str, objects: &HashMap<u32, Object>) -> Option<Stri
 /// `/Key [ ... ]` array text (balanced brackets, literal
 /// strings skipped).
 fn array_text(dict: &str, key: &str) -> Option<String> {
-    let pos = find_key(dict, &format!("/{key}"))?;
-    let rest = dict[pos + key.len() + 1..].trim_start();
+    let rest = key_value_rest(dict, key)?.trim_start();
     let inner = rest.strip_prefix('[')?;
     let bytes = inner.as_bytes();
     let mut depth = 1usize;
@@ -654,8 +647,7 @@ fn name_tree_pairs(arr: &str) -> Vec<(String, Option<u32>, Option<String>)> {
 
 /// `/Key /Name` value with `#xx` escapes decoded.
 fn dict_name(dict: &str, key: &str) -> Option<String> {
-    let pos = find_key(dict, &format!("/{key}"))?;
-    let rest = dict[pos + key.len() + 1..].trim_start();
+    let rest = key_value_rest(dict, key)?.trim_start();
     let name = rest.strip_prefix('/')?;
     let token: String = name
         .chars()
@@ -681,6 +673,12 @@ fn dict_name(dict: &str, key: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// Collect page leaves under `node`; returns how many leaves
+/// this subtree contributed. A node's declared `/Count` is
+/// cross-checked against that: `/Count 5` over one kid means
+/// four pages are missing, and reporting the scan complete
+/// would fake a whole document. A leaf declaring a non-page
+/// `/Type` (a font, the catalog, ...) is corrupt, not a page.
 fn collect_pages(
     node: u32,
     objects: &HashMap<u32, Object>,
@@ -688,30 +686,109 @@ fn collect_pages(
     pages: &mut Vec<u32>,
     depth: usize,
     cap: usize,
-    truncated: &mut bool,
-) {
+    warnings: &mut Vec<String>,
+) -> usize {
+    // Every early exit is reported: a silently dropped subtree
+    // would leave `Scan::complete` claiming a whole document
+    // was scanned when pages are missing.
+    let warn = |warnings: &mut Vec<String>, msg: String| {
+        if warnings.len() < 8 && !warnings.contains(&msg) {
+            warnings.push(msg);
+        }
+    };
     if pages.len() >= cap {
-        *truncated = true;
-        return;
+        warn(
+            warnings,
+            format!(
+                "page tree exceeds the {cap}-page scan cap; \
+                 only the first {} pages were scanned",
+                pages.len()
+            ),
+        );
+        return 0;
     }
-    if depth > 32 || !visited.insert(node) {
-        return;
+    if depth > 32 {
+        warn(
+            warnings,
+            format!("page tree nested deeper than 32 levels at object {node}; subtree not scanned"),
+        );
+        return 0;
+    }
+    if !visited.insert(node) {
+        warn(
+            warnings,
+            format!(
+                "page tree revisits object {node} (cycle or shared node); second visit not scanned"
+            ),
+        );
+        return 0;
     }
     let Some(obj) = objects.get(&node) else {
-        return;
+        warn(
+            warnings,
+            format!("page tree node {node} is missing; its pages were not scanned"),
+        );
+        return 0;
     };
     let kids = dict_ref_list(&obj.dict, "Kids");
     if kids.is_empty() {
+        if has_type(&obj.dict, "Pages") {
+            warn(
+                warnings,
+                format!("page tree node {node} is /Type /Pages with no readable /Kids; not counted as a page"),
+            );
+            return 0;
+        }
+        if let Some(kind) = dict_name(&obj.dict, "Type") {
+            if kind != "Page" {
+                warn(
+                    warnings,
+                    format!(
+                        "page tree leaf {node} declares /Type /{kind}, not /Page; \
+                         not counted as a page"
+                    ),
+                );
+                return 0;
+            }
+        }
         pages.push(node);
-        return;
+        return 1;
     }
+    let mut collected = 0usize;
     for kid in kids {
         if pages.len() >= cap {
-            *truncated = true;
-            return;
+            warn(
+                warnings,
+                format!(
+                    "page tree exceeds the {cap}-page scan cap; \
+                     only the first {} pages were scanned",
+                    pages.len()
+                ),
+            );
+            break;
         }
-        collect_pages(kid, objects, visited, pages, depth + 1, cap, truncated);
+        collected += collect_pages(kid, objects, visited, pages, depth + 1, cap, warnings);
     }
+    // /Count is required on page-tree nodes and must equal the
+    // leaf count beneath them (ISO 32000 \u{a7}7.7.3). Only
+    // check a plain-integer /Count, and only when the scan cap
+    // did not truncate this subtree (that warning already
+    // names the shortfall).
+    if pages.len() < cap {
+        if let Some(declared) = dict_number(&obj.dict, "Count") {
+            if declared != collected {
+                warn(
+                    warnings,
+                    format!(
+                        "page tree node {node} declares /Count {declared} but \
+                         {collected} page(s) were found beneath it; \
+                         pages are missing or the count is corrupt"
+                    ),
+                );
+            }
+        }
+    }
+    collected
 }
 
 fn walk_outline(
@@ -771,7 +848,26 @@ fn dest_page(
 
 // ---------------------------------------------------------- objects
 
-fn latin1(bytes: &[u8]) -> String {
+/// Inverse of [`latin1`] for dict text taken from
+/// `object_set`: characters U+0000..=U+00FF map back to the
+/// single byte they came from, so rewriting a dictionary
+/// never mangles non-UTF-8 bytes (a lossy UTF-8 conversion
+/// would). Genuinely non-latin1 characters (generated text)
+/// are written as UTF-8.
+pub(crate) fn latin1_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        if (c as u32) <= 0xFF {
+            out.push(c as u8);
+        } else {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
+}
+
+pub(crate) fn latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| b as char).collect()
 }
 
@@ -846,8 +942,8 @@ fn split_stream(raw: &[u8]) -> Object {
         // Ghostscript): the object number is not a byte count,
         // and treating it as one truncates the stream to a few
         // bytes, so indirect lengths take the fallback.
-        let direct_length = match find_key(&dict, "/Length") {
-            Some(pos) if parse_ref(dict[pos + "/Length".len()..].trim_start()).is_some() => None,
+        let direct_length = match key_value_rest(&dict, "Length") {
+            Some(rest) if parse_ref(rest.trim_start()).is_some() => None,
             _ => dict_number(&dict, "Length"),
         };
         let data = match direct_length {
@@ -943,6 +1039,77 @@ pub(crate) struct ObjectSet {
     /// Trailer `/Root`, when the trailer chain names one.
     pub root: Option<u32>,
     pub error: Option<String>,
+}
+
+/// Trailer / xref-stream dictionaries from the actual xref
+/// chain (newest first), with the broken-xref recovery as
+/// fallback. Writers must read `/Root`, `/Size`, `/Encrypt`,
+/// `/Info` and `/ID` from here, never by searching the whole
+/// file: the same tokens inside a content stream, metadata
+/// string or embedded file are document content, and treating
+/// them as trailer entries both refuses unencrypted files
+/// that merely mention `/Encrypt` and lets planted content
+/// forge the root/size an incremental update chains to.
+pub(crate) fn trailer_dicts(data: &[u8]) -> Vec<String> {
+    // Xref chain only (no object expansion): entries are
+    // collected just to know a chain parsed, then dropped.
+    let mut entries: BTreeMap<u32, XrefEntry> = BTreeMap::new();
+    let mut trailers: Vec<String> = Vec::new();
+    let mut visited_offsets: HashSet<usize> = HashSet::new();
+    for offset in startxref_candidates(data) {
+        let mut visited = HashSet::new();
+        let _ = read_xref_chain(data, offset, &mut entries, &mut trailers, &mut visited);
+        if !entries.is_empty() || !trailers.is_empty() {
+            visited_offsets = visited;
+            break;
+        }
+    }
+    if let Some(lin) = crate::linearized::validate_linearized(data) {
+        for section in [lin.first_xref_offset, lin.main_section_offset]
+            .into_iter()
+            .flatten()
+        {
+            if !visited_offsets.contains(&section) {
+                let _ = read_xref_chain(
+                    data,
+                    section,
+                    &mut entries,
+                    &mut trailers,
+                    &mut visited_offsets,
+                );
+            }
+        }
+    }
+    if trailers.is_empty() {
+        trailers = recover_trailers(data);
+    }
+    trailers
+}
+
+/// Newest `startxref` offset that actually points at an xref
+/// table or xref stream, for an incremental update's `/Prev`.
+/// A stray `startxref` token inside page content (after the
+/// real trailer) must not become the chain target: the update
+/// would point `/Prev` into a content stream and corrupt the
+/// file while reporting success.
+pub(crate) fn prev_xref_offset(data: &[u8]) -> Option<u64> {
+    for offset in startxref_candidates(data) {
+        let mut pos = offset;
+        while pos < data.len() && data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if data[pos..].starts_with(b"xref") {
+            return Some(offset as u64);
+        }
+        if let Some((_, obj)) = parse_indirect_at(data, pos) {
+            if obj.stream.is_some()
+                && (has_type(&obj.dict, "XRef") || find_key(&obj.dict, "/W").is_some())
+            {
+                return Some(offset as u64);
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn object_set(data: &[u8]) -> ObjectSet {
@@ -1057,7 +1224,14 @@ fn parse_document(data: &[u8]) -> Parsed {
 
     // Encrypted: object strings/streams are ciphertext. Report
     // it instead of exposing garbage as an empty document.
-    if trailers.iter().any(|t| find_key(t, "/Encrypt").is_some()) {
+    // `/Encrypt null` is how some producers spell "not
+    // encrypted", and the key may be hex-escaped (`/Encry#70t`
+    // is the same name), so detection goes through the shared
+    // trailer-value reader rather than a raw token search.
+    if trailers
+        .iter()
+        .any(|t| crate::bake::trailer_dict_value(t, "Encrypt").is_some())
+    {
         return Parsed {
             objects: HashMap::new(),
             trailers,
@@ -1116,6 +1290,26 @@ fn parse_document(data: &[u8]) -> Parsed {
     // /Root and /Info still resolve.
     if trailers.is_empty() {
         trailers = recover_trailers(data);
+        // A broken-xref encrypted file only reveals /Encrypt in
+        // the recovered trailer; without this second check its
+        // ciphertext strings/streams were exposed as a plain
+        // (garbage) document with no error.
+        if trailers
+            .iter()
+            .any(|t| crate::bake::trailer_dict_value(t, "Encrypt").is_some())
+        {
+            return Parsed {
+                objects: HashMap::new(),
+                trailers,
+                compressed_objects: 0,
+                error: Some(
+                    "encrypted PDF: outline, search and form fields need the \
+                     decrypted rewrite from crate::decrypt (Document decrypts on open)"
+                        .into(),
+                ),
+                linearization,
+            };
+        }
     }
 
     // Expand object streams. Every /ObjStm object we can see is
@@ -1476,10 +1670,21 @@ fn read_xref_table(
         let (tok, next) = next_token(data, pos).ok_or("xref table truncated")?;
         pos = next;
         if tok == "trailer" {
-            let text = latin1(&data[pos..]);
-            let dict_at = text.find("<<").ok_or("xref trailer dictionary missing")?;
+            // Bounded window: latin1-ifying the rest of the
+            // file (up to 256 MiB, more after UTF-8 expansion)
+            // for one trailer dict is a memory amplifier, and
+            // searching unboundedly for `<<` would adopt some
+            // later object's dictionary as the trailer when
+            // this one is missing.
+            const MAX_TRAILER_BYTES: usize = 1024 * 1024;
+            let window = &data[pos..data.len().min(pos + MAX_TRAILER_BYTES)];
+            let text = latin1(window);
+            let dict_at = text
+                .find("<<")
+                .filter(|&at| text[..at].trim().is_empty())
+                .ok_or("xref trailer dictionary missing")?;
             let (dict, _) = extract_balanced_dict(&text[dict_at..])
-                .ok_or("xref trailer dictionary unterminated")?;
+                .ok_or("xref trailer dictionary unterminated or over the 1 MiB cap")?;
             return Ok(dict.to_string());
         }
         let first: u32 = tok
@@ -1528,7 +1733,7 @@ fn read_xref_stream(
     if !has_type(&obj.dict, "XRef") && find_key(&obj.dict, "/W").is_none() {
         return Err("startxref object is not a cross-reference stream".into());
     }
-    let w = dict_int_list(&obj.dict, "W").ok_or("xref stream missing /W")?;
+    let w = dict_int_list(&obj.dict, "W")?.ok_or_else(|| "xref stream missing /W".to_string())?;
     if w.len() != 3 || w.iter().any(|&width| width > 8) {
         return Err(format!("xref stream has invalid /W {w:?}"));
     }
@@ -1536,8 +1741,15 @@ fn read_xref_stream(
     if entry_len == 0 {
         return Err("xref stream has zero-width entries".into());
     }
-    let size = dict_number(&obj.dict, "Size").unwrap_or(0);
-    let index = match dict_int_list(&obj.dict, "Index") {
+    // /Size is required and must be a plain integer; a
+    // fractional/reference/negative spelling is corrupt, not
+    // a truncated size to guess entries from.
+    let size = match key_value_rest(&obj.dict, "Size") {
+        Some(_) => dict_number(&obj.dict, "Size")
+            .ok_or_else(|| "xref stream /Size is not a non-negative integer".to_string())?,
+        None => return Err("xref stream missing /Size".into()),
+    };
+    let index = match dict_int_list(&obj.dict, "Index")? {
         Some(list) if list.len() % 2 == 0 && !list.is_empty() => list
             .chunks_exact(2)
             .map(|p| (p[0], p[1]))
@@ -1594,10 +1806,27 @@ fn read_xref_stream(
             let kind = field(e, w[0], 1);
             let f2 = field(&e[w[0]..], w[1], 0);
             let f3 = field(&e[w[0] + w[1]..], w[2], 0);
+            // Field widths may be up to 8 bytes: casting a
+            // type-2 stream/index (or a type-1 offset on a
+            // 32-bit target) straight to u32/usize would wrap
+            // a hostile value onto a different object instead
+            // of refusing the entry.
             let entry = match kind {
                 0 => XrefEntry::Free,
-                1 => XrefEntry::Normal(f2 as usize),
-                2 => XrefEntry::Compressed(f2 as u32, f3 as u32),
+                1 => XrefEntry::Normal(usize::try_from(f2).map_err(|_| {
+                    format!("xref stream offset for object {} is too large", first + i)
+                })?),
+                2 => XrefEntry::Compressed(
+                    u32::try_from(f2).map_err(|_| {
+                        format!(
+                            "xref stream object-stream number for object {} is too large",
+                            first + i
+                        )
+                    })?,
+                    u32::try_from(f3).map_err(|_| {
+                        format!("xref stream index for object {} is too large", first + i)
+                    })?,
+                ),
                 other => {
                     return Err(format!(
                         "xref stream entry for object {} has unknown type {other}",
@@ -1664,6 +1893,16 @@ fn parse_object_stream(dict: &str, decoded: &[u8]) -> Result<Vec<(u32, Vec<u8>)>
         }
         pairs.push((num, off));
     }
+    {
+        let mut seen = HashSet::new();
+        for (num, _) in &pairs {
+            if !seen.insert(*num) {
+                return Err(format!(
+                    "object stream header lists object {num} twice; refusing to guess which body wins"
+                ));
+            }
+        }
+    }
     let mut out = Vec::with_capacity(count);
     for (i, (num, off)) in pairs.iter().enumerate() {
         let start = first + off;
@@ -1683,13 +1922,19 @@ fn parse_object_stream(dict: &str, decoded: &[u8]) -> Result<Vec<(u32, Vec<u8>)>
 /// fallback): every `trailer << ... >>`, newest (last in file)
 /// first.
 fn recover_trailers(data: &[u8]) -> Vec<String> {
-    let text = latin1(data);
+    // Byte-wise search with a bounded window per candidate:
+    // latin1-ifying the whole file first doubles a 256 MiB
+    // input, and an unbounded `<<` search after every planted
+    // `trailer` token is quadratic.
+    const MAX_TRAILER_BYTES: usize = 1024 * 1024;
     let mut out = Vec::new();
     let mut from = 0;
-    while let Some(rel) = text[from..].find("trailer") {
+    while let Some(rel) = find_bytes(&data[from..], b"trailer") {
         let start = from + rel + "trailer".len();
-        if let Some(dict_at) = text[start..].find("<<") {
-            if let Some((dict, _)) = extract_balanced_dict(&text[start + dict_at..]) {
+        let window = &data[start..data.len().min(start + MAX_TRAILER_BYTES)];
+        let text = latin1(window);
+        if let Some(dict_at) = text.find("<<").filter(|&at| text[..at].trim().is_empty()) {
+            if let Some((dict, _)) = extract_balanced_dict(&text[dict_at..]) {
                 out.push(dict.to_string());
             }
         }
@@ -1703,7 +1948,6 @@ fn recover_trailers(data: &[u8]) -> Vec<String> {
     out.reverse();
     out
 }
-
 /// Whitespace-delimited token at/after `pos` (PDF comments
 /// skipped). Returns the token and the offset just past it.
 fn next_token(data: &[u8], mut pos: usize) -> Option<(String, usize)> {
@@ -1733,15 +1977,30 @@ fn next_token(data: &[u8], mut pos: usize) -> Option<(String, usize)> {
 }
 
 /// Integers in `/Key [a b c]` (the `/W` and `/Index` arrays).
-fn dict_int_list(dict: &str, key: &str) -> Option<Vec<usize>> {
-    let pos = find_key(dict, &format!("/{key}"))?;
-    let rest = dict[pos + key.len() + 1..].trim_start();
-    let arr = rest.strip_prefix('[')?;
-    let end = arr.find(']')?;
+/// `Ok(None)` = key absent; a present key whose value is not
+/// an array of non-negative integers is an error, never a
+/// silent default: `/Index [0 bogus]` falling back to
+/// `[0 /Size]` reads xref entries the producer never declared
+/// and reports the document complete.
+fn dict_int_list(dict: &str, key: &str) -> Result<Option<Vec<usize>>, String> {
+    let Some(rest) = key_value_rest(dict, key) else {
+        return Ok(None);
+    };
+    let rest = rest.trim_start();
+    let Some(arr) = rest.strip_prefix('[') else {
+        return Err(format!("/{key} is not an array of integers"));
+    };
+    let Some(end) = arr.find(']') else {
+        return Err(format!("/{key} array is unterminated"));
+    };
     arr[..end]
         .split_whitespace()
-        .map(|t| t.parse::<usize>().ok())
-        .collect()
+        .map(|t| {
+            t.parse::<usize>()
+                .map_err(|_| format!("/{key} entry {t:?} is not a non-negative integer"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 /// Strict stream decode for xref/object streams: FlateDecode
@@ -1759,8 +2018,8 @@ pub(crate) fn decode_stream_strict_capped(
     stream: &[u8],
     cap: usize,
 ) -> Result<Vec<u8>, String> {
-    let filters = filter_names(dict);
-    let parms = decode_parms(dict);
+    let filters = filter_names(dict)?;
+    let parms = decode_parms(dict)?;
     let over_cap = || format!("decoded stream exceeds the {cap}-byte cap");
     if filters.is_empty() {
         if stream.len() > cap {
@@ -1815,47 +2074,80 @@ pub(crate) fn decode_stream_strict_capped(
     Ok(data)
 }
 
-/// `/Filter /Name` or `/Filter [/A /B]` names, in order.
-fn filter_names(dict: &str) -> Vec<String> {
-    let Some(pos) = find_key(dict, "/Filter") else {
-        return Vec::new();
+/// `/Filter /Name` or `/Filter [/A /B]` names, in order,
+/// `#xx` escapes decoded. `Ok(vec![])` only when `/Filter` is
+/// absent: a present filter this layer cannot read as names
+/// (an indirect reference, a string, a number) is an error,
+/// never "no filter" -- treating `/Filter 9 0 R` as unfiltered
+/// passes ciphertext/compressed bytes through as if decoded.
+fn filter_names(dict: &str) -> Result<Vec<String>, String> {
+    let Some(rest) = key_value_rest(dict, "Filter") else {
+        return Ok(Vec::new());
     };
-    let rest = dict[pos + "/Filter".len()..].trim_start();
+    let rest = rest.trim_start();
     if let Some(arr) = rest.strip_prefix('[') {
-        let end = arr.find(']').unwrap_or(arr.len());
-        return arr[..end]
-            .split_whitespace()
-            .filter_map(|t| t.strip_prefix('/'))
-            .map(|n| n.trim_matches(['<', '>']).to_string())
-            .collect();
+        let Some(end) = arr.find(']') else {
+            return Err("/Filter array is unterminated".into());
+        };
+        let mut names = Vec::new();
+        for token in arr[..end].split_whitespace() {
+            match token.strip_prefix('/') {
+                Some(name) if !name.is_empty() => names.push(unescape_name(name)),
+                _ => {
+                    return Err(format!(
+                        "/Filter array entry {token:?} is not a filter name"
+                    ))
+                }
+            }
+        }
+        return Ok(names);
     }
     match rest.strip_prefix('/') {
-        Some(name) => vec![name
-            .split(|c: char| c.is_whitespace() || matches!(c, '/' | '<' | '>' | '[' | ']'))
-            .next()
-            .unwrap_or("")
-            .to_string()],
-        None => Vec::new(),
+        Some(name) => {
+            let token: String = name
+                .chars()
+                .take_while(|c| {
+                    !c.is_whitespace() && !matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')')
+                })
+                .collect();
+            if token.is_empty() {
+                return Err("/Filter name is empty".into());
+            }
+            Ok(vec![unescape_name(&token)])
+        }
+        None => Err("/Filter value is not a name or name array                      (indirect filter references are not resolved here)"
+            .into()),
     }
 }
 
 /// `/DecodeParms << ... >>` (or `/DP`), first dict when an
 /// array of per-filter dicts is given — xref/object streams
 /// carry a single FlateDecode, so one dict is the whole story.
-fn decode_parms(dict: &str) -> Option<String> {
+/// A present-but-unreadable value (indirect reference, string)
+/// is an error: silently ignoring it drops the predictor and
+/// decodes garbage as if it were the stream. `null` (alone or
+/// as the array's first entry) is the producer spelling of
+/// "no parameters" and stays `Ok(None)`.
+fn decode_parms(dict: &str) -> Result<Option<String>, String> {
     for key in ["DecodeParms", "DP"] {
-        if let Some(pos) = find_key(dict, &format!("/{key}")) {
-            let rest = dict[pos + key.len() + 1..].trim_start();
+        if let Some(rest) = key_value_rest(dict, key) {
+            let rest = rest.trim_start();
             let rest = rest.strip_prefix('[').map(str::trim_start).unwrap_or(rest);
             if rest.starts_with("<<") {
-                if let Some((text, _)) = extract_balanced_dict(rest) {
-                    return Some(text.to_string());
-                }
+                return match extract_balanced_dict(rest) {
+                    Some((text, _)) => Ok(Some(text.to_string())),
+                    None => Err(format!("/{key} dictionary is unterminated")),
+                };
             }
-            return None;
+            if rest.starts_with("null") {
+                return Ok(None);
+            }
+            return Err(format!(
+                "/{key} value is not a dictionary (indirect decode                  parameters are not resolved here)"
+            ));
         }
     }
-    None
+    Ok(None)
 }
 
 /// PNG/TIFF predictors (ISO 32000 §7.4.4.3): xref streams from
@@ -1961,30 +2253,105 @@ fn apply_predictor(data: Vec<u8>, parms: &str) -> Result<Vec<u8>, String> {
 
 // ---------------------------------------------------------- dict access
 
-/// Byte offset of `/Key` as a whole name token.
-fn find_key(dict: &str, key: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(rel) = dict[from..].find(key) {
-        let pos = from + rel;
-        let after = dict[pos + key.len()..].chars().next();
-        match after {
-            None => return Some(pos),
-            Some(c) if c.is_whitespace() || matches!(c, '[' | '<' | '(' | '/' | '>') => {
-                return Some(pos)
+/// Name-token delimiters (ISO 32000 \u{a7}7.2.2): whitespace
+/// plus the delimiter characters that end a name.
+fn is_name_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
+}
+
+/// Walk the name tokens of dictionary text, skipping literal
+/// strings, hex strings and comments (a `/Key` mentioned
+/// inside a string is content, not a key). Calls `f` with
+/// (token start, token end, unescaped name) for each `/Name`;
+/// stops and returns the position when `f` returns true.
+fn scan_name_tokens(dict: &str, mut f: impl FnMut(usize, usize, &str) -> bool) -> Option<usize> {
+    let bytes = dict.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                let (_, used) = read_literal(bytes, i + 1);
+                i += 1 + used;
             }
-            _ => from = pos + key.len(),
+            b'<' if bytes.get(i + 1) == Some(&b'<') => i += 2,
+            b'<' => {
+                while i < bytes.len() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                i = (i + 1).min(bytes.len());
+            }
+            b'%' => {
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' => {
+                let start = i;
+                i += 1;
+                let name_start = i;
+                while i < bytes.len() && !is_name_delimiter(bytes[i]) {
+                    i += 1;
+                }
+                if i > name_start {
+                    let name = unescape_name(&dict[name_start..i]);
+                    if f(start, i, &name) {
+                        return Some(start);
+                    }
+                }
+            }
+            _ => i += 1,
         }
     }
     None
 }
 
-fn has_type(dict: &str, name: &str) -> bool {
-    match find_key(dict, "/Type") {
-        Some(pos) => dict[pos + 5..]
-            .trim_start()
-            .starts_with(&format!("/{name}")),
-        None => false,
-    }
+/// True when dictionary text carries the name token `/name`
+/// (any `#xx` spelling) outside strings/comments. This is the
+/// signature/encryption detection primitive: a raw substring
+/// search both misses escaped spellings (`/Byte#52ange`) and
+/// fires on string content that merely mentions the name.
+pub(crate) fn has_name_token(dict: &str, name: &str) -> bool {
+    scan_name_tokens(dict, |_, _, token| token == name).is_some()
+}
+
+/// Byte span of `/Key` as a whole name token, `#xx` escapes
+/// included (`/Pag#65s` is `/Pages`): (token start, token end).
+/// Callers must slice values from the token end, never from
+/// `start + key.len()`, which lands inside an escaped token.
+pub(crate) fn find_key_span(dict: &str, key: &str) -> Option<(usize, usize)> {
+    let want = key.strip_prefix('/').unwrap_or(key);
+    let mut span = None;
+    scan_name_tokens(dict, |start, end, token| {
+        if token == want {
+            span = Some((start, end));
+            true
+        } else {
+            false
+        }
+    });
+    span
+}
+
+/// Byte offset of `/Key` as a whole name token.
+pub(crate) fn find_key(dict: &str, key: &str) -> Option<usize> {
+    find_key_span(dict, key).map(|(start, _)| start)
+}
+
+/// Text after the `/key` name token (value side), when present.
+pub(crate) fn key_value_rest<'a>(dict: &'a str, key: &str) -> Option<&'a str> {
+    let (_, end) = find_key_span(dict, &format!("/{key}"))?;
+    Some(&dict[end..])
+}
+
+/// `/Type` value is exactly `/name` (any `#xx` spelling):
+/// `/Type /CatalogEvil` is not a catalog and `/Type /ObjStmEvil`
+/// is not an object stream, however the prefix reads.
+pub(crate) fn has_type(dict: &str, name: &str) -> bool {
+    dict_name(dict, "Type").as_deref() == Some(name)
 }
 
 /// `N G R` at the start of `s` -> N. The `R` need not be
@@ -2044,16 +2411,15 @@ fn parse_ref_len(s: &str) -> Option<(u32, usize)> {
 }
 
 fn dict_ref(dict: &str, key: &str) -> Option<u32> {
-    let pos = find_key(dict, &format!("/{key}"))?;
-    parse_ref(dict[pos + key.len() + 1..].trim_start())
+    parse_ref(key_value_rest(dict, key)?.trim_start())
 }
 
 /// All refs inside `/Key [N G R M G R ...]`.
 fn dict_ref_list(dict: &str, key: &str) -> Vec<u32> {
-    let Some(pos) = find_key(dict, &format!("/{key}")) else {
+    let Some(rest) = key_value_rest(dict, key) else {
         return Vec::new();
     };
-    let rest = dict[pos + key.len() + 1..].trim_start();
+    let rest = rest.trim_start();
     let Some(arr) = rest.strip_prefix('[') else {
         return Vec::new();
     };
@@ -2080,10 +2446,29 @@ fn dict_ref_list(dict: &str, key: &str) -> Vec<u32> {
     refs
 }
 
-fn dict_number(dict: &str, key: &str) -> Option<usize> {
-    let pos = find_key(dict, &format!("/{key}"))?;
-    let rest = dict[pos + key.len() + 1..].trim_start();
+/// Plain non-negative integer value for `/Key`, or `None`
+/// when absent *or* not exactly that: `/N 1.9` is not 1,
+/// `/N 5 0 R` is a reference (not the count 5), `/N -3` and
+/// `/N 12abc` are corrupt. Callers that must distinguish
+/// absent from corrupt check `key_value_rest` first.
+pub(crate) fn dict_number(dict: &str, key: &str) -> Option<usize> {
+    let rest = key_value_rest(dict, key)?.trim_start();
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    // The token must end at a delimiter: a fraction point, a
+    // letter, or a following `gen R` makes it not this number.
+    let after = &rest[digits.len()..];
+    match after.chars().next() {
+        None => {}
+        Some(c) if c.is_whitespace() || matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')') => {
+            if parse_ref(rest).is_some() {
+                return None;
+            }
+        }
+        Some(_) => return None,
+    }
     digits.parse().ok()
 }
 
@@ -2095,10 +2480,10 @@ fn dict_number(dict: &str, key: &str) -> Option<usize> {
 /// drop a revision (or the whole hybrid companion) without
 /// saying so.
 fn trailer_offset(dict: &str, key: &str) -> Result<Option<usize>, String> {
-    let Some(pos) = find_key(dict, &format!("/{key}")) else {
+    let Some(rest) = key_value_rest(dict, key) else {
         return Ok(None);
     };
-    let rest = dict[pos + key.len() + 1..].trim_start();
+    let rest = rest.trim_start();
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     let after = rest[digits.len()..].trim_start();
     // `12 0 R` is a reference, not the offset 12; `12.5` is not
@@ -2142,8 +2527,7 @@ fn dict_string(dict: &str, key: &str) -> Option<String> {
 }
 
 fn dict_string_uncapped(dict: &str, key: &str) -> Option<String> {
-    let pos = find_key(dict, &format!("/{key}"))?;
-    let rest = dict[pos + key.len() + 1..].trim_start();
+    let rest = key_value_rest(dict, key)?.trim_start();
     if let Some(stripped) = rest.strip_prefix('(') {
         // Dict text is a latin-1 view; map chars back to bytes.
         let raw: Vec<u8> = stripped.chars().map(|c| c as u32 as u8).collect();
@@ -2374,10 +2758,10 @@ fn page_text_and_runs(
 /// bad matrix must not move text to garbage coordinates.
 fn form_matrix(dict: &str, objects: &HashMap<u32, Object>) -> [f32; 6] {
     const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let Some(pos) = find_key(dict, "/Matrix") else {
+    let Some(rest) = key_value_rest(dict, "Matrix") else {
         return IDENTITY;
     };
-    let rest = dict[pos + "/Matrix".len()..].trim_start();
+    let rest = rest.trim_start();
     let array_text;
     let text = if rest.starts_with('[') {
         rest
@@ -2407,9 +2791,10 @@ fn form_matrix(dict: &str, objects: &HashMap<u32, Object>) -> [f32; 6] {
     }
 }
 
-/// Filter-decode an object stream (FlateDecode via the render
-/// crate's inflate; anything else is passed through raw, which
-/// keeps uncompressed streams working and never fakes a decode).
+/// Filter-decode a stream for text extraction (FlateDecode
+/// via the render crate's inflate, predictors applied;
+/// unfiltered streams pass through; any other filter yields
+/// no bytes rather than raw garbage extracted as text).
 ///
 /// Capped at [`MAX_DECODED_STREAM`] like the strict path: a
 /// stream that inflates past the cap is refused (empty, so no
@@ -2423,17 +2808,57 @@ fn decode_stream(obj: &Object, stream: &[u8]) -> Vec<u8> {
 }
 
 fn decode_stream_capped(obj: &Object, stream: &[u8], cap: usize) -> Vec<u8> {
-    if obj.dict.contains("FlateDecode") {
-        match render::image::inflate_zlib_limited(stream, cap) {
-            Ok(data) => data,
-            Err(e) if format!("{e:?}").contains("exceeds limit") => Vec::new(),
-            Err(_) if stream.len() <= cap => stream.to_vec(),
-            Err(_) => Vec::new(),
+    // The filter list decides, not a substring: a /Note string
+    // mentioning FlateDecode must not trigger inflation, an
+    // escaped /Flate#44ecode must, and a stream behind another
+    // filter (LZW, ASCII85, an indirect reference) yields no
+    // bytes rather than raw garbage extracted as text.
+    match filter_names(&obj.dict) {
+        Ok(filters) if filters.is_empty() => {
+            if stream.len() <= cap {
+                stream.to_vec()
+            } else {
+                Vec::new()
+            }
         }
-    } else if stream.len() <= cap {
-        stream.to_vec()
-    } else {
-        Vec::new()
+        Ok(filters)
+            if filters
+                .iter()
+                .all(|f| matches!(f.as_str(), "FlateDecode" | "Fl")) =>
+        {
+            // Predictor parameters, when readable, apply after
+            // inflation exactly as on the strict path; an
+            // unreadable /DecodeParms refuses the stream.
+            let parms = match decode_parms(&obj.dict) {
+                Ok(parms) => parms,
+                Err(_) => return Vec::new(),
+            };
+            let mut data = stream.to_vec();
+            for _ in &filters {
+                data = match render::image::inflate_zlib_limited(&data, cap) {
+                    Ok(decoded) => decoded,
+                    Err(e) if format!("{e:?}").contains("exceeds limit") => {
+                        return Vec::new();
+                    }
+                    // Lenient fallback: a corrupt FlateDecode
+                    // stream keeps its raw bytes (some producers
+                    // store plain content under the name), bounded
+                    // by the cap. Only the first filter gets this
+                    // grace; a chained second filter over raw
+                    // bytes would be garbage.
+                    Err(_) if data.len() <= cap => return data,
+                    Err(_) => return Vec::new(),
+                };
+                if let Some(parm) = &parms {
+                    match apply_predictor(data, parm) {
+                        Ok(decoded) if decoded.len() <= cap => data = decoded,
+                        _ => return Vec::new(),
+                    }
+                }
+            }
+            data
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -2621,8 +3046,7 @@ fn resources_category_dict(
 /// Value of `/Key` as dictionary text: `N G R` resolves through
 /// `objects`, `<< ... >>` is returned balanced-verbatim.
 fn dict_value_dict(dict: &str, key: &str, objects: &HashMap<u32, Object>) -> Option<String> {
-    let pos = find_key(dict, &format!("/{key}"))?;
-    let rest = dict[pos + key.len() + 1..].trim_start();
+    let rest = key_value_rest(dict, key)?.trim_start();
     if rest.starts_with("<<") {
         extract_balanced_dict(rest).map(|(text, _)| text.to_string())
     } else {
@@ -2846,79 +3270,26 @@ fn extract_content(
     inherited_font: Option<String>,
     out: &mut String,
 ) {
-    #[derive(Clone)]
-    enum Tok {
-        /// Raw string bytes; decoded at show time, when the
-        /// active font is known.
-        Str(Vec<u8>),
-        Num(f32),
-        Name(String),
-        Word(String),
-        Open,
-        Close,
-        /// Inline dictionary operand (marked-content
-        /// property list), latin-1 text.
-        Dict(String),
-    }
-    let mut toks: Vec<Tok> = Vec::new();
-    let mut i = 0;
-    while i < content.len() {
-        let b = content[i];
-        match b {
-            b'(' => {
-                let (bytes, used) = read_literal(content, i + 1);
-                toks.push(Tok::Str(bytes));
-                i += 1 + used;
+    use crate::extract::Tok;
+    // Output cap: a CMap destination can expand one source
+    // byte to 32 UTF-16 units, so decoded text is not bounded
+    // by content size. Past the cap, further shown text is
+    // dropped (the scan layer's aggregate budget reports the
+    // truncation at document level when it binds there).
+    const MAX_PAGE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+    fn push_capped(out: &mut String, text: &str) {
+        if out.len() >= MAX_PAGE_TEXT_BYTES {
+            return;
+        }
+        let room = MAX_PAGE_TEXT_BYTES - out.len();
+        if text.len() <= room {
+            out.push_str(text);
+        } else {
+            let mut end = room;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
             }
-            b'<' if content.get(i + 1) == Some(&b'<') => {
-                let (text, used) = crate::extract::read_balanced_dict(content, i);
-                toks.push(Tok::Dict(text));
-                i += used;
-            }
-            b'<' if content.get(i + 1) != Some(&b'<') => {
-                let end = content[i..]
-                    .iter()
-                    .position(|&c| c == b'>')
-                    .map(|e| i + e)
-                    .unwrap_or(content.len());
-                toks.push(Tok::Str(decode_hex_bytes(&content[i + 1..end])));
-                i = end + 1;
-            }
-            b'[' => {
-                toks.push(Tok::Open);
-                i += 1;
-            }
-            b']' => {
-                toks.push(Tok::Close);
-                i += 1;
-            }
-            b'%' => {
-                while i < content.len() && content[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b if b.is_ascii_whitespace() => i += 1,
-            _ => {
-                let start = i;
-                while i < content.len()
-                    && !content[i].is_ascii_whitespace()
-                    && !matches!(content[i], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'%')
-                {
-                    i += 1;
-                }
-                if start == i {
-                    i += 1; // stray delimiter; never spin
-                    continue;
-                }
-                let word = String::from_utf8_lossy(&content[start..i]).into_owned();
-                if let Some(name) = word.strip_prefix('/') {
-                    toks.push(Tok::Name(unescape_name(name)));
-                } else if let Ok(n) = word.parse::<f32>() {
-                    toks.push(Tok::Num(n));
-                } else if !word.is_empty() {
-                    toks.push(Tok::Word(word));
-                }
-            }
+            out.push_str(&text[..end]);
         }
     }
 
@@ -2939,17 +3310,25 @@ fn extract_content(
     // form's stack starts visible: a hidden `Do` never enters.
     let mut marked: Vec<bool> = Vec::new();
     let visible = |marked: &[bool]| marked.last().copied().unwrap_or(true);
-    for tok in toks {
+    for tok in crate::extract::Tokenizer::new(content) {
         match tok {
             Tok::Open => {
                 in_array = true;
                 array.clear();
             }
             Tok::Close => in_array = false,
-            Tok::Str(s) if in_array => array.push(Tok::Str(s)),
-            Tok::Num(n) if in_array => array.push(Tok::Num(n)),
+            Tok::Str(s) if in_array => {
+                if array.len() < crate::extract::MAX_ARRAY_ITEMS {
+                    array.push(Tok::Str(s));
+                }
+            }
+            Tok::Num(n) if in_array => {
+                if array.len() < crate::extract::MAX_ARRAY_ITEMS {
+                    array.push(Tok::Num(n));
+                }
+            }
             Tok::Str(s) => last_str = Some(s),
-            Tok::Name(n) if !in_array => names.push(n),
+            Tok::Name(n) if !in_array => crate::extract::push_name_capped(&mut names, n),
             Tok::Name(_) => {}
             Tok::Dict(d) if !in_array => last_dict = Some(d),
             Tok::Dict(_) => {}
@@ -3001,7 +3380,7 @@ fn extract_content(
                     "Tj" => {
                         if let Some(s) = last_str.take() {
                             if visible(&marked) {
-                                out.push_str(&decode(&s, &current_font));
+                                push_capped(out, &decode(&s, &current_font));
                             }
                         }
                     }
@@ -3020,17 +3399,17 @@ fn extract_content(
                     }
                     "'" | "\"" => {
                         if visible(&marked) {
-                            out.push('\n');
+                            push_capped(out, "\n");
                         }
                         if let Some(s) = last_str.take() {
                             if visible(&marked) {
-                                out.push_str(&decode(&s, &current_font));
+                                push_capped(out, &decode(&s, &current_font));
                             }
                         }
                     }
                     "Td" | "TD" | "T*" | "ET" => {
                         if visible(&marked) && !out.is_empty() && !out.ends_with('\n') {
-                            out.push('\n');
+                            push_capped(out, "\n");
                         }
                     }
                     "Do" => {
@@ -3078,23 +3457,14 @@ fn resolve_form(
     let obj = objects.get(&num)?;
     // Only Form XObjects carry a content stream of text. The
     // subtype value must be exactly /Form (not /FormSomething).
-    let is_form = find_key(&obj.dict, "/Subtype").is_some_and(|pos| {
-        let rest = obj.dict[pos + "/Subtype".len()..].trim_start();
-        rest.strip_prefix("/Form").is_some_and(|after| {
-            after
-                .chars()
-                .next()
-                .is_none_or(|c| c.is_whitespace() || matches!(c, '/' | '<' | '>' | '[' | ']'))
-        })
-    });
+    let is_form = dict_name(&obj.dict, "Subtype").as_deref() == Some("Form");
     if !is_form {
         return None;
     }
     // decode_stream only really decodes FlateDecode; a form
     // behind another filter (LZW, ASCII85, ...) would extract
     // as garbage, so skip it instead.
-    if let Some(pos) = find_key(&obj.dict, "/Filter") {
-        let rest = &obj.dict[pos + "/Filter".len()..];
+    if let Some(rest) = key_value_rest(&obj.dict, "Filter") {
         let end = rest.find(">>").unwrap_or(rest.len());
         let filters = &rest[..end];
         let names: Vec<&str> = filters
@@ -3302,7 +3672,7 @@ fn find_top_key(dict: &str, key: &str) -> Option<usize> {
             // rather than guess alignment.
             return None;
         }
-        if &dict[kstart..kend] == key {
+        if unescape_name(&dict[kstart + 1..kend]) == key.strip_prefix('/').unwrap_or(key) {
             return Some(kstart);
         }
         // Skip one value; an indirect reference is three
@@ -3333,7 +3703,10 @@ fn top_name(dict: &str, key: &str) -> Option<String> {
 }
 fn top_ref(dict: &str, key: &str) -> Option<u32> {
     let pos = find_top_key(dict, &format!("/{key}"))?;
-    parse_ref(dict[pos + key.len() + 1..].trim_start())
+    // Slice from the actual name-token end: an escaped key
+    // spelling is longer than the plain key.
+    let (_, end) = find_key_span(&dict[pos..], &format!("/{key}"))?;
+    parse_ref(dict[pos + end..].trim_start())
 }
 fn top_subdict(dict: &str, key: &str, objects: &HashMap<u32, Object>) -> Option<String> {
     if let Some(r) = top_ref(dict, key) {
@@ -3634,8 +4007,7 @@ pub fn format_pdf_date(raw: &str) -> String {
 
 /// Signed integer value for `/Key -3`.
 fn dict_int(dict: &str, key: &str) -> Option<i64> {
-    let pos = find_key(dict, &format!("/{key}"))?;
-    let rest = dict[pos + key.len() + 1..].trim_start();
+    let rest = key_value_rest(dict, key)?.trim_start();
     let token: String = rest
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '-')
@@ -3705,8 +4077,7 @@ fn dest_value_page(
 /// need the first value, so capture an array, dict, name,
 /// string or reference token.
 fn first_value(dict: &str, key: &str) -> Option<String> {
-    let pos = find_key(dict, &format!("/{key}"))?;
-    let rest = dict[pos + key.len() + 1..].trim_start();
+    let rest = key_value_rest(dict, key)?.trim_start();
     if rest.starts_with('[') || rest.starts_with("<<") {
         let (open, close) = if rest.starts_with('[') {
             ('[', ']')
@@ -5535,7 +5906,7 @@ mod tests {
             );
         }
         let mut pages = Vec::new();
-        let mut truncated = false;
+        let mut truncated: Vec<String> = Vec::new();
         collect_pages(
             1,
             &objects,
@@ -5546,10 +5917,10 @@ mod tests {
             &mut truncated,
         );
         assert_eq!(pages, vec![2, 3, 4]);
-        assert!(truncated);
+        assert!(!truncated.is_empty());
         // Exactly at the cap: no truncation.
         let mut pages = Vec::new();
-        let mut truncated = false;
+        let mut truncated: Vec<String> = Vec::new();
         collect_pages(
             1,
             &objects,
@@ -5560,7 +5931,7 @@ mod tests {
             &mut truncated,
         );
         assert_eq!(pages.len(), 5);
-        assert!(!truncated);
+        assert!(truncated.is_empty());
         assert_eq!(MAX_SCANNED_PAGES, 100_000);
         assert_eq!(MAX_EMBEDDED_TOTAL_BYTES, 128 * 1024 * 1024);
     }
@@ -5601,5 +5972,70 @@ mod tests {
             data.extend_from_slice(format!("{i} 0 obj\n<<>>\n").as_bytes());
         }
         assert!(parse_objects_plain(&data).is_empty());
+    }
+
+    #[test]
+    fn broken_xref_encrypted_trailer_is_an_honest_error() {
+        // No usable xref chain: /Encrypt only appears in the
+        // recovered trailer. Ciphertext must not be exposed as
+        // a plain garbage document.
+        let pdf = b"%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n\
+            trailer\n<< /Size 3 /Root 1 0 R /Encrypt 9 0 R >>\n%%EOF\n";
+        let s = scan(pdf);
+        assert!(!s.complete);
+        assert!(
+            s.error.as_deref().is_some_and(|e| e.contains("encrypted")),
+            "{:?}",
+            s.error
+        );
+        // Hex-escaped key is the same name.
+        let pdf2 = String::from_utf8_lossy(pdf).replace("/Encrypt", "/Encry#70t");
+        let s2 = scan(pdf2.as_bytes());
+        assert!(
+            s2.error.as_deref().is_some_and(|e| e.contains("encrypted")),
+            "{:?}",
+            s2.error
+        );
+        // /Encrypt null means not encrypted.
+        let pdf3 = String::from_utf8_lossy(pdf).replace("/Encrypt 9 0 R", "/Encrypt null");
+        let s3 = scan(pdf3.as_bytes());
+        assert!(
+            !s3.error.as_deref().unwrap_or("").contains("encrypted"),
+            "{:?}",
+            s3.error
+        );
+    }
+
+    #[test]
+    fn page_tree_cycle_and_missing_node_are_not_silent() {
+        // Pages root lists itself and a missing node beside a
+        // real page: the scan must not claim completeness.
+        let pdf = make_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 2 0 R 99 0 R] /Count 3 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+        ]);
+        let s = scan(&pdf);
+        assert_eq!(s.page_objects, vec![3]);
+        assert!(!s.complete, "{:?}", s.error);
+        let error = s.error.unwrap_or_default();
+        assert!(error.contains("revisits"), "{error}");
+        assert!(error.contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn content_tokens_are_not_trailer_entries() {
+        // /Encrypt, /Root, /Size and startxref inside page
+        // content (after the real trailer, as appended junk)
+        // must not be read as trailer entries.
+        let mut pdf = sample_pdf();
+        pdf.extend_from_slice(b"\n% /Encrypt 9 0 R /Root 99 0 R /Size 99999\nstartxref\n0\n");
+        assert!(crate::bake::trailer_value(&pdf, "Encrypt").is_none());
+        assert_ne!(
+            crate::bake::trailer_value(&pdf, "Root").and_then(|v| crate::bake::parse_ref(&v)),
+            Some(99)
+        );
+        assert!(prev_xref_offset(&pdf).is_some_and(|at| at > 0));
     }
 }

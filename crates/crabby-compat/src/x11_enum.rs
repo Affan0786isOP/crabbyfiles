@@ -214,9 +214,18 @@ fn read_bounded_regular(path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
 
 #[cfg(unix)]
 fn libc_o_nonblock() -> i32 {
-    // O_NONBLOCK on Linux; the crate is dependency-free, and
-    // this matches the value the rest of the tree uses.
-    0o4000
+    // O_NONBLOCK per platform (the crate is dependency-free):
+    // Linux/Android 0o4000, macOS/BSD 0x0004. The Linux value
+    // alone would be a different flag on macOS and a fifo
+    // Xauthority/hostname path could block the open there.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        0x0004
+    }
 }
 
 /// Enumerate windows on the display named by `spec` (a

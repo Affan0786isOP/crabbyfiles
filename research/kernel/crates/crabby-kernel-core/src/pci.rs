@@ -22,8 +22,8 @@ impl PciId {
     /// (revision|prog_if|subclass|class).
     pub fn from_config_dwords(d0: u32, d8: u32) -> Option<Self> {
         let vendor = (d0 & 0xFFFF) as u16;
-        if vendor == 0xFFFF {
-            return None; // no device present
+        if vendor == 0xFFFF || vendor == 0 {
+            return None; // no device present (0 is not a vendor)
         }
         Some(PciId {
             vendor,
@@ -293,6 +293,43 @@ pub mod command {
     pub const MEMORY_SPACE: u16 = 1 << 1;
     pub const BUS_MASTER: u16 = 1 << 2;
     pub const INTERRUPT_DISABLE: u16 = 1 << 10;
+
+    /// Command/status dword to write to enable memory decode for
+    /// probing: MEMORY_SPACE set, BUS_MASTER cleared (a probe must
+    /// never leave DMA enabled on a device it is about to touch),
+    /// other command bits preserved, status half ZERO — status
+    /// bits are write-1-to-clear, so writing back the read status
+    /// would clear pending error bits the kernel never saw.
+    pub fn enable_memory_decode_value(cmd_status: u32) -> u32 {
+        let command = (cmd_status & 0xFFFF) as u16;
+        ((command | MEMORY_SPACE) & !BUS_MASTER) as u32
+    }
+}
+
+/// Validated MMIO window inside a BAR: `Some(base + offset)` only
+/// for a sized memory BAR (kind, live slot, power-of-two size,
+/// size-aligned base, no wrap) fully containing
+/// `[offset, offset+len)`. An unsized BAR (size 0 = sizing
+/// skipped/failed) is not a window a probe may dereference.
+pub fn bar_window(
+    bar: &BarInfo,
+    bar_count: u8,
+    index: usize,
+    offset: u64,
+    len: u64,
+) -> Option<u64> {
+    if bar.kind == BarKind::Io
+        || index >= (bar_count as usize).min(6)
+        || bar.base == 0
+        || bar.size < 16
+        || !bar.size.is_power_of_two()
+        || bar.base % bar.size != 0
+        || bar.base.checked_add(bar.size).is_none()
+        || offset.checked_add(len).is_none_or(|end| end > bar.size)
+    {
+        return None;
+    }
+    bar.base.checked_add(offset)
 }
 
 pub mod cap_id {
@@ -376,11 +413,10 @@ impl PciDevice {
                         && info.base != 0
                         && info.base % 16 == 0
                         && !(info.kind == BarKind::Memory64 && i + 1 >= live)
-                        && (info.size == 0
-                            || (info.size >= 16
-                                && info.size.is_power_of_two()
-                                && info.base % info.size == 0
-                                && info.base.checked_add(info.size).is_some())) =>
+                        && info.size >= 16
+                        && info.size.is_power_of_two()
+                        && info.base % info.size == 0
+                        && info.base.checked_add(info.size).is_some() =>
                 {
                     Some((i, *info))
                 }
@@ -413,9 +449,13 @@ fn probe_bars<C: ConfigSpace>(
     let mut bars = [None; 6];
     // BAR sizing writes all-ones into BARs; decode must be off or
     // the device would briefly claim the top of the address space.
-    let decode_was_on = command & (command::IO_SPACE | command::MEMORY_SPACE) != 0;
+    let decode_was_on =
+        command & (command::IO_SPACE | command::MEMORY_SPACE | command::BUS_MASTER) != 0;
     if size_bars && decode_was_on {
-        let cleared = (command & !(command::IO_SPACE | command::MEMORY_SPACE)) as u32;
+        // Bus-master too: all-ones BARs on a DMA-enabled device
+        // must not be a window it can act through.
+        let cleared =
+            (command & !(command::IO_SPACE | command::MEMORY_SPACE | command::BUS_MASTER)) as u32;
         // Status half is write-1-to-clear: writing the read-back
         // status would clear pending error bits. Write zeros.
         cfg.write32(addr, 0x04, cleared);
@@ -1334,5 +1374,99 @@ mod hostile_tests {
             prefetchable: false,
         });
         assert_eq!(dev.first_memory_bar().unwrap().0, 1);
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    #[test]
+    fn vendor_zero_is_absent_and_w1c_status_never_written_back() {
+        assert_eq!(PciId::from_config_dwords(0x0001_0000, 0), None);
+        // ensure-memory-decode value: MEMORY set, BUS_MASTER cleared,
+        // status half zero (W1C bits must not be written back).
+        let v = command::enable_memory_decode_value(0xFFFF_0006);
+        assert_eq!(v, command::MEMORY_SPACE as u32);
+        let v = command::enable_memory_decode_value(0x8000_0401);
+        assert_eq!(v & 0xFFFF_0000, 0);
+        assert_eq!(v as u16 & command::MEMORY_SPACE, command::MEMORY_SPACE);
+        assert_eq!(v as u16 & command::BUS_MASTER, 0);
+        assert_eq!(v as u16 & command::IO_SPACE, command::IO_SPACE);
+    }
+    #[test]
+    fn bar_window_requires_sized_memory_bar() {
+        let io = BarInfo {
+            kind: BarKind::Io,
+            base: 0xC000,
+            size: 0x100,
+            prefetchable: false,
+        };
+        assert_eq!(bar_window(&io, 6, 0, 0, 0x16), None);
+        let unsized_bar = BarInfo {
+            kind: BarKind::Memory64,
+            base: 0xFEB0_0000,
+            size: 0,
+            prefetchable: false,
+        };
+        assert_eq!(bar_window(&unsized_bar, 6, 0, 0, 0x16), None);
+        let wrap = BarInfo {
+            kind: BarKind::Memory64,
+            base: u64::MAX - 0xFFF,
+            size: 0x1000,
+            prefetchable: false,
+        };
+        assert_eq!(bar_window(&wrap, 6, 0, 0, 0x16), None);
+        let ok = BarInfo {
+            kind: BarKind::Memory64,
+            base: 0xFEB0_0000,
+            size: 0x4000,
+            prefetchable: false,
+        };
+        assert_eq!(bar_window(&ok, 6, 0, 0x100, 0x16), Some(0xFEB0_0100));
+        assert_eq!(bar_window(&ok, 6, 0, 0x3FF0, 0x16), None);
+        assert_eq!(bar_window(&ok, 1, 4, 0, 0x16), None);
+        // first_memory_bar must not hand out an unsized BAR either.
+        let mut dev = PciDevice::EMPTY;
+        dev.bar_count = 6;
+        dev.bars[0] = Some(unsized_bar);
+        assert_eq!(dev.first_memory_bar(), None);
+    }
+    struct RecCfg {
+        writes: [(u16, u32); 8],
+        n: usize,
+    }
+    impl ConfigSpace for RecCfg {
+        fn read32(&mut self, a: PciAddress, offset: u16) -> u32 {
+            if a.device != 0 {
+                return 0xFFFF_FFFF;
+            }
+            match offset {
+                0x00 => 0x0001_8086,
+                0x04 => 0x0010_0006, // status cap bit | MEM|BUS_MASTER
+                0x08 => 0x0108_0200,
+                0x10 => 0xFEB0_000C,
+                _ => 0,
+            }
+        }
+        fn write32(&mut self, _a: PciAddress, offset: u16, value: u32) {
+            if self.n < self.writes.len() {
+                self.writes[self.n] = (offset, value);
+                self.n += 1;
+            }
+        }
+    }
+    #[test]
+    fn bar_sizing_clears_bus_master_and_status() {
+        let mut cfg = RecCfg {
+            writes: [(0, 0); 8],
+            n: 0,
+        };
+        let mut out = [PciDevice::EMPTY; 4];
+        let stats = enumerate(&mut cfg, 0, 0, true, &mut out);
+        assert_eq!(stats.devices, 1);
+        // First write is the command clear: decode AND bus-master
+        // off, status half zero. Last restores the original command.
+        assert_eq!(cfg.writes[0], (0x04, 0));
+        assert_eq!(cfg.writes[cfg.n - 1], (0x04, 0x0006));
     }
 }

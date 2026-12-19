@@ -27,11 +27,11 @@ strip_tokens() {
   while :; do
     _new=$(printf '%s' "$_line" \
       | sed -E "s/(^|[[:space:]])(($_re)[^[:space:]]*)([[:space:]]+|\$)/\\1/g" \
-        2>/dev/null) || break
+        2>/dev/null) || return 1
     [ "$_new" = "$_line" ] && break
     _line=$_new
   done
-  printf '%s' "$_line" | sed -E 's/[[:space:]]+$//' 2>/dev/null
+  printf '%s' "$_line" | sed -E 's/[[:space:]]+$//' 2>/dev/null || return 1
 }
 # Token-aware live check: xboot=live / boot=livefoo do not count.
 has_boot_live() {
@@ -62,7 +62,7 @@ for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
     *) theme_dir="grub/themes/crabby" ;;
   esac
   [ -f "$theme_dir/theme.txt" ] || continue
-  grep -q "themes/crabby/theme.txt" "$grub_cfg" 2>/dev/null && continue
+  grep -Eq "^[[:space:]]*set theme=/[^[:space:]]*themes/crabby/theme.txt" "$grub_cfg" 2>/dev/null && continue
   # Prepend: theme/gfxmode must be set before the first menuentry
   # renders. insmod is best-effort (modules may already be loaded
   # or built into the GRUB image); a failed insmod must not stop
@@ -90,11 +90,11 @@ done
 # adds crabby.smoke, and the default entry is never modified.
 for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
   cfg_ok "$grub_cfg" || continue
-  grep -q 'Crabby Linux (persistent' "$grub_cfg" 2>/dev/null && continue
+  grep -Eq '^[[:space:]]*menuentry "Crabby Linux \(persistent' "$grub_cfg" 2>/dev/null && continue
   linux_line=$(grep -m1 -E '^[[:space:]]*linux[[:space:]]' "$grub_cfg" 2>/dev/null) || continue
   [ -n "$linux_line" ] || continue
   has_boot_live "$linux_line" || continue
-  derived_line=$(strip_tokens 'nopersistence|persistence|crabby\.recovery|crabby\.smoke' "$linux_line")
+  derived_line=$(strip_tokens 'nopersistence|persistence|crabby\.recovery|crabby\.smoke' "$linux_line") || continue
   initrd_line=$(grep -m1 -E '^[[:space:]]*initrd[[:space:]]' "$grub_cfg" 2>/dev/null) || initrd_line=""
   {
     echo ''
@@ -110,12 +110,12 @@ done
 # first live label's kernel/append lines.
 for cfg in isolinux/live.cfg isolinux/isolinux.cfg; do
   cfg_ok "$cfg" || continue
-  grep -q 'label crabby-persistent' "$cfg" 2>/dev/null && continue
+  grep -Eq '^[[:space:]]*label[[:space:]]+crabby-persistent([[:space:]]|$)' "$cfg" 2>/dev/null && continue
   kernel_line=$(grep -m1 -E '^[[:space:]]*kernel[[:space:]]' "$cfg" 2>/dev/null) || continue
   append_line=$(grep -m1 -E '^[[:space:]]*append[[:space:]]' "$cfg" 2>/dev/null) || continue
   [ -n "$kernel_line" ] && [ -n "$append_line" ] || continue
   has_boot_live "$append_line" || continue
-  derived_line=$(strip_tokens 'nopersistence|persistence|crabby\.recovery|crabby\.smoke' "$append_line")
+  derived_line=$(strip_tokens 'nopersistence|persistence|crabby\.recovery|crabby\.smoke' "$append_line") || continue
   {
     echo ''
     echo 'label crabby-persistent'
@@ -138,11 +138,11 @@ done
 # helper-gated, and the entry is labelled prototype accordingly.
 for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
   cfg_ok "$grub_cfg" || continue
-  grep -q 'Crabby Linux (recovery' "$grub_cfg" 2>/dev/null && continue
+  grep -Eq '^[[:space:]]*menuentry "Crabby Linux \(recovery' "$grub_cfg" 2>/dev/null && continue
   linux_line=$(grep -m1 -E '^[[:space:]]*linux[[:space:]]' "$grub_cfg" 2>/dev/null) || continue
   [ -n "$linux_line" ] || continue
   has_boot_live "$linux_line" || continue
-  derived_line=$(strip_tokens 'nopersistence|persistence|crabby\.recovery|crabby\.smoke' "$linux_line")
+  derived_line=$(strip_tokens 'nopersistence|persistence|crabby\.recovery|crabby\.smoke' "$linux_line") || continue
   initrd_line=$(grep -m1 -E '^[[:space:]]*initrd[[:space:]]' "$grub_cfg" 2>/dev/null) || initrd_line=""
   {
     echo ''
@@ -156,12 +156,12 @@ done
 
 for cfg in isolinux/live.cfg isolinux/isolinux.cfg; do
   cfg_ok "$cfg" || continue
-  grep -q 'label crabby-recovery' "$cfg" 2>/dev/null && continue
+  grep -Eq '^[[:space:]]*label[[:space:]]+crabby-recovery([[:space:]]|$)' "$cfg" 2>/dev/null && continue
   kernel_line=$(grep -m1 -E '^[[:space:]]*kernel[[:space:]]' "$cfg" 2>/dev/null) || continue
   append_line=$(grep -m1 -E '^[[:space:]]*append[[:space:]]' "$cfg" 2>/dev/null) || continue
   [ -n "$kernel_line" ] && [ -n "$append_line" ] || continue
   has_boot_live "$append_line" || continue
-  derived_line=$(strip_tokens 'nopersistence|persistence|crabby\.recovery|crabby\.smoke' "$append_line")
+  derived_line=$(strip_tokens 'nopersistence|persistence|crabby\.recovery|crabby\.smoke' "$append_line") || continue
   {
     echo ''
     echo 'label crabby-recovery'

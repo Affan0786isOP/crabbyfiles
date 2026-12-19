@@ -96,7 +96,7 @@ esac
 # Strip control/ANSI characters from scan-derived text before
 # printing (keeps tab/newline).
 sanitize_stream() {
-  tr -d '\000-\010\013\014\016-\037\177'
+  tr -d '\000-\010\013-\037\177'
 }
 
 # Bounded regular-file read: a fifo or oversized probe input must
@@ -107,7 +107,9 @@ bounded_read() {
   BYTES=$(wc -c < "$1" 2>/dev/null | tr -d ' \t') || return 1
   case "$BYTES" in ''|*[!0-9]*) return 1 ;; esac
   [ "$BYTES" -le "$2" ] || return 1
-  head -c "$2" "$1" 2>/dev/null
+  _data=$(head -c "$(($2 + 1))" "$1" 2>/dev/null) || return 1
+  [ "${#_data}" -le "$2" ] || return 1
+  printf '%s' "$_data"
 }
 
 uid_now() {
@@ -209,7 +211,7 @@ snapper_config_ok() {
   CONFIG_FILE="${CRABBY_SNAPPER_CONFIG:-/etc/snapper/configs/root}"
   [ -f "$CONFIG_FILE" ] && [ ! -L "$CONFIG_FILE" ] || return 1
   CONTENT=$(bounded_read "$CONFIG_FILE" 65536) || return 1
-  _sub=0; _fs=0
+  _sub=0; _fs=0; _bad=0
   OLDIFS=$IFS; IFS='
 '
   for line in $CONTENT; do
@@ -221,12 +223,16 @@ snapper_config_ok() {
       'FSTYPE="btrfs"') _fs=1 ;;
       "FSTYPE='btrfs'") _fs=1 ;;
       'FSTYPE=btrfs') _fs=1 ;;
+      # A conflicting later assignment overrides in snapper:
+      # SUBVOLUME="/" followed by SUBVOLUME="/other" is not a
+      # root config, however the first line reads.
+      SUBVOLUME=*|FSTYPE=*) _bad=1 ;;
     esac
     IFS='
 '
   done
   IFS=$OLDIFS
-  [ "$_sub" = 1 ] && [ "$_fs" = 1 ]
+  [ "$_sub" = 1 ] && [ "$_fs" = 1 ] && [ "$_bad" = 0 ]
 }
 
 # Timeshift config minimal validity: a JSON object carrying a
@@ -237,8 +243,15 @@ timeshift_config_ok() {
   CONTENT=$(bounded_read "$JSON_FILE" 262144) || return 1
   TRIMMED=$(printf '%s' "$CONTENT" | tr -d ' \t\r\n')
   case "$TRIMMED" in '{'*'}') ;; *) return 1 ;; esac
+  # No trailing commas, exactly one backup-device choice, and a
+  # value with real device characters (not whitespace-only).
+  case "$TRIMMED" in *',}'*|*',]'*) return 1 ;; esac
+  for _key in backup_device_uuid backup_device_path; do
+    _count=$(printf '%s' "$CONTENT" | grep -o "\"$_key\"" | wc -l | tr -d ' \t')
+    [ "$_count" -le 1 ] || return 1
+  done
   printf '%s' "$CONTENT" | grep -Eq \
-    '"backup_device_(uuid|path)"[[:space:]]*:[[:space:]]*"[^"]+'
+    '"backup_device_(uuid|path)"[[:space:]]*:[[:space:]]*"[A-Za-z0-9/_.-]+'
 }
 
 # Snapshot story: report what exists, never invent one. Ready
@@ -311,7 +324,7 @@ parse_transaction() {
         PKG=$2
         if [ "$1" = "NEW" ]; then NEWVER=${3:-}; else NEWVER=${4:-}; fi
         case "$PKG" in
-          ''|*[!a-z0-9+.-]*)
+          ''|[!a-z0-9]*|*[!a-z0-9+.-]*)
             echo "update plan: REFUSED (unparseable package name in simulation)" >&2
             exit 3
             ;;
@@ -340,10 +353,16 @@ parse_transaction() {
         else
           UPGRADES=$((UPGRADES + 1))
           if command -v dpkg >/dev/null 2>&1; then
-            if dpkg --compare-versions "$4" lt "$3" 2>/dev/null; then
-              echo "update plan: REFUSED (downgrade of $2: $3 -> $4)" >&2
-              exit 3
-            fi
+            dpkg --compare-versions "$4" lt "$3" 2>/dev/null
+            case "$?" in
+              0)
+                echo "update plan: REFUSED (downgrade of $2: $3 -> $4)" >&2
+                exit 3 ;;
+              1) ;; # not less-than: ordering proven
+              *)
+                echo "update plan: REFUSED (cannot order versions for $2; dpkg error)" >&2
+                exit 3 ;;
+            esac
           elif [ "$3" != "$4" ]; then
             echo "update plan: REFUSED (cannot order versions for $2 without dpkg)" >&2
             exit 3
@@ -700,21 +719,29 @@ case "$MODE" in
     echo "update $MODE: $UPGRADES upgrade(s), $NEW_INSTALLS new install(s) (Debian base channel only; no Crabby suite channel yet)"
     echo "update $MODE: pins: $PINS"
     if [ "$MODE" = "--download" ]; then
-      # Record the exact pins fetched; --apply refuses if the
-      # transaction changed since this download.
-      write_state_file "$PINS_FILE" "$PINS
-"
       # shellcheck disable=SC2086 # PINS is validated pkg=version words
-      exec "$APT_GET" -y --download-only \
+      "$APT_GET" -y --download-only \
         -o Dir::Etc::sourcelist="$SOURCES_FILE" \
         -o Dir::Etc::sourceparts=- \
         -o APT::Get::AllowUnauthenticated=false \
         -o Acquire::AllowInsecureRepositories=false \
         -o Acquire::AllowDowngradeToInsecureRepositories=false \
         install --no-install-recommends $PINS
+      APT_RC=$?
+      # Record pins only after a successful download: a failed
+      # fetch must not leave a record --apply trusts.
+      [ "$APT_RC" = 0 ] && write_state_file "$PINS_FILE" "$PINS
+"
+      exit "$APT_RC"
     fi
-    # --apply from here.
-    if [ -f "$PINS_FILE" ] && [ ! -L "$PINS_FILE" ]; then
+    # --apply from here. An existing-but-symlinked/non-regular
+    # pins record refuses (like the journal), never skips the
+    # changed-since-download check.
+    if [ -e "$PINS_FILE" ] || [ -L "$PINS_FILE" ]; then
+      if [ ! -f "$PINS_FILE" ] || [ -L "$PINS_FILE" ]; then
+        echo "crabby-update --apply refused: downloaded-pins record is not a regular file; re-run --download" >&2
+        exit 3
+      fi
       DOWNLOADED=$(bounded_read "$PINS_FILE" 262144) || {
         echo "crabby-update --apply refused: downloaded-pins record unreadable or oversized; re-run --download" >&2
         exit 3
