@@ -703,10 +703,15 @@ impl Center {
                 .push(AppPermission::new(&app_id, &app_name));
             self.permissions.sort_by(|a, b| a.app_name.cmp(&b.app_name));
         }
-        self.permissions
-            .iter_mut()
-            .find(|p| p.app_id == app_id)
-            .expect("just inserted")
+        // No expect: if the row somehow is not there, hand back
+        // the overflow row instead of panicking.
+        match self.permissions.iter_mut().position(|p| p.app_id == app_id) {
+            Some(idx) => &mut self.permissions[idx],
+            None => {
+                self.overflow_permission = AppPermission::new(&app_id, &app_name);
+                &mut self.overflow_permission
+            }
+        }
     }
 
     /// Set the local clock used for schedule/quiet-hours
@@ -953,7 +958,7 @@ impl Center {
                         .iter()
                         .rposition(|n| n.urgency != Urgency::Critical)
                 })
-                .unwrap_or(self.items.len() - 1);
+                .unwrap_or_else(|| self.items.len().saturating_sub(1));
             let dropped = self.items.remove(idx);
             self.record_closed(dropped, now_unix, CloseReason::Expired);
         }

@@ -45,6 +45,19 @@
 //! - A wrong password and a corrupted/tampered file are
 //!   indistinguishable by design (single AEAD failure), so the
 //!   error says exactly that instead of guessing.
+//! - KDF floors are enforced on create, on unlock (stored
+//!   header parameters) and on save: Argon2id below 19 MiB /
+//!   t=2 / p=1, PBKDF2 below 600,000 iterations, or a salt that
+//!   is not 128-bit is refused with an explicit below-policy
+//!   error before any derivation — never silently derived at
+//!   the weaker strength, and never re-sealed weaker. The
+//!   honest cost: a vault file written below these floors
+//!   (only test fixtures and tampered files should exist;
+//!   production defaults have always been at/above them)
+//!   cannot be unlocked or migrated by this build. Legacy
+//!   PBKDF2 vaults at/above the floor still unlock and migrate
+//!   to Argon2id; they are flagged by `needs_rehash` until
+//!   then.
 
 use std::path::Path;
 
@@ -73,6 +86,19 @@ pub const DEFAULT_ARGON2_P_COST: u32 = 1;
 pub const MAX_ARGON2_M_COST_KIB: u32 = 256 * 1024;
 pub const MAX_ARGON2_T_COST: u32 = 10;
 pub const MAX_ARGON2_P_COST: u32 = 8;
+/// KDF policy floors, enforced on create, on unlock (against
+/// the stored header, so a downgraded file is refused before
+/// derivation) and on save. These are the OWASP Password
+/// Storage Cheat Sheet minimums this vault has always used as
+/// defaults; anything weaker is not a vault this build will
+/// create, open, or persist.
+pub const MIN_PBKDF2_ITERATIONS: u32 = DEFAULT_ITERATIONS;
+pub const MIN_ARGON2_M_COST_KIB: u32 = DEFAULT_ARGON2_M_COST_KIB;
+pub const MIN_ARGON2_T_COST: u32 = DEFAULT_ARGON2_T_COST;
+pub const MIN_ARGON2_P_COST: u32 = DEFAULT_ARGON2_P_COST;
+/// Minimum salt length for any KDF use in this crate (the
+/// vault header salt is exactly this, 128-bit).
+pub const MIN_SALT_LEN: usize = 16;
 
 /// Argon2id work parameters as stored in the v2 header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +125,26 @@ impl Argon2Params {
             return Err(VaultError::Malformed(format!(
                 "implausible Argon2id parameters m={} KiB t={} p={}",
                 self.m_cost_kib, self.t_cost, self.p_cost
+            )));
+        }
+        Ok(())
+    }
+    /// Policy floor check (distinct from the structural
+    /// sanity caps in `validate`): below-floor parameters are
+    /// refused honestly instead of derived at weak strength.
+    pub fn validate_policy(&self) -> VaultResult<()> {
+        if self.m_cost_kib < MIN_ARGON2_M_COST_KIB
+            || self.t_cost < MIN_ARGON2_T_COST
+            || self.p_cost < MIN_ARGON2_P_COST
+        {
+            return Err(VaultError::Malformed(format!(
+                "Argon2id parameters m={} KiB t={} p={} are below the minimum KDF policy (m>={} KiB, t>={}, p>={}); refusing to derive at weakened strength",
+                self.m_cost_kib,
+                self.t_cost,
+                self.p_cost,
+                MIN_ARGON2_M_COST_KIB,
+                MIN_ARGON2_T_COST,
+                MIN_ARGON2_P_COST
             )));
         }
         Ok(())
@@ -130,6 +176,21 @@ impl KdfParams {
             KdfParams::Argon2id(_) => KDF_ARGON2ID,
         }
     }
+    /// KDF policy floor check for create/unlock/save. See
+    /// [`MIN_PBKDF2_ITERATIONS`] / [`MIN_ARGON2_M_COST_KIB`].
+    pub fn validate_policy(&self) -> VaultResult<()> {
+        match self {
+            KdfParams::Pbkdf2 { iterations } => {
+                if *iterations < MIN_PBKDF2_ITERATIONS {
+                    return Err(VaultError::Malformed(format!(
+                        "PBKDF2 iteration count {iterations} is below the minimum KDF policy ({MIN_PBKDF2_ITERATIONS}); refusing to derive at weakened strength"
+                    )));
+                }
+                Ok(())
+            }
+            KdfParams::Argon2id(p) => p.validate_policy(),
+        }
+    }
     pub fn needs_rehash(&self) -> bool {
         match self {
             // Every PBKDF2 vault should migrate to Argon2id.
@@ -143,15 +204,13 @@ impl KdfParams {
                 format!("PBKDF2-HMAC-SHA256, {iterations} iterations (legacy, migrates to Argon2id on unlock)")
             }
             KdfParams::Argon2id(p) => format!(
-                "Argon2id, {} MiB memory, t={}, p={}",
-                p.m_cost_kib / 1024,
-                p.t_cost,
-                p.p_cost
+                "Argon2id, {} KiB memory, t={}, p={}",
+                p.m_cost_kib, p.t_cost, p.p_cost
             ),
         }
     }
 }
-pub const SALT_LEN: usize = 16;
+pub const SALT_LEN: usize = MIN_SALT_LEN;
 pub const NONCE_LEN: usize = 12;
 pub const KEY_LEN: usize = 32;
 /// Sanity caps for the decrypted payload parser.
@@ -259,16 +318,33 @@ fn validate_master_password(password: &[u8]) -> VaultResult<()> {
 /// PBKDF2-HMAC-SHA256 (RFC 8018 §5.2) over the audited HMAC.
 /// Verified against the published test vectors in this module's
 /// tests (password/salt at 1, 2 and 4096 iterations).
+///
+/// This is the raw primitive (the published vectors use a
+/// 4-byte salt and 1 iteration); the *vault* KDF policy floors
+/// ([`KdfParams::validate_policy`], 128-bit salt) are enforced
+/// by the vault create/unlock/save paths, not here. Hostile
+/// parameters are refused, never silently clamped/truncated:
+/// a caller asking for 0 iterations or a 10,000-byte output
+/// gets an error, not a weaker/shorter key than it asked for.
 pub fn pbkdf2_hmac_sha256(
     password: &[u8],
     salt: &[u8],
     iterations: u32,
     out_len: usize,
-) -> Vec<u8> {
-    // Bounded, panic-free even for hostile direct callers: the
-    // header parser enforces tighter limits before derivation.
-    let iterations = iterations.clamp(1, MAX_ITERATIONS);
-    let out_len = out_len.min(1024);
+) -> VaultResult<Vec<u8>> {
+    if password.is_empty()
+        || password.len() > MAX_MASTER_PASSWORD_LEN
+        || salt.is_empty()
+        || salt.len() > 1024
+        || iterations == 0
+        || iterations > MAX_ITERATIONS
+        || out_len == 0
+        || out_len > 1024
+    {
+        return Err(VaultError::Validation(
+            "PBKDF2 password/salt/iterations/output length out of range".into(),
+        ));
+    }
     let mut out = Vec::with_capacity(out_len);
     let mut block_index: u32 = 1;
     while out.len() < out_len {
@@ -289,7 +365,7 @@ pub fn pbkdf2_hmac_sha256(
         wipe(&mut t);
         block_index = block_index.saturating_add(1);
     }
-    out
+    Ok(out)
 }
 
 /// Constant-time equality for secret comparisons (migration
@@ -319,8 +395,9 @@ pub fn argon2id_derive(
     out: &mut [u8],
 ) -> VaultResult<()> {
     params.validate()?;
-    if password.len() > MAX_MASTER_PASSWORD_LEN
-        || !(8..=64).contains(&salt.len())
+    if password.is_empty()
+        || password.len() > MAX_MASTER_PASSWORD_LEN
+        || !(MIN_SALT_LEN..=64).contains(&salt.len())
         || out.is_empty()
         || out.len() > 1024
     {
@@ -358,10 +435,21 @@ fn fill_nonzero(rng: &mut dyn RandomSource, buf: &mut [u8]) -> VaultResult<()> {
 }
 
 fn derive_key(password: &[u8], salt: &[u8], kdf: KdfParams) -> VaultResult<[u8; KEY_LEN]> {
+    // Vault derivation always uses the exact 128-bit header
+    // salt; anything else is a programming/tampering error,
+    // not a weaker derivation to proceed with. (KDF *strength*
+    // floors are enforced by the create/unlock/save callers;
+    // this helper is also used for the constant-time password
+    // check during migration of an already-unlocked vault.)
+    if salt.len() != SALT_LEN {
+        return Err(VaultError::Validation(
+            "vault salt must be exactly 128 bits".into(),
+        ));
+    }
     let mut key = [0u8; KEY_LEN];
     match kdf {
         KdfParams::Pbkdf2 { iterations } => {
-            let mut derived = pbkdf2_hmac_sha256(password, salt, iterations, KEY_LEN);
+            let mut derived = pbkdf2_hmac_sha256(password, salt, iterations, KEY_LEN)?;
             key.copy_from_slice(&derived);
             wipe(&mut derived);
         }
@@ -732,7 +820,11 @@ struct Reader<'a> {
 }
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> VaultResult<&'a [u8]> {
-        if self.pos + n > self.bytes.len() {
+        if self
+            .pos
+            .checked_add(n)
+            .map_or(true, |end| end > self.bytes.len())
+        {
             return Err(VaultError::Malformed("truncated vault payload".into()));
         }
         let slice = &self.bytes[self.pos..self.pos + n];
@@ -892,35 +984,48 @@ impl UnlockedVault {
         )
     }
 
-    /// Create a legacy PBKDF2 vault. Exists for migration tests
-    /// and reading old fixtures; production callers should use
-    /// [`UnlockedVault::create`] (Argon2id).
+    /// Create a legacy PBKDF2 vault at or above the KDF policy
+    /// floor. Exists for migration fixtures; production callers
+    /// should use [`UnlockedVault::create`] (Argon2id).
+    /// Below-floor iteration counts are refused, not clamped.
     pub fn create_with_iterations(
         password: &[u8],
         iterations: u32,
         rng: &mut dyn RandomSource,
         now_unix: u64,
     ) -> VaultResult<Self> {
-        if iterations == 0 || iterations > MAX_ITERATIONS {
+        if !(MIN_PBKDF2_ITERATIONS..=MAX_ITERATIONS).contains(&iterations) {
             return Err(VaultError::Validation(format!(
-                "iterations must be 1..={MAX_ITERATIONS}"
+                "iterations must be {MIN_PBKDF2_ITERATIONS}..={MAX_ITERATIONS}                  (KDF policy floor)"
             )));
         }
         Self::create_with_kdf(password, KdfParams::Pbkdf2 { iterations }, rng, now_unix)
     }
 
-    /// Create with explicit Argon2id parameters (tests use small
-    /// memory; production callers should use
-    /// [`UnlockedVault::create`]).
+    /// Create with explicit Argon2id parameters, at or above
+    /// the KDF policy floor (production callers should use
+    /// [`UnlockedVault::create`]). Below-floor or implausible
+    /// parameters are refused, not raised silently.
     pub fn create_with_argon2_params(
         password: &[u8],
         params: Argon2Params,
         rng: &mut dyn RandomSource,
         now_unix: u64,
     ) -> VaultResult<Self> {
+        params
+            .validate()
+            .and_then(|()| params.validate_policy())
+            .map_err(|e| match e {
+                VaultError::Malformed(m) => VaultError::Validation(m),
+                other => other,
+            })?;
         Self::create_with_kdf(password, KdfParams::Argon2id(params), rng, now_unix)
     }
 
+    /// Private constructor. Public create paths enforce the
+    /// KDF policy floors before calling this; only this
+    /// module's tests use it directly, for fast below-floor
+    /// fixtures that the public paths must refuse.
     fn create_with_kdf(
         password: &[u8],
         kdf: KdfParams,
@@ -946,10 +1051,29 @@ impl UnlockedVault {
     /// is reported as [`VaultError::WrongPasswordOrCorrupt`] —
     /// never as a definite "wrong password".
     pub fn unlock(bytes: &[u8], password: &[u8], now_unix: u64) -> VaultResult<Self> {
+        Self::unlock_inner(bytes, password, now_unix, true)
+    }
+
+    /// `enforce_kdf_policy` is true for every production
+    /// unlock; only this module's tests pass false, to exercise
+    /// decryption of fast below-floor fixtures. Stored
+    /// parameters below the floor are refused before any
+    /// derivation work, so a downgraded/tampered header cannot
+    /// make unlock derive a weak key (and a genuinely weak
+    /// legacy file fails honestly instead of opening).
+    fn unlock_inner(
+        bytes: &[u8],
+        password: &[u8],
+        now_unix: u64,
+        enforce_kdf_policy: bool,
+    ) -> VaultResult<Self> {
         if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_LEN {
             return Err(VaultError::WrongPasswordOrCorrupt);
         }
         let header = parse_header(bytes)?;
+        if enforce_kdf_policy {
+            header.kdf_params().validate_policy()?;
+        }
         let mut key = derive_key(password, &header.salt, header.kdf_params())?;
         let aad = &bytes[..header.header_len];
         let plaintext =
@@ -1127,6 +1251,9 @@ impl UnlockedVault {
     ) -> VaultResult<bool> {
         if !self.needs_rehash() {
             return Ok(false);
+        }
+        if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_LEN {
+            return Err(VaultError::WrongPasswordOrCorrupt);
         }
         let mut candidate = derive_key(password, &self.salt, self.kdf)?;
         let matches = ct_eq(&candidate, &self.key);
@@ -1388,7 +1515,10 @@ pub fn save_sealed(path: &Path, sealed: &[u8]) -> VaultResult<()> {
             "sealed vault exceeds the maximum file size; refusing to save".into(),
         ));
     }
-    parse_header(sealed)?;
+    let header = parse_header(sealed)?;
+    // Never persist a downgraded vault: below-floor stored
+    // parameters are refused here too, not just at unlock.
+    header.kdf_params().validate_policy()?;
     crate::write_atomic_private(path, sealed).map_err(VaultError::Io)
 }
 
@@ -1488,10 +1618,13 @@ pub fn generate_password(
             "select at least one character class".into(),
         ));
     }
-    if opts.length < classes.len() || opts.length > 256 {
+    // A generator that happily emits a 4-character "password"
+    // is false-ready; 8 is the floor (entropy is still labeled
+    // approximate, and the default remains 20).
+    if opts.length < classes.len().max(8) || opts.length > 256 {
         return Err(VaultError::Validation(format!(
             "length must be {}..=256",
-            classes.len()
+            classes.len().max(8)
         )));
     }
     let alphabet: Vec<u8> = classes.concat();
@@ -1660,6 +1793,9 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     if classes_present < 3 {
         suggestions.push("Mix cases, digits and symbols, or use a longer passphrase.");
     }
+    for c in chars.iter_mut() {
+        *c = '\0';
+    }
     let score = points.clamp(0, 4) as u8;
     let label = match score {
         0 => "Very weak",
@@ -1792,14 +1928,18 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
     }
     // A quoted field spanning lines cannot be parsed line-wise
     // without risking a continuation line importing as its own
-    // entry; refuse the file rather than guess.
-    let all_lines: Vec<&str> = text.lines().collect();
-    if all_lines.iter().enumerate().any(|(idx, l)| {
-        // An unterminated quote on the final line is just a
-        // malformed row (skipped below); with lines after it,
-        // a continuation could import as its own entry.
-        if !all_lines[idx + 1..].iter().any(|n| !n.trim().is_empty()) {
-            return false;
+    // entry; refuse the file rather than guess. Single
+    // streaming pass (collecting every line slice first would
+    // let a newline-stuffed file force a huge allocation): an
+    // unterminated quote on the final line is just a malformed
+    // row (skipped below), but one followed by a non-empty line
+    // means a continuation could import as its own entry.
+    let mut unterminated_pending = false;
+    for l in text.lines() {
+        if unterminated_pending && !l.trim().is_empty() {
+            return Err(VaultError::Validation(
+                "CSV contains a multiline quoted field; refusing line-based import".into(),
+            ));
         }
         let mut in_q = false;
         let mut chars = l.chars().peekable();
@@ -1812,11 +1952,9 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
                 }
             }
         }
-        in_q
-    }) {
-        return Err(VaultError::Validation(
-            "CSV contains a multiline quoted field; refusing line-based import".into(),
-        ));
+        if in_q {
+            unterminated_pending = true;
+        }
     }
     let find = |names: &[&str]| columns.iter().position(|c| names.contains(&c.as_str()));
     let title_col = find(&["name", "title", "account"])
@@ -1838,13 +1976,16 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
                 "CSV import exceeds the vault entry cap".into(),
             ));
         }
-        let Some(fields) = split_csv_line(line) else {
+        let Some(mut fields) = split_csv_line(line) else {
             report.skipped_rows += 1;
             continue;
         };
         if fields.len() != columns.len() {
             // Extra/missing fields shift which value is the
             // password; never import a truncated guess.
+            for f in fields.iter_mut() {
+                wipe_string(f);
+            }
             report.skipped_rows += 1;
             continue;
         }
@@ -1854,6 +1995,9 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
         // locks the user out of the imported account.
         let secret = fields.get(password_col).cloned().unwrap_or_default();
         if title.is_empty() || secret.is_empty() {
+            for f in fields.iter_mut() {
+                wipe_string(f);
+            }
             report.skipped_rows += 1;
             continue;
         }
@@ -1861,7 +2005,14 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
             VaultEntry::new_login(&title, &get(&fields, username_col), &secret, now_unix);
         entry.url = get(&fields, url_col);
         entry.notes = get(&fields, notes_col);
+        // The entry holds its own copies; wipe the parsed
+        // field strings (which include the password) instead
+        // of dropping them into freed heap unwiped.
+        for f in fields.iter_mut() {
+            wipe_string(f);
+        }
         if entry.validate().is_err() {
+            entry.wipe_secrets();
             report.skipped_rows += 1;
             continue;
         }
@@ -1918,15 +2069,28 @@ mod tests {
         }
     }
 
+    /// Unlock a fast below-floor test fixture. Production
+    /// `unlock` refuses these; that refusal is tested
+    /// separately in `kdf_policy_floors_enforced_everywhere`.
+    fn unlock_fixture(bytes: &[u8], password: &[u8], now: u64) -> VaultResult<UnlockedVault> {
+        UnlockedVault::unlock_inner(bytes, password, now, false)
+    }
+
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     fn sample_vault() -> UnlockedVault {
         let mut rng = SeqRandom(7);
-        let mut vault =
-            UnlockedVault::create_with_iterations(b"correct horse battery", 1_000, &mut rng, 100)
-                .unwrap();
+        // Below-floor fixture via the private constructor:
+        // public create/unlock/save must refuse this strength.
+        let mut vault = UnlockedVault::create_with_kdf(
+            b"correct horse battery",
+            KdfParams::Pbkdf2 { iterations: 1_000 },
+            &mut rng,
+            100,
+        )
+        .unwrap();
         let mut e = VaultEntry::new_login("Example Bank", "roshan", "s3cret!bank", 100);
         e.url = "https://bank.example".into();
         e.totp_secret_base32 = Some("GEZDGNBVGY3TQOJQ".into());
@@ -1947,22 +2111,22 @@ mod tests {
         // (password / salt), cross-checked against an independent
         // implementation during development.
         assert_eq!(
-            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 1, 32)),
+            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 1, 32).unwrap()),
             "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
         );
         assert_eq!(
-            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 2, 32)),
+            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 2, 32).unwrap()),
             "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
         );
         assert_eq!(
-            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 4096, 32)),
+            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 4096, 32).unwrap()),
             "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
         );
         // Multi-block output extends, never repeats block 1.
-        let dk64 = pbkdf2_hmac_sha256(b"password", b"salt", 1, 64);
+        let dk64 = pbkdf2_hmac_sha256(b"password", b"salt", 1, 64).unwrap();
         assert_eq!(
             &dk64[..32],
-            &pbkdf2_hmac_sha256(b"password", b"salt", 1, 32)[..]
+            &pbkdf2_hmac_sha256(b"password", b"salt", 1, 32).unwrap()[..]
         );
         assert_ne!(&dk64[..32], &dk64[32..]);
     }
@@ -1985,7 +2149,7 @@ mod tests {
         let header = parse_header(&sealed).unwrap();
         assert_eq!(header.iterations, 1_000);
         assert!(header.needs_rehash(), "below default must flag rehash");
-        let unlocked = UnlockedVault::unlock(&sealed, b"correct horse battery", 200).unwrap();
+        let unlocked = unlock_fixture(&sealed, b"correct horse battery", 200).unwrap();
         assert_eq!(unlocked.entries().len(), 2);
         let bank = &unlocked.entries()[0];
         assert_eq!(bank.title, "Example Bank");
@@ -2011,7 +2175,7 @@ mod tests {
         vault.update(updated, 50).unwrap();
         let mut rng = SeqRandom(42);
         let sealed = vault.seal(&mut rng).unwrap();
-        let unlocked = UnlockedVault::unlock(&sealed, b"correct horse battery", 60).unwrap();
+        let unlocked = unlock_fixture(&sealed, b"correct horse battery", 60).unwrap();
         assert_eq!(unlocked.get(id).unwrap().title, "Future 2");
     }
 
@@ -2021,7 +2185,7 @@ mod tests {
         let mut rng = SeqRandom(3);
         let sealed = vault.seal(&mut rng).unwrap();
         assert_eq!(
-            UnlockedVault::unlock(&sealed, b"wrong", 0).unwrap_err(),
+            unlock_fixture(&sealed, b"wrong", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
         // Tamper ciphertext.
@@ -2029,7 +2193,7 @@ mod tests {
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         assert_eq!(
-            UnlockedVault::unlock(&tampered, b"correct horse battery", 0).unwrap_err(),
+            unlock_fixture(&tampered, b"correct horse battery", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
         // Tamper KDF iterations in the header: AAD binding must
@@ -2037,7 +2201,7 @@ mod tests {
         let mut weakened = sealed.clone();
         weakened[14] = 1; // iterations 1000 -> 769-ish low byte change
         assert_eq!(
-            UnlockedVault::unlock(&weakened, b"correct horse battery", 0).unwrap_err(),
+            unlock_fixture(&weakened, b"correct horse battery", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
         // Structural damage is reported as malformed, not guessed.
@@ -2156,7 +2320,8 @@ mod tests {
         };
         let mut rng = SeqRandom(5);
         let mut vault =
-            UnlockedVault::create_with_argon2_params(b"master pw", small, &mut rng, 100).unwrap();
+            UnlockedVault::create_with_kdf(b"master pw", KdfParams::Argon2id(small), &mut rng, 100)
+                .unwrap();
         vault
             .add(
                 VaultEntry::new_login("Mail", "u@example.com", "hunter2!", 100),
@@ -2169,17 +2334,17 @@ mod tests {
         assert_eq!(header.kdf_id, KDF_ARGON2ID);
         assert_eq!(header.header_len, HEADER_LEN_V2);
         assert!(header.kdf_label().contains("Argon2id"));
-        let unlocked = UnlockedVault::unlock(&sealed, b"master pw", 0).unwrap();
+        let unlocked = unlock_fixture(&sealed, b"master pw", 0).unwrap();
         assert_eq!(unlocked.entries()[0].secret, "hunter2!");
         assert_eq!(
-            UnlockedVault::unlock(&sealed, b"wrong", 0).unwrap_err(),
+            unlock_fixture(&sealed, b"wrong", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
         // Tamper m_cost within caps: different key + AAD mismatch.
         let mut weakened = sealed.clone();
         weakened[14] ^= 1;
         assert_eq!(
-            UnlockedVault::unlock(&weakened, b"master pw", 0).unwrap_err(),
+            unlock_fixture(&weakened, b"master pw", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
         // Tamper m_cost beyond the cap: refused as malformed
@@ -2195,7 +2360,7 @@ mod tests {
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         assert_eq!(
-            UnlockedVault::unlock(&tampered, b"master pw", 0).unwrap_err(),
+            unlock_fixture(&tampered, b"master pw", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
     }
@@ -2209,7 +2374,7 @@ mod tests {
             parse_header(&sealed).unwrap().kdf_id,
             KDF_PBKDF2_HMAC_SHA256
         );
-        let mut unlocked = UnlockedVault::unlock(&sealed, b"correct horse battery", 0).unwrap();
+        let mut unlocked = unlock_fixture(&sealed, b"correct horse battery", 0).unwrap();
         assert!(unlocked.needs_rehash());
         // Wrong password: migration refuses and changes nothing.
         assert_eq!(
@@ -2311,6 +2476,7 @@ mod tests {
             .chars()
             .all(|c| c.is_ascii_digit() && c != '0' && c != '1'));
         assert!(generate_password(&GeneratorOptions { length: 2, ..opts }, &mut rng).is_err());
+        assert!(generate_password(&GeneratorOptions { length: 7, ..opts }, &mut rng).is_err());
         // OS RNG path also works end to end.
         let real = generate_password(&opts, &mut OsRandom).unwrap();
         assert_eq!(real.len(), 20);
@@ -2376,24 +2542,30 @@ mod tests {
         let mut rng = SeqRandom(21);
         let sealed = vault.seal(&mut rng).unwrap();
         for cut in 0..sealed.len() {
-            assert!(UnlockedVault::unlock(&sealed[..cut], b"correct horse battery", 0).is_err());
+            assert!(unlock_fixture(&sealed[..cut], b"correct horse battery", 0).is_err());
         }
         for i in (0..sealed.len()).step_by(7) {
             let mut mutated = sealed.clone();
             mutated[i] ^= 0xff;
             assert!(
-                UnlockedVault::unlock(&mutated, b"correct horse battery", 0).is_err(),
+                unlock_fixture(&mutated, b"correct horse battery", 0).is_err(),
                 "byte {i}"
             );
         }
-        // PBKDF2 direct call with hostile params does not panic.
-        assert_eq!(pbkdf2_hmac_sha256(b"pw", b"salt", 0, 32).len(), 32);
-        assert_eq!(pbkdf2_hmac_sha256(b"pw", b"salt", 2, 10_000).len(), 1024);
+        // PBKDF2 direct call with hostile params is refused,
+        // never silently clamped/truncated into a weaker key.
+        assert!(pbkdf2_hmac_sha256(b"pw", b"salt", 0, 32).is_err());
+        assert!(pbkdf2_hmac_sha256(b"pw", b"salt", MAX_ITERATIONS + 1, 32).is_err());
+        assert!(pbkdf2_hmac_sha256(b"pw", b"salt", 2, 10_000).is_err());
+        assert!(pbkdf2_hmac_sha256(b"pw", b"salt", 2, 0).is_err());
+        assert!(pbkdf2_hmac_sha256(b"", b"salt", 2, 32).is_err());
+        assert!(pbkdf2_hmac_sha256(b"pw", b"", 2, 32).is_err());
     }
 
     #[test]
     fn save_and_load_sealed_file() {
-        let mut vault = sample_vault();
+        let mut setup_rng = SeqRandom(5);
+        let mut vault = UnlockedVault::create(b"master pw", &mut setup_rng, 100).unwrap();
         let mut rng = SeqRandom(5);
         let sealed = vault.seal(&mut rng).unwrap();
         let dir = std::env::temp_dir().join(format!("crabby-vault-test-{}", std::process::id()));
@@ -2413,7 +2585,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn save_sealed_planted_temp_symlink_not_followed() {
-        let mut vault = sample_vault();
+        let mut setup_rng = SeqRandom(7);
+        let mut vault = UnlockedVault::create(b"master pw", &mut setup_rng, 100).unwrap();
         let mut rng = SeqRandom(7);
         let sealed = vault.seal(&mut rng).unwrap();
         let dir =
@@ -2432,5 +2605,136 @@ mod tests {
         assert!(md.is_file() && !md.file_type().is_symlink());
         assert_eq!(load_sealed(&path).unwrap(), sealed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn kdf_policy_floors_enforced_on_create_unlock_and_save() {
+        let mut rng = SeqRandom(13);
+        // Create: below-floor PBKDF2 / Argon2id refused, not clamped.
+        assert!(matches!(
+            UnlockedVault::create_with_iterations(
+                b"master pw",
+                MIN_PBKDF2_ITERATIONS - 1,
+                &mut rng,
+                0
+            ),
+            Err(VaultError::Validation(_))
+        ));
+        assert!(UnlockedVault::create_with_iterations(b"master pw", 1, &mut rng, 0).is_err());
+        for weak in [
+            Argon2Params {
+                m_cost_kib: 8,
+                t_cost: 2,
+                p_cost: 1,
+            },
+            Argon2Params {
+                m_cost_kib: MIN_ARGON2_M_COST_KIB - 1,
+                t_cost: 2,
+                p_cost: 1,
+            },
+            Argon2Params {
+                m_cost_kib: MIN_ARGON2_M_COST_KIB,
+                t_cost: 1,
+                p_cost: 1,
+            },
+            Argon2Params {
+                m_cost_kib: u32::MAX,
+                t_cost: 2,
+                p_cost: 1,
+            },
+        ] {
+            assert!(
+                UnlockedVault::create_with_argon2_params(b"master pw", weak, &mut rng, 0).is_err(),
+                "weak params {weak:?} must be refused at create"
+            );
+        }
+        // Stored downgrade: a below-floor sealed fixture parses
+        // (so the UI can say why) but public unlock refuses it
+        // before derivation, with the policy named.
+        let mut weak_vault = sample_vault(); // PBKDF2, 1_000 iterations
+        let weak_sealed = weak_vault.seal(&mut rng).unwrap();
+        let header = parse_header(&weak_sealed).unwrap();
+        assert!(header.needs_rehash());
+        match UnlockedVault::unlock(&weak_sealed, b"correct horse battery", 0) {
+            Err(VaultError::Malformed(m)) => {
+                assert!(m.contains("below the minimum KDF policy"), "{m}")
+            }
+            other => panic!("below-floor unlock must be refused, got {other:?}"),
+        }
+        // Tampering a stored header down to 1 iteration is the
+        // same refusal (not a weak derivation, not a guess).
+        let mut downgraded = weak_sealed.clone();
+        downgraded[11..15].copy_from_slice(&1u32.to_be_bytes());
+        assert!(matches!(
+            UnlockedVault::unlock(&downgraded, b"correct horse battery", 0),
+            Err(VaultError::Malformed(_))
+        ));
+        // Save: below-floor sealed bytes never replace a file.
+        let dir = std::env::temp_dir().join(format!("crabby-vault-policy-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("v.bin");
+        std::fs::write(&path, b"original").unwrap();
+        assert!(save_sealed(&path, &weak_sealed).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Argon2id stored below floor (small-memory fixture):
+        // unlock and save both refuse.
+        let small = Argon2Params {
+            m_cost_kib: 4096,
+            t_cost: 3,
+            p_cost: 1,
+        };
+        let mut small_vault =
+            UnlockedVault::create_with_kdf(b"master pw", KdfParams::Argon2id(small), &mut rng, 0)
+                .unwrap();
+        let small_sealed = small_vault.seal(&mut rng).unwrap();
+        assert!(matches!(
+            UnlockedVault::unlock(&small_sealed, b"master pw", 0),
+            Err(VaultError::Malformed(_))
+        ));
+        // At-floor legacy PBKDF2 still unlocks (and migrates):
+        // the floor is a floor, not a format break.
+        let mut legacy =
+            UnlockedVault::create_with_iterations(b"master pw", MIN_PBKDF2_ITERATIONS, &mut rng, 0)
+                .unwrap();
+        legacy
+            .add(VaultEntry::new_login("Mail", "u", "hunter2!", 0), 0)
+            .unwrap();
+        let legacy_sealed = legacy.seal(&mut rng).unwrap();
+        let mut reopened = UnlockedVault::unlock(&legacy_sealed, b"master pw", 0).unwrap();
+        assert!(reopened.needs_rehash());
+        assert!(reopened
+            .migrate_to_argon2id(b"master pw", &mut rng, 0)
+            .unwrap());
+        assert!(!reopened.needs_rehash());
+        // Salt policy: short salt / empty password refused by
+        // the Argon2id entry point; a tampered salt-length byte
+        // is malformed.
+        let mut out = [0u8; 32];
+        assert!(argon2id_derive(b"password", b"short", Argon2Params::DEFAULT, &mut out).is_err());
+        assert!(
+            argon2id_derive(b"", b"somesalt12345678", Argon2Params::DEFAULT, &mut out).is_err()
+        );
+        let mut bad_salt = legacy_sealed.clone();
+        bad_salt[15] = 8; // v1 salt-length byte
+        assert!(matches!(
+            parse_header(&bad_salt),
+            Err(VaultError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn csv_newline_stuffed_input_does_not_allocate_per_line() {
+        // 4 MiB of newlines: the multiline-quote scan must be
+        // streaming; this returns the ordinary empty/header
+        // error quickly instead of collecting millions of line
+        // slices. (Behavioral assertion; the allocation bound
+        // is by construction in import_csv.)
+        let stuffed = "\n".repeat(4 * 1024 * 1024);
+        assert!(import_csv(&stuffed, 0).is_err());
+        let mut with_header = String::from("name,password\n");
+        with_header.push_str(&"\n".repeat(1024 * 1024));
+        with_header.push_str("site,hunter2\n");
+        let report = import_csv(&with_header, 0).unwrap();
+        assert_eq!(report.entries.len(), 1);
     }
 }
