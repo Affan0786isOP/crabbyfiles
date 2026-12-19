@@ -278,16 +278,34 @@ impl Operation {
         Ok(())
     }
 
-    pub fn apply(&self, doc: &str) -> Result<String, String> {
-        self.validate()?;
-        let chars: Vec<char> = doc.chars().collect();
-        if chars.len() != self.base_len {
+    /// Validate `doc` against `base_len` *before* allocating a
+    /// `Vec<char>`: byte length alone refutes most mismatches
+    /// (chars are 1–4 bytes), then a counting pass (no allocation),
+    /// and only a length-exact document is collected.
+    fn doc_chars(&self, doc: &str, what: &str) -> Result<Vec<char>, String> {
+        let byte_len = doc.len();
+        if byte_len > MAX_DOC_CHARS.saturating_mul(4)
+            || self.base_len > byte_len
+            || byte_len > self.base_len.saturating_mul(4)
+        {
             return Err(format!(
-                "operation base is {} char(s), document has {}",
-                self.base_len,
-                chars.len()
+                "{what}: operation base is {} char(s), document byte length {byte_len} cannot match",
+                self.base_len
             ));
         }
+        let count = doc.chars().count();
+        if count != self.base_len {
+            return Err(format!(
+                "{what}: operation base is {} char(s), document has {count}",
+                self.base_len
+            ));
+        }
+        Ok(doc.chars().collect())
+    }
+
+    pub fn apply(&self, doc: &str) -> Result<String, String> {
+        self.validate()?;
+        let chars = self.doc_chars(doc, "apply")?;
         let mut out = String::with_capacity(doc.len());
         let mut pos = 0usize;
         for c in &self.components {
@@ -308,10 +326,7 @@ impl Operation {
     /// Undo operation: applying it to `apply(doc)` restores `doc`.
     pub fn invert(&self, doc_before: &str) -> Result<Operation, String> {
         self.validate()?;
-        let chars: Vec<char> = doc_before.chars().collect();
-        if chars.len() != self.base_len {
-            return Err("invert: document length mismatch".to_string());
-        }
+        let chars = self.doc_chars(doc_before, "invert")?;
         let mut b = OpBuilder::new();
         let mut pos = 0usize;
         for c in &self.components {
@@ -594,6 +609,24 @@ mod tests {
     fn apply_length_mismatch_errors() {
         let o = op("abc", 0, 0, "x", "a");
         assert!(o.apply("abcd").is_err());
+    }
+
+    #[test]
+    fn mismatch_rejected_before_allocating() {
+        // Regression: apply/invert collected Vec<char> for the whole
+        // document before checking base_len. A huge mismatched doc
+        // must be refused by the byte-length pre-check, and a
+        // multi-byte doc whose char count matches must still apply.
+        let o = op("abc", 0, 0, "x", "a");
+        let huge = "a".repeat(MAX_DOC_CHARS * 4 + 1);
+        assert!(o.apply(&huge).is_err());
+        assert!(o.invert(&huge).is_err());
+        // Byte length within 4x but char count wrong.
+        assert!(o.apply("éé").is_err());
+        assert!(o.invert("éééé").is_err());
+        let o2 = op("é🎉x", 3, 0, "y", "a");
+        assert_eq!(o2.apply("é🎉x").unwrap(), "é🎉xy");
+        assert!(o2.invert("é🎉x").is_ok());
     }
 
     #[test]

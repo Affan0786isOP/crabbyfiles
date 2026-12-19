@@ -742,16 +742,19 @@ impl Regex {
         let mut matched: Option<Captures> = None;
 
         // Positions to step through: each char boundary >= start,
-        // plus EOF. We seed a new start thread at each position
-        // (lowest priority) until a match is found; after that, only
-        // higher-priority threads already running may extend it.
-        let mut positions: Vec<usize> = text[start..]
+        // plus EOF, iterated lazily. Materialising them into a Vec
+        // made `find_iter` quadratic: every match rebuilt a
+        // positions list for the whole remaining text. We seed a
+        // new start thread at each position (lowest priority) until
+        // a match is found; after that, only higher-priority
+        // threads already running may extend it.
+        let mut positions = text[start..]
             .char_indices()
             .map(|(i, _)| start + i)
-            .collect();
-        positions.push(text.len());
+            .chain(std::iter::once(text.len()))
+            .peekable();
 
-        for (step, &byte_pos) in positions.iter().enumerate() {
+        while let Some(byte_pos) = positions.next() {
             generation = generation.wrapping_add(1);
             if matched.is_none() {
                 let caps = vec![None; slot_count];
@@ -789,10 +792,9 @@ impl Regex {
                     break;
                 }
             }
-            if step + 1 >= positions.len() {
+            let Some(&next_pos) = positions.peek() else {
                 break;
-            }
-            let next_pos = positions[step + 1];
+            };
             let ch = text[byte_pos..].chars().next()?;
             let mut nlist: Vec<Thread> = Vec::new();
             let next_gen = generation.wrapping_add(1);
@@ -1175,6 +1177,24 @@ mod tests {
         assert_eq!(find("", "abc"), Some((0, 0)));
         assert_eq!(find("a*", ""), Some((0, 0)));
         assert_eq!(find("a+", ""), None);
+    }
+
+    #[test]
+    fn find_iter_many_matches_scales_linearly() {
+        // Regression: find_from rebuilt a positions Vec for the
+        // whole remaining text per match, so `a` over N a's was
+        // O(N^2) (~5e9 entries at this size). Completion of this
+        // test in suite time is the scaling assertion.
+        let text = "a".repeat(100_000);
+        let re = Regex::new("a").unwrap();
+        let ms = re.find_iter(&text, MAX_MATCHES);
+        assert_eq!(ms.len(), 100_000);
+        assert_eq!((ms[0].start, ms[0].end), (0, 1));
+        assert_eq!((ms[99_999].start, ms[99_999].end), (99_999, 100_000));
+        // Resuming mid-text and at EOF stays correct.
+        assert_eq!(re.find_from(&text, 99_999).unwrap().start, 99_999);
+        assert!(re.find_from(&text, 100_000).is_none());
+        assert!(re.find_from(&text, usize::MAX).is_none());
     }
 
     #[test]
