@@ -384,11 +384,9 @@ impl AgentApi {
             None => crate::settings_applet_backends::default_roots(),
         };
         if !crate::settings_applet_consumers::agent_access_allowed(&roots) {
-            return Err(
-                "agent access is disabled by policy (agent.access): \
+            return Err("agent access is disabled by policy (agent.access): \
                  an administrator policy overrides Privacy > Agent access"
-                    .into(),
-            );
+                .into());
         }
         Ok(())
     }

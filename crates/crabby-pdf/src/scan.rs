@@ -322,6 +322,7 @@ fn scan_inner(
     let optional_content = std::mem::take(&mut out.optional_content);
     let mut text_budget = MAX_TOTAL_EXTRACTED_TEXT_BYTES;
     let mut text_budget_exhausted = false;
+    let mut page_text_capped = false;
     for page_obj in &out.page_objects {
         if text_budget == 0 {
             text_budget_exhausted = true;
@@ -329,10 +330,11 @@ fn scan_inner(
             out.page_runs.push(Vec::new());
             continue;
         }
-        let (mut text, mut runs) = objects
+        let (mut text, mut runs, page_truncated) = objects
             .get(page_obj)
             .map(|o| page_text_and_runs(*page_obj, o, objects, &optional_content))
             .unwrap_or_default();
+        page_text_capped |= page_truncated;
         let runs_bytes: usize = runs.iter().map(|r| r.text.len() + 64).sum();
         if text.len() > text_budget {
             // Truncate on a char boundary; runs no longer match
@@ -357,6 +359,19 @@ fn scan_inner(
             "extracted text stopped at the {MAX_TOTAL_EXTRACTED_TEXT_BYTES}-byte \
              aggregate budget; later pages have no searchable text"
         );
+        out.error = Some(match out.error.take() {
+            Some(prev) => format!("{prev}; {msg}"),
+            None => msg,
+        });
+        out.complete = false;
+    }
+    if page_text_capped {
+        // A per-page cap (CMap decoded-text, page-text, run,
+        // TJ-array or form-expansion) dropped visible text:
+        // the retained prefix is not the complete page text.
+        let msg = "extracted page text hit a per-page cap; \
+                   some visible text was not retained"
+            .to_string();
         out.error = Some(match out.error.take() {
             Some(prev) => format!("{prev}; {msg}"),
             None => msg,
@@ -2089,9 +2104,7 @@ pub(crate) fn decode_stream_strict_capped(
     // predictor with no filter must not invent a transform
     // on raw bytes.
     if parms.iter().skip(filters.len()).any(|p| p.is_some()) {
-        return Err(
-            "/DecodeParms has entries with no matching /Filter stage".into(),
-        );
+        return Err("/DecodeParms has entries with no matching /Filter stage".into());
     }
     if filters.is_empty() {
         if stream.len() > cap {
@@ -3198,7 +3211,7 @@ fn page_text_and_runs(
     page: &Object,
     objects: &HashMap<u32, Object>,
     optional_content: &crate::optional_content::OptionalContent,
-) -> (String, Vec<crate::extract::TextRun>) {
+) -> (String, Vec<crate::extract::TextRun>, bool) {
     let mut refs = dict_ref_list(&page.dict, "Contents");
     if refs.is_empty() {
         if let Some(r) = dict_ref(&page.dict, "Contents") {
@@ -3208,8 +3221,10 @@ fn page_text_and_runs(
     // A Contents array is one logical stream: concatenate before
     // extracting so font state (Tf) carries across the pieces.
     let mut content = Vec::new();
+    let mut truncated = false;
     for r in refs {
         if content.len() >= MAX_DECODED_STREAM {
+            truncated = true;
             break;
         }
         if let Some(obj) = objects.get(&r) {
@@ -3219,6 +3234,9 @@ fn page_text_and_runs(
                 // array of many large streams stays bounded.
                 let piece = decode_stream(obj, stream);
                 let room = MAX_DECODED_STREAM - content.len();
+                if piece.len() > room {
+                    truncated = true;
+                }
                 content.extend_from_slice(&piece[..piece.len().min(room)]);
                 content.push(b'\n');
             }
@@ -3238,6 +3256,7 @@ fn page_text_and_runs(
         &mut budget,
         None,
         &mut out,
+        &mut truncated,
     );
     // Layout runs over the same content/resources, entering
     // Form XObjects through the same resolution the flat text
@@ -3263,7 +3282,7 @@ fn page_text_and_runs(
             hidden,
         })
     };
-    let runs = crate::extract::extract_runs_with_optional_content(
+    let (runs, runs_truncated) = crate::extract::extract_runs_with_optional_content_capped(
         &content,
         &resources.fonts,
         &resources.properties,
@@ -3274,7 +3293,7 @@ fn page_text_and_runs(
             })
         },
     );
-    (out.trim().to_string(), runs)
+    (out.trim().to_string(), runs, truncated || runs_truncated)
 }
 
 /// A form's `/Matrix [a b c d e f]` (direct array or indirect
@@ -3350,9 +3369,7 @@ fn decode_stream_capped(obj: &Object, stream: &[u8], cap: usize) -> Vec<u8> {
             Vec::new()
         };
     }
-    if filters.len() > MAX_STREAM_FILTERS
-        || !filters.iter().all(|f| filter_supported(f))
-    {
+    if filters.len() > MAX_STREAM_FILTERS || !filters.iter().all(|f| filter_supported(f)) {
         return Vec::new();
     }
     // Predictor parameters, when readable, apply after the
@@ -4143,13 +4160,28 @@ pub fn extract_text_with_fonts(
     content: &[u8],
     fonts: &HashMap<String, crate::cmap::ToUnicode>,
 ) -> String {
+    extract_text_with_fonts_capped(content, fonts).0
+}
+
+/// [`extract_text_with_fonts`] plus a truncation flag:
+/// `true` when a cap (CMap decoded-text, page-text, TJ
+/// array items, form expansion, marked-content stack)
+/// dropped visible text, so the string must not be
+/// presented as the complete shown text.
+pub fn extract_text_with_fonts_capped(
+    content: &[u8],
+    fonts: &HashMap<String, crate::cmap::ToUnicode>,
+) -> (String, bool) {
     let resources = TextResources {
         fonts: fonts.clone(),
         font_names: fonts.keys().cloned().collect(),
         ..TextResources::default()
     };
     let mut out = String::new();
-    let mut budget = 0;
+    // No object map here, so `Do` resolves to nothing; the
+    // budget only matters on the page path.
+    let mut budget = MAX_FORM_EXPANSION_BYTES;
+    let mut truncated = false;
     extract_content(
         content,
         &resources,
@@ -4161,8 +4193,9 @@ pub fn extract_text_with_fonts(
         &mut budget,
         None,
         &mut out,
+        &mut truncated,
     );
-    out
+    (out, truncated)
 }
 
 /// Deepest Form XObject nesting entered (real producers nest a
@@ -4195,22 +4228,27 @@ fn extract_content(
     budget: &mut usize,
     inherited_font: Option<String>,
     out: &mut String,
+    truncated: &mut bool,
 ) {
     use crate::extract::Tok;
     // Output cap: a CMap destination can expand one source
     // byte to 32 UTF-16 units, so decoded text is not bounded
     // by content size. Past the cap, further shown text is
-    // dropped (the scan layer's aggregate budget reports the
-    // truncation at document level when it binds there).
+    // dropped and `truncated` is set, so no caller presents
+    // the retained prefix as the complete text.
     const MAX_PAGE_TEXT_BYTES: usize = 16 * 1024 * 1024;
-    fn push_capped(out: &mut String, text: &str) {
+    fn push_capped(out: &mut String, text: &str, truncated: &mut bool) {
         if out.len() >= MAX_PAGE_TEXT_BYTES {
+            if !text.is_empty() {
+                *truncated = true;
+            }
             return;
         }
         let room = MAX_PAGE_TEXT_BYTES - out.len();
         if text.len() <= room {
             out.push_str(text);
         } else {
+            *truncated = true;
             let mut end = room;
             while end > 0 && !text.is_char_boundary(end) {
                 end -= 1;
@@ -4219,10 +4257,10 @@ fn extract_content(
         }
     }
 
-    let decode = |bytes: &[u8], font: &Option<String>| -> String {
+    let decode = |bytes: &[u8], font: &Option<String>| -> (String, bool) {
         match font.as_ref().and_then(|name| resources.fonts.get(name)) {
-            Some(cmap) => cmap.decode(bytes),
-            None => decode_pdf_string(bytes),
+            Some(cmap) => cmap.decode_capped(bytes),
+            None => (decode_pdf_string(bytes), false),
         }
     };
 
@@ -4246,11 +4284,15 @@ fn extract_content(
             Tok::Str(s) if in_array => {
                 if array.len() < crate::extract::MAX_ARRAY_ITEMS {
                     array.push(Tok::Str(s));
+                } else {
+                    *truncated = true;
                 }
             }
             Tok::Num(n) if in_array => {
                 if array.len() < crate::extract::MAX_ARRAY_ITEMS {
                     array.push(Tok::Num(n));
+                } else {
+                    *truncated = true;
                 }
             }
             Tok::Str(s) => last_str = Some(s),
@@ -4290,12 +4332,16 @@ fn extract_content(
                         };
                         if marked.len() < 1024 {
                             marked.push(parent && own);
+                        } else {
+                            *truncated = true;
                         }
                     }
                     "BMC" => {
                         let parent = visible(&marked);
                         if marked.len() < 1024 {
                             marked.push(parent);
+                        } else {
+                            *truncated = true;
                         }
                     }
                     "EMC" => {
@@ -4306,7 +4352,11 @@ fn extract_content(
                     "Tj" => {
                         if let Some(s) = last_str.take() {
                             if visible(&marked) {
-                                push_capped(out, &decode(&s, &current_font));
+                                let (text, capped) = decode(&s, &current_font);
+                                if capped {
+                                    *truncated = true;
+                                }
+                                push_capped(out, &text, truncated);
                             }
                         }
                     }
@@ -4316,26 +4366,36 @@ fn extract_content(
                                 continue;
                             }
                             match item {
-                                Tok::Str(s) => out.push_str(&decode(&s, &current_font)),
+                                Tok::Str(s) => {
+                                    let (text, capped) = decode(&s, &current_font);
+                                    if capped {
+                                        *truncated = true;
+                                    }
+                                    push_capped(out, &text, truncated);
+                                }
                                 // Large negative kern = word gap.
-                                Tok::Num(n) if n < -250.0 => out.push(' '),
+                                Tok::Num(n) if n < -250.0 => push_capped(out, " ", truncated),
                                 _ => {}
                             }
                         }
                     }
                     "'" | "\"" => {
                         if visible(&marked) {
-                            push_capped(out, "\n");
+                            push_capped(out, "\n", truncated);
                         }
                         if let Some(s) = last_str.take() {
                             if visible(&marked) {
-                                push_capped(out, &decode(&s, &current_font));
+                                let (text, capped) = decode(&s, &current_font);
+                                if capped {
+                                    *truncated = true;
+                                }
+                                push_capped(out, &text, truncated);
                             }
                         }
                     }
                     "Td" | "TD" | "T*" | "ET" => {
                         if visible(&marked) && !out.is_empty() && !out.ends_with('\n') {
-                            push_capped(out, "\n");
+                            push_capped(out, "\n", truncated);
                         }
                     }
                     "Do" => {
@@ -4352,6 +4412,7 @@ fn extract_content(
                                     budget,
                                     &current_font,
                                     out,
+                                    truncated,
                                 );
                             }
                         }
@@ -4417,28 +4478,36 @@ fn enter_form(
     budget: &mut usize,
     current_font: &Option<String>,
     out: &mut String,
+    truncated: &mut bool,
 ) {
     if depth >= MAX_FORM_DEPTH || *budget == 0 {
+        *truncated = true;
         return;
     }
     let Some((num, dict, decoded)) = resolve_form(name, resources, objects) else {
         return;
     };
-    if stack.contains(&num) || decoded.len() > *budget {
-        return;
-    }
     // A form whose own /OC entry is hidden contributes no
-    // text, exactly as it paints nothing.
+    // text, exactly as it paints nothing -- and its size
+    // must not count as truncated visible text either.
     if !optional_content
         .visibility_of_dict_oc_entry(&dict, &|n| objects.get(&n).map(|o| o.dict.clone()))
     {
+        return;
+    }
+    if stack.contains(&num) || decoded.len() > *budget {
+        *truncated = true;
         return;
     }
     *budget -= decoded.len();
     let form_resources = page_resources.for_form(&dict, objects, optional_content);
     let before = out.len();
     if !out.is_empty() && !out.ends_with(|c: char| c.is_whitespace()) {
-        out.push('\n');
+        if out.len() < 16 * 1024 * 1024 {
+            out.push('\n');
+        } else {
+            *truncated = true;
+        }
     }
     stack.push(num);
     extract_content(
@@ -4452,13 +4521,18 @@ fn enter_form(
         budget,
         current_font.clone(),
         out,
+        truncated,
     );
     stack.pop();
     if out.len() == before {
         // Form carried no text; drop the separator we added.
         out.truncate(before);
     } else if !out.ends_with(|c: char| c.is_whitespace()) {
-        out.push('\n');
+        if out.len() < 16 * 1024 * 1024 {
+            out.push('\n');
+        } else {
+            *truncated = true;
+        }
     }
 }
 
@@ -6899,8 +6973,7 @@ mod tests {
             .unwrap_err()
             .contains("missing its byte"));
         // Caps bind on every filter, not just Flate.
-        let err = decode_stream_strict_capped("<< /Filter /RL >>", &[129, b'x'], 100)
-            .unwrap_err();
+        let err = decode_stream_strict_capped("<< /Filter /RL >>", &[129, b'x'], 100).unwrap_err();
         assert!(err.contains("exceeds the 100-byte cap"), "{err}");
         // Chained filters decode in declared order with
         // per-stage DecodeParms (ASCII85 over RunLength).
@@ -6986,8 +7059,7 @@ mod tests {
         .contains("EarlyChange"));
         // Cap binds mid-expansion.
         let err =
-            decode_stream_strict_capped("<< /Filter /LZWDecode >>", &early1, 100)
-                .unwrap_err();
+            decode_stream_strict_capped("<< /Filter /LZWDecode >>", &early1, 100).unwrap_err();
         assert!(err.contains("exceeds the 100-byte cap"), "{err}");
     }
 
@@ -7281,5 +7353,112 @@ mod tests {
             Some(99)
         );
         assert!(prev_xref_offset(&pdf).is_some_and(|at| at > 0));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    fn expanding_font() -> HashMap<String, crate::cmap::ToUnicode> {
+        let mut fonts = HashMap::new();
+        fonts.insert(
+            "F1".to_string(),
+            crate::cmap::ToUnicode::from_single_byte(&[(65, "x".repeat(32))]),
+        );
+        fonts
+    }
+
+    #[test]
+    fn proof3_flat_decode_cap_is_signalled_not_silent() {
+        // 600k codes x 32 chars = 19.2M decoded, past the cap.
+        let mut content = b"BT /F1 12 Tf (".to_vec();
+        content.extend(std::iter::repeat(b'A').take(600_000));
+        content.extend_from_slice(b") Tj ET");
+        let (text, truncated) = extract_text_with_fonts_capped(&content, &expanding_font());
+        assert!(truncated, "capped decode must be signalled");
+        assert!(text.len() <= 16 * 1024 * 1024, "len {}", text.len());
+        let (text, truncated) =
+            extract_text_with_fonts_capped(b"BT /F1 12 Tf (AA) Tj ET", &expanding_font());
+        assert!(!truncated && text.trim().len() == 64, "{text:?}");
+    }
+
+    #[test]
+    fn proof3_tj_array_honours_page_text_cap() {
+        // TJ fragments previously bypassed push_capped entirely.
+        let mut content = b"BT /F1 12 Tf [".to_vec();
+        for _ in 0..40 {
+            content.push(b'(');
+            content.extend(std::iter::repeat(b'A').take(20_000));
+            content.extend_from_slice(b") -300 ");
+        }
+        content.extend_from_slice(b"] TJ ET");
+        let (text, truncated) = extract_text_with_fonts_capped(&content, &expanding_font());
+        assert!(truncated);
+        assert!(text.len() <= 16 * 1024 * 1024, "len {}", text.len());
+    }
+
+    #[test]
+    fn proof3_scan_reports_capped_page_text_incomplete() {
+        // Whole-document path: a capped page must not scan
+        // `complete` with no error (false-ready).
+        let cmap = {
+            let mut dst = String::new();
+            for _ in 0..32 {
+                dst.push_str("0078");
+            }
+            format!(
+                "1 begincodespacerange <00> <FF> endcodespacerange \
+                 1 beginbfchar <41> <{dst}> endbfchar"
+            )
+        };
+        let mut content = b"BT /F1 12 Tf (".to_vec();
+        content.extend(std::iter::repeat(b'A').take(600_000));
+        content.extend_from_slice(b") Tj ET");
+        let stream = |data: &[u8]| {
+            let mut out = format!("<< /Length {} >>\nstream\n", data.len()).into_bytes();
+            out.extend_from_slice(data);
+            out.extend_from_slice(b"\nendstream");
+            out
+        };
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+               /Resources << /Font << /F1 6 0 R >> >> /Contents 5 0 R >>"
+                .to_vec(),
+            b"<< >>".to_vec(),
+            stream(&content),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /X /ToUnicode 7 0 R >>".to_vec(),
+            stream(cmap.as_bytes()),
+        ];
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        let s = scan(&pdf);
+        assert!(!s.complete, "capped text must not scan complete");
+        assert!(
+            s.error.as_deref().is_some_and(|e| e.contains("cap")),
+            "error: {:?}",
+            s.error
+        );
     }
 }

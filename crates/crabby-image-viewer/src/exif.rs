@@ -1,5 +1,6 @@
 //! Extended EXIF for the info panel: camera, lens, exposure and GPS,
-//! parsed from JPEG APP1, PNG `eXIf`, WebP `EXIF` and raw TIFF.
+//! parsed from JPEG APP1, PNG `eXIf`, WebP `EXIF` and raw
+//! TIFF/BigTIFF (64-bit IFDs and LONG8 pointers included).
 //!
 //! `crabby-core::preview` already extracts make/model/datetime/GPS
 //! for the explorer properties pane; a photo viewer needs the
@@ -92,19 +93,31 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
             if data.get(pos) != Some(&0xFF) {
                 return None;
             }
-            let marker = *data.get(pos + 1)?;
-            if marker == 0xDA || marker == 0xD9 {
+            // Skip 0xFF fill bytes; standalone markers (TEM,
+            // RSTn) carry no length field and must not be
+            // misread as segment headers.
+            let mut marker_at = pos + 1;
+            while data.get(marker_at) == Some(&0xFF) {
+                marker_at += 1;
+            }
+            let marker = *data.get(marker_at)?;
+            if marker == 0xDA || marker == 0xD9 || marker == 0x00 {
                 return None;
             }
-            let len = u16::from_be_bytes([*data.get(pos + 2)?, *data.get(pos + 3)?]) as usize;
+            if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                pos = marker_at + 1;
+                continue;
+            }
+            let len_at = marker_at + 1;
+            let len = u16::from_be_bytes([*data.get(len_at)?, *data.get(len_at + 1)?]) as usize;
             if len < 2 {
                 return None;
             }
-            let segment = data.get(pos + 4..pos + 2 + len)?;
+            let segment = data.get(len_at + 2..len_at + len)?;
             if marker == 0xE1 && segment.starts_with(b"Exif\0\0") {
                 return Some(&segment[6..]);
             }
-            pos += 2 + len;
+            pos = len_at + len;
         }
     }
     if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
@@ -146,7 +159,11 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
             pos += 8 + len + (len % 2);
         }
     }
-    if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
+    if data.starts_with(b"II*\0")
+        || data.starts_with(b"MM\0*")
+        || data.starts_with(b"II+\0")
+        || data.starts_with(b"MM\0+")
+    {
         return Some(data);
     }
     None
@@ -155,6 +172,9 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
 struct Tiff<'a> {
     data: &'a [u8],
     le: bool,
+    /// BigTIFF (magic 43): 20-byte entries, u64 counts/offsets,
+    /// 8-byte inline value field.
+    big: bool,
 }
 
 impl<'a> Tiff<'a> {
@@ -174,12 +194,58 @@ impl<'a> Tiff<'a> {
             u32::from_be_bytes([b[0], b[1], b[2], b[3]])
         })
     }
-    fn value_bytes(&self, entry: usize, ty: u16, count: u32) -> Option<&'a [u8]> {
+    fn u64(&self, off: usize) -> Option<u64> {
+        let b = self.data.get(off..off + 8)?;
+        Some(if self.le {
+            u64::from_le_bytes(b.try_into().ok()?)
+        } else {
+            u64::from_be_bytes(b.try_into().ok()?)
+        })
+    }
+    /// Parse the container header: (reader, IFD0 offset) for
+    /// classic TIFF (42) and BigTIFF (43, offset size 8).
+    fn open(blob: &'a [u8]) -> Option<(Tiff<'a>, usize)> {
+        let le = match blob.get(0..2)? {
+            b"II" => true,
+            b"MM" => false,
+            _ => return None,
+        };
+        let probe = Tiff {
+            data: blob,
+            le,
+            big: false,
+        };
+        match probe.u16(2)? {
+            42 => {
+                let ifd0 = probe.u32(4)? as usize;
+                Some((probe, ifd0))
+            }
+            43 => {
+                if probe.u16(4)? != 8 {
+                    return None;
+                }
+                let ifd0 = usize::try_from(probe.u64(8)?).ok()?;
+                Some((
+                    Tiff {
+                        data: blob,
+                        le,
+                        big: true,
+                    },
+                    ifd0,
+                ))
+            }
+            _ => None,
+        }
+    }
+    fn field_at(&self, entry: usize) -> usize {
+        entry + if self.big { 12 } else { 8 }
+    }
+    fn value_bytes(&self, entry: usize, ty: u16, count: u64) -> Option<&'a [u8]> {
         let unit: usize = match ty {
             1 | 2 | 6 | 7 => 1,
             3 | 8 => 2,
-            4 | 9 | 11 => 4,
-            5 | 10 | 12 => 8,
+            4 | 9 | 11 | 13 => 4,
+            5 | 10 | 12 | 16 | 17 | 18 => 8,
             _ => return None,
         };
         // Cap counts so a hostile header cannot point us at a huge
@@ -188,14 +254,19 @@ impl<'a> Tiff<'a> {
             return None;
         }
         let total = unit.checked_mul(count as usize)?;
-        if total <= 4 {
-            self.data.get(entry + 8..entry + 8 + total)
+        let field = self.field_at(entry);
+        if total <= if self.big { 8 } else { 4 } {
+            self.data.get(field..field + total)
         } else {
-            let off = self.u32(entry + 8)? as usize;
-            self.data.get(off..off + total)
+            let off = if self.big {
+                usize::try_from(self.u64(field)?).ok()?
+            } else {
+                self.u32(field)? as usize
+            };
+            self.data.get(off..off.checked_add(total)?)
         }
     }
-    fn ascii(&self, entry: usize, ty: u16, count: u32) -> Option<String> {
+    fn ascii(&self, entry: usize, ty: u16, count: u64) -> Option<String> {
         if ty != 2 {
             return None;
         }
@@ -210,18 +281,46 @@ impl<'a> Tiff<'a> {
                 .to_string(),
         )
     }
-    fn long(&self, entry: usize, ty: u16, count: u32) -> Option<u32> {
+    fn long(&self, entry: usize, ty: u16, count: u64) -> Option<u32> {
         if count < 1 {
             return None;
         }
+        // Signed types: a negative value is not a huge
+        // unsigned one (ISO -1 must not report as 4294967295,
+        // orientation -6 must not truncate into a valid tag).
+        let field = self.field_at(entry);
         match ty {
-            1 | 6 => self.data.get(entry + 8).map(|b| *b as u32),
-            3 | 8 => self.u16(entry + 8).map(|v| v as u32),
-            4 | 9 => self.u32(entry + 8),
+            1 => self.data.get(field).map(|b| *b as u32),
+            6 => self
+                .data
+                .get(field)
+                .map(|b| *b as i8)
+                .filter(|v| *v >= 0)
+                .map(|v| v as u32),
+            3 => self.u16(field).map(|v| v as u32),
+            8 => self
+                .u16(field)
+                .map(|v| v as i16)
+                .filter(|v| *v >= 0)
+                .map(|v| v as u32),
+            4 => self.u32(field),
+            9 => self
+                .u32(field)
+                .map(|v| v as i32)
+                .filter(|v| *v >= 0)
+                .map(|v| v as u32),
+            // BigTIFF LONG8/SLONG8 (sub-IFD pointers): only
+            // values that fit u32 are usable offsets/counts.
+            16 => self.u64(field).and_then(|v| u32::try_from(v).ok()),
+            17 => self
+                .u64(field)
+                .map(|v| v as i64)
+                .filter(|v| *v >= 0)
+                .and_then(|v| u32::try_from(v).ok()),
             _ => None,
         }
     }
-    fn rationals(&self, entry: usize, ty: u16, count: u32) -> Option<Vec<f64>> {
+    fn rationals(&self, entry: usize, ty: u16, count: u64) -> Option<Vec<f64>> {
         if count > 16 {
             return None;
         }
@@ -229,25 +328,27 @@ impl<'a> Tiff<'a> {
         let sub = Tiff {
             data: bytes,
             le: self.le,
+            big: false,
         };
         let mut out = Vec::new();
         for i in 0..count as usize {
             let v = match ty {
                 5 => {
                     let (n, d) = (sub.u32(i * 8)?, sub.u32(i * 8 + 4)?);
+                    // x/0 is a missing value, not 0: reporting
+                    // it as 0 fabricates a GPS coordinate /
+                    // exposure the file never stated.
                     if d == 0 {
-                        0.0
-                    } else {
-                        n as f64 / d as f64
+                        return None;
                     }
+                    n as f64 / d as f64
                 }
                 10 => {
                     let (n, d) = (sub.u32(i * 8)? as i32, sub.u32(i * 8 + 4)? as i32);
                     if d == 0 {
-                        0.0
-                    } else {
-                        n as f64 / d as f64
+                        return None;
                     }
+                    n as f64 / d as f64
                 }
                 _ => return None,
             };
@@ -255,7 +356,7 @@ impl<'a> Tiff<'a> {
         }
         Some(out)
     }
-    fn rational(&self, entry: usize, ty: u16, count: u32) -> Option<f64> {
+    fn rational(&self, entry: usize, ty: u16, count: u64) -> Option<f64> {
         if let Some(v) = self
             .rationals(entry, ty, count)
             .and_then(|r| r.into_iter().next())
@@ -269,6 +370,7 @@ impl<'a> Tiff<'a> {
             let sub = Tiff {
                 data: bytes,
                 le: self.le,
+                big: false,
             };
             let (n, d) = if ty == 3 {
                 (sub.u16(0)? as f64, sub.u16(2)? as f64)
@@ -281,15 +383,26 @@ impl<'a> Tiff<'a> {
         }
         None
     }
-    fn entries(&self, ifd: usize) -> Vec<(u16, u16, u32, usize)> {
+    fn entries(&self, ifd: usize) -> Vec<(u16, u16, u64, usize)> {
         let mut out = Vec::new();
-        if let Some(n) = self.u16(ifd) {
+        if self.big {
+            if let Some(n) = self.u64(ifd) {
+                for i in 0..(n as usize).min(512) {
+                    let e = ifd + 8 + i * 20;
+                    if let (Some(tag), Some(ty), Some(count)) =
+                        (self.u16(e), self.u16(e + 2), self.u64(e + 4))
+                    {
+                        out.push((tag, ty, count, e));
+                    }
+                }
+            }
+        } else if let Some(n) = self.u16(ifd) {
             for i in 0..(n as usize).min(512) {
                 let e = ifd + 2 + i * 12;
                 if let (Some(tag), Some(ty), Some(count)) =
                     (self.u16(e), self.u16(e + 2), self.u32(e + 4))
                 {
-                    out.push((tag, ty, count, e));
+                    out.push((tag, ty, count as u64, e));
                 }
             }
         }
@@ -321,22 +434,15 @@ fn trim_num(v: f64) -> String {
 /// portrait photos sideways.
 pub fn parse_orientation(data: &[u8]) -> Option<u16> {
     let blob = tiff_blob(data)?;
-    let le = match blob.get(0..2) {
-        Some(b"II") => true,
-        Some(b"MM") => false,
-        _ => return None,
-    };
-    let t = Tiff { data: blob, le };
-    if t.u16(2) != Some(42) {
-        return None;
-    }
-    let ifd0 = t.u32(4)? as usize;
+    let (t, ifd0) = Tiff::open(blob)?;
     for (tag, ty, count, e) in t.entries(ifd0) {
         if tag == 0x0112 {
+            // Range-check before narrowing: 65542 must not
+            // truncate to orientation 6.
             return t
                 .long(e, ty, count)
-                .map(|v| v as u16)
-                .filter(|v| (1..=8).contains(v));
+                .filter(|v| (1..=8).contains(v))
+                .map(|v| v as u16);
         }
     }
     None
@@ -361,7 +467,14 @@ pub fn orientation_label(v: u16) -> &'static str {
 /// as it should be displayed. Orientations 5-8 swap width/height.
 /// The file itself is never modified. Invalid/1 returns `img`.
 pub fn apply_orientation(img: Image, orientation: u16) -> Image {
-    if !(2..=8).contains(&orientation) || img.width == 0 || img.height == 0 {
+    if !(2..=8).contains(&orientation)
+        || img.width == 0
+        || img.height == 0
+        // Image fields are pub and Image::new only debug-
+        // asserts the match: a mismatched buffer must not
+        // index-panic here.
+        || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    {
         return img;
     }
     let (w, h) = (img.width as usize, img.height as usize);
@@ -392,16 +505,7 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
     let Some(blob) = tiff_blob(data) else {
         return fields;
     };
-    let le = match blob.get(0..2) {
-        Some(b"II") => true,
-        Some(b"MM") => false,
-        _ => return fields,
-    };
-    let t = Tiff { data: blob, le };
-    if t.u16(2) != Some(42) {
-        return fields;
-    }
-    let Some(ifd0) = t.u32(4).map(|v| v as usize) else {
+    let Some((t, ifd0)) = Tiff::open(blob) else {
         return fields;
     };
     let (mut exif_ifd, mut gps_ifd) = (None, None);
@@ -424,11 +528,13 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
             ),
             0x0112 => {
                 if let Some(v) = t.long(e, ty, count) {
-                    push(
-                        &mut fields,
-                        "Orientation",
-                        format!("{v} ({})", orientation_label(v as u16)),
-                    );
+                    if (1..=8).contains(&v) {
+                        push(
+                            &mut fields,
+                            "Orientation",
+                            format!("{v} ({})", orientation_label(v as u16)),
+                        );
+                    }
                 }
             }
             0x0131 => push(
@@ -566,33 +672,55 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
     }
     if let Some(ifd) = gps_ifd {
         let (mut lat_ref, mut lon_ref) = (String::new(), String::new());
-        let (mut lat, mut lon, mut alt) = (None, None, None);
+        let (mut lat, mut lon, mut alt, mut alt_ref) = (None, None, None, None);
         for (tag, ty, count, e) in t.entries(ifd) {
             match tag {
                 1 => lat_ref = t.ascii(e, ty, count).unwrap_or_default(),
                 2 => lat = t.rationals(e, ty, count),
                 3 => lon_ref = t.ascii(e, ty, count).unwrap_or_default(),
                 4 => lon = t.rationals(e, ty, count),
+                5 => alt_ref = t.long(e, ty, count),
                 6 => alt = t.rational(e, ty, count),
                 _ => {}
             }
         }
-        let dms = |parts: &[f64], reference: &str| -> Option<f64> {
-            if parts.len() < 3 {
-                return None;
-            }
-            let mut v = parts[0] + parts[1] / 60.0 + parts[2] / 3600.0;
-            if reference.starts_with('S') || reference.starts_with('W') {
-                v = -v;
-            }
-            Some(v)
-        };
+        // Strict DMS: a forged 999-degree latitude, 90
+        // minutes, or a bogus hemisphere ref is not a place;
+        // reporting it as coordinates is a false-ready claim.
+        let dms =
+            |parts: &[f64], reference: &str, limit: f64, pos: char, neg: char| -> Option<f64> {
+                if parts.len() < 3 {
+                    return None;
+                }
+                let (d, m, s) = (parts[0], parts[1], parts[2]);
+                if !(0.0..=limit).contains(&d)
+                    || !(0.0..60.0).contains(&m)
+                    || !(0.0..60.0).contains(&s)
+                    || d + m / 60.0 + s / 3600.0 > limit
+                {
+                    return None;
+                }
+                let reference = reference.trim().trim_matches('\0').trim();
+                let sign = if reference == pos.to_string() {
+                    1.0
+                } else if reference == neg.to_string() {
+                    -1.0
+                } else {
+                    return None;
+                };
+                Some(sign * (d + m / 60.0 + s / 3600.0))
+            };
         if let (Some(lat), Some(lon)) = (lat, lon) {
-            if let (Some(la), Some(lo)) = (dms(&lat, &lat_ref), dms(&lon, &lon_ref)) {
+            if let (Some(la), Some(lo)) = (
+                dms(&lat, &lat_ref, 90.0, 'N', 'S'),
+                dms(&lon, &lon_ref, 180.0, 'E', 'W'),
+            ) {
                 push(&mut fields, "GPS", format!("{la:.6}, {lo:.6}"));
             }
         }
         if let Some(a) = alt {
+            // GPSAltitudeRef 1 = below sea level.
+            let a = if alt_ref == Some(1) { -a.abs() } else { a };
             push(&mut fields, "Altitude", format!("{} m", trim_num(a)));
         }
     }
@@ -766,5 +894,132 @@ mod tests {
         assert_eq!(human_bytes(2048), "2.0 KB");
         assert_eq!(format_name(&[0xFF, 0xD8, 0]), "JPEG");
         assert_eq!(shutter(2.0), "2.0 s");
+    }
+}
+
+#[cfg(test)]
+mod chunk4_tests {
+    use super::*;
+
+    fn tiff_with_orientation(ty: u16, value: u32) -> Vec<u8> {
+        let mut t = Vec::new();
+        t.extend_from_slice(b"II");
+        t.extend_from_slice(&42u16.to_le_bytes());
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&0x0112u16.to_le_bytes());
+        t.extend_from_slice(&ty.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&value.to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t
+    }
+
+    #[test]
+    fn orientation_does_not_truncate_into_range() {
+        // 65542 as LONG must not become orientation 6.
+        assert_eq!(parse_orientation(&tiff_with_orientation(4, 65542)), None);
+        assert_eq!(parse_orientation(&tiff_with_orientation(4, 6)), Some(6));
+        // Signed -6 (SLONG) is not a valid orientation either.
+        assert_eq!(
+            parse_orientation(&tiff_with_orientation(9, (-6i32) as u32)),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_orientation_tolerates_mismatched_buffer() {
+        // Image::new pads to geometry, so build the mismatch
+        // through the pub fields like a hostile caller could.
+        let mut img = Image::new(3, 2, vec![1; 6]);
+        img.pixels.truncate(1);
+        let out = apply_orientation(img, 6);
+        assert_eq!(out.pixels, vec![1], "returned unchanged, no panic");
+    }
+
+    #[test]
+    fn gps_forged_coordinates_not_reported() {
+        // Seed EXIF with a valid GPS fix reports it; forge the
+        // latitude degrees to 999 and it must disappear.
+        let seed = crate::hostile::seed_exif_tiff();
+        let fields = parse_exif_fields(&seed);
+        assert!(
+            fields.iter().any(|(l, _)| l == "GPS"),
+            "valid seed GPS reported: {fields:?}"
+        );
+        let mut forged = seed.clone();
+        // Latitude rationals start after shutter rational:
+        // find the 51/1 pair (51,0,0,0, 1,0,0,0) and forge it.
+        let at = forged
+            .windows(8)
+            .position(|w| w == [51, 0, 0, 0, 1, 0, 0, 0])
+            .unwrap();
+        forged[at..at + 4].copy_from_slice(&999u32.to_le_bytes());
+        let fields = parse_exif_fields(&forged);
+        assert!(
+            !fields.iter().any(|(l, _)| l == "GPS"),
+            "999-degree latitude must not report: {fields:?}"
+        );
+    }
+
+    #[test]
+    fn bigtiff_exif_and_orientation() {
+        // BigTIFF: IFD0 (Make external, Orientation inline,
+        // ExifIFD LONG8 pointer) + ExifIFD (ISO).
+        let make = b"CrabbyCam Big\0";
+        let ifd0_at = 16usize;
+        let ifd0_len = 8 + 3 * 20 + 8;
+        let make_at = ifd0_at + ifd0_len;
+        let exif_at = make_at + make.len() + (make.len() & 1);
+        let mut d = Vec::new();
+        d.extend(b"II+\0");
+        d.extend(8u16.to_le_bytes());
+        d.extend(0u16.to_le_bytes());
+        d.extend((ifd0_at as u64).to_le_bytes());
+        d.extend(3u64.to_le_bytes());
+        let entry = |d: &mut Vec<u8>, tag: u16, ty: u16, count: u64, field: [u8; 8]| {
+            d.extend(tag.to_le_bytes());
+            d.extend(ty.to_le_bytes());
+            d.extend(count.to_le_bytes());
+            d.extend(field);
+        };
+        let mut f = [0u8; 8];
+        f[..8].copy_from_slice(&(make_at as u64).to_le_bytes());
+        entry(&mut d, 0x010F, 2, make.len() as u64, f);
+        let mut f = [0u8; 8];
+        f[..2].copy_from_slice(&6u16.to_le_bytes());
+        entry(&mut d, 0x0112, 3, 1, f);
+        let mut f = [0u8; 8];
+        f.copy_from_slice(&(exif_at as u64).to_le_bytes());
+        entry(&mut d, 0x8769, 16, 1, f); // LONG8 pointer
+        d.extend(0u64.to_le_bytes());
+        d.extend(make);
+        if make.len() & 1 == 1 {
+            d.push(0);
+        }
+        assert_eq!(d.len(), exif_at);
+        d.extend(1u64.to_le_bytes());
+        let mut f = [0u8; 8];
+        f[..2].copy_from_slice(&400u16.to_le_bytes());
+        entry(&mut d, 0x8827, 3, 1, f);
+        d.extend(0u64.to_le_bytes());
+        assert_eq!(parse_orientation(&d), Some(6));
+        let fields = parse_exif_fields(&d);
+        assert!(
+            fields
+                .iter()
+                .any(|(l, v)| l == "Camera make" && v == "CrabbyCam Big"),
+            "{fields:?}"
+        );
+        assert!(
+            fields.iter().any(|(l, v)| l == "ISO" && v == "400"),
+            "{fields:?}"
+        );
+        assert!(fields.iter().any(|(l, _)| l == "Orientation"), "{fields:?}");
+        // Truncations never panic.
+        for cut in 0..d.len() {
+            let _ = parse_exif_fields(&d[..cut]);
+            let _ = parse_orientation(&d[..cut]);
+        }
     }
 }

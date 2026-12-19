@@ -1,4 +1,4 @@
-//! Real, read-only discovery for the greeter preview:
+//! Real, read-only discovery for the greeter:
 //!
 //! - Login users from `/etc/passwd`, filtered the way display
 //!   managers filter them (uid in the human range, a real login
@@ -8,7 +8,8 @@
 //!   (`/usr/share/wayland-sessions`, `/usr/share/xsessions`, plus
 //!   `/usr/local/share/...` variants): each `*.desktop` file's
 //!   `[Desktop Entry]` `Name`/`Exec`/`NoDisplay`/`Hidden`.
-//!   `Exec` is kept as model text only and never executed.
+//!   `Exec` is kept as text here; only greetd mode parses it
+//!   to argv for greetd `start_session` (never a shell).
 //!
 //! Both parsers are pure functions over text / directory listings
 //! so they are unit-tested without touching the host. When
@@ -585,25 +586,23 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
         assert_eq!(s.exec, "");
         // An oversize Exec is refused whole, never truncated
         // into a different command.
-        let huge = format!(
-            "[Desktop Entry]\nName=X\nExec={}\n",
-            "x".repeat(600)
-        );
+        let huge = format!("[Desktop Entry]\nName=X\nExec={}\n", "x".repeat(600));
         assert!(parse_desktop_session("x", &huge, SessionKind::Wayland, "/x").is_none());
         // Parsers bound their input even when called directly
         // with hostile text, not only via the bounded reader.
         let big_passwd = "good:x:1000:1000:Good:/home/good:/bin/bash\n".repeat(30_000);
-        assert!(parse_passwd(&big_passwd).is_empty(), "oversize passwd refused");
+        assert!(
+            parse_passwd(&big_passwd).is_empty(),
+            "oversize passwd refused"
+        );
         let big_desktop = format!("[Desktop Entry]\nName=X\nExec=x\n{}", "#".repeat(70_000));
         assert!(parse_desktop_session("x", &big_desktop, SessionKind::Wayland, "/x").is_none());
     }
 
     #[test]
     fn read_bounded_refuses_oversize_instead_of_truncating() {
-        let base = std::env::temp_dir().join(format!(
-            "crabby-login-readbounds-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("crabby-login-readbounds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let path = base.join("big.txt");

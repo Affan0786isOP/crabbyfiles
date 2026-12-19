@@ -41,6 +41,17 @@ pub struct RecentFiles {
     pub entries: Vec<RecentEntry>,
 }
 
+/// A stored rotation is a right angle or it is reset:
+/// 450 means 90, but 45 is not a view rotation.
+fn normalize_rotation(rotation: u64) -> u16 {
+    let r = (rotation % 360) as u16;
+    if r % 90 == 0 {
+        r
+    } else {
+        0
+    }
+}
+
 impl RecentFiles {
     pub fn new() -> Self {
         Self::default()
@@ -86,7 +97,7 @@ impl RecentFiles {
     ) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
             e.zoom = Some(zoom);
-            e.rotation = rotation % 360;
+            e.rotation = normalize_rotation(rotation as u64);
             e.tab = tab;
         }
     }
@@ -146,9 +157,18 @@ impl RecentFiles {
                     break;
                 }
                 if let Some(path) = item.get("path").and_then(|p| p.as_str()) {
+                    // An overlong path is dropped whole, never
+                    // truncated into a different file; duplicate
+                    // paths keep the first (most recent) entry,
+                    // matching `record`'s dedupe.
+                    if path.chars().count() > 4096
+                        || out.entries.iter().any(|e| e.path == Path::new(path))
+                    {
+                        continue;
+                    }
                     let cap = |s: &str, max: usize| -> String { s.chars().take(max).collect() };
                     out.entries.push(RecentEntry {
-                        path: PathBuf::from(cap(path, 4096)),
+                        path: PathBuf::from(path),
                         title: cap(
                             item.get("title").and_then(|t| t.as_str()).unwrap_or(""),
                             512,
@@ -163,8 +183,9 @@ impl RecentFiles {
                             .get("zoom")
                             .and_then(|z| z.as_str())
                             .and_then(crate::view::ZoomMode::decode),
-                        rotation: (item.get("rotation").and_then(|n| n.as_u64()).unwrap_or(0) % 360)
-                            as u16,
+                        rotation: normalize_rotation(
+                            item.get("rotation").and_then(|n| n.as_u64()).unwrap_or(0),
+                        ),
                         tab: item
                             .get("tab")
                             .and_then(|t| t.as_str())
@@ -253,6 +274,37 @@ mod tests {
         }
         assert_eq!(r.entries.len(), MAX_RECENT);
         assert_eq!(r.entries[0].display_name(), "f19.pdf");
+    }
+
+    #[test]
+    fn proof4_planted_recent_json_dedupes_and_rejects_forged_fields() {
+        // Duplicate paths (first wins), an overlong path
+        // (dropped whole, never truncated into a different
+        // file), and a non-right-angle rotation (reset).
+        let long = "x".repeat(5000);
+        let text = format!(
+            r#"{{"app":"crabby-pdf","version":1,"recent":[
+                {{"path":"/a/one.pdf","title":"One","last_page":1,"opened_unix":5,"rotation":45}},
+                {{"path":"/a/one.pdf","title":"Dupe","last_page":9,"opened_unix":6,"rotation":90}},
+                {{"path":"/a/{long}.pdf","title":"Long","last_page":0,"opened_unix":7}},
+                {{"path":"/a/two.pdf","title":"Two","last_page":2,"opened_unix":8,"rotation":450}}
+            ]}}"#
+        );
+        let loaded = RecentFiles::from_json(&Json::parse(&text).unwrap());
+        assert_eq!(loaded.entries.len(), 2, "{:?}", loaded.entries);
+        assert_eq!(loaded.entries[0].title, "One");
+        assert_eq!(loaded.entries[0].last_page, 1);
+        assert_eq!(loaded.entries[0].rotation, 0);
+        assert_eq!(loaded.entries[1].rotation, 90);
+        // set_reading_state applies the same rotation rule.
+        let mut r = loaded;
+        r.set_reading_state(
+            Path::new("/a/one.pdf"),
+            crate::view::ZoomMode::ActualSize,
+            45,
+            None,
+        );
+        assert_eq!(r.entries[0].rotation, 0);
     }
 
     #[test]

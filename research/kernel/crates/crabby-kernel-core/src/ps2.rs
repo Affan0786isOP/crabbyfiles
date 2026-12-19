@@ -25,11 +25,14 @@ pub struct ScancodeDecoder {
     extended_pending: bool,
     shift_left: bool,
     shift_right: bool,
-    ctrl: bool,
-    alt: bool,
+    ctrl_left: bool,
+    ctrl_right: bool,
+    alt_left: bool,
+    alt_right: bool,
     num_lock: bool,
     caps_lock: bool,
     caps_held: bool,
+    num_held: bool,
     /// Bytes left to swallow of a Pause (0xE1) sequence.
     pause_remaining: u8,
     /// PrintScreen sends E0 2A E0 37 / E0 B7 E0 AA: the fake
@@ -43,11 +46,14 @@ impl ScancodeDecoder {
             extended_pending: false,
             shift_left: false,
             shift_right: false,
-            ctrl: false,
-            alt: false,
+            ctrl_left: false,
+            ctrl_right: false,
+            alt_left: false,
+            alt_right: false,
             num_lock: false,
             caps_lock: false,
             caps_held: false,
+            num_held: false,
             pause_remaining: 0,
             print_screen: false,
         }
@@ -77,9 +83,12 @@ impl ScancodeDecoder {
             self.extended_pending = false;
             self.shift_left = false;
             self.shift_right = false;
-            self.ctrl = false;
-            self.alt = false;
+            self.ctrl_left = false;
+            self.ctrl_right = false;
+            self.alt_left = false;
+            self.alt_right = false;
             self.caps_held = false;
+            self.num_held = false;
             self.print_screen = false;
             return None;
         }
@@ -108,11 +117,14 @@ impl ScancodeDecoder {
         if extended && code == 0x37 {
             self.print_screen = true; // break sequence starts
         }
-        match code {
-            // Ctrl/Alt exist in both plain (left) and extended
-            // (right) forms.
-            0x1D => self.ctrl = pressed,
-            0x38 => self.alt = pressed,
+        // Ctrl/Alt exist in both plain (left) and extended
+        // (right) forms, tracked separately like shift: releasing
+        // one side must not clear a modifier the other hand holds.
+        match (code, extended) {
+            (0x1D, false) => self.ctrl_left = pressed,
+            (0x1D, true) => self.ctrl_right = pressed,
+            (0x38, false) => self.alt_left = pressed,
+            (0x38, true) => self.alt_right = pressed,
             _ => {}
         }
         if !extended {
@@ -120,9 +132,12 @@ impl ScancodeDecoder {
                 0x2A => self.shift_left = pressed,
                 0x36 => self.shift_right = pressed,
                 0x45 => {
-                    if pressed {
+                    // Toggle once per physical press, like caps:
+                    // typematic repeats must not flip the mode.
+                    if pressed && !self.num_held {
                         self.num_lock = !self.num_lock;
                     }
+                    self.num_held = pressed;
                 }
                 0x3A => {
                     // Toggle once per physical press; typematic
@@ -136,7 +151,14 @@ impl ScancodeDecoder {
             }
         }
         let shift = self.shift_left || self.shift_right;
-        let ascii = if pressed && self.ctrl && !extended {
+        let ctrl = self.ctrl_left || self.ctrl_right;
+        let alt = self.alt_left || self.alt_right;
+        // Alt+key is a command chord, not text: KeyEvent carries
+        // no modifier fields, so emitting plain ASCII would inject
+        // characters into a consumer that trusts `ascii`.
+        let ascii = if pressed && alt {
+            None
+        } else if pressed && ctrl && !extended {
             // Ctrl+letter is a control code, not the plain letter.
             decode_ascii(code, false, false).and_then(|c| {
                 if c.is_ascii_alphabetic() {
@@ -465,5 +487,43 @@ mod hostile_round3_tests {
         let ev = d.feed(0x1E).unwrap();
         assert!(!ev.extended);
         assert_eq!(ev.ascii, Some(b'a'));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    #[test]
+    fn numlock_typematic_repeats_toggle_once() {
+        let mut d = ScancodeDecoder::new();
+        // Hold NumLock: make, make (typematic repeat), break.
+        d.feed(0x45);
+        d.feed(0x45);
+        d.feed(0xC5);
+        // NumLock is on: keypad 7 decodes as '7'.
+        assert_eq!(d.feed(0x47).unwrap().ascii, Some(b'7'));
+    }
+
+    #[test]
+    fn left_and_right_ctrl_alt_are_independent() {
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x1D); // LCtrl down
+        d.feed(0xE0);
+        d.feed(0x1D); // RCtrl down
+        d.feed(0x9D); // LCtrl up; RCtrl still held
+        assert_eq!(d.feed(0x2E).unwrap().ascii, Some(0x03)); // Ctrl-C
+        d.feed(0xE0);
+        d.feed(0x9D); // RCtrl up
+        assert_eq!(d.feed(0x2E).unwrap().ascii, Some(b'c'));
+    }
+
+    #[test]
+    fn alt_letter_emits_no_plain_ascii() {
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x38); // LAlt down
+        assert_eq!(d.feed(0x1E).unwrap().ascii, None);
+        d.feed(0xB8); // LAlt up
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
     }
 }

@@ -28,12 +28,14 @@
 //! retained text) stay editable and the adjustment can be hidden,
 //! retuned, reordered or deleted. Destructive adjustments still
 //! exist in the GUI and do not affect retained text objects.
-//! Honest limits: an adjustment layer's blend mode is ignored (the
-//! adjusted composite is lerped in by opacity x mask), it holds no
-//! pixels or text of its own, blur/sharpen/emboss/edge/pixelate
-//! and auto-levels (which reads the whole image's histogram)
-//! stay destructive-only
-//! (neighbourhood filters, not per-pixel adjustments), and document
+//! An adjustment layer's blend mode blends the adjusted composite
+//! with the composite beneath it (Normal lerps it in), gated by
+//! opacity x mask; neighbourhood adjustments (blur/sharpen/
+//! emboss/edge/pixelate) and auto-levels (which reads the whole
+//! composite-beneath histogram at flatten time, never baked in
+//! until merge-down) work as adjustment layers too. Honest
+//! limits: an adjustment layer holds no pixels or text of its
+//! own, and document
 //! flip/rotate reposition text objects
 //! but keep glyphs upright/readable rather than mirroring/rotating
 //! them; brush/eraser paint the layer beneath text objects.
@@ -204,7 +206,7 @@ pub fn blend_layer_pixel(dst: u32, src: u32, opacity: f32, mode: BlendMode) -> u
     (out_a << 24) | (chan(16) << 16) | (chan(8) << 8) | chan(0)
 }
 
-/// A non-destructive per-pixel adjustment carried by an
+/// A non-destructive adjustment carried by an
 /// adjustment layer: at flatten time it transforms the
 /// composite of everything beneath it instead of contributing
 /// pixels of its own. Parameters are clamped by
@@ -252,6 +254,44 @@ pub enum Adjustment {
     Threshold {
         level: u32,
     },
+    /// 3x3 premultiplied box blur, matching `Canvas::blur`.
+    /// Neighbourhood kind: see [`Adjustment::apply_to_canvas`].
+    Blur,
+    /// 3x3 sharpen, matching `Canvas::sharpen`.
+    Sharpen,
+    /// Directional relief, matching `Canvas::emboss`.
+    Emboss,
+    /// Sobel edge magnitude, matching `Canvas::edge_detect`.
+    EdgeDetect,
+    /// Block-average mosaic, matching `Canvas::pixelate`
+    /// (`block` clamped to 2..=256).
+    Pixelate {
+        block: u32,
+    },
+    /// Histogram stretch of the composite beneath, matching
+    /// `Canvas::auto_levels` (`clip_fraction` clamped to
+    /// 0..=0.25). Recomputed at every flatten, so edits below
+    /// re-stretch; a flat/empty composite is left unchanged.
+    AutoLevels {
+        clip_fraction: f32,
+    },
+    /// Separable Gaussian blur, matching
+    /// `Canvas::gaussian_blur` (`sigma` clamped 0.1..=32).
+    GaussianBlur {
+        sigma: f32,
+    },
+    /// Median despeckle, matching `Canvas::median_filter`
+    /// (`radius` clamped 1..=3).
+    Median {
+        radius: u32,
+    },
+    /// Radial darkening, matching `Canvas::vignette`
+    /// (both clamped 0..=1; position-dependent, so also a
+    /// whole-canvas kind).
+    Vignette {
+        strength: f32,
+        feather: f32,
+    },
 }
 
 impl Adjustment {
@@ -267,6 +307,15 @@ impl Adjustment {
             Adjustment::Gamma { .. } => "Gamma",
             Adjustment::Posterize { .. } => "Posterize",
             Adjustment::Threshold { .. } => "Threshold",
+            Adjustment::Blur => "Blur",
+            Adjustment::Sharpen => "Sharpen",
+            Adjustment::Emboss => "Emboss",
+            Adjustment::EdgeDetect => "Edge Detect",
+            Adjustment::Pixelate { .. } => "Pixelate",
+            Adjustment::AutoLevels { .. } => "Auto Levels",
+            Adjustment::GaussianBlur { .. } => "Gaussian Blur",
+            Adjustment::Median { .. } => "Median",
+            Adjustment::Vignette { .. } => "Vignette",
         }
     }
 
@@ -301,8 +350,43 @@ impl Adjustment {
             Adjustment::Threshold { level } => Adjustment::Threshold {
                 level: level.min(255),
             },
+            Adjustment::Pixelate { block } => Adjustment::Pixelate {
+                block: block.clamp(2, 256),
+            },
+            Adjustment::AutoLevels { clip_fraction } => Adjustment::AutoLevels {
+                clip_fraction: finite(clip_fraction, 0.0).clamp(0.0, 0.25),
+            },
+            Adjustment::GaussianBlur { sigma } => Adjustment::GaussianBlur {
+                sigma: finite(sigma, 1.0).clamp(0.1, 32.0),
+            },
+            Adjustment::Median { radius } => Adjustment::Median {
+                radius: radius.clamp(1, 3),
+            },
+            Adjustment::Vignette { strength, feather } => Adjustment::Vignette {
+                strength: finite(strength, 0.0).clamp(0.0, 1.0),
+                feather: finite(feather, 0.5).clamp(0.0, 1.0),
+            },
             other => other,
         }
+    }
+
+    /// True for kinds that read neighbouring pixels (or the
+    /// whole histogram) and therefore only take effect through
+    /// [`Adjustment::apply_to_canvas`]; `apply_pixel` is the
+    /// identity for them, never a fake per-pixel approximation.
+    pub fn is_neighbourhood(self) -> bool {
+        matches!(
+            self,
+            Adjustment::Blur
+                | Adjustment::Sharpen
+                | Adjustment::Emboss
+                | Adjustment::EdgeDetect
+                | Adjustment::Pixelate { .. }
+                | Adjustment::AutoLevels { .. }
+                | Adjustment::GaussianBlur { .. }
+                | Adjustment::Median { .. }
+                | Adjustment::Vignette { .. }
+        )
     }
 
     /// Transform one ARGB pixel; alpha is always preserved.
@@ -379,13 +463,76 @@ impl Adjustment {
                 let v = if lum >= level as f32 { 255.0 } else { 0.0 };
                 pack(v, v, v)
             }
+            // Neighbourhood kinds have no per-pixel form.
+            Adjustment::Blur
+            | Adjustment::Sharpen
+            | Adjustment::Emboss
+            | Adjustment::EdgeDetect
+            | Adjustment::Pixelate { .. }
+            | Adjustment::AutoLevels { .. }
+            | Adjustment::GaussianBlur { .. }
+            | Adjustment::Median { .. }
+            | Adjustment::Vignette { .. } => px,
         }
     }
 
-    /// Apply to a whole canvas in place (merge-down baking).
+    /// Apply to a whole canvas in place (flatten, merge-down
+    /// baking, destructive GUI path). Neighbourhood kinds run
+    /// the exact destructive `Canvas` filter, so an adjustment
+    /// layer at full opacity/Normal over one layer flattens to
+    /// the destructive result. An inconsistent canvas (pixel
+    /// buffer not matching its declared size, e.g. hand-built
+    /// hostile input) is left untouched rather than indexed.
     pub fn apply_to_canvas(self, canvas: &mut Canvas) {
-        for px in &mut canvas.pixels {
-            *px = self.apply_pixel(*px);
+        let expected = (canvas.width as u64).checked_mul(canvas.height as u64);
+        if expected != Some(canvas.pixels.len() as u64) {
+            return;
+        }
+        match self.sanitized() {
+            Adjustment::Blur => canvas.blur(),
+            Adjustment::Sharpen => canvas.sharpen(),
+            Adjustment::Emboss => canvas.emboss(),
+            Adjustment::EdgeDetect => canvas.edge_detect(),
+            Adjustment::Pixelate { block } => canvas.pixelate(block),
+            Adjustment::AutoLevels { clip_fraction } => {
+                // Flat/empty/full-range: None, canvas unchanged.
+                let _ = canvas.auto_levels(clip_fraction);
+            }
+            Adjustment::GaussianBlur { sigma } => canvas.gaussian_blur(sigma),
+            Adjustment::Median { radius } => canvas.median_filter(radius),
+            Adjustment::Vignette { strength, feather } => canvas.vignette(strength, feather),
+            per_pixel => {
+                for px in &mut canvas.pixels {
+                    *px = per_pixel.apply_pixel(*px);
+                }
+            }
+        }
+    }
+
+    /// Composite this adjustment over `dst` (the composite
+    /// beneath) in place: the adjusted copy is blended with
+    /// `dst` by `mode`, gated per pixel by `gate(i)` =
+    /// opacity x mask. Normal is the plain lerp (alpha
+    /// included); other modes treat the adjusted pixel as a
+    /// layer pixel over the backdrop, exactly like a pixel
+    /// layer with that blend mode and opacity.
+    fn composite_over(self, dst: &mut Canvas, mode: BlendMode, gate: impl Fn(usize) -> f32) {
+        let mut adjusted = dst.clone();
+        self.apply_to_canvas(&mut adjusted);
+        for (i, (d, a)) in dst
+            .pixels
+            .iter_mut()
+            .zip(adjusted.pixels.iter())
+            .enumerate()
+        {
+            let t = gate(i);
+            if t > 0.0 {
+                *d = if mode == BlendMode::Normal {
+                    lerp_color(*d, *a, t)
+                } else {
+                    blend_layer_pixel(*d, *a, t, mode)
+                };
+            }
         }
     }
 }
@@ -505,7 +652,7 @@ pub struct Layer {
     /// `Some` makes this an adjustment layer: `canvas` and
     /// `text_objects` stay empty and flatten transforms the
     /// composite beneath by this adjustment, gated by
-    /// visibility/opacity/mask. The blend mode is ignored.
+    /// visibility/opacity/mask/blend mode.
     pub adjustment: Option<Adjustment>,
 }
 
@@ -1641,9 +1788,12 @@ impl Document {
                 // adjusted too, exactly as flatten showed it.
                 let below = &mut self.layers[self.active];
                 below.bake_text_objects();
-                for (i, dst) in below.canvas.pixels.iter_mut().enumerate() {
-                    *dst = lerp_color(*dst, adjustment.apply_pixel(*dst), top.effective_opacity(i));
-                }
+                // Take the canvas out so the gate closure can
+                // borrow `top` while we mutate the pixels.
+                let mut canvas =
+                    std::mem::replace(&mut below.canvas, Canvas::new(0, 0, 0x0000_0000));
+                adjustment.composite_over(&mut canvas, top.blend, |i| top.effective_opacity(i));
+                below.canvas = canvas;
                 return true;
             }
             let top_pixels = top.combined_canvas(None);
@@ -1705,16 +1855,11 @@ impl Document {
                 continue;
             }
             if let Some(adjustment) = layer.adjustment {
-                // Transform the composite beneath, lerped in by
-                // opacity x mask so a masked/half-opacity
-                // adjustment is a partial effect. Blend mode is
-                // ignored for adjustment layers (documented).
-                for (i, dst) in out.pixels.iter_mut().enumerate() {
-                    let t = layer.effective_opacity(i);
-                    if t > 0.0 {
-                        *dst = lerp_color(*dst, adjustment.apply_pixel(*dst), t);
-                    }
-                }
+                // Transform the composite beneath, blended back
+                // by the layer's blend mode and gated by
+                // opacity x mask, so a masked/half-opacity
+                // adjustment is a partial effect.
+                adjustment.composite_over(&mut out, layer.blend, |i| layer.effective_opacity(i));
                 continue;
             }
             let combined;
@@ -2184,6 +2329,7 @@ mod tests {
 
     const RED: u32 = 0xffff_0000;
     const BLUE: u32 = 0xff00_00ff;
+    const BLACK: u32 = 0xff00_0000;
     const WHITE: u32 = 0xffff_ffff;
 
     #[test]
@@ -2867,6 +3013,111 @@ mod tests {
         doc.resize(6, 3, WHITE);
         assert_eq!(doc.layers[1].canvas.width, 6);
         assert!(doc.layers[1].has_mask());
+    }
+
+    #[test]
+    fn neighbourhood_adjustment_layers_match_destructive_and_blend() {
+        // Non-uniform base so neighbourhood kinds visibly act.
+        let mut base = Canvas::new(8, 8, WHITE);
+        for y in 0..8 {
+            for x in 0..4 {
+                base.set(x, y, BLACK);
+            }
+        }
+        base.set(6, 6, RED);
+        let cases: [(Adjustment, fn(&mut Canvas)); 9] = [
+            (Adjustment::Blur, |c| c.blur()),
+            (Adjustment::Sharpen, |c| c.sharpen()),
+            (Adjustment::Emboss, |c| c.emboss()),
+            (Adjustment::EdgeDetect, |c| c.edge_detect()),
+            (Adjustment::Pixelate { block: 4 }, |c| c.pixelate(4)),
+            (Adjustment::AutoLevels { clip_fraction: 0.0 }, |c| {
+                let _ = c.auto_levels(0.0);
+            }),
+            (Adjustment::GaussianBlur { sigma: 1.5 }, |c| {
+                c.gaussian_blur(1.5)
+            }),
+            (Adjustment::Median { radius: 1 }, |c| c.median_filter(1)),
+            (
+                Adjustment::Vignette {
+                    strength: 0.6,
+                    feather: 0.5,
+                },
+                |c| c.vignette(0.6, 0.5),
+            ),
+        ];
+        for (adjustment, destructive) in cases {
+            assert!(adjustment.is_neighbourhood(), "{adjustment:?}");
+            // No fake per-pixel form.
+            assert_eq!(adjustment.apply_pixel(RED), RED);
+            let mut doc = Document::new(8, 8, WHITE);
+            doc.layers[0].canvas = base.clone();
+            assert!(doc.add_adjustment_layer(adjustment));
+            let mut expected = base.clone();
+            destructive(&mut expected);
+            assert_eq!(doc.flatten().pixels, expected.pixels, "{adjustment:?}");
+            // Pixels below untouched; merge-down bakes exactly.
+            assert_eq!(doc.layers[0].canvas.pixels, base.pixels);
+            assert!(doc.merge_down());
+            assert_eq!(
+                doc.layers[0].canvas.pixels, expected.pixels,
+                "{adjustment:?}"
+            );
+        }
+        // Auto-levels recomputes over what is beneath: editing
+        // below re-stretches without touching the adjustment.
+        let mut doc = Document::new(4, 1, 0xff40_4040);
+        doc.layers[0].canvas.set(3, 0, 0xff80_8080);
+        doc.add_adjustment_layer(Adjustment::AutoLevels { clip_fraction: 0.0 });
+        assert_eq!(doc.flatten().get(0, 0), Some(BLACK));
+        assert_eq!(doc.flatten().get(3, 0), Some(WHITE));
+        doc.layers[0].canvas.set(3, 0, 0xff60_6060);
+        assert_eq!(doc.flatten().get(3, 0), Some(WHITE));
+        // Flat composite: honest no-op, not a crash/blackout.
+        let mut flat = Document::new(3, 3, RED);
+        flat.add_adjustment_layer(Adjustment::AutoLevels {
+            clip_fraction: f32::NAN,
+        });
+        assert_eq!(flat.flatten().get(1, 1), Some(RED));
+        // Sanitized parameters.
+        assert_eq!(
+            Adjustment::Pixelate { block: 0 }.sanitized(),
+            Adjustment::Pixelate { block: 2 }
+        );
+        assert_eq!(
+            Adjustment::Pixelate { block: u32::MAX }.sanitized(),
+            Adjustment::Pixelate { block: 256 }
+        );
+        assert_eq!(
+            Adjustment::AutoLevels { clip_fraction: 9.0 }.sanitized(),
+            Adjustment::AutoLevels {
+                clip_fraction: 0.25
+            }
+        );
+        // Inconsistent canvas refused untouched (hostile input).
+        let mut bad = Canvas::new(4, 4, RED);
+        bad.pixels.truncate(3);
+        Adjustment::Blur.apply_to_canvas(&mut bad);
+        assert_eq!(bad.pixels, vec![RED; 3]);
+    }
+
+    #[test]
+    fn adjustment_layer_blend_mode_is_honoured() {
+        // Invert over mid-grey, Multiply blend: adjusted pixel
+        // is 0x7f, backdrop 0x80 -> multiply = 0x80*0x7f/255.
+        let mut doc = Document::new(2, 2, 0xff80_8080);
+        doc.add_adjustment_layer(Adjustment::Invert);
+        assert_eq!(doc.flatten().get(0, 0), Some(0xff7f_7f7f));
+        doc.layers[1].blend = BlendMode::Multiply;
+        let expected = blend_layer_pixel(0xff80_8080, 0xff7f_7f7f, 1.0, BlendMode::Multiply);
+        assert_eq!(doc.flatten().get(0, 0), Some(expected));
+        assert_ne!(expected, 0xff7f_7f7f);
+        // Half opacity gates the blend; merge-down bakes the
+        // same blended result flatten showed.
+        doc.layers[1].opacity = 0.5;
+        let shown = doc.flatten().pixels.clone();
+        assert!(doc.merge_down());
+        assert_eq!(doc.layers[0].canvas.pixels, shown);
     }
 
     #[test]

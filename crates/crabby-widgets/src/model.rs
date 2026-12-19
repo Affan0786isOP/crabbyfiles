@@ -68,41 +68,45 @@ impl WidgetKind {
         match self {
             WidgetKind::Clock => "Analog and digital local time with the UTC offset labelled",
             WidgetKind::Calendar => "Mini month grid with today highlighted",
-            WidgetKind::Weather => "Forecast for a configured place, once a provider is connected",
+            WidgetKind::Weather => "Current conditions for a configured place from Open-Meteo",
             WidgetKind::System => "CPU, memory, load and uptime from the operating system",
             WidgetKind::Notes => "A short note plus a checkable to-do list",
-            WidgetKind::Media => "Now playing from the system media session, once connected",
+            WidgetKind::Media => "Now playing from MPRIS players on the D-Bus session bus",
             WidgetKind::Battery => "Charge level and state from the power supply",
             WidgetKind::Network => "Interface traffic totals from the operating system",
         }
     }
 
     /// Where the data really comes from today. Shown in the
-    /// add-widget picker and on the card, so a stub can never
-    /// pass as live data.
+    /// add-widget picker and on the card, so a source can
+    /// never pass as something it is not.
     pub fn data_source(self) -> &'static str {
         match self {
             WidgetKind::Clock => "Live local time, fixed UTC offset",
             WidgetKind::Calendar => "Live local date",
-            WidgetKind::Weather => "No provider connected yet",
+            WidgetKind::Weather => "Open-Meteo current conditions (no API key)",
             WidgetKind::System => "Live readout: /proc on Linux",
             WidgetKind::Notes => "Stored on this board only",
-            WidgetKind::Media => "No media session connected yet",
+            WidgetKind::Media => "MPRIS via D-Bus session bus (Linux)",
             WidgetKind::Battery => "Live readout: /sys on Linux",
             WidgetKind::Network => "Live readout: /proc/net/dev",
         }
     }
 
     /// How often this widget's data is re-read, in seconds.
-    /// `None` means no provider is connected, so there is
-    /// nothing to refresh and the card must say so instead of
-    /// implying live data (weather, media today).
+    /// Every kind has a real source now: weather polls
+    /// Open-Meteo every 30 minutes (its data cadence), media
+    /// polls MPRIS every 2 seconds so track/position stay
+    /// current. `None` remains possible in the type for a
+    /// future provider-less kind; the scheduler treats it as
+    /// static and the card must say so.
     pub fn refresh_interval_secs(self) -> Option<u64> {
         match self {
             WidgetKind::Clock | WidgetKind::System => Some(1),
+            WidgetKind::Media => Some(2),
             WidgetKind::Battery | WidgetKind::Network => Some(5),
             WidgetKind::Calendar | WidgetKind::Notes => Some(30),
-            WidgetKind::Weather | WidgetKind::Media => None,
+            WidgetKind::Weather => Some(1800),
         }
     }
 
@@ -198,7 +202,7 @@ pub struct WidgetConfig {
     pub hour12: bool,
     /// Clock: show seconds.
     pub show_seconds: bool,
-    /// Weather: place name the forecast would be for.
+    /// Weather: place name geocoded via Open-Meteo.
     pub location: String,
     /// Weather: Celsius when true, Fahrenheit when false.
     pub units_celsius: bool,
@@ -759,8 +763,8 @@ impl RefreshState {
     }
 
     /// True when a re-read is due (or has never happened).
-    /// Provider-less widgets are never "due": there is
-    /// nothing to re-read.
+    /// Provider-less widgets (`None` interval) are never
+    /// "due": there is nothing to re-read.
     pub fn is_due(&self, now_unix: i64) -> bool {
         match (self.interval_secs, self.last_refresh_unix) {
             (None, _) => false,
@@ -854,9 +858,16 @@ mod refresh_duplicate_tests {
 
     #[test]
     fn refresh_state_is_honest_about_providers_and_staleness() {
-        let weather = RefreshState::for_kind(WidgetKind::Weather);
-        assert!(!weather.is_due(10_000));
-        assert_eq!(weather.staleness_label(10_000), "No provider connected");
+        // Weather polls Open-Meteo every 30 minutes.
+        let mut weather = RefreshState::for_kind(WidgetKind::Weather);
+        assert!(weather.is_due(10_000));
+        assert_eq!(weather.staleness_label(10_000), "Not read yet");
+        weather.mark_refreshed(10_000);
+        assert!(!weather.is_due(10_000 + 1799));
+        assert!(weather.is_due(10_000 + 1800));
+        // Media polls MPRIS every 2 seconds.
+        let media = RefreshState::for_kind(WidgetKind::Media);
+        assert_eq!(media.interval_secs, Some(2));
 
         let mut system = RefreshState::for_kind(WidgetKind::System);
         assert!(system.is_due(100));
@@ -979,9 +990,12 @@ mod hardening_tests {
         assert!(state.is_stale(11));
         assert_eq!(state.staleness_label(7200), "Updated 2h ago");
         assert_eq!(state.staleness_label(86_400 * 3), "Updated 3d ago");
-        let weather = RefreshState::for_kind(WidgetKind::Weather);
-        assert_eq!(weather.next_due_in(0), None);
-        assert!(!weather.is_stale(i64::MAX));
+        let mut weather = RefreshState::for_kind(WidgetKind::Weather);
+        assert_eq!(weather.next_due_in(0), Some(0));
+        weather.mark_refreshed(0);
+        assert_eq!(weather.next_due_in(0), Some(1800));
+        assert!(!weather.is_stale(3600));
+        assert!(weather.is_stale(3601));
         // Extreme timestamps saturate instead of overflowing.
         state.mark_refreshed(i64::MAX - 1);
         assert_eq!(state.next_due_in(i64::MIN), Some(i64::MAX));

@@ -26,8 +26,10 @@ pub enum Freshness {
     Fresh,
     Stale,
     Error,
-    /// Provider-less widget (stub weather/media): nothing to
-    /// refresh, never stale, labelled by its own card.
+    /// No interval (provider-less kind, or untracked):
+    /// nothing to refresh, never stale, labelled by its
+    /// own card. All shipped kinds have intervals now
+    /// (weather 30m via Open-Meteo, media 2s via MPRIS).
     Static,
 }
 
@@ -259,6 +261,15 @@ impl RefreshScheduler {
         }
     }
 
+    /// When the widget last refreshed successfully (for
+    /// "updated Xm ago" footer labels).
+    pub fn last_success(&self, widget_id: u64) -> Option<i64> {
+        self.entries
+            .iter()
+            .find(|e| e.widget_id == widget_id)
+            .and_then(|e| e.last_success)
+    }
+
     pub fn last_error(&self, widget_id: u64) -> Option<&str> {
         self.entries
             .iter()
@@ -388,14 +399,16 @@ mod tests {
             "error kept until success"
         );
         assert!(!sched.force_due(999_999));
-        // Provider-less widgets cannot be forced.
+        // Weather (30m Open-Meteo poll) can be forced due
+        // for a manual refresh.
         let weather = _board
             .widgets
             .iter()
             .find(|w| w.kind == WidgetKind::Weather)
             .unwrap()
             .id;
-        assert!(!sched.force_due(weather));
+        assert!(sched.force_due(weather));
+        assert!(sched.due(2).contains(&weather));
     }
 
     #[test]
@@ -425,7 +438,7 @@ mod tests {
         assert_eq!(sched2.next_due_in(i64::MIN), Some(0));
         let (fresh, stale, error, statik) = sched2.summary(0);
         assert_eq!(fresh + stale + error + statik, 8);
-        assert_eq!(statik, 2, "weather + media");
+        assert_eq!(statik, 0, "every kind has a real source now");
         assert_eq!(error, 0);
     }
 }

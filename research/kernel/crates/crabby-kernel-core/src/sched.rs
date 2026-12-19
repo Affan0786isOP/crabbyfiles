@@ -187,6 +187,13 @@ impl<const N: usize> Scheduler<N> {
         }
         let t = self.tasks[id].as_mut().unwrap();
         t.state = TaskState::Running;
+        // Declaring a task running starts a fresh slice at its
+        // base priority: carrying an aged effective priority in
+        // would let a low-base task hold the CPU over urgent
+        // ready tasks for a full quantum.
+        t.effective_priority = t.base_priority;
+        t.wait_ticks = 0;
+        t.slice_remaining = Task::quantum(t.base_priority);
         self.current = Some(id);
         self.last_picked = Some(id);
         Ok(())
@@ -382,8 +389,9 @@ impl<const N: usize> Scheduler<N> {
 
     /// Terminate a task that is not current (or is): used when a
     /// user process faults — the faulting process is current, but
-    /// the shell may also reap a blocked one. If it was current,
-    /// pick the next task like `exit_current`.
+    /// the shell may also reap a blocked one. If it was current
+    /// (or nothing is current yet), pick the next task like
+    /// `exit_current`; otherwise the current task keeps running.
     pub fn kill(&mut self, id: TaskId) -> Result<Option<TaskId>, SchedError> {
         let t = self
             .tasks
@@ -752,5 +760,28 @@ mod hostile_round4_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    #[test]
+    fn set_current_resets_aged_priority_and_slice() {
+        let mut s = Scheduler::<4>::new();
+        let hi = s.spawn("hi", 0).unwrap();
+        let lo = s.spawn("lo", 7).unwrap();
+        s.set_current(hi).unwrap();
+        // Age lo while hi runs (aging boosts effective priority).
+        for _ in 0..200 {
+            s.tick();
+        }
+        assert!(s.task(lo).unwrap().effective_priority < 7);
+        s.set_current(lo).unwrap();
+        let t = s.task(lo).unwrap();
+        assert_eq!(t.effective_priority, 7);
+        assert_eq!(t.wait_ticks, 0);
+        assert_eq!(t.slice_remaining, Task::quantum(7));
     }
 }

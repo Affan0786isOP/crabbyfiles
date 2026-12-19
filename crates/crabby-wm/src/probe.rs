@@ -6,35 +6,29 @@
 //! `/sys/class/drm` (status + first mode), and a scan of
 //! `/proc/*/comm` for known compositor/window-manager processes.
 //!
-//! What is NOT done: this crate does not speak any compositor
-//! control protocol, so it cannot enumerate or move real
-//! windows. The control paths, in the order they would be
-//! wired, are:
+//! The control channels wired on top of that readout:
 //!
-//! * X11: EWMH on the root window — `_NET_CLIENT_LIST`,
-//!   `_NET_ACTIVE_WINDOW`, `_NET_WM_DESKTOP`, `_NET_NUMBER_OF_
-//!   DESKTOPS`, `_NET_DESKTOP_NAMES`, `_NET_WORKAREA`,
-//!   `_NET_MOVERESIZE_WINDOW`, `_NET_CLOSE_WINDOW` (a request to
-//!   the WM, never a kill). Any X client may read these; the
-//!   platform crate already has an X11 client for its own
-//!   window, so this is the shortest path.
-//! * Wayland: there is no generic window list by design.
+//! * X11: EWMH on the root window — `ewmh` lists real
+//!   windows read-only, `ewmh_control` sends gated
+//!   focus/move/restate/desktop/close requests (a request to
+//!   the WM, never a kill) via `--control`.
+//! * Wayland: `wayland_toplevels` enumerates and (gated)
+//!   controls toplevels via
 //!   `wlr-foreign-toplevel-management-unstable-v1` (wlroots:
-//!   sway, Hyprland, labwc) lists/activates/closes toplevels;
-//!   `ext-workspace-v1` lists/activates workspaces. GNOME/Mutter
-//!   and KDE/KWin expose neither to arbitrary clients — KWin
-//!   has a D-Bus/scripting interface, GNOME needs a shell
-//!   extension. A Crabby compositor (the long-term suite plan)
-//!   would implement the model natively.
-//! * Windows: `EnumWindows` + `GetWindowPlacement` /
-//!   `SetWindowPos`, virtual desktops via the undocumented
-//!   `IVirtualDesktopManager` COM interface (documented
-//!   `MoveWindowToDesktop` only), Alt-Tab is the shell's.
-//! * macOS: Accessibility API (`AXUIElement`) for other apps'
-//!   windows, Spaces are not publicly enumerable.
+//!   sway, Hyprland, labwc) and lists/activates workspaces
+//!   via `ext-workspace-v1`, via `--wayland-list-windows`,
+//!   `--wayland-control`, `--wayland-list-workspaces` and
+//!   `--wayland-activate-workspace`; the GUI lists real
+//!   toplevels when the global is offered. GNOME/Mutter
+//!   exposes neither global to arbitrary clients (it needs a
+//!   shell extension), so those readouts honestly error
+//!   there; KWin offers ext-workspace but not the zwlr
+//!   toplevel manager.
+//! * Windows/macOS: Win32 `EnumWindows`/`SetWindowPos` and
+//!   the macOS Accessibility API remain unwired paths.
 //!
-//! Until one of those lands, the window model is exactly that:
-//! a model, and the UI says so.
+//! Where no real channel answers, the window model is
+//! exactly that: a model, and the UI says so.
 
 use std::path::Path;
 
@@ -93,16 +87,18 @@ impl SessionProbe {
         parts.join(" · ")
     }
 
-    /// The control channel that *would* be used on this host,
-    /// and its current status. Control is model-only today;
-    /// X11/EWMH listing is real and read-only.
+    /// The control channel that applies on this host and
+    /// its current status. X11/EWMH and Wayland
+    /// foreign-toplevel/ext-workspace listing and gated
+    /// control are wired (CLI; the GUI lists real Wayland
+    /// toplevels when offered but does not drive control).
     pub fn control_path(&self) -> &'static str {
         match self.kind {
             SessionKind::X11 => {
-                "Model canvas; real windows list read-only via X11/EWMH (--list-windows). Control not wired."
+                "Real windows via X11/EWMH: --list-windows lists them, gated --control (dry-run default) focuses/moves/restates/closes. Canvas is a model of them."
             }
             SessionKind::Wayland => {
-                "Model only. Control path: wlr-foreign-toplevel + ext-workspace (wlroots) or compositor D-Bus — not wired yet."
+                "Real toplevels via zwlr-foreign-toplevel (--wayland-list-windows, gated --wayland-control) and workspaces via ext-workspace when the compositor offers them; GUI lists them, labelled. GNOME/Mutter offers neither global."
             }
             SessionKind::None => {
                 "Model only. No graphical session on this host; nothing to control."
@@ -266,11 +262,35 @@ mod tests {
     }
 
     #[test]
+    fn control_path_names_wired_channels() {
+        let probe = |kind| SessionProbe {
+            kind,
+            display: None,
+            wayland_display: None,
+            desktop: None,
+            compositor: None,
+            drm_outputs: Vec::new(),
+        };
+        assert!(probe(SessionKind::X11).control_path().contains("--control"));
+        let wayland = probe(SessionKind::Wayland).control_path();
+        assert!(wayland.contains("--wayland-list-windows"));
+        assert!(wayland.contains("--wayland-control"));
+        assert!(wayland.contains("ext-workspace"));
+        assert!(wayland.contains("GNOME/Mutter offers neither"));
+    }
+
+    #[test]
     fn probe_host_is_honest_and_never_panics() {
         let probe = probe_host();
+        // Every path names its real channel or admits the
+        // model; none claims the wired X11/Wayland paths
+        // are still unwired.
+        assert!(!probe.control_path().is_empty());
         assert!(
-            probe.control_path().contains("not wired")
+            probe.control_path().contains("EWMH")
+                || probe.control_path().contains("zwlr-foreign-toplevel")
                 || probe.control_path().contains("nothing to control")
+                || probe.control_path().contains("not wired yet")
         );
         assert!(!probe.summary().is_empty());
     }
