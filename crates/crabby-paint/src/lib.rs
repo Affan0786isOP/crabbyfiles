@@ -218,6 +218,14 @@
 //! in `leap18`. All library/agent-API only; GUI wiring is
 //! owed integration.
 //!
+//! Leap-19 depth: windowed SSIM/MS-SSIM/GMSD quality
+//! metrics, void-and-cluster blue-noise masks with direct
+//! binary search halftoning, live-wire intelligent scissors,
+//! EAN/UPC/ITF barcode encode/decode, and WLS/domain-
+//! transform edge-preserving smoothing, all in `leap19`.
+//! All library/agent-API only; GUI wiring is owed
+//! integration.
+//!
 //! Leap-17 depth: scale-space keypoints with SIFT-like
 //! descriptors, mutual matching and affine RANSAC
 //! verification, HOG descriptors, integral images with
@@ -250,6 +258,7 @@ pub mod leap15;
 pub mod leap16;
 pub mod leap17;
 pub mod leap18;
+pub mod leap19;
 pub mod lut3d;
 pub mod morphology;
 pub mod optical_flow;
@@ -620,4 +629,17 @@ pub use leap18::{
     Xyz, MAX_BOOLEAN_POINTS, MAX_COORD_18, MAX_COPY_MOVE_PAIRS, MAX_FORENSIC_BLOCK,
     MAX_GRADIENT_STEPS, MAX_KEYFRAMES, MAX_LEAP18_PIXELS, MAX_LEAP18_WORK, MAX_MESH_FACES,
     MAX_MESH_VERTICES, MAX_MOTION_PATH_POINTS, MAX_RENDER_DIM,
+};
+
+pub use leap19::{
+    apply_blue_noise_mask, barcode_check_digit, barcode_scanline, blue_noise_halftone,
+    channel_ssim, decode_barcode_scanline, direct_binary_search, domain_transform_smooth,
+    dot_gain_simulate, encode_barcode, gmsd, ink_coverage19, live_wire_field, live_wire_map,
+    live_wire_path, ms_ssim, quality_report19, render_barcode, snap_to_edge, void_and_cluster_mask,
+    windowed_ssim, wls_detail_enhance, wls_smooth, worst_ssim_tiles, Barcode19, BarcodeKind,
+    BlueNoiseMask, DbsReport, DbsSpec, DomainTransformSpec, DotGainReport, LiveWireField,
+    LiveWireMap, LiveWireWeights, QualityReport19, QualityVerdict, SsimMap, SsimTile, WlsReport,
+    WlsSpec, MAX_BARCODE_DIGITS, MAX_BARCODE_MODULES, MAX_BARCODE_RENDER_DIM, MAX_BLUE_NOISE_SIZE,
+    MAX_DBS_PASSES, MAX_DT_ITERATIONS, MAX_LEAP19_PIXELS, MAX_LEAP19_WORK, MAX_WLS_ITERATIONS,
+    MS_SSIM_WEIGHTS,
 };
