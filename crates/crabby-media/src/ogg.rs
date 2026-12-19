@@ -163,6 +163,8 @@ struct LogicalStream {
     pending: Vec<u8>,
     /// Discarding the tail of a packet whose head was lost.
     discarding: bool,
+    /// Sequence number of the last accepted page.
+    last_seq: Option<u32>,
 }
 
 impl LogicalStream {
@@ -175,6 +177,7 @@ impl LogicalStream {
             granule_pages: Vec::new(),
             pending: Vec::new(),
             discarding: false,
+            last_seq: None,
         }
     }
     fn last_granule(&self) -> Option<i64> {
@@ -212,6 +215,10 @@ struct ParsedOgg {
 /// final page simply ends parsing. Never panics on bad input.
 fn parse_pages(data: &[u8]) -> ParsedOgg {
     let mut streams: Vec<LogicalStream> = Vec::new();
+    // Active (non-EOS) stream index by serial: a linear scan
+    // per page is quadratic once a multiplexed file plants
+    // many serials and then many pages.
+    let mut active: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     let mut bad_pages = 0usize;
     let mut skipped_bytes = 0usize;
     let mut total_packets = 0usize;
@@ -239,6 +246,7 @@ fn parse_pages(data: &[u8]) -> ParsedOgg {
         let flags = header[5];
         let granule = i64::from_le_bytes(header[6..14].try_into().unwrap());
         let serial = u32::from_le_bytes(header[14..18].try_into().unwrap());
+        let seq = u32::from_le_bytes(header[18..22].try_into().unwrap());
         let stored_crc = u32::from_le_bytes(header[22..26].try_into().unwrap());
         let n_segments = header[26] as usize;
         if pos + 27 + n_segments > data.len() {
@@ -273,20 +281,47 @@ fn parse_pages(data: &[u8]) -> ParsedOgg {
 
         // Find or start the logical stream for this serial. A BOS
         // after EOS (chained stream, possibly reusing the serial)
-        // starts a fresh entry.
-        let existing = streams.iter().rposition(|s| s.serial == serial && !s.eos);
-        let idx = match existing {
-            Some(i) if !bos || streams[i].pages == 0 => i,
-            _ => {
+        // starts a fresh entry; a BOS while the serial is still
+        // active is a replay/forgery, not a second stream.
+        let idx = match active.get(&serial).copied() {
+            Some(i) => {
+                if bos && streams[i].pages > 0 {
+                    bad_pages += 1;
+                    pos += page_len;
+                    continue;
+                }
+                i
+            }
+            None => {
                 if streams.len() >= MAX_OGG_STREAMS {
                     bad_pages += 1;
                     pos += page_len;
                     continue;
                 }
                 streams.push(LogicalStream::new(serial));
-                streams.len() - 1
+                let i = streams.len() - 1;
+                active.insert(serial, i);
+                i
             }
         };
+        // Page sequence must advance by one per logical stream.
+        // A replayed or regressed page is dropped whole (its
+        // packets were already delivered); a forward gap means
+        // lost pages, so any partial packet is orphaned and a
+        // continued packet's tail is discarded.
+        if let Some(last) = streams[idx].last_seq {
+            let expected = last.wrapping_add(1);
+            if seq != expected {
+                if seq.wrapping_sub(expected) > u32::MAX / 2 {
+                    bad_pages += 1;
+                    pos += page_len;
+                    continue;
+                }
+                streams[idx].pending.clear();
+                streams[idx].discarding = continued;
+            }
+        }
+        streams[idx].last_seq = Some(seq);
         let stream = &mut streams[idx];
         stream.pages += 1;
         if eos {
@@ -341,6 +376,9 @@ fn parse_pages(data: &[u8]) -> ParsedOgg {
                 stream.packets[last].granule = Some(granule);
                 stream.granule_pages.push((granule, pos as u64));
             }
+        }
+        if stream.eos {
+            active.remove(&serial);
         }
         pos += page_len;
     }
@@ -910,8 +948,13 @@ pub fn demux_ogg(data: &[u8]) -> DecodeResult<OggDemux> {
     let mut partial: Vec<u8> = Vec::new();
     let mut stream = OggDemuxInfo::default();
     let mut extra_serials: Vec<u32> = Vec::new();
+    let mut extra_seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut expected_seq: Option<u32> = None;
     let mut saw_page = false;
+    // Discarding the tail of a packet whose head was lost
+    // (gap, bad CRC, oversize): it must not be delivered as a
+    // fresh packet when its final segment arrives.
+    let mut discarding = false;
     while pos + 27 <= data.len() {
         if &data[pos..pos + 4] != b"OggS" {
             // Resync to next capture pattern.
@@ -948,33 +991,49 @@ pub fn demux_ogg(data: &[u8]) -> DecodeResult<OggDemux> {
         );
         let crc_ok = version == 0 && crc == crc_stored;
         pos += page_len;
-        if !saw_page {
-            stream.serial = serial;
-            saw_page = true;
-        }
-        if serial != stream.serial {
-            if extra_serials.len() < MAX_OGG_STREAMS && !extra_serials.contains(&serial) {
+        if saw_page && serial != stream.serial {
+            if extra_serials.len() < MAX_OGG_STREAMS && extra_seen.insert(serial) {
                 extra_serials.push(serial);
             }
             continue;
         }
-        stream.pages += 1;
         if !crc_ok {
-            stream.crc_errors += 1;
-            partial.clear();
-            expected_seq = Some(seq.wrapping_add(1));
+            // A corrupt first page must not claim the stream
+            // identity and demote the real stream to "extra".
+            if saw_page {
+                stream.pages += 1;
+                stream.crc_errors += 1;
+                partial.clear();
+                discarding = true;
+                expected_seq = Some(seq.wrapping_add(1));
+            }
             continue;
+        }
+        if !saw_page {
+            stream.serial = serial;
+            saw_page = true;
         }
         if let Some(expected) = expected_seq {
             if seq != expected {
                 stream.sequence_gaps += 1;
+                if seq.wrapping_sub(expected) > u32::MAX / 2 {
+                    // Replay/regression: packets already
+                    // delivered; drop the page whole.
+                    continue;
+                }
                 partial.clear();
+                discarding = header_type & 0x01 != 0;
             }
         }
+        stream.pages += 1;
         expected_seq = Some(seq.wrapping_add(1));
         if header_type & 0x01 == 0 {
             // Not a continued packet: any partial is orphaned.
             partial.clear();
+            discarding = false;
+        } else if partial.is_empty() {
+            // Continued packet whose head page never arrived.
+            discarding = true;
         }
         if header_type & 0x04 != 0 {
             stream.eos = true;
@@ -985,15 +1044,21 @@ pub fn demux_ogg(data: &[u8]) -> DecodeResult<OggDemux> {
         let mut body_at = 27 + nseg;
         for (i, &seg) in segments.iter().enumerate() {
             let seg = seg as usize;
-            if partial.len() + seg > MAX_OGG_PACKET_BYTES {
+            if discarding {
+                // Tail of a lost packet: skip to its end.
+            } else if partial.len() + seg > MAX_OGG_PACKET_BYTES {
                 partial.clear();
+                discarding = true;
                 stream.crc_errors += 1;
             } else {
                 partial.extend_from_slice(&page[body_at..body_at + seg]);
             }
             body_at += seg;
             if seg < 255 {
-                if packets.len() >= MAX_OGG_PACKETS {
+                if discarding {
+                    discarding = false;
+                    partial.clear();
+                } else if packets.len() >= MAX_OGG_PACKETS {
                     partial.clear();
                     stream.crc_errors += 1;
                     continue;
@@ -2182,5 +2247,45 @@ mod tests_deepen2 {
         assert_eq!(idx.stream.crc_errors, 1);
         assert!(OggIndex::new(vec![0u8; 64]).is_err());
         assert!(OggIndex::new(Vec::new()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::test_fixtures::*;
+    use super::*;
+
+    #[test]
+    fn proof5_replayed_page_is_not_demuxed_twice() {
+        let p0 = packet_page(7, 0, BOS, 0, &[b"head"]);
+        let p1 = packet_page(7, 1, 0, 100, &[b"audio-one"]);
+        let p2 = packet_page(7, 2, EOS, 200, &[b"audio-two"]);
+        let mut data = p0.clone();
+        data.extend(&p1);
+        data.extend(&p1); // replay of seq 1
+        data.extend(&p2);
+        let demux = demux_ogg(&data).unwrap();
+        let bodies: Vec<&[u8]> = demux.packets.iter().map(|p| p.data.as_slice()).collect();
+        assert_eq!(
+            bodies,
+            vec![&b"head"[..], &b"audio-one"[..], &b"audio-two"[..]],
+            "replayed page duplicated a packet"
+        );
+        assert!(demux.stream.sequence_gaps >= 1);
+        // Same through the multi-stream page parser.
+        let parsed = parse_pages(&data);
+        assert_eq!(parsed.streams.len(), 1);
+        assert_eq!(parsed.streams[0].packets.len(), 3);
+    }
+
+    #[test]
+    fn proof5_regressed_sequence_is_dropped_not_reordered_in() {
+        let mut data = packet_page(9, 5, BOS, 0, &[b"a"]);
+        data.extend(packet_page(9, 6, 0, 10, &[b"b"]));
+        data.extend(packet_page(9, 3, 0, 5, &[b"stale"]));
+        data.extend(packet_page(9, 7, EOS, 20, &[b"c"]));
+        let demux = demux_ogg(&data).unwrap();
+        let bodies: Vec<&[u8]> = demux.packets.iter().map(|p| p.data.as_slice()).collect();
+        assert_eq!(bodies, vec![&b"a"[..], &b"b"[..], &b"c"[..]]);
     }
 }

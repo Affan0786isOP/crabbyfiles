@@ -30,9 +30,9 @@ use crabby_kernel_core::driver::{
     builtin, BindingState, Bus, Capabilities, DeviceDescriptor, DriverStage, Registry,
 };
 use crabby_kernel_core::pci::{
-    bar_window, cap_id, command, decode_virtio_cap, enumerate, parse_nvme_cap, parse_nvme_cc,
-    parse_nvme_csts, parse_nvme_vs, virtio_cfg, virtio_kind, walk_capabilities, Capability,
-    ConfigSpace, PciAddress, PciDevice, VirtioKind, VirtioProbe,
+    bar_window, cap_id, command, decode_virtio_cap, enumerate_with_scratch, parse_nvme_cap,
+    parse_nvme_cc, parse_nvme_csts, parse_nvme_vs, virtio_cfg, virtio_kind, walk_capabilities,
+    BarInterval, Capability, ConfigSpace, PciAddress, PciDevice, VirtioKind, VirtioProbe,
 };
 
 use super::apic_hw;
@@ -401,9 +401,23 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
         roots[0] = (0, 0);
         root_count = 1;
     }
+    // BAR-overlap scratch in BSS, sized to the whole stored
+    // inventory so the overlap count is always exact here.
+    static mut BAR_SCRATCH: [BarInterval; MAX_PCI_DEVICES * 6] =
+        [BarInterval::EMPTY; MAX_PCI_DEVICES * 6];
     for &(segment, start_bus) in &roots[..root_count] {
         let mut window_devices = [PciDevice::EMPTY; MAX_PCI_DEVICES];
-        let w = enumerate(&mut cfg, segment, start_bus, true, &mut window_devices);
+        // SAFETY: single-threaded stage-1 enumeration; the
+        // scratch is only borrowed for this call.
+        let scratch = unsafe { &mut *core::ptr::addr_of_mut!(BAR_SCRATCH) };
+        let w = enumerate_with_scratch(
+            &mut cfg,
+            segment,
+            start_bus,
+            true,
+            &mut window_devices,
+            scratch,
+        );
         stats.buses_scanned += w.buses_scanned;
         stats.bridges += w.bridges;
         stats.truncated += w.truncated;
@@ -442,7 +456,7 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
         stats.devices, stats.buses_scanned, stats.bridges, stats.truncated,
         stats.buses_dropped, stats.header_anomalies, stats.bar_overlaps,
         if stats.bar_overlaps_incomplete {
-            " (incomplete: inventory past overlap-pass cap)"
+            " (incomplete: BARs past overlap scratch)"
         } else {
             ""
         },

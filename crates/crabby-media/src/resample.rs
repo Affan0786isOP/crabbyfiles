@@ -141,14 +141,18 @@ impl Resampler {
             return 0;
         }
         let frames = input.len() / self.channels;
+        // A forged/corrupt decoder frame must not poison the
+        // output (or the FIR history) with NaN/inf: non-finite
+        // input samples are silence.
+        let clean = |s: &f32| if s.is_finite() { *s } else { 0.0 };
         if self.is_identity() {
-            out.extend_from_slice(&input[..frames * self.channels]);
+            out.extend(input[..frames * self.channels].iter().map(clean));
             self.total_in += frames as u64;
             self.next_out += frames as u64;
             return frames;
         }
         self.history
-            .extend_from_slice(&input[..frames * self.channels]);
+            .extend(input[..frames * self.channels].iter().map(clean));
         self.total_in += frames as u64;
         self.emit(out, false)
     }
@@ -207,7 +211,15 @@ impl Resampler {
                 let sample = self.history[rel as usize * self.channels + ch] as f64;
                 acc += sample * self.weights[k];
             }
-            out.push(acc as f32);
+            out.push(if acc.is_finite() {
+                acc as f32
+            } else if acc > 0.0 {
+                f32::MAX
+            } else if acc < 0.0 {
+                f32::MIN
+            } else {
+                0.0
+            });
         }
     }
 
@@ -449,5 +461,29 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(peak, 1088);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+
+    #[test]
+    fn proof5_nonfinite_input_never_reaches_output() {
+        for (in_rate, out_rate) in [(48000, 48000), (44100, 48000), (48000, 16000)] {
+            let mut r = Resampler::new(in_rate, out_rate, 2);
+            let mut input = vec![0.25f32; 8192];
+            input[100] = f32::NAN;
+            input[101] = f32::INFINITY;
+            input[4000] = f32::NEG_INFINITY;
+            let mut out = Vec::new();
+            r.process(&input, &mut out);
+            r.finish(&mut out);
+            assert!(!out.is_empty());
+            assert!(
+                out.iter().all(|s| s.is_finite()),
+                "non-finite sample in {in_rate}->{out_rate} output"
+            );
+        }
     }
 }
