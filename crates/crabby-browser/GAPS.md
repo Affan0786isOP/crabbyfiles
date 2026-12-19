@@ -62,7 +62,9 @@ what is real today; this file is the owed list.
   256 on appendChild with cycle rejection, cyclic
   JSON.stringify throws TypeError, regex group nesting 64 /
   matcher frames 512 (simple repeats iterative), media
-  condition nesting 32, selector combinator chains 64,
+  condition nesting 32, `@supports` group nesting 32
+  (`not`/`and`/`or` chains iterative), media `calc()`
+  factor nesting 32, selector combinator chains 64,
   32,768 CSS rules / 4,096 declarations per block, and
   250,000 HTML elements per document. Past a cap the page
   degrades or the script errors; it must not abort the

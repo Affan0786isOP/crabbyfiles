@@ -2142,6 +2142,7 @@ fn media_length_px(value: &str, env: &MediaEnv) -> Option<f32> {
     let mut parser = MediaCalc {
         chars: v.chars().peekable(),
         env,
+        depth: 0,
     };
     let (amount, is_length) = parser.parse_sum()?;
     parser.skip_ws();
@@ -2163,6 +2164,10 @@ fn media_length_px(value: &str, env: &MediaEnv) -> Option<f32> {
 struct MediaCalc<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
     env: &'a MediaEnv,
+    /// Factor nesting (parens, unary signs, calc/min/max/
+    /// clamp calls), capped like the main calc parser so a
+    /// hostile media query cannot overflow the stack.
+    depth: usize,
 }
 
 impl MediaCalc<'_> {
@@ -2230,6 +2235,17 @@ impl MediaCalc<'_> {
     }
 
     fn parse_factor(&mut self) -> Option<(f32, bool)> {
+        self.depth += 1;
+        if self.depth > 32 {
+            self.depth -= 1;
+            return None;
+        }
+        let value = self.parse_factor_inner();
+        self.depth -= 1;
+        value
+    }
+
+    fn parse_factor_inner(&mut self) -> Option<(f32, bool)> {
         self.skip_ws();
         match self.chars.peek()? {
             '(' => {
@@ -3585,47 +3601,122 @@ fn balanced_css_value(value: &str) -> bool {
     depth == 0 && quote.is_none()
 }
 
-fn supports_condition(cond: &str) -> bool {
-    let cond = cond.trim();
-    if let Some(inner) = cond.strip_prefix("not ") {
-        return !supports_condition(inner.trim());
+/// Split `cond` on a top-level (paren depth 0) word
+/// operator (`" or "` / `" and "`), iteratively so long
+/// operator chains do not recurse.
+fn split_supports_word<'a>(cond: &'a str, word: &str) -> Vec<&'a str> {
+    let bytes = cond.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + word.len() <= cond.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && cond[i..].starts_with(word) {
+            parts.push(&cond[start..i]);
+            i += word.len();
+            start = i;
+            continue;
+        }
+        i += 1;
     }
-    // Top-level `or` / `and` (word-boundary, depth 0).
-    for (word, is_or) in [(" or ", true), (" and ", false)] {
-        let mut depth = 0i32;
-        let bytes = cond.as_bytes();
-        let mut i = 0;
-        while i + word.len() <= cond.len() {
-            match bytes[i] {
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                _ => {}
+    parts.push(&cond[start..]);
+    parts
+}
+
+/// True when `cond` is one fully parenthesized group:
+/// the opening paren's match is the final character.
+fn supports_fully_parenthesized(cond: &str) -> bool {
+    if !(cond.starts_with('(') && cond.ends_with(')')) {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (i, b) in cond.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i == cond.len() - 1;
+                }
             }
-            if depth == 0 && cond[i..].starts_with(word) {
-                let left = supports_condition(&cond[..i]);
-                let right = supports_condition(&cond[i + word.len()..]);
-                return if is_or { left || right } else { left && right };
-            }
-            i += 1;
+            _ => {}
         }
     }
-    if let Some(inner) = cond
-        .strip_prefix("selector(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return parse_selector(inner.trim()).is_some();
+    false
+}
+
+fn supports_condition(cond: &str) -> bool {
+    supports_condition_depth(cond, 0)
+}
+
+/// `@supports` evaluation with hostile-input bounds:
+/// `not` chains and `and`/`or` chains are iterative, and
+/// parenthesized-group nesting past 32 levels degrades to
+/// false (never-match) instead of recursing to the
+/// stylesheet size cap and overflowing the stack. The
+/// same bound covers `CSS.supports()`, which shares this
+/// evaluator.
+fn supports_condition_depth(cond: &str, mut depth: usize) -> bool {
+    let mut cond = cond.trim();
+    let mut negated = false;
+    loop {
+        // `not` parity, iteratively (`not not not ...`).
+        while let Some(inner) = cond.strip_prefix("not ") {
+            negated = !negated;
+            cond = inner.trim();
+        }
+        // Top-level `or` / `and` (`and` binds tighter, as
+        // before): split iteratively, evaluate each operand
+        // one level down.
+        let ors = split_supports_word(cond, " or ");
+        if ors.len() > 1 {
+            return negated
+                ^ ors
+                    .iter()
+                    .any(|part| supports_condition_depth(part, depth + 1));
+        }
+        let ands = split_supports_word(cond, " and ");
+        if ands.len() > 1 {
+            return negated
+                ^ ands
+                    .iter()
+                    .all(|part| supports_condition_depth(part, depth + 1));
+        }
+        if let Some(inner) = cond
+            .strip_prefix("selector(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return negated ^ parse_selector(inner.trim()).is_some();
+        }
+        if supports_fully_parenthesized(cond) {
+            // Fully parenthesized sub-condition, e.g.
+            // ((display: flex)) or ((a) and (b)). A value
+            // containing parens, e.g. (transform:
+            // rotate(1deg)), is not fully parenthesized
+            // around a condition and falls through to the
+            // property test below once unwrapped.
+            let inner = cond[1..cond.len() - 1].trim();
+            if inner.starts_with('(') || inner.starts_with("not ") {
+                depth += 1;
+                if depth > 32 {
+                    return false;
+                }
+                cond = inner;
+                continue;
+            }
+            return negated ^ supports_property_test(inner);
+        }
+        return negated ^ supports_property_test(cond);
     }
-    let inner = cond
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(cond)
-        .trim();
-    if inner.starts_with('(') && inner.ends_with(')') {
-        // Fully parenthesized sub-condition: ((display: flex)).
-        // A value containing parens, e.g. (transform: rotate(1deg)),
-        // falls through to the property test below.
-        return supports_condition(inner);
-    }
+}
+
+/// The `(property: value)` / `(property)` leaf test.
+fn supports_property_test(inner: &str) -> bool {
     let property = inner
         .split(':')
         .next()
@@ -18961,6 +19052,41 @@ mod tests {
         let groups = format!("{}(width: 1000px){}", "(".repeat(5000), ")".repeat(5000));
         assert!(!parse_media_query_list(&groups).matches(&env));
         assert!(parse_media_query_list("((width: 1000px))").matches(&env));
+        // @supports condition nesting/chains recursed per
+        // `not`, group, and operator.
+        assert!(!supports_condition(&format!(
+            "{} (display: flex)",
+            "not ".repeat(5001)
+        )));
+        assert!(supports_condition(&format!(
+            "{} (display: flex)",
+            "not ".repeat(5000)
+        )));
+        assert!(!supports_condition(&format!(
+            "{}(display: flex){}",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        )));
+        assert!(supports_condition("((display: flex))"));
+        assert!(supports_condition(
+            &vec!["(display: flex)"; 5000].join(" and ")
+        ));
+        assert!(supports_condition(
+            &vec!["(bogus-prop: x)"; 5000]
+                .join(" or ")
+                .replace("(bogus-prop: x)", "(display: flex)")
+        ));
+        assert!(!supports_condition("(display: flex) and (bogus-prop: x)"));
+        // Media calc factor nesting recursed per paren/sign/call.
+        let deep_calc = format!(
+            "(width: {}1000px{})",
+            "calc(".repeat(5000),
+            ")".repeat(5000)
+        );
+        assert!(!parse_media_query_list(&deep_calc).matches(&env));
+        let deep_signs = format!("(width: {}1000px)", "-".repeat(5000));
+        assert!(!parse_media_query_list(&deep_signs).matches(&env));
+        assert!(parse_media_query_list("(width: calc(calc(1000px)))").matches(&env));
         // Combinator chains recurse in matching.
         assert!(parse_selector(&vec!["div"; 5000].join(" ")).is_none());
         assert!(parse_selector(&vec!["div"; 40].join(" > ")).is_some());
