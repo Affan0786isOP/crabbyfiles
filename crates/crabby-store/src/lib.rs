@@ -148,6 +148,8 @@ pub use compat::{
 pub mod addons;
 pub mod editorial;
 pub mod preorder;
+pub mod sandbox_grants;
+pub mod update_notes_diff;
 pub use editorial::{
     editorial_path, load_editorial, save_editorial, Collection, CollectionState, EditorialBook,
 };
@@ -163,6 +165,14 @@ pub use parental::{
 pub use preorder::{
     load_preorder, preorder_path, save_preorder, Offer, OfferState, PreorderBook, Reservation,
     ReservationState,
+};
+pub use sandbox_grants::{
+    load_sandbox_grants, sandbox_grants_path, save_sandbox_grants, GrantScope, GrantState,
+    Permission, SandboxGrant, SandboxGrantsBook,
+};
+pub use update_notes_diff::{
+    load_update_notes_diff, save_update_notes_diff, update_notes_diff_path, NoteCategory,
+    DiffNote, UpdateNotesDiffBook,
 };
 pub mod detail_media;
 pub use detail_media::{

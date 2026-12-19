@@ -1267,6 +1267,97 @@ impl AgentApi {
         Ok(vec![format!("Recorded {line}"), book.summary()])
     }
 
+    /// Update-notes diff (Leap-41). Read-only.
+    pub fn update_notes_diff_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("update_notes_diff_list", now)?;
+        let book = crate::update_notes_diff::load_update_notes_diff(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "update_notes_diff_list",
+            book.summary(),
+            true,
+            "read-only; local records only, nothing installed",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one new-side release note (Leap-41; control
+    /// + confirmation). Local record only.
+    pub fn update_notes_diff_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("update_notes_diff_record", confirmed, now)?;
+        let (home, _) = self.library_state("update_notes_diff_record", now)?;
+        let mut book = crate::update_notes_diff::load_update_notes_diff(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::update_notes_diff::save_update_notes_diff(&home, &book)
+            .map_err(|e| format!("could not save update notes diff book: {e}"))?;
+        self.log(
+            now,
+            "update_notes_diff_record",
+            book.summary(),
+            true,
+            "local record only; nothing downloaded or installed",
+        );
+        Ok(lines)
+    }
+
+    /// Sandbox grants (Leap-41). Read-only; day 0 skips
+    /// expiry checks.
+    pub fn sandbox_grants_list(&mut self, today_day: u64, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("sandbox_grants_list", now)?;
+        let book = crate::sandbox_grants::load_sandbox_grants(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "sandbox_grants_list",
+            book.summary(),
+            true,
+            "read-only; local decisions only, no live grant",
+        );
+        Ok(book.lines_as_of(today_day, 50))
+    }
+
+    /// Record one grant / legal transition (Leap-41;
+    /// control + confirmation). No live host grant.
+    pub fn sandbox_grants_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("sandbox_grants_record", confirmed, now)?;
+        let (home, _) = self.library_state("sandbox_grants_record", now)?;
+        let mut book = crate::sandbox_grants::load_sandbox_grants(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::sandbox_grants::save_sandbox_grants(&home, &book)
+            .map_err(|e| format!("could not save sandbox grants book: {e}"))?;
+        self.log(
+            now,
+            "sandbox_grants_record",
+            book.summary(),
+            true,
+            "local decision only; no live host grant issued",
+        );
+        Ok(lines)
+    }
+
     /// Gift / redeem code (Leap-34): format validation
     /// only. No account/balance backend exists; codes are
     /// never stored or logged (masked form only).
@@ -3034,6 +3125,42 @@ impl AgentApi {
             mk(
                 "addons_record",
                 "Record one add-on (id|app-id|title|kind|price-cents|currency|requires-version|state) locally; duplicates refuse, nothing is bought or installed (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "update_notes_diff_list",
+                "Recorded update-notes diff for one app between two versions (added/removed/unchanged notes, security highlighting); local records only, no server asked and no update installed (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "update_notes_diff_record",
+                "Record one release note (category|text) on the new-version side of the recorded diff locally; duplicates and secret material refuse, nothing is downloaded (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "sandbox_grants_list",
+                "Recorded per-app sandbox permission grants (scope, state, expiry, sensitive findings) as of a stated day; local decisions only, no live host grant issued or probed (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "sandbox_grants_record",
+                "Record one sandbox grant or legal state transition (app-id|permission|scope|state|expires-day) locally; illegal transitions and duplicates refuse, no live host grant is issued (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

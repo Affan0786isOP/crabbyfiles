@@ -443,6 +443,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-40: hook plans name programs;
                 // media plans name pool items.
                 | "job_hooks_plan" | "media_rotation_plan"
+                // Leap-41: audit plans name jobs and
+                // encryption posture.
+                | "encryption_audit_plan"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -476,6 +479,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-40: preorder/addons name apps,
                 // prices and ownership.
                 | "preorder_list" | "addons_list"
+                // Leap-41: notes diff names app/versions;
+                // grants name apps/permissions.
+                | "update_notes_diff_list" | "sandbox_grants_list"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10500,6 +10506,18 @@ impl SemanticApp for BackupApp {
                     "media_rotation_record",
                     &[("job_id", "string", true), ("media", "string", true)],
                 ),
+                // Leap-41 encryption audit (recorded facts
+                // only; no key material, nothing
+                // re-encrypted).
+                verb(
+                    "encryption_audit_plan",
+                    false,
+                    &[("job_id", "string", true), ("today_day", "integer", false)],
+                ),
+                destructive(
+                    "encryption_audit_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
                 verb(
                     "orchestration_plan",
                     false,
@@ -10909,6 +10927,15 @@ impl SemanticApp for BackupApp {
             "media_rotation_record" => format!(
                 "Record media item {:?} in backup job {}'s rotation pool (duplicates refuse; recorded facts only, nothing is mounted, written or ejected)",
                 arg_str(args, "media")
+                    .unwrap_or("?")
+                    .split('|')
+                    .next()
+                    .unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "encryption_audit_record" => format!(
+                "Record encryption posture for job {:?} in backup job {}'s directory (secret material and inconsistent facts refuse; recorded facts only, no key material accepted and nothing is re-encrypted)",
+                arg_str(args, "entry")
                     .unwrap_or("?")
                     .split('|')
                     .next()
@@ -12758,6 +12785,34 @@ impl SemanticApp for BackupApp {
                     "facts recorded only; no drive probed",
                 )
             }
+            "encryption_audit_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let today_day = opt_u64(args, "today_day").unwrap_or(0);
+                let lines = self
+                    .api
+                    .encryption_audit_plan(&job_id, today_day, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("recorded facts only; nothing re-encrypted")),
+                ]))
+            }
+            "encryption_audit_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let lines = self
+                    .api
+                    .encryption_audit_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "facts recorded only; nothing re-encrypted",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -13999,6 +14054,16 @@ impl SemanticApp for StoreApp {
                 destructive("preorder_record", &[("spec", "string", true)]),
                 verb("addons_list", false, &[("app_id", "string", false)]),
                 destructive("addons_record", &[("spec", "string", true)]),
+                // Leap-41 update-notes diff + sandbox
+                // grants (local records/decisions only).
+                verb("update_notes_diff_list", false, &[]),
+                destructive("update_notes_diff_record", &[("spec", "string", true)]),
+                verb(
+                    "sandbox_grants_list",
+                    false,
+                    &[("today_day", "integer", false)],
+                ),
+                destructive("sandbox_grants_record", &[("spec", "string", true)]),
                 // Leap-32 batch bus registration: the six
                 // facade batch verbs. Artifacts are
                 // app_id=/absolute/path file references,
@@ -14204,6 +14269,14 @@ impl SemanticApp for StoreApp {
                     .split('|')
                     .next()
                     .unwrap_or("?")
+            ),
+            "update_notes_diff_record" => format!(
+                "Record release note {:?} on the new-version side of the recorded update-notes diff in the local store home (local record only; duplicates refuse, nothing is downloaded or installed)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "sandbox_grants_record" => format!(
+                "Record sandbox grant/transition {:?} in the local store home (illegal transitions refuse; local decision only, no live host grant is issued or revoked)",
+                arg_str(args, "spec").unwrap_or("?")
             ),
             "install_batch" | "install_batch_on_disk" => {
                 let requested = batch_requested_arg(args).unwrap_or_default();
@@ -15827,6 +15900,46 @@ impl SemanticApp for StoreApp {
                 ok_mutated(
                     Json::obj(vec![("lines", strs_json(&lines))]),
                     "local record only; nothing bought or installed",
+                )
+            }
+            "update_notes_diff_list" => {
+                let lines = self.api.update_notes_diff_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("local records only; nothing installed")),
+                ]))
+            }
+            "update_notes_diff_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .update_notes_diff_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local record only; nothing installed",
+                )
+            }
+            "sandbox_grants_list" => {
+                let today_day = opt_u64(args, "today_day").unwrap_or(0);
+                let lines = self
+                    .api
+                    .sandbox_grants_list(today_day, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("local decisions only; no live host grant")),
+                ]))
+            }
+            "sandbox_grants_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .sandbox_grants_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local decision only; no live host grant",
                 )
             }
             "reclaim_library" => {

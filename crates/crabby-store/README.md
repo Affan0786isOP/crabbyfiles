@@ -721,3 +721,19 @@ strict atomic 0600) behind the detail-view dialogs, CLI
 records only: no store server, checkout or entitlement
 backend backs them, and nothing is charged, reserved
 with a publisher, granted, downloaded or installed.
+
+Update-notes diff (added/removed/unchanged release
+notes between two versions, security highlighting)
+lives in `update-notes-diff.txt` and sandbox grants
+(per-app permission scope/state/expiry with legal
+transitions and sensitive findings) in
+`sandbox-grants.txt` (both strict atomic 0600) behind
+the detail-view dialogs, CLI `--update-notes-diff` /
+`--sandbox-grants`, and bus
+`store.update_notes_diff_list` +
+`store.update_notes_diff_record` +
+`store.sandbox_grants_list` +
+`store.sandbox_grants_record`. Local records/decisions
+only: no store server backs the notes, no update is
+downloaded or installed, and no live host grant is
+issued, revoked or enforced.

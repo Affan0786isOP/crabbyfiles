@@ -617,6 +617,11 @@ struct App {
     /// two-step record of one media item; demo refuses.
     media_pending: bool,
     media_note: String,
+    /// Encryption audit (Leap-41) in the health dialog:
+    /// two-step record of posture for the selected job;
+    /// demo refuses, no key material accepted.
+    audit_pending: bool,
+    audit_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -752,6 +757,8 @@ impl App {
             hooks_note: String::new(),
             media_pending: false,
             media_note: String::new(),
+            audit_pending: false,
+            audit_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1896,6 +1903,11 @@ impl App {
                 HitMeta::button(tr(&self.locale, "health.media_record", &[])),
             );
             self.hits.push_semantic(
+                health_audit_rect(d),
+                "health-audit-record",
+                HitMeta::button(tr(&self.locale, "health.audit_record", &[])),
+            );
+            self.hits.push_semantic(
                 health_close_rect(d),
                 "health-close",
                 HitMeta::button(tr(&self.locale, "a11y.close_health", &[])).shortcut("Esc"),
@@ -2307,6 +2319,7 @@ impl App {
                 self.deps_pending = false;
                 self.hooks_pending = false;
                 self.media_pending = false;
+                self.audit_pending = false;
                 self.pending_focus = Some("health-open".into());
             }
             "health-target-check" => self.target_check_action(),
@@ -2316,6 +2329,7 @@ impl App {
             "health-deps-record" => self.deps_record_action(),
             "health-hooks-record" => self.hooks_record_action(),
             "health-media-record" => self.media_record_action(),
+            "health-audit-record" => self.audit_record_action(),
             "bundle-open" => self.open_bundle(),
             "bundle-close" => {
                 self.bundle_dialog = false;
@@ -4809,6 +4823,96 @@ impl App {
         }
     }
 
+    /// Leap-41 encryption-audit lines for the health dialog.
+    fn audit_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.audit_title", &[])];
+        if !self.real {
+            let book = EncryptionAuditBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.audit_demo", &[]),
+                book.summary()
+            ));
+            if let Some(finding) = book
+                .all_findings(1000)
+                .into_iter()
+                .find(|l| l.starts_with("critical:"))
+            {
+                lines.push(finding);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_encryption_audit(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No encryption posture recorded for job {} yet; recording stores facts only, never key material.",
+                    job.id
+                )),
+                Err(e) => {
+                    lines.push(format!("Encryption-audit file refused ({e}); not overwriting it."))
+                }
+            }
+        }
+        if !self.audit_note.is_empty() {
+            lines.push(self.audit_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-41: two-step record of encryption posture for
+    /// the selected job. Demo refuses; no key material.
+    fn audit_record_action(&mut self) {
+        if !self.real {
+            self.audit_note =
+                "Demo encryption-audit preview (in-memory only): recording is disabled and nothing persists."
+                    .into();
+            self.status = self.audit_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_encryption_audit(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.audit_note =
+                    format!("Encryption-audit file refused ({e}); not overwriting it.");
+                self.status = self.audit_note.clone();
+                return;
+            }
+        };
+        let entry = AuditEntry {
+            job: job.id.clone(),
+            algorithm: Algorithm::Aes256,
+            key_bits: 256,
+            key_age_days: 0,
+            coverage_pct: 100,
+            last_verified_day: 0,
+            enabled: true,
+        };
+        if !self.audit_pending {
+            self.audit_pending = true;
+            self.audit_note = format!(
+                "Review: record posture aes-256 256-bit, 100% coverage for job {:?} (facts only, no key material). Then confirm.",
+                job.name
+            );
+            self.status = self.audit_note.clone();
+            return;
+        }
+        self.audit_pending = false;
+        match book
+            .record(entry)
+            .and_then(|line| save_encryption_audit(&job.job_dir(), &book).map(|_| line))
+        {
+            Ok(line) => {
+                self.audit_note = format!("Recorded {line} (facts only; nothing re-encrypted)");
+                self.status = self.audit_note.clone();
+            }
+            Err(e) => {
+                self.audit_note = format!("Encryption audit refused: {e}");
+                self.status = self.audit_note.clone();
+            }
+        }
+    }
+
     fn orch_run_action(&mut self) {
         if !self.real {
             self.orch_note =
@@ -5220,6 +5324,7 @@ impl App {
             lines.extend(self.deps_lines());
             lines.extend(self.hooks_lines());
             lines.extend(self.media_lines());
+            lines.extend(self.audit_lines());
             return lines;
         }
         let mut lines = vec![tr(
@@ -5306,6 +5411,7 @@ impl App {
         lines.extend(self.deps_lines());
         lines.extend(self.hooks_lines());
         lines.extend(self.media_lines());
+        lines.extend(self.audit_lines());
         lines
     }
 
@@ -5567,6 +5673,11 @@ fn health_hooks_rect(d: Rect) -> Rect {
 }
 fn health_media_rect(d: Rect) -> Rect {
     Rect::new(d.x() + 256.0, d.bottom() - 56.0, 220.0, 36.0)
+}
+fn health_audit_rect(d: Rect) -> Rect {
+    // Free third slot on the remap/deps row; the bottom
+    // row already holds hooks/media/close at 860px wide.
+    Rect::new(d.x() + 488.0, d.bottom() - 104.0, 220.0, 36.0)
 }
 fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.timeline_lines().len().min(12);
@@ -7795,6 +7906,18 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app,
         text,
         p,
+        health_audit_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.audit_record", &[]),
+            13.5,
+            health_audit_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
         health_close_rect(d),
         &tr(&app.locale, "action.close", &[]),
         false,
@@ -8240,6 +8363,7 @@ enum RenderState {
     JobDeps,
     JobHooks,
     MediaRotation,
+    EncryptionAudit,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -8273,6 +8397,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "job-deps" => Some(RenderState::JobDeps),
         "job-hooks" => Some(RenderState::JobHooks),
         "media-rotation" => Some(RenderState::MediaRotation),
+        "encryption-audit" => Some(RenderState::EncryptionAudit),
         _ => None,
     }
 }
@@ -8529,7 +8654,8 @@ fn apply_render_state(app: &mut App, state: RenderState) {
         RenderState::RestoreRemap
         | RenderState::JobDeps
         | RenderState::JobHooks
-        | RenderState::MediaRotation => {
+        | RenderState::MediaRotation
+        | RenderState::EncryptionAudit => {
             // Health dialog: demo fixture alternate-location
             // + dependency sections (labelled) or the
             // recorded books.
@@ -8543,7 +8669,10 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 app.run_demo_backup_at(base + 3600);
             }
             app.health_dialog = true;
-            if matches!(state, RenderState::JobHooks | RenderState::MediaRotation) {
+            if matches!(
+                state,
+                RenderState::JobHooks | RenderState::MediaRotation | RenderState::EncryptionAudit
+            ) {
                 // Leap-40 sections sit below the fold;
                 // scroll to them (clamped in draw).
                 app.health_scroll = usize::MAX / 2;
@@ -10216,6 +10345,53 @@ fn main() {
         }
         for line in book.lines(50) {
             println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.encryption_audit {
+        // Leap-41: recorded encryption posture list / add /
+        // as-of findings + remediation plan (facts only).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_encryption_audit(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.audit_add {
+            let entry = AuditEntry::parse_spec(spec).unwrap_or_else(|e| {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            });
+            match book.record(entry) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_encryption_audit(dir, &book) {
+                Ok(path) => println!("recorded encryption audit at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let today_day: u64 = args
+            .audit_as_of
+            .as_deref()
+            .map(|day| day.parse().expect("validated in parse_args"))
+            .unwrap_or(0);
+        for line in book.lines_as_of(today_day, 50) {
+            println!("{line}");
+        }
+        if today_day > 0 {
+            for line in book.remediation_plan(today_day) {
+                println!("{line}");
+            }
         }
         return;
     }
@@ -11953,6 +12129,10 @@ mod gui_wiring_tests {
         );
         assert_eq!(parse_render_state("job-deps"), Some(RenderState::JobDeps));
         assert_eq!(parse_render_state("job-hooks"), Some(RenderState::JobHooks));
+        assert_eq!(
+            parse_render_state("encryption-audit"),
+            Some(RenderState::EncryptionAudit)
+        );
         assert_eq!(
             parse_render_state("media-rotation"),
             Some(RenderState::MediaRotation)

@@ -148,6 +148,24 @@ struct Args {
     rows: Option<String>,
     outline: Option<String>,
     add_outline: Option<String>,
+    /// `--defined-names <workbook>` (Leap-41): manager +
+    /// audit over recorded defined names.
+    defined_names: Option<String>,
+    names: Option<String>,
+    add_name: Option<String>,
+    delete_name: Option<String>,
+    /// `--consolidation <target>` (Leap-41): combine
+    /// recorded source rows by label.
+    consolidation: Option<String>,
+    consolidation_function: Option<String>,
+    source_rows: Option<String>,
+    add_source_row: Option<String>,
+    /// `--handouts <deck>` (Leap-41): recorded handout
+    /// layout + preview page plan.
+    handouts: Option<String>,
+    layout: Option<String>,
+    handout_slides: Option<String>,
+    add_slide: Option<String>,
     confirm: bool,
     revised: Option<String>,
     author: Option<String>,
@@ -225,6 +243,18 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         rows: None,
         outline: None,
         add_outline: None,
+        defined_names: None,
+        names: None,
+        add_name: None,
+        delete_name: None,
+        consolidation: None,
+        consolidation_function: None,
+        source_rows: None,
+        add_source_row: None,
+        handouts: None,
+        layout: None,
+        handout_slides: None,
+        add_slide: None,
         confirm: false,
         revised: None,
         author: None,
@@ -344,6 +374,24 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--rows" => a.rows = Some(value("--rows", inline, &mut it)?),
             "--outline" => a.outline = Some(value("--outline", inline, &mut it)?),
             "--add-outline" => a.add_outline = Some(value("--add-outline", inline, &mut it)?),
+            "--defined-names" => a.defined_names = Some(value("--defined-names", inline, &mut it)?),
+            "--names" => a.names = Some(value("--names", inline, &mut it)?),
+            "--add-name" => a.add_name = Some(value("--add-name", inline, &mut it)?),
+            "--delete-name" => a.delete_name = Some(value("--delete-name", inline, &mut it)?),
+            "--consolidation" => a.consolidation = Some(value("--consolidation", inline, &mut it)?),
+            "--consolidation-function" => {
+                a.consolidation_function = Some(value("--consolidation-function", inline, &mut it)?)
+            }
+            "--source-rows" => a.source_rows = Some(value("--source-rows", inline, &mut it)?),
+            "--add-source-row" => {
+                a.add_source_row = Some(value("--add-source-row", inline, &mut it)?)
+            }
+            "--handouts" => a.handouts = Some(value("--handouts", inline, &mut it)?),
+            "--layout" => a.layout = Some(value("--layout", inline, &mut it)?),
+            "--handout-slides" => {
+                a.handout_slides = Some(value("--handout-slides", inline, &mut it)?)
+            }
+            "--add-slide" => a.add_slide = Some(value("--add-slide", inline, &mut it)?),
             "--confirm" => a.confirm = true,
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
@@ -386,10 +434,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.autocorrect.is_none()
         && a.readability.is_none()
         && a.subtotals.is_none()
+        && a.defined_names.is_none()
+        && a.consolidation.is_none()
+        && a.handouts.is_none()
         && a.save_sidecar.is_some()
     {
         return Err(
-            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability or --subtotals"
+            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability, --subtotals, --defined-names, --consolidation or --handouts"
                 .into(),
         );
     }
@@ -445,6 +496,40 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
     if a.subtotals.is_some() && a.rows.is_none() {
         return Err("--subtotals needs --rows label:group:value;...".into());
     }
+    if a.defined_names.is_none()
+        && (a.names.is_some() || a.add_name.is_some() || a.delete_name.is_some())
+    {
+        return Err("--names/--add-name/--delete-name need --defined-names <workbook>".into());
+    }
+    if a.defined_names.is_some() && a.names.is_none() {
+        return Err(
+            "--defined-names needs --names name|sheet|reference|scope|uses|comment;...".into(),
+        );
+    }
+    if a.add_name.is_some() && a.delete_name.is_some() {
+        return Err("--add-name and --delete-name are exclusive; pick one".into());
+    }
+    if a.consolidation.is_none()
+        && (a.consolidation_function.is_some()
+            || a.source_rows.is_some()
+            || a.add_source_row.is_some())
+    {
+        return Err(
+            "--consolidation-function/--source-rows/--add-source-row need --consolidation <target>"
+                .into(),
+        );
+    }
+    if a.consolidation.is_some() && a.source_rows.is_none() {
+        return Err("--consolidation needs --source-rows source|label|value;...".into());
+    }
+    if a.handouts.is_none()
+        && (a.layout.is_some() || a.handout_slides.is_some() || a.add_slide.is_some())
+    {
+        return Err("--layout/--handout-slides/--add-slide need --handouts <deck>".into());
+    }
+    if a.handouts.is_some() && a.handout_slides.is_none() {
+        return Err("--handouts needs --handout-slides title|notes_words;...".into());
+    }
     if a.bibliography.is_none() && (a.sources.is_some() || a.style.is_some() || a.cite.is_some()) {
         return Err("--sources/--style/--cite need --bibliography <document>".into());
     }
@@ -487,9 +572,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.add_entry.is_none()
         && a.record_snapshot.is_none()
         && a.add_outline.is_none()
+        && a.add_name.is_none()
+        && a.delete_name.is_none()
+        && a.add_source_row.is_none()
+        && a.add_slide.is_none()
     {
         return Err(
-            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot or --add-outline"
+            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot, --add-outline, --add-name, --delete-name, --add-source-row or --add-slide"
                 .into(),
         );
     }
@@ -705,6 +794,37 @@ Usage: crabby-office [--app writer|sheets|slides]
                   and only --confirm records it.
                   --save-sidecar <dir> records the model
                   (0600). No sheet cells are touched
+  --defined-names <workbook>
+                  Defined-names manager (Leap-41):
+                  --names name|sheet|reference|scope|
+                  uses|comment;... (scope workbook|
+                  sheet) lists names plus unused/
+                  overlap/large-range audit;
+                  --add-name <spec> and --delete-name
+                  <name|force:name> print exact plans
+                  and only --confirm records them.
+                  --save-sidecar <dir> records the
+                  model (0600). No formulas touched
+  --consolidation <target>
+                  Data consolidation (Leap-41):
+                  --source-rows source|label|value;...
+                  with --consolidation-function
+                  sum|count|average|min|max lists
+                  combined labels, coverage findings
+                  and the write-to-target plan;
+                  --add-source-row <spec> only records
+                  with --confirm. --save-sidecar <dir>
+                  records the model (0600)
+  --handouts <deck>
+                  Slide handouts (Leap-41):
+                  --handout-slides title|notes_words;...
+                  with --layout per_page:notes_lines:
+                  header:footer (per_page 1|2|3|4|6|9)
+                  lists the preview page plan and
+                  readiness findings; --add-slide
+                  <spec> only records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). Nothing is printed
   --help          This text
   --version       Print version and exit
 
@@ -1609,6 +1729,156 @@ fn run_subtotals(args: &Args) -> i32 {
     }
 }
 
+/// Leap-41: headless `--defined-names` over the shared
+/// manager model. Exit 0, 2 refused. Add/delete record
+/// only with --confirm; no formulas are rewritten.
+fn run_defined_names(args: &Args) -> i32 {
+    let Some(workbook) = &args.defined_names else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::defined_names::DefinedNamesBook::parse_spec(
+            workbook,
+            args.names.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_name {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                let entry = crabby_office::defined_names::NameEntry::parse_spec(spec)?;
+                lines.push(format!(
+                    "Add plan: {} in workbook {workbook:?}",
+                    entry.line()
+                ));
+                lines.push("plan only: re-run with --confirm to record the name".into());
+            }
+        }
+        if let Some(spec) = &args.delete_name {
+            if args.confirm {
+                lines.extend(book.apply_delete(spec)?);
+            } else {
+                lines.push(format!(
+                    "Delete plan: defined name {spec:?} from workbook {workbook:?}"
+                ));
+                lines.push("plan only: re-run with --confirm to record the delete".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::defined_names::save_defined_names(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded defined names at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: defined-names refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-41: headless `--consolidation` over the shared
+/// model. Exit 0, 2 refused. Adding a source row records
+/// only with --confirm; no sheet cells are written.
+fn run_consolidation(args: &Args) -> i32 {
+    let Some(target) = &args.consolidation else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::consolidation::ConsolidationBook::parse_spec(
+            target,
+            args.consolidation_function.as_deref().unwrap_or_default(),
+            args.source_rows.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        lines.extend(book.write_plan());
+        if let Some(spec) = &args.add_source_row {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                let row = crabby_office::consolidation::SourceRow::parse_spec(spec)?;
+                lines.push(format!(
+                    "Add plan: {} / {} = {} for target {target:?}",
+                    row.source, row.label, row.value
+                ));
+                lines.push("plan only: re-run with --confirm to record the row".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::consolidation::save_consolidation(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded consolidation at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: consolidation refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-41: headless `--handouts` over the shared layout
+/// model. Exit 0, 2 refused. Adding a slide records only
+/// with --confirm; nothing is rendered or printed.
+fn run_handouts(args: &Args) -> i32 {
+    let Some(deck) = &args.handouts else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::handouts::HandoutsBook::parse_spec(
+            deck,
+            args.layout.as_deref().unwrap_or_default(),
+            args.handout_slides.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_slide {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                let slide = crabby_office::handouts::HandoutSlide::parse_spec(spec)?;
+                lines.push(format!(
+                    "Add plan: slide {:?} ({} notes word(s)) in deck {deck:?}",
+                    slide.title, slide.notes_words
+                ));
+                lines.push("plan only: re-run with --confirm to record the slide".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::handouts::save_handouts(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded handouts at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: handouts refused: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -1664,6 +1934,15 @@ fn main() {
     }
     if args.subtotals.is_some() {
         std::process::exit(run_subtotals(&args));
+    }
+    if args.defined_names.is_some() {
+        std::process::exit(run_defined_names(&args));
+    }
+    if args.consolidation.is_some() {
+        std::process::exit(run_consolidation(&args));
+    }
+    if args.handouts.is_some() {
+        std::process::exit(run_handouts(&args));
     }
     if args.print_preview.is_some() || args.export_pdf.is_some() {
         std::process::exit(run_print_model(&args));
@@ -2083,6 +2362,24 @@ fn main() {
         // outline over the labelled demo rows.
         app.mode = AppMode::Sheets;
         app.begin_subtotals();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("defined-names") {
+        // Screenshot QA (Leap-41): Sheets defined-names
+        // manager over the labelled demo names.
+        app.mode = AppMode::Sheets;
+        app.begin_defined_names();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("consolidation") {
+        // Screenshot QA (Leap-41): Sheets consolidation
+        // over the labelled demo source rows.
+        app.mode = AppMode::Sheets;
+        app.begin_consolidation();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("handouts") {
+        // Screenshot QA (Leap-41): Slides handouts layout
+        // over the labelled demo deck.
+        app.mode = AppMode::Slides;
+        app.begin_handouts();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

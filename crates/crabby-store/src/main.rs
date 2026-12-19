@@ -330,6 +330,20 @@ struct App {
     addons_blocked: Option<String>,
     addons_demo: bool,
     addons_plan_armed: bool,
+    /// Update-notes diff dialog (Leap-41): recorded notes
+    /// for two versions; local only, nothing installed.
+    notes_diff_dialog: bool,
+    notes_diff_book: UpdateNotesDiffBook,
+    notes_diff_blocked: Option<String>,
+    notes_diff_demo: bool,
+    notes_diff_plan_armed: bool,
+    /// Sandbox grants dialog (Leap-41): recorded per-app
+    /// permission grants; local decisions only.
+    grants_dialog: bool,
+    grants_book: SandboxGrantsBook,
+    grants_blocked: Option<String>,
+    grants_demo: bool,
+    grants_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -621,6 +635,14 @@ impl App {
             Ok(b) => (b.unwrap_or_default(), None),
             Err(e) => (AddonsBook::default(), Some(e)),
         };
+        let (notes_diff_book, notes_diff_blocked) = match load_update_notes_diff(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (UpdateNotesDiffBook::default(), Some(e)),
+        };
+        let (grants_book, grants_blocked) = match load_sandbox_grants(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (SandboxGrantsBook::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -743,6 +765,16 @@ impl App {
             addons_blocked,
             addons_demo: false,
             addons_plan_armed: false,
+            notes_diff_dialog: false,
+            notes_diff_book,
+            notes_diff_blocked,
+            notes_diff_demo: false,
+            notes_diff_plan_armed: false,
+            grants_dialog: false,
+            grants_book,
+            grants_blocked,
+            grants_demo: false,
+            grants_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -1708,6 +1740,82 @@ impl App {
             );
             return;
         }
+        if self.notes_diff_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "notes-diff-dialog",
+                HitMeta::button(self.t("notes_diff_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "notes-diff-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("notes_diff_title"),
+                    self.notes_diff_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "notes-diff-record",
+                HitMeta::button(self.t("notes_diff_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "notes-diff-plan",
+                HitMeta::button(self.t("notes_diff_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "notes-diff-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.grants_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "grants-dialog",
+                HitMeta::button(self.t("grants_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "grants-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("grants_title"),
+                    self.grants_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "grants-record",
+                HitMeta::button(self.t("grants_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "grants-plan",
+                HitMeta::button(self.t("grants_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "grants-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -2179,6 +2287,20 @@ impl App {
                             HitMeta::button(self.t("addons_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_notes_diff {
+                        self.hits.push_semantic(
+                            btn,
+                            "notes-diff-open",
+                            HitMeta::button(self.t("notes_diff_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_grants {
+                        self.hits.push_semantic(
+                            btn,
+                            "grants-open",
+                            HitMeta::button(self.t("grants_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -2606,6 +2728,22 @@ impl App {
             }
             "addons-record" => self.addons_record_gui(),
             "addons-plan" => self.addons_plan_gui(),
+            "notes-diff-open" => self.open_notes_diff_dialog(),
+            "notes-diff-close" => {
+                self.notes_diff_dialog = false;
+                self.notes_diff_plan_armed = false;
+                self.pending_focus = Some("notes-diff-open".into());
+            }
+            "notes-diff-record" => self.notes_diff_record_gui(),
+            "notes-diff-plan" => self.notes_diff_plan_gui(),
+            "grants-open" => self.open_grants_dialog(),
+            "grants-close" => {
+                self.grants_dialog = false;
+                self.grants_plan_armed = false;
+                self.pending_focus = Some("grants-open".into());
+            }
+            "grants-record" => self.grants_record_gui(),
+            "grants-plan" => self.grants_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -2731,6 +2869,10 @@ impl App {
                     self.activate("preorder-close");
                 } else if self.addons_dialog {
                     self.activate("addons-close");
+                } else if self.notes_diff_dialog {
+                    self.activate("notes-diff-close");
+                } else if self.grants_dialog {
+                    self.activate("grants-close");
                 } else if self.wishlist_dialog {
                     self.activate("wishlist-close");
                 } else if self.batch_dialog {
@@ -5126,6 +5268,161 @@ impl App {
                 .into();
     }
 
+    fn open_notes_diff_dialog(&mut self) {
+        self.notes_diff_dialog = true;
+        self.notes_diff_plan_armed = false;
+        self.status = self.t("notes_diff_status").to_string();
+        self.pending_focus = Some("notes-diff-record".into());
+    }
+
+    fn notes_diff_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("notes_diff_note").to_string()];
+        if let Some(blocked) = &self.notes_diff_blocked {
+            lines.push(format!(
+                "Update-notes-diff file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.notes_diff_book.lines(8));
+        lines
+    }
+
+    /// Record an example feature note on the new side.
+    /// Demo refuses; nothing is downloaded or installed.
+    fn notes_diff_record_gui(&mut self) {
+        if self.notes_diff_demo {
+            self.status =
+                "Demo notes-diff preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.notes_diff_blocked {
+            self.status =
+                format!("Update-notes-diff file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let result = self
+            .notes_diff_book
+            .apply_record("feature|Panel check note")
+            .and_then(|lines| {
+                save_update_notes_diff(&self.home, &self.notes_diff_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Notes diff refused: {e}"),
+        }
+    }
+
+    /// Two-step diff summary. Demo refuses; summary only.
+    fn notes_diff_plan_gui(&mut self) {
+        if self.notes_diff_demo {
+            self.status =
+                "Demo notes-diff preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if !self.notes_diff_plan_armed {
+            self.notes_diff_plan_armed = true;
+            self.status = format!(
+                "Review the notes diff for {:?} {} -> {}, then confirm to show the summary. Local only; nothing is installed.",
+                self.notes_diff_book.app_id,
+                self.notes_diff_book.from_version,
+                self.notes_diff_book.to_version
+            );
+            return;
+        }
+        self.notes_diff_plan_armed = false;
+        self.status = self.notes_diff_book.summary();
+    }
+
+    fn seed_notes_diff_demo(&mut self) {
+        self.persisted = false;
+        self.notes_diff_demo = true;
+        self.notes_diff_book = UpdateNotesDiffBook::demo();
+        self.selected = "com.example.field-notes".into();
+        self.view = View::Detail;
+        self.open_notes_diff_dialog();
+        self.status =
+            "Demo notes-diff preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_grants_dialog(&mut self) {
+        self.grants_dialog = true;
+        self.grants_plan_armed = false;
+        self.status = self.t("grants_status").to_string();
+        self.pending_focus = Some("grants-record".into());
+    }
+
+    fn grants_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("grants_note").to_string()];
+        if let Some(blocked) = &self.grants_blocked {
+            lines.push(format!(
+                "Sandbox-grants file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.grants_book.lines(8));
+        lines
+    }
+
+    /// Request (pending) location access for the selected
+    /// app. Demo refuses; no live host grant is issued.
+    fn grants_record_gui(&mut self) {
+        if self.grants_demo {
+            self.status =
+                "Demo sandbox-grants preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.grants_blocked {
+            self.status = format!("Sandbox-grants file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("{}|location|read|pending|0", self.selected);
+        let result = self
+            .grants_book
+            .apply_record(&spec)
+            .and_then(|lines| save_sandbox_grants(&self.home, &self.grants_book).map(|_| lines));
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Sandbox grants refused: {e}"),
+        }
+    }
+
+    /// Two-step grant findings. Demo refuses; findings only.
+    fn grants_plan_gui(&mut self) {
+        if self.grants_demo {
+            self.status =
+                "Demo sandbox-grants preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if !self.grants_plan_armed {
+            self.grants_plan_armed = true;
+            self.status =
+                "Review the recorded sandbox grants, then confirm to show findings. Local decisions only; no live grant."
+                    .into();
+            return;
+        }
+        self.grants_plan_armed = false;
+        let findings = self.grants_book.findings(0);
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.grants_book.summary());
+    }
+
+    fn seed_grants_demo(&mut self) {
+        self.persisted = false;
+        self.grants_demo = true;
+        self.grants_book = SandboxGrantsBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_grants_dialog();
+        self.status =
+            "Demo sandbox-grants preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
     fn open_batch_dialog(&mut self) {
         self.batch_dialog = true;
         self.batch_pending = None;
@@ -7141,6 +7438,8 @@ struct Layout {
     detail_parental: Option<Rect>,
     detail_preorder: Option<Rect>,
     detail_addons: Option<Rect>,
+    detail_notes_diff: Option<Rect>,
+    detail_grants: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -7203,6 +7502,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_parental = None;
     let mut detail_preorder = None;
     let mut detail_addons = None;
+    let mut detail_notes_diff = None;
+    let mut detail_grants = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -7233,8 +7534,13 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_compat = Some(Rect::new(cx + 128.0, top_h() + 296.0, 220.0, 38.0));
         detail_editorial = Some(Rect::new(cx + 360.0, top_h() + 296.0, 220.0, 38.0));
         detail_parental = Some(Rect::new(cx + 592.0, top_h() + 296.0, 212.0, 38.0));
-        detail_preorder = Some(Rect::new(cx + 128.0, top_h() + 342.0, 220.0, 38.0));
-        detail_addons = Some(Rect::new(cx + 360.0, top_h() + 342.0, 220.0, 38.0));
+        // Four across at 160px inside the 804px content
+        // column: a fifth row would overlap the About /
+        // What's-new text below the header.
+        detail_preorder = Some(Rect::new(cx + 128.0, top_h() + 342.0, 160.0, 38.0));
+        detail_addons = Some(Rect::new(cx + 296.0, top_h() + 342.0, 160.0, 38.0));
+        detail_notes_diff = Some(Rect::new(cx + 464.0, top_h() + 342.0, 160.0, 38.0));
+        detail_grants = Some(Rect::new(cx + 632.0, top_h() + 342.0, 160.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -7323,6 +7629,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_parental,
         detail_preorder,
         detail_addons,
+        detail_notes_diff,
+        detail_grants,
         check_updates,
         updates_btn,
         channel_btn,
@@ -7644,6 +7952,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.addons_dialog {
         draw_addons_dialog(app, text, &mut p, w, h);
+    }
+    if app.notes_diff_dialog {
+        draw_notes_diff_dialog(app, text, &mut p, w, h);
+    }
+    if app.grants_dialog {
+        draw_grants_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -8294,6 +8608,42 @@ fn draw_addons_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         [
             (app.t("addons_record"), false),
             (app.t("addons_plan"), app.addons_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_notes_diff_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "notes_diff_title",
+        "notes_diff_note",
+        &app.notes_diff_lines(),
+        [
+            (app.t("notes_diff_record"), false),
+            (app.t("notes_diff_plan"), app.notes_diff_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_grants_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "grants_title",
+        "grants_note",
+        &app.grants_lines(),
+        [
+            (app.t("grants_record"), false),
+            (app.t("grants_plan"), app.grants_plan_armed),
             (app.t("host_close"), false),
         ],
     );
@@ -9317,6 +9667,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_addons {
         draw_button(p, text, app, btn, app.t("addons_open"), false);
     }
+    if let Some(btn) = lay.detail_notes_diff {
+        draw_button(p, text, app, btn, app.t("notes_diff_open"), false);
+    }
+    if let Some(btn) = lay.detail_grants {
+        draw_button(p, text, app, btn, app.t("grants_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -9335,8 +9691,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         );
     }
 
-    // body: about + facts + release notes
-    let mut y = header.origin.y + header.size.height + 30.0;
+    // body: about + facts + release notes. The five detail
+    // button rows run 126px past the header card, so the
+    // body starts below them instead of under the buttons.
+    let mut y = header.origin.y + header.size.height + 126.0;
     text.draw(p, app.t("about"), cx, y, 16.0, theme.text);
     y += 22.0;
     for line in text.wrap(&entry.description, 13.5, cw - 280.0, 4) {
@@ -9539,7 +9897,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -9742,6 +10100,25 @@ Usage:
                [--installed-version <version>]
                [--home <dir>] (install plan naming the
                exact base-version requirement)
+  crabby-store --update-notes-diff [--home <dir>]
+               [--notes-app <id> --from-version <v>
+               --to-version <v> --old-notes <spec>
+               --new-notes <spec>]
+               [--notes-record category|text]
+               (Leap-41 recorded release-notes diff
+               between two versions; note specs are
+               category|text;... with category
+               feature|fix|security|performance|
+               removed|other; backwards versions and
+               duplicates refuse; nothing installed)
+  crabby-store --sandbox-grants [--home <dir>]
+               [--grant-record <spec>]
+               [--grants-as-of <day>]
+               (Leap-41 recorded per-app sandbox
+               grants; spec app-id|permission|scope|
+               state|expires-day; illegal transitions
+               refuse; local decisions only, no live
+               host grant is issued or revoked)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -11772,6 +12149,71 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+
+        if has("--update-notes-diff") || has("--notes-record") {
+            // Leap-41: recorded update-notes diff; local
+            // only, nothing downloaded or installed.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = if let Some(app_id) = arg_value(args, "--notes-app") {
+                let from = arg_value(args, "--from-version")
+                    .ok_or("--notes-app needs --from-version <v>")?;
+                let to =
+                    arg_value(args, "--to-version").ok_or("--notes-app needs --to-version <v>")?;
+                UpdateNotesDiffBook::parse_spec(
+                    app_id,
+                    from,
+                    to,
+                    arg_value(args, "--old-notes").unwrap_or(""),
+                    arg_value(args, "--new-notes").unwrap_or(""),
+                )?
+            } else {
+                load_update_notes_diff(&home)?.unwrap_or_default()
+            };
+            if let Some(spec) = arg_value(args, "--notes-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_update_notes_diff(&home, &book)?;
+                println!(
+                    "recorded update notes diff at {}",
+                    update_notes_diff_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--sandbox-grants") || has("--grant-record") {
+            // Leap-41: recorded sandbox grants; local
+            // decisions only, no live host grant.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_sandbox_grants(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--grant-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_sandbox_grants(&home, &book)?;
+                println!(
+                    "recorded sandbox grants at {}",
+                    sandbox_grants_path(&home).display()
+                );
+            }
+            let today_day: u64 = match arg_value(args, "--grants-as-of") {
+                Some(day) => day
+                    .parse()
+                    .map_err(|_| format!("--grants-as-of wants a day number, got {day:?}"))?,
+                None => 0,
+            };
+            for line in book.lines_as_of(today_day, 128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -12379,6 +12821,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--addon-own",
         "--addons-quote",
         "--addon-plan",
+        "--update-notes-diff",
+        "--notes-record",
+        "--sandbox-grants",
+        "--grant-record",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -12471,6 +12917,8 @@ fn main() {
                     Some("parental") => View::Detail,
                     Some("preorder") => View::Detail,
                     Some("addons") => View::Detail,
+                    Some("notes-diff") => View::Detail,
+                    Some("grants") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -12689,6 +13137,16 @@ fn main() {
         // Labeled demo fixture with the addons dialog
         // up; recording refuses, nothing persists.
         app.seed_addons_demo();
+    }
+    if args.iter().any(|a| a == "notes-diff") {
+        // Labeled demo fixture with the notes-diff dialog
+        // up; recording refuses, nothing persists.
+        app.seed_notes_diff_demo();
+    }
+    if args.iter().any(|a| a == "grants") {
+        // Labeled demo fixture with the sandbox-grants
+        // dialog up; recording refuses, nothing persists.
+        app.seed_grants_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -14662,6 +15120,53 @@ mod gui_wiring_tests {
         app.compat_record_gui();
         assert!(app.status.contains("unknown"), "{}", app.status);
         assert!(!compat_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap41_notes_diff_and_grants_dialogs_demo_refuse_and_verdicts() {
+        let (mut app, dir) = a11y_app("leap41-notes-grants");
+        app.seed_notes_diff_demo();
+        assert!(app.notes_diff_dialog);
+        assert_eq!(app.notes_diff_book.added().len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"notes-diff-dialog"), "{ids:?}");
+        assert!(ids.contains(&"notes-diff-plan"), "{ids:?}");
+        app.activate("notes-diff-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!update_notes_diff_path(&dir).exists());
+        app.activate("notes-diff-close");
+        assert!(!app.notes_diff_dialog);
+        // Real diff summary: two-step.
+        app.notes_diff_demo = false;
+        app.notes_diff_book = UpdateNotesDiffBook::demo();
+        app.notes_diff_plan_gui();
+        assert!(app.notes_diff_plan_armed);
+        app.notes_diff_plan_gui();
+        assert!(app.status.contains("+3 -2 =1"), "{}", app.status);
+        assert!(!update_notes_diff_path(&dir).exists());
+
+        app.seed_grants_demo();
+        assert!(app.grants_dialog);
+        assert_eq!(app.grants_book.grants.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"grants-dialog"), "{ids:?}");
+        assert!(ids.contains(&"grants-plan"), "{ids:?}");
+        app.activate("grants-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!sandbox_grants_path(&dir).exists());
+        app.activate("grants-close");
+        assert!(!app.grants_dialog);
+        // Real findings: two-step, pending named first.
+        app.grants_demo = false;
+        app.grants_book = SandboxGrantsBook::demo();
+        app.grants_plan_gui();
+        assert!(app.grants_plan_armed);
+        app.grants_plan_gui();
+        assert!(app.status.contains("sensitive:"), "{}", app.status);
+        assert!(!sandbox_grants_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

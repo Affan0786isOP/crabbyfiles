@@ -8,6 +8,42 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-41, chief/bos-next26)
+
+- Office: defined-names manager (scope/use counts,
+  unused/overlap/large-range audit, guarded delete plan
+  over the existing sheet name model), data consolidation
+  (combine recorded source rows by label, coverage
+  findings, write-to-target plan) and slide handouts
+  (slides-per-page layout, notes lines, preview page
+  plan, readiness findings) — shared models + GUI panels
+  + CLI + bus verbs + i18n. Still open: OOXML/ODF interop
+  for defined-name/consolidation/handout parts, real GUI
+  data sources instead of demo seeds, actual handout
+  rendering/printing, live-host bus grants,
+  Windows/macOS/high-DPI/screen-reader proof, es/fr/de
+  native review. Slide master editor and print titles
+  remain candidates (export emits a fixed master; no
+  print-title rows/columns surface yet).
+- Backup: encryption audit (recorded posture, weak-
+  algorithm/key-age/coverage/verification findings, score,
+  remediation plan) — health dialog + CLI + bus verbs +
+  i18n. Still open: daemon/service enforcement, real
+  targets/restores and re-encryption/rotation execution,
+  live-host bus grants, hardware/screen-reader proof,
+  native review.
+- Store: update-notes diff (added/removed/unchanged,
+  security highlighting) and sandbox grants (legal
+  transitions, expiry/sensitive findings) — detail
+  dialogs + CLI + bus verbs + i18n. Still open:
+  production Store server/signing/checkout, live-host bus
+  grants and sandbox enforcement, hardware/screen-reader
+  proof, native review. Developer responses to reviews
+  remain a candidate.
+- Catalog pin 850 -> 862 measured (+12 Leap-41 verbs,
+  sensitive reads, confirmation-gated writes with approver
+  plans naming exact targets); gallery 2316 -> 2334 exact.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-40, chief/bos-next25)
 
 - Office: readability + writing goals (Flesch ease/grade,

@@ -419,6 +419,50 @@ pub enum OfficeAction {
         outline: String,
         group: String,
     },
+    /// Leap-41 defined-names manager (read): recorded
+    /// names, scope, use counts and audit findings. No
+    /// sheet cells or formulas are read or rewritten.
+    DefinedNamesList {
+        workbook: String,
+        entries: String,
+    },
+    /// Leap-41 defined-names manager (write): record one
+    /// name spec in the manager model.
+    DefinedNamesRecord {
+        workbook: String,
+        entries: String,
+        entry: String,
+    },
+    /// Leap-41 consolidation (read): recorded source rows
+    /// combined by label plus coverage and write plan.
+    ConsolidationList {
+        target: String,
+        function: String,
+        rows: String,
+    },
+    /// Leap-41 consolidation (write): record one source
+    /// row spec in the recorded model.
+    ConsolidationRecord {
+        target: String,
+        function: String,
+        rows: String,
+        row: String,
+    },
+    /// Leap-41 handouts (read): recorded layout, preview
+    /// page plan and readiness findings. Nothing printed.
+    HandoutsList {
+        deck: String,
+        layout: String,
+        slides: String,
+    },
+    /// Leap-41 handouts (write): record one slide spec in
+    /// the recorded layout model.
+    HandoutsRecord {
+        deck: String,
+        layout: String,
+        slides: String,
+        slide: String,
+    },
 }
 
 impl OfficeAction {
@@ -449,6 +493,9 @@ impl OfficeAction {
                 | Self::AutocorrectAdd { .. }
                 | Self::ReadabilityRecord { .. }
                 | Self::SubtotalsRecord { .. }
+                | Self::DefinedNamesRecord { .. }
+                | Self::ConsolidationRecord { .. }
+                | Self::HandoutsRecord { .. }
         )
     }
 
@@ -509,6 +556,12 @@ impl OfficeAction {
             Self::ReadabilityRecord { .. } => "writer.readability_record",
             Self::SubtotalsList { .. } => "sheets.subtotals",
             Self::SubtotalsRecord { .. } => "sheets.subtotals_record",
+            Self::DefinedNamesList { .. } => "sheets.defined_names",
+            Self::DefinedNamesRecord { .. } => "sheets.defined_names_record",
+            Self::ConsolidationList { .. } => "sheets.consolidation",
+            Self::ConsolidationRecord { .. } => "sheets.consolidation_record",
+            Self::HandoutsList { .. } => "slides.handouts",
+            Self::HandoutsRecord { .. } => "slides.handouts_record",
         }
     }
 }
@@ -1314,6 +1367,79 @@ impl OfficeAgent {
                 let mut book =
                     crate::subtotals::SubtotalsBook::parse_spec(sheet, function, rows, outline)?;
                 let lines = book.apply_add_outline(group)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::DefinedNamesList { workbook, entries } => {
+                bounded(workbook)?;
+                bounded(entries)?;
+                let book = crate::defined_names::DefinedNamesBook::parse_spec(workbook, entries)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::DefinedNamesRecord {
+                workbook,
+                entries,
+                entry,
+            } => {
+                bounded(workbook)?;
+                bounded(entries)?;
+                bounded(entry)?;
+                let mut book =
+                    crate::defined_names::DefinedNamesBook::parse_spec(workbook, entries)?;
+                let lines = book.apply_record(entry)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::ConsolidationList {
+                target,
+                function,
+                rows,
+            } => {
+                bounded(target)?;
+                bounded(function)?;
+                bounded(rows)?;
+                let book =
+                    crate::consolidation::ConsolidationBook::parse_spec(target, function, rows)?;
+                let mut lines = book.lines(50);
+                lines.extend(book.write_plan());
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::ConsolidationRecord {
+                target,
+                function,
+                rows,
+                row,
+            } => {
+                bounded(target)?;
+                bounded(function)?;
+                bounded(rows)?;
+                bounded(row)?;
+                let mut book =
+                    crate::consolidation::ConsolidationBook::parse_spec(target, function, rows)?;
+                let lines = book.apply_record(row)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::HandoutsList {
+                deck,
+                layout,
+                slides,
+            } => {
+                bounded(deck)?;
+                bounded(layout)?;
+                bounded(slides)?;
+                let book = crate::handouts::HandoutsBook::parse_spec(deck, layout, slides)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::HandoutsRecord {
+                deck,
+                layout,
+                slides,
+                slide,
+            } => {
+                bounded(deck)?;
+                bounded(layout)?;
+                bounded(slides)?;
+                bounded(slide)?;
+                let mut book = crate::handouts::HandoutsBook::parse_spec(deck, layout, slides)?;
+                let lines = book.apply_record(slide)?;
                 Ok(lines.join("\n"))
             }
             OfficeAction::MailMergePreview {

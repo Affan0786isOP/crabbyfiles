@@ -2784,6 +2784,20 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "encryption_audit_plan",
+                "Recorded encryption posture audit for a job directory (algorithm, key age, coverage, severity findings, score, remediation plan); recorded facts only, no key material stored and nothing re-encrypted",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "encryption_audit_record",
+                "Record one encryption posture entry (job|algorithm|key-bits|key-age-days|coverage-pct|last-verified-day|enabled) in the job directory; secret material and inconsistent facts refuse, nothing is re-encrypted",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
                 self.permissions.can_read,
@@ -3785,6 +3799,60 @@ impl AgentApi {
             format!("Recorded {line}"),
             book.summary(),
             "Recorded facts only: nothing was mounted, written or ejected.".into(),
+        ])
+    }
+
+    /// Encryption posture audit (Leap-41). Read-only;
+    /// day 0 skips day checks and says so.
+    pub fn encryption_audit_plan(
+        &mut self,
+        job_id: &str,
+        today_day: u64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("encryption_audit_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_encryption_audit(&job.job_dir())?.unwrap_or_default();
+        let mut lines = book.lines_as_of(today_day, 50);
+        lines.extend(book.remediation_plan(today_day));
+        self.log(
+            now,
+            "encryption_audit_plan",
+            format!("read encryption audit for job {job_id}"),
+            true,
+            "recorded facts only; nothing re-encrypted",
+        );
+        Ok(lines)
+    }
+
+    /// Record one encryption posture entry (Leap-41;
+    /// control + confirmation). No key material accepted.
+    pub fn encryption_audit_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("encryption_audit_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let entry = crate::AuditEntry::parse_spec(entry_spec)?;
+        let mut book = crate::load_encryption_audit(&job.job_dir())?.unwrap_or_default();
+        let line = book.record(entry)?;
+        crate::save_encryption_audit(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save encryption audit: {e}"))?;
+        self.log(
+            now,
+            "encryption_audit_record",
+            format!("recorded encryption posture for job {job_id}: {line}"),
+            true,
+            "facts recorded only; nothing re-encrypted",
+        );
+        Ok(vec![
+            format!("Recorded {line}"),
+            book.summary(),
+            "Recorded facts only: no key material was accepted and nothing was re-encrypted."
+                .into(),
         ])
     }
 

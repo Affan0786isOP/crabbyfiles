@@ -13,9 +13,12 @@ use ui::ThemeKind;
 use crate::autocorrect::{AutocorrectBook, AutocorrectEntry};
 use crate::bibliography::Bibliography;
 use crate::chart::{analyse_chart, series_from_sheet, ChartReport, ChartSpec};
+use crate::consolidation::ConsolidationBook;
+use crate::defined_names::DefinedNamesBook;
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::external_links::ExternalLinks;
 use crate::figures_index::FiguresIndex;
+use crate::handouts::HandoutsBook;
 use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
 use crate::inspector::{DocumentInspector, InspectorCategory};
@@ -232,6 +235,18 @@ pub struct OfficeApp {
     /// rows/groups + insert plan. Demo refuses.
     pub subtotals_panel: Option<SubtotalsBook>,
     pub subtotals_pending_add: bool,
+    /// Sheets defined-names manager (Leap-41): recorded
+    /// names + audit. Demo refuses to record.
+    pub defined_names_panel: Option<DefinedNamesBook>,
+    pub defined_names_pending_record: bool,
+    /// Sheets consolidation (Leap-41): recorded source
+    /// rows + write plan. Demo refuses to record.
+    pub consolidation_panel: Option<ConsolidationBook>,
+    pub consolidation_pending_record: bool,
+    /// Slides handouts (Leap-41): recorded layout + page
+    /// plan preview. Demo refuses to record.
+    pub handouts_panel: Option<HandoutsBook>,
+    pub handouts_pending_record: bool,
 }
 
 /// State behind the mail-merge modal.
@@ -342,6 +357,12 @@ impl OfficeApp {
             readability_pending_record: false,
             subtotals_panel: None,
             subtotals_pending_add: false,
+            defined_names_panel: None,
+            defined_names_pending_record: false,
+            consolidation_panel: None,
+            consolidation_pending_record: false,
+            handouts_panel: None,
+            handouts_pending_record: false,
         }
     }
 
@@ -753,6 +774,15 @@ impl OfficeApp {
         } else if self.subtotals_panel.take().is_some() {
             self.subtotals_pending_add = false;
             self.status = "Subtotals closed. Sheet unchanged.".into();
+        } else if self.defined_names_panel.take().is_some() {
+            self.defined_names_pending_record = false;
+            self.status = "Defined names closed. Sheet unchanged.".into();
+        } else if self.consolidation_panel.take().is_some() {
+            self.consolidation_pending_record = false;
+            self.status = "Consolidation closed. Sheet unchanged.".into();
+        } else if self.handouts_panel.take().is_some() {
+            self.handouts_pending_record = false;
+            self.status = "Handouts closed. Deck unchanged; nothing printed.".into();
         } else if self.whatif_panel.take().is_some() {
             self.whatif_pending_apply = false;
             self.status = "What-if closed. Sheet unchanged.".into();
@@ -2279,6 +2309,170 @@ impl OfficeApp {
         }
     }
 
+    /// Sheets Formulas > Names (Leap-41): defined-names
+    /// manager over the shared recorded model. Seeds
+    /// labelled demo data; real data via CLI/agent.
+    pub fn begin_defined_names(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("defined_names.none").into();
+            return;
+        }
+        self.defined_names_panel = Some(DefinedNamesBook::demo());
+        self.defined_names_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("defined_names.title"),
+            if self.demo {
+                "(demo names)"
+            } else {
+                "(demo names; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn defined_names_lines(&self) -> Vec<String> {
+        match &self.defined_names_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of a WestTotal name. Demo refuses
+    /// and persists nothing; duplicates refuse.
+    pub fn apply_defined_names_record(&mut self) {
+        if self.demo {
+            self.status = "Demo defined-names preview (in-memory only): recording is disabled and nothing persists".into();
+            return;
+        }
+        let Some(book) = &mut self.defined_names_panel else {
+            return;
+        };
+        if !self.defined_names_pending_record {
+            self.defined_names_pending_record = true;
+            self.status = format!(
+                "Review: record WestTotal = Sales!B14 (workbook scope) in {:?}. Then confirm.",
+                book.workbook
+            );
+            return;
+        }
+        self.defined_names_pending_record = false;
+        match book.apply_record("WestTotal|Sales|B14|workbook|1|panel check") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Defined names refused: {e}"),
+        }
+    }
+
+    /// Sheets Formulas > Consolidate (Leap-41): recorded
+    /// source rows over the shared model.
+    pub fn begin_consolidation(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("consolidation.none").into();
+            return;
+        }
+        self.consolidation_panel = Some(ConsolidationBook::demo());
+        self.consolidation_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("consolidation.title"),
+            if self.demo {
+                "(demo rows)"
+            } else {
+                "(demo rows; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn consolidation_lines(&self) -> Vec<String> {
+        match &self.consolidation_panel {
+            Some(book) => {
+                let mut lines = book.lines(4);
+                lines.extend(book.write_plan().into_iter().take(4));
+                lines
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of the missing West Costs row.
+    /// Demo refuses; duplicates refuse; nothing is written
+    /// to any sheet.
+    pub fn apply_consolidation_record(&mut self) {
+        if self.demo {
+            self.status = "Demo consolidation preview (in-memory only): recording is disabled and nothing persists".into();
+            return;
+        }
+        let Some(book) = &mut self.consolidation_panel else {
+            return;
+        };
+        if !self.consolidation_pending_record {
+            self.consolidation_pending_record = true;
+            self.status = format!(
+                "Review: record West / Costs = 300 for target {:?}. Then confirm.",
+                book.target
+            );
+            return;
+        }
+        self.consolidation_pending_record = false;
+        match book.apply_record("West|Costs|300") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Consolidation refused: {e}"),
+        }
+    }
+
+    /// Slides Show > Handouts (Leap-41): recorded layout
+    /// over the shared model; preview page plan only.
+    pub fn begin_handouts(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("handouts.none").into();
+            return;
+        }
+        self.handouts_panel = Some(HandoutsBook::demo());
+        self.handouts_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("handouts.title"),
+            if self.demo {
+                "(demo deck)"
+            } else {
+                "(demo deck; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn handouts_lines(&self) -> Vec<String> {
+        match &self.handouts_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of an Appendix slide. Demo refuses
+    /// and persists/prints nothing.
+    pub fn apply_handouts_record(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo handouts preview (in-memory only): recording is disabled and nothing persists or prints"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.handouts_panel else {
+            return;
+        };
+        if !self.handouts_pending_record {
+            self.handouts_pending_record = true;
+            self.status = format!(
+                "Review: record slide Appendix (30 notes words) in deck {:?}. Then confirm.",
+                book.deck
+            );
+            return;
+        }
+        self.handouts_pending_record = false;
+        match book.apply_record("Appendix|30") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Handouts refused: {e}"),
+        }
+    }
+
     /// Writer Insert > Contents: insert a generated table of
     /// contents after the current paragraph (one undo step).
     /// No headings is an honest no-op, never an empty shell.
@@ -3109,6 +3303,21 @@ impl OfficeApp {
         {
             return;
         }
+        if self.defined_names_panel.is_some()
+            && !matches!(id, "act:defined-names-close" | "act:defined-names-record")
+        {
+            return;
+        }
+        if self.consolidation_panel.is_some()
+            && !matches!(id, "act:consolidation-close" | "act:consolidation-record")
+        {
+            return;
+        }
+        if self.handouts_panel.is_some()
+            && !matches!(id, "act:handouts-close" | "act:handouts-record")
+        {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -3657,6 +3866,15 @@ impl OfficeApp {
             (AppMode::Sheets, "subtotals") => self.begin_subtotals(),
             (_, "subtotals-close") => self.escape(),
             (_, "subtotals-add") => self.apply_subtotals_add(),
+            (AppMode::Sheets, "defined-names") => self.begin_defined_names(),
+            (_, "defined-names-close") => self.escape(),
+            (_, "defined-names-record") => self.apply_defined_names_record(),
+            (AppMode::Sheets, "consolidation") => self.begin_consolidation(),
+            (_, "consolidation-close") => self.escape(),
+            (_, "consolidation-record") => self.apply_consolidation_record(),
+            (AppMode::Slides, "handouts") => self.begin_handouts(),
+            (_, "handouts-close") => self.escape(),
+            (_, "handouts-record") => self.apply_handouts_record(),
             (AppMode::Sheets, "what-if") => self.begin_what_if(),
             (_, "whatif-close") => self.escape(),
             (_, "whatif-cycle") => self.cycle_what_if(),
@@ -3885,6 +4103,9 @@ impl OfficeApp {
             || self.autocorrect_panel.is_some()
             || self.readability_panel.is_some()
             || self.subtotals_panel.is_some()
+            || self.defined_names_panel.is_some()
+            || self.consolidation_panel.is_some()
+            || self.handouts_panel.is_some()
         {
             return;
         }
@@ -3986,6 +4207,9 @@ impl OfficeApp {
             || self.autocorrect_panel.is_some()
             || self.readability_panel.is_some()
             || self.subtotals_panel.is_some()
+            || self.defined_names_panel.is_some()
+            || self.consolidation_panel.is_some()
+            || self.handouts_panel.is_some()
         {
             return;
         }
@@ -4499,7 +4723,6 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:sum", "AutoSum", "sum"),
                     b("act:recalc", "Recalc", "recalc"),
-                    b("act:subtotals", "Subtotals", "sum"),
                 ],
             },
         ],
@@ -4509,6 +4732,9 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:sum", "AutoSum", "sum"),
                     b("act:recalc", "Recalc", "recalc"),
+                    b("act:subtotals", "Subtotals", "sum"),
+                    b("act:defined-names", "Names", "contents"),
+                    b("act:consolidation", "Consolidate", "merge"),
                 ],
             },
             RibbonGroup {
@@ -4579,6 +4805,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:from-start", "From start", "play"),
                     b("act:present", "Present", "play"),
                     b("act:timing", "Timing", "timing"),
+                    b("act:handouts", "Handouts", "contents"),
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
                     b("act:undo", "Undo", "undo"),
@@ -5419,11 +5646,17 @@ fn draw_ribbon(
     let mut gx = panel.x() + 14.0;
     for (gi, group) in groups.iter().enumerate() {
         let group_w = group.buttons.len() as f32 * 62.0;
-        if gx + group_w > panel.right() - 12.0 {
+        if gx > panel.right() - 12.0 {
             break;
         }
+        // Partial groups still draw the buttons that fit:
+        // dropping a whole group hid Data actions (Freeze)
+        // once the Formulas group grew.
         for (bi, btn) in group.buttons.iter().enumerate() {
             let r = Rect::new(gx + bi as f32 * 62.0, gy, 58.0, 52.0);
+            if r.right() > panel.right() - 12.0 {
+                continue;
+            }
             if r.contains(app.hover) {
                 p.rounded_rect(r, 9.0, pal.hover);
                 p.border(r, 9.0, 1.0, pal.border);
@@ -9380,6 +9613,105 @@ fn draw_subtotals_overlay(
     );
 }
 
+fn draw_defined_names_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.defined_names_panel.is_none() {
+        return;
+    }
+    let lines = app.defined_names_lines();
+    let record = app.locale.t("defined_names.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "defined_names.title",
+        "defined_names.note",
+        &lines,
+        "defined-names-summary",
+        &[
+            ("act:defined-names-record", &record),
+            ("act:defined-names-close", "Close"),
+        ],
+    );
+}
+
+fn draw_consolidation_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.consolidation_panel.is_none() {
+        return;
+    }
+    let lines = app.consolidation_lines();
+    let record = app.locale.t("consolidation.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "consolidation.title",
+        "consolidation.note",
+        &lines,
+        "consolidation-summary",
+        &[
+            ("act:consolidation-record", &record),
+            ("act:consolidation-close", "Close"),
+        ],
+    );
+}
+
+fn draw_handouts_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.handouts_panel.is_none() {
+        return;
+    }
+    let lines = app.handouts_lines();
+    let record = app.locale.t("handouts.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "handouts.title",
+        "handouts.note",
+        &lines,
+        "handouts-summary",
+        &[
+            ("act:handouts-record", &record),
+            ("act:handouts-close", "Close"),
+        ],
+    );
+}
+
 fn draw_print_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -9588,6 +9920,9 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_autocorrect_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_readability_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_subtotals_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_defined_names_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_consolidation_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_handouts_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -9819,6 +10154,73 @@ mod tests {
     }
 
     #[test]
+    fn leap41_names_consolidation_handouts_panels_demo_refuse_real_apply() {
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        sheets.activate("act:defined-names");
+        assert!(sheets.defined_names_panel.is_some());
+        assert!(sheets
+            .defined_names_lines()
+            .join("\n")
+            .contains("unused: OldPromo"));
+        sheets.activate("act:defined-names-record");
+        assert!(
+            sheets.status.contains("in-memory only"),
+            "{}",
+            sheets.status
+        );
+        assert_eq!(
+            sheets.defined_names_panel.as_ref().unwrap().entries.len(),
+            4
+        );
+        sheets.activate("act:defined-names-close");
+        assert!(sheets.defined_names_panel.is_none());
+        sheets.activate("act:consolidation");
+        assert!(sheets.consolidation_panel.is_some());
+        assert!(sheets
+            .consolidation_lines()
+            .join("\n")
+            .contains("Revenue sum = 2740"));
+        sheets.activate("act:consolidation-record");
+        assert!(
+            sheets.status.contains("in-memory only"),
+            "{}",
+            sheets.status
+        );
+        sheets.activate("act:consolidation-close");
+        assert!(sheets.consolidation_panel.is_none());
+        let mut slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, true);
+        slides.activate("act:handouts");
+        assert!(slides.handouts_panel.is_some());
+        assert!(slides.handouts_lines().join("\n").contains("page 1:"));
+        slides.activate("act:handouts-record");
+        assert!(
+            slides.status.contains("in-memory only"),
+            "{}",
+            slides.status
+        );
+        slides.activate("act:handouts-close");
+        assert!(slides.handouts_panel.is_none());
+        // Real app: two-step records apply in the model.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        real.begin_defined_names();
+        real.apply_defined_names_record();
+        assert!(real.defined_names_pending_record);
+        real.apply_defined_names_record();
+        assert_eq!(real.defined_names_panel.as_ref().unwrap().entries.len(), 5);
+        real.escape();
+        real.begin_consolidation();
+        real.apply_consolidation_record();
+        real.apply_consolidation_record();
+        assert_eq!(real.consolidation_panel.as_ref().unwrap().rows.len(), 6);
+        real.escape();
+        let mut real_slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, false);
+        real_slides.begin_handouts();
+        real_slides.apply_handouts_record();
+        real_slides.apply_handouts_record();
+        assert_eq!(real_slides.handouts_panel.as_ref().unwrap().slides.len(), 6);
+    }
+
+    #[test]
     fn leap40_readability_and_subtotals_panels_demo_refuse_real_apply() {
         let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
         app.activate("act:readability");
@@ -9838,7 +10240,7 @@ mod tests {
         assert!(sheets
             .subtotals_lines()
             .join("\n")
-            .contains("Grand sum = 5065"));
+            .contains("insert grand sum = 5065"));
         sheets.activate("act:subtotals-add");
         assert!(
             sheets.status.contains("in-memory only"),

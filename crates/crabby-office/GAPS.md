@@ -851,3 +851,15 @@ What does **not** exist — no compatibility is claimed:
   hidden or rewritten; outline collapse is a model plan).
   The GUI panels seed labelled demo data (real
   text/rows arrive via CLI/agent).
+
+- Leap-41 defined-names manager, data consolidation and
+  slide handouts are recorded models (0600 sidecars):
+  the manager audits recorded names over the existing
+  sheet name model but rewrites no cells/formulas,
+  consolidation combines recorded rows and writes no
+  target cells, and handouts are a layout/page-plan
+  preview (nothing rendered, printed or exported; no
+  OOXML/ODF extraction for any of the three). The GUI
+  panels seed labelled demo data (real entries/rows/
+  slides arrive via CLI/agent). Slide master editing and
+  print titles remain open.

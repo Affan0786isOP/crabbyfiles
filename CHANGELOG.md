@@ -7,6 +7,72 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-41 (2026-12-19)
+- **Office defined-names manager**: manager/audit surface
+  over recorded defined names (sheet, reference validated
+  against the grid, workbook/sheet scope, recorded use
+  count, comment) with unused, overlap and large-range
+  findings and a guarded delete plan (in-use names refuse
+  without `force:`), behind the Sheets Formulas "Names"
+  panel, `--defined-names` CLI (`--add-name`/`--delete-name`
+  plan unless `--confirm`, `--save-sidecar`) and
+  `office.sheets_defined_names{,_record}`. The sheet model
+  already defined/deleted/renamed names and the inspector
+  showed chips; this adds the missing manager layer.
+  Recorded model only: no cells or formulas are rewritten.
+- **Office data consolidation**: recorded source rows
+  combined by label across sources (sum/count/average/
+  min/max) with per-label source coverage, missing-source
+  findings and a write-to-target plan naming exact cells,
+  behind the Sheets Formulas "Consolidate" panel,
+  `--consolidation` CLI and
+  `office.sheets_consolidation{,_record}`. No sheet cells
+  are read or written.
+- **Office slide handouts**: recorded handout layout
+  (slides per page 1/2/3/4/6/9, ruled notes lines, header/
+  footer, slide titles with notes word counts) with a
+  preview page plan and print-readiness findings, behind
+  the Slides Show "Handouts" panel, `--handouts` CLI and
+  `office.slides_handouts{,_record}`. Nothing is rendered,
+  printed or exported.
+- **Backup encryption audit**: recorded encryption posture
+  per job (algorithm incl. weak des/3des/rc4 detection,
+  key size consistency, key age, coverage percent, last
+  verified day, enabled) with severity findings, a posture
+  score and a remediation plan, behind the health dialog,
+  `--encryption-audit` CLI (`--audit-add`, `--audit-as-of`)
+  and `backup.encryption_audit_{plan,record}`. Recorded
+  facts only: no key material is accepted or stored and
+  nothing is re-encrypted or probed.
+- **Store update-notes diff**: recorded release notes for
+  two versions (category + text) with added/removed/
+  unchanged diff and security-note highlighting; backwards
+  versions and duplicates refuse, behind the detail-view
+  dialog, `--update-notes-diff` CLI and
+  `store.update_notes_diff_{list,record}`. Local only: no
+  server is asked and no update is installed.
+- **Store sandbox grants**: recorded per-app permission
+  grants (filesystem/network/camera/microphone/location/
+  contacts/notifications/clipboard/background, scope,
+  granted/denied/pending/revoked legal transitions, expiry
+  day) with expired, over-scoped-sensitive and pending
+  findings, behind the detail-view dialog,
+  `--sandbox-grants` CLI and
+  `store.sandbox_grants_{list,record}`. Local decisions
+  only: no live host grant is issued or revoked.
+- All six: strict atomic 0600 sidecars
+  (`defined-names.txt`, `consolidation.txt`,
+  `handouts.txt`, `encryption-audit.txt`,
+  `update-notes-diff.txt`, `sandbox-grants.txt`;
+  symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 850 -> 862 measured (+12
+  Leap-41 verbs, sensitive reads, confirmation-gated
+  writes with approver plans naming exact targets).
+  Gallery 2316 -> 2334 exact.
+
 ### Backup + Office + Store Leap-40 (2026-12-19)
 - **Office readability + writing goals**: recorded word
   goal, target grade and progress snapshots (counts only,

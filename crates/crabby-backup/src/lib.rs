@@ -260,6 +260,7 @@ pub use signing::{
     SIGNATURE_NAME,
 };
 pub mod backup_set;
+pub mod encryption_audit;
 pub mod hooks;
 pub mod job_deps;
 pub mod job_templates;
@@ -276,6 +277,10 @@ pub mod zone_tick;
 pub use backup_set::{
     backup_sets_path, load_backup_sets, save_backup_sets, BackupSet, BackupSets, ConflictStrategy,
     SetJob,
+};
+pub use encryption_audit::{
+    encryption_audit_path, load_encryption_audit, save_encryption_audit, Algorithm, AuditEntry,
+    EncryptionAuditBook,
 };
 pub use hooks::{hooks_path, load_hooks, save_hooks, Hook, HookFailure, HookPhase, HooksBook};
 pub use job_deps::{
@@ -5624,6 +5629,15 @@ pub struct Args {
     pub media_add: Option<String>,
     pub media_next: Option<String>,
     pub media_transition: Option<String>,
+    /// `--encryption-audit <dir>` (Leap-41): list recorded
+    /// encryption posture + findings; with
+    /// `--audit-add <spec>` record one entry, with
+    /// `--audit-as-of <day>` include day checks and the
+    /// remediation plan. Recorded facts only: no key
+    /// material is accepted and nothing is re-encrypted.
+    pub encryption_audit: Option<String>,
+    pub audit_add: Option<String>,
+    pub audit_as_of: Option<String>,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -6321,7 +6335,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--media-rotation"
             | "--media-add"
             | "--media-next"
-            | "--media-transition" => {
+            | "--media-transition"
+            | "--encryption-audit"
+            | "--audit-add"
+            | "--audit-as-of" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6370,6 +6387,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--media-add" => a.media_add = Some(v),
                     "--media-next" => a.media_next = Some(v),
                     "--media-transition" => a.media_transition = Some(v),
+                    "--encryption-audit" => a.encryption_audit = Some(v),
+                    "--audit-add" => a.audit_add = Some(v),
+                    "--audit-as-of" => a.audit_as_of = Some(v),
                     "--window-bytes" => {
                         a.window_bytes = Some(v.parse().map_err(|_| {
                             BackupError::Invalid(format!(
@@ -6637,6 +6657,17 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         }
         crate::media_rotation::MediaState::parse(state).map_err(BackupError::Invalid)?;
     }
+    if a.encryption_audit.is_none() && (a.audit_add.is_some() || a.audit_as_of.is_some()) {
+        return invalid("--audit-add/--audit-as-of need --encryption-audit <dir>");
+    }
+    if let Some(spec) = &a.audit_add {
+        crate::encryption_audit::AuditEntry::parse_spec(spec).map_err(BackupError::Invalid)?;
+    }
+    if let Some(day) = &a.audit_as_of {
+        day.parse::<u64>().map_err(|_| {
+            BackupError::Invalid(format!("--audit-as-of wants a day number, got {day:?}"))
+        })?;
+    }
     if let Some(spec) = &a.target_record {
         crate::target_health::parse_target_spec(spec).map_err(BackupError::Invalid)?;
     }
@@ -6742,7 +6773,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation|encryption-audit picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -6902,6 +6933,19 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    first, offsite-due warnings). Recorded
                    facts only: no drive is probed and
                    nothing is mounted or ejected
+  --encryption-audit <dir> [--audit-add <spec>]
+                   [--audit-as-of <day>]
+                   Recorded encryption posture audit
+                   (Leap-41). Spec: job|algorithm|
+                   key-bits|key-age-days|coverage-pct|
+                   last-verified-day|enabled (algorithm
+                   none|aes-128|aes-256|chacha20-
+                   poly1305|xchacha20-poly1305|des|
+                   3des|rc4). --audit-add records one
+                   entry; --audit-as-of adds day checks
+                   plus the remediation plan. Recorded
+                   facts only: no key material is
+                   accepted and nothing is re-encrypted
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]

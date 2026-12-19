@@ -2340,6 +2340,89 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-41 defined-names/consolidation/handouts/encryption-audit/notes-diff/sandbox-grants (2026-12-19, chief/bos-next26)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 293 lib + 3
+      bins, crabby-backup 311 lib + 27 bins, crabby-store
+      247 lib + 40 bins, all passing. New tests: 3 model
+      tests per surface (18) + Office panel test + Store
+      dialog test. Catalog pin measured 862 from the pin
+      test failure output (left 862, right 850), pin
+      updated with reason, pin test re-run passing.
+      p1_registry: 13 passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan);
+      all six Leap-41 p1 verbs present on both sides.
+      Not chased (other lanes).
+- [x] Re-run disclosures: Office first run 292 lib
+      passed + 1 failed on the pre-existing Leap-40
+      subtotals assertion expecting "Grand sum = 5065"
+      where subtotals_lines() truncates the plan to
+      "insert grand sum = 5065"; assertion corrected to
+      the visible line and the crate re-run green.
+      Backup first run 310 + 1 failed on the new
+      encryption-audit demo (documents verified day 900
+      was stale at day 1000); demo day fixed to 950 and
+      re-run green. Store compile-fix re-runs for the
+      ReleaseNote/DiffNote name collision. Agent
+      dispatch first landed in the approver-plan match
+      (compile error), moved to the dispatch match, then
+      pin measured. Office --confirm guard extended for
+      the new add flags after CLI smoke refusal. Store
+      bins re-run green (40) after the detail-row fit.
+- [x] CLI smoke with isolated HOME: Office defined
+      names list/add plan/confirm+save-sidecar, invalid
+      name A1 refusal exit 2; consolidation sums +
+      confirm + save; handouts page plan + confirm +
+      save, per-page 5 refusal exit 2 (not clamped).
+      Backup encryption audit add x2, score 34/100 with
+      weak-des + key-age criticals and remediation plan,
+      duplicate refusal exit 2, coverage 101 refusal
+      exit 2. Store notes diff record + security line,
+      backwards-version refusal exit 1; sandbox grants
+      record, granted->revoked transition,
+      revoked->granted illegal refusal exit 1. All six
+      sidecars verified 0600 on disk.
+- [x] Screenshots: 18 new Light/Dark/Glass renders
+      (office-defined-names, office-consolidation,
+      office-handouts, backup-encryption-audit health
+      dialog scrolled to the Leap-41 section with the
+      Record posture button in the free third slot,
+      store-notes-diff, store-sandbox-grants), visually
+      read: Glass modals opaque, no overlap/truncation
+      of controls, Handouts button visible in the Slides
+      Show group. Names/Consolidate sit in the Sheets
+      Formulas group; growing it pushed the 17-button
+      Data group past 1280px and the ribbon dropped the
+      whole group (freeze hit test failed on re-run), so
+      ribbon groups now draw the buttons that fit
+      instead of dropping partial groups; Office re-run
+      green 293 + 3 after the fix. Store detail view checked separately: the
+      four-across preorder/addons/notes-diff/grants row
+      was fitted to 160px buttons inside the content
+      column (grants was clipped) and About/What's-new
+      moved below the five button rows (they overlapped
+      rows 3-5); install-plan panel still visible.
+      Gallery recount exact: header == refs == disk ==
+      TOC == 2334 (Backup 105, Office 126, Store 105).
+- [ ] Owed proof (unchanged): Office OOXML/ODF interop
+      for defined names/consolidation/handouts and real
+      GUI data sources instead of demo seeds; actual
+      handout rendering/printing; daemon/service
+      enforcement, real backup targets/restores and
+      re-encryption/rotation execution; production Store
+      server/signing/checkout; live-host bus grants and
+      sandbox enforcement; Windows/macOS/high-DPI/
+      screen-reader proof; es/fr/de native review.
+      Remaining BOS candidates: slide master editor,
+      print titles, developer responses.
+
 ## Backup + Office + Store Leap-40 readability/subtotals/hooks/media-rotation/preorder/addons (2026-12-19, chief/bos-next25)
 - [x] Offline evidence (2026-12-19, cargo --offline -j2,
       debuginfo=0): crabby-backup 308 lib + 27 bin passed;

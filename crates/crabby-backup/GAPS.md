@@ -424,3 +424,11 @@ Honest limits / not yet:
   (capacity/state/last-used) and a next-media plan but
   probes no drive and mounts/writes/ejects nothing.
   Hook execution and media handling remain owed.
+
+- Leap-41 encryption audit is a recorded posture book
+  (0600 beside one job): algorithm/key-age/coverage/
+  verification facts with findings, score and a
+  remediation plan. No key material is accepted or
+  stored, no target is probed and nothing is
+  re-encrypted or rotated; enforcement and real
+  rotation remain owed daemon/service work.
