@@ -119,6 +119,12 @@
 //! Gaussian-process regression (ARD kernels, marginal
 //! likelihood, leave-one-out), and quasi-Monte Carlo (Halton /
 //! Hammersley / Latin hypercube, discrepancy measures).
+//! Leap-17 adds `leap17`: multivariate Kalman filtering
+//! with the RTS smoother, finite Markov decision processes
+//! (value/policy iteration, finite-horizon DP, occupancy),
+//! Gaussian-mixture EM with k-means, SAT solving (DPLL,
+//! model counting, 2-SAT, MaxSAT, DIMACS), and persistent
+//! homology (Vietoris-Rips and general filtrations).
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -138,6 +144,7 @@ pub mod leap13;
 pub mod leap14;
 pub mod leap15;
 pub mod leap16;
+pub mod leap17;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -403,4 +410,21 @@ pub use leap16::{
     MAX_GP_POINTS, MAX_GP_PREDICT, MAX_LP_CONSTRAINTS, MAX_LP_ITERATIONS, MAX_LP_VARIABLES,
     MAX_PARTICLES, MAX_PF_OBSERVATIONS, MAX_QMC_DIM, MAX_QMC_POINTS, MAX_QMC_REPLICATES,
     MAX_ROOT_ITERATIONS,
+};
+
+pub use leap17::{
+    betti_numbers_at, cnf_from_dimacs, cnf_to_dimacs, count_sat_models, enumerate_sat_models,
+    gaussian_mixture_em, gmm_log_pdf, gmm_predict, gmm_predict_proba, kalman_filter_smooth,
+    kalman_forecast, kmeans, max_sat, mdp_bellman_residual, mdp_discounted_occupancy,
+    mdp_finite_horizon, mdp_policy_evaluation, mdp_policy_iteration, mdp_q_values, mdp_simulate,
+    mdp_value_iteration, persistence_entropy, simplicial_persistence, solve_sat,
+    solve_sat_with_assumptions, solve_two_sat, total_persistence, verify_sat_model,
+    vietoris_rips_persistence, Cnf, GmmCovariance, GmmModel, GmmResult, KMeansResult, KalmanModel,
+    KalmanResult, MaxSatResult, Mdp, MdpFiniteHorizon, MdpSimulation, MdpSolution, PersistenceBar,
+    PersistenceResult, SatModelCount, SatOutcome, SatResult, MAX_GMM_COMPONENTS, MAX_GMM_DIM,
+    MAX_GMM_ITERATIONS, MAX_GMM_POINTS, MAX_GMM_WORK, MAX_KALMAN_OBS_DIM, MAX_KALMAN_STATE_DIM,
+    MAX_KALMAN_STEPS, MAX_KALMAN_WORK, MAX_MDP_ACTIONS, MAX_MDP_HORIZON, MAX_MDP_ITERATIONS,
+    MAX_MDP_STATES, MAX_MDP_TRANSITIONS, MAX_MDP_WORK, MAX_PERSISTENCE_BARS,
+    MAX_PERSISTENCE_SIMPLICES, MAX_RIPS_DIM, MAX_RIPS_POINTS, MAX_SAT_CLAUSES, MAX_SAT_CLAUSE_LEN,
+    MAX_SAT_LITERALS, MAX_SAT_MODELS, MAX_SAT_NODE_BUDGET, MAX_SAT_VARS, MAX_SAT_WORK,
 };
