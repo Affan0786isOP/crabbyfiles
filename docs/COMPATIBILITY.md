@@ -100,8 +100,12 @@ refuse to launch, and `assoc decide` stays decision-only.
   `STEAM_COMPAT_CLIENT_INSTALL_PATH` with the `run` verb; Wine
   plans carry `WINEPREFIX` and route MSI/batch through
   `msiexec`/`cmd` (Proton refuses those honestly instead of
-  producing a plan that cannot work). Extra env is allowlisted —
-  `LD_*`/`DYLD_*` loader-injection keys are dropped with a warning.
+  producing a plan that cannot work). Extra env is allowlisted by
+  key shape and family: loader/interpreter/toolkit keys
+  (`LD_*`/`DYLD_*`, `VK_*`, `PYTHON*`, `NODE_*`, `QT_*`, …) and
+  plan-owned keys (`WINEARCH`, `WINEPREFIX`, sync toggles, …) are
+  dropped with a warning, and the executor inherits only an
+  allowlist of session keys (no ambient tokens or agent sockets).
 - **Failure learning** classifies exit code + stderr tail
   (missing DLL, graphics init, anti-cheat/kernel driver, corrupt
   prefix, runtime missing, timeout, crash), stores a normalized
@@ -173,7 +177,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   folders (9p by default; per-folder virtiofs opt-in for Linux
   guests adds a memfd shared-memory backend, a
   `vhost-user-fs-pci` device, and a planned `virtiofsd` daemon
-  argv — planned, never spawned here; Windows guests are
+  argv — the plan only emits argv; `vm-run --execute` spawns it
+  through the daemon supervisor; Windows guests are
   rejected for virtiofs, no in-box driver) with read-only
   support and writable-share warnings), ordered bring-up steps
   including guest-side ones,
@@ -528,8 +533,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   destination absence re-checked, never overwrites; create/clone
   destinations under a symlinked parent component and dangling-
   symlink destinations are refused in-plan and at spawn). Evidence is
-  the fake-`qemu-img` fixture only; no real qemu-img run yet. No ISO download, Windows
-  licensing, or guest-agent communication. A user-supplied ISO
+  the fake-`qemu-img` fixture only; no real qemu-img run yet. No ISO download or Windows
+  licensing in this path (guest-agent transport is separate,
+  below). A user-supplied ISO
   can be checked read-only (`media inspect`): ISO9660 volume
   label, declared vs actual size (truncation named), El Torito
   boot record, bounded root listing with Windows install-media
@@ -638,8 +644,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   only with their operator seams configured (`--windows-feed` file an external
   enumerator maintains, `--clipboard-file` a guest clipboard
   bridge syncs, `--drag-drop-dir` directory holding
-  `outbox`/`inbox` name lists) because this pure-std build has
-  no display protocol — the agent never invents windows,
+  `outbox`/`inbox` name lists) because the daemon process itself
+  speaks no display protocol (native X11/Wayland producers and
+  window-control apply are separate agent subcommands) — the
+  agent never invents windows,
   clipboard contents, or drag offers. Drag-and-drop is names
   only end to end: the daemon announces a validated outbox
   list as a guest->host offer (empty outbox = no current
@@ -922,8 +930,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   the listing are reported stale but never auto-deleted, and
   external overlays are untouched; listing dates carry no zone
   and are treated as UTC. Seamless windows/clipboard/
-  drag-and-drop need SPICE guest tools (Windows) or spice-vdagent
-  (Linux) installed inside the guest. The SPICE server side is
+  drag-and-drop over the vdagent path need SPICE guest tools
+  (Windows) or spice-vdagent (Linux) inside the guest; the
+  native X11/Wayland enumerator/clipboard/window-control paths
+  do not. The SPICE server side is
   planning only (`spice.rs`, CLI `spice plan`): loopback-TCP
   (ticket required) or unix-socket server fragment,
   QXL/virtio-gpu display, and the vdagent virtserialport
@@ -1258,14 +1268,6 @@ refuse to launch, and `assoc decide` stays decision-only.
   is attached, and a reused writer pid reads as `live`.
   Evidence is fixture/socket CLI tests; a live QEMU guest
   and a shell/UI consumer are still owed.
-  may be looking at a stale socket. Exit 0 requires all
-  three: the socket present, the seam parsing strictly,
-  and the state `listening` or `serving`; anything else
-  exits 1. Even then the snapshot is last-reported state,
-  not proof of life — the socket probe does not connect,
-  so neither half proves a guest is attached. Evidence is
-  fixture/socket CLI tests; a live QEMU guest and a
-  shell/UI consumer are still owed.
   Looking Glass has the same managed bridge:
   `vm looking-glass <registry.txt> <name> plan|status|client
   [--client-dir DIR] [--client PATH]

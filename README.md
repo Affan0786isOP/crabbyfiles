@@ -33,8 +33,9 @@ Pre-release **0.2.0** in development; latest published release is **0.1.3**
 are merged on `main`, each with a standalone-app manifest
 (`apps/<slug>/app.toml`) — **standalone downloads and signing are still
 pending**, so today you get the published CrabbyFiles release or build the
-suite from source. The agent API catalog carries **691 typed actions**;
-the workspace has **51 crates** and **1,900+ screenshots** in
+suite from source. The agent API catalog carries **761 typed actions**;
+there are **51 crates** (50 workspace + quarantined `tls-rustls`)
+and **2,163 screenshots** in
 [`screenshots/`](screenshots/README.md), organized by OS function and
 verified in Light, Dark and Glass. Real-Mac, Wayland-compositor and
 real-LAN proof are still owed. Counts re-measured on `main` 2026-12-18.
@@ -407,14 +408,15 @@ Status: Merged in suite; standalone download and signing pending. · [Full page]
 
 The shell layer (desktop, taskbar, Start/launcher, dock, notifications
 center, search overlay, quick settings, widgets, Alt-Tab, workspaces,
-login/lock) and the 42-page Settings core share the suite's design tokens
+login/lock) and the 59-page Settings core (42 pages in launch scope)
+share the suite's design tokens
 and density controls — Light, Dark and Glass, customizable scale, text,
 padding, icons and radius. Crabby OS is a Linux-based distro in
 development (ISO boot-tested); compatibility via Proton/Wine and seamless
 VM fallback is planned; an own Rust kernel is long-term research, sequenced
 last and never blocking launch.
 
-Agents operate Crabby through **691 typed actions** — semantic operations
+Agents operate Crabby through **761 typed actions** — semantic operations
 with verification, not screenshot-clicking — behind deny-by-default
 permissions, host-owned sessions, confirmation tokens bound to plans,
 audit logs and undo. See [docs/AGENT_API.md](docs/AGENT_API.md) and
@@ -424,7 +426,8 @@ audit logs and undo. See [docs/AGENT_API.md](docs/AGENT_API.md) and
 
 Own platform layer, renderer, text engine and widgets in pure Rust;
 audited pure-Rust dependencies only, exact-pinned with justification and
-cargo-audit per dependency. 51 crates: the explorer and engine, 19 suite
+cargo-audit per dependency. 51 crates (50 workspace + quarantined
+`tls-rustls`): the explorer and engine, 19 suite
 apps, shell, Settings, system tools and the agent API. Design tokens are
 shared between the OS and [crabbyfiles.com](https://crabbyfiles.com) so the
 site and product cannot drift silently.
@@ -433,6 +436,24 @@ site and product cannot drift silently.
 
 Downloads are published on GitHub Releases:
 **[github.com/crabbyfiles/crabbyfiles/releases](https://github.com/crabbyfiles/crabbyfiles/releases)**
+
+The planned v0.2.0 asset set (not yet published; latest published
+release is v0.1.3) is architecture-specific — there is no universal
+or 32-bit build:
+
+- `crabbyfiles-0.2.0-windows-x64.zip` — Windows x64 portable
+- `crabbyfiles-linux-x86_64.zip` — Linux x86_64 portable
+- `crabbyfiles-macos-arm64.zip` — macOS arm64 (Apple Silicon) only
+- `crabbyfiles-0.2.0-setup.exe` — Windows x64 installer, only if the
+  full-installer run succeeds for the release
+- `SHA256SUMS.txt` — one SHA-256 line per published asset
+
+Verify the download against its `SHA256SUMS.txt` line before running
+it: `Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell on
+Windows, `sha256sum <asset>` on Linux, or `shasum -a 256 <asset>` on
+macOS. A mismatch means re-download from the releases page, never
+run it. Checksums prove the file is the one published; they are not
+code signing.
 
 No signed release yet — builds are unsigned, so SmartScreen/Gatekeeper
 will warn. If no release is listed yet, grab a CI artifact instead
@@ -444,9 +465,11 @@ keep it beside the exe), or build from source below. Website:
 ## Build from source
 
 Requires a stable Rust toolchain. Cargo fetches the pinned
-pure-Rust crypto crates from crates.io (see `Cargo.lock`); there is
-nothing else to install and no C compiler or native library is
-needed for the dependencies.
+pure-Rust crypto crates from crates.io (see `Cargo.lock`). On Linux,
+building also needs the libX11 development files (the platform layer
+links libX11 directly; the package name varies by distro, e.g.
+`libx11-dev` / `libX11-devel`), and running needs an X11 session (or
+XWayland) plus a system font (DejaVu/Noto).
 
 ```bash
 git clone https://github.com/crabbyfiles/crabbyfiles.git
@@ -456,8 +479,7 @@ cargo test --workspace
 ./target/release/crabbyfiles   # Windows: target\release\crabbyfiles.exe
 ```
 
-Linux needs a running X11 session (or XWayland) and a system font
-(DejaVu/Noto). `EXPLORER_START_DIR=/path` chooses the starting folder.
+`EXPLORER_START_DIR=/path` chooses the starting folder.
 CI (`.github/workflows/ci.yml`) runs fmt + the full test suite +
 dependency allowlist + `cargo audit` on Linux and builds a native
 release binary on
@@ -465,9 +487,10 @@ Linux, Windows, and macOS for every push to `main`.
 
 Packaging: Nix flake (`nix run github:crabbyfiles/crabbyfiles`,
 or `nix profile install github:crabbyfiles/crabbyfiles`; not yet
-in nixpkgs); Arch/AUR recipe `packaging/aur/PKGBUILD` (ready to
-submit, not yet on the AUR — build it locally with `makepkg -si`
-from that directory); Linux per-user installer
+in nixpkgs); Arch/AUR recipe `packaging/aur/PKGBUILD` (buildable
+locally with `makepkg -si` from that directory, but AUR submission
+is blocked — no v0.2.0 tag or AUR account/SSH key yet; see
+`docs/PACKAGING.md`); Linux per-user installer
 `packaging/linux/install.sh`; Windows Inno Setup
 `packaging/windows/crabbyfiles.iss` (per-user, unsigned; silent
 install via `/VERYSILENT` for winget-style deployment — see
@@ -484,8 +507,7 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/spec/FEATURES.md` — researched feature catalogue
 - `docs/ARCHITECTURE.md` — crate map (50 workspace crates), dependency policy, honest status
 - `docs/AGENT_API.md` — agent-native semantic API (deny-by-default registry)
-- `screenshots/README.md` — 2154 screenshots organized by OS function
-- `screenshots/README.md` — 2154 screenshots organized by OS function
+- `screenshots/README.md` — 2163 screenshots organized by OS function
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
 - `docs/PERFORMANCE.md` — measured numbers and caveats
 - `docs/PRIVACY.md` — what does and doesn't leave your machine

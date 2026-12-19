@@ -31,6 +31,7 @@
 //!   repaired here, and the render carries labels and counts
 //!   only, never file contents.
 
+use crate::textfmt::esc_display;
 use crate::vmimage::{
     inspect_image, validate_backing_chain, ImageFormat, SnapshotKind, VmImage, VmImageRegistry,
 };
@@ -89,8 +90,20 @@ impl ImageStatus {
     /// and a final `ready` / `not ready` line.
     pub fn render(&self, image: &VmImage) -> String {
         let mut out = String::new();
-        out.push_str(&format!("image {} {:?}\n", image.id, image.name));
-        out.push_str(&format!("  path: {}\n", image.path.display()));
+        // Registry fields are unescaped on parse with no
+        // control validation; escape every stored string so
+        // it cannot forge a verdict line or drive the
+        // terminal (name keeps Debug quoting, which already
+        // escapes controls).
+        out.push_str(&format!(
+            "image {} {:?}\n",
+            esc_display(&image.id),
+            image.name
+        ));
+        out.push_str(&format!(
+            "  path: {}\n",
+            esc_display(&image.path.to_string_lossy())
+        ));
         out.push_str(&format!("  guest: {}\n", image.guest.label()));
         out.push_str(&format!(
             "  registered format: {} (from extension)\n",
@@ -121,7 +134,10 @@ impl ImageStatus {
                 out.push_str("  backing chain: 1 image (no backing file)\n")
             }
             Some(chain) => {
-                let joined: Vec<String> = chain.iter().map(|p| p.display().to_string()).collect();
+                let joined: Vec<String> = chain
+                    .iter()
+                    .map(|p| esc_display(&p.to_string_lossy()))
+                    .collect();
                 out.push_str(&format!(
                     "  backing chain: {} images: {}\n",
                     chain.len(),
@@ -139,13 +155,16 @@ impl ImageStatus {
         for snap in &self.snapshots {
             out.push_str(&format!(
                 "    - {} [{}] {} children={}",
-                snap.id,
+                esc_display(&snap.id),
                 snap.kind.label(),
-                snap.name,
+                esc_display(&snap.name),
                 snap.children
             ));
             if let Some(overlay) = &snap.overlay_path {
-                out.push_str(&format!(" overlay={}", overlay.display()));
+                out.push_str(&format!(
+                    " overlay={}",
+                    esc_display(&overlay.to_string_lossy())
+                ));
             }
             out.push('\n');
         }
@@ -166,7 +185,7 @@ fn render_list(out: &mut String, label: &str, items: &[String]) {
     } else {
         out.push_str(&format!("  {label}:\n"));
         for item in items {
-            out.push_str(&format!("    - {item}\n"));
+            out.push_str(&format!("    - {}\n", esc_display(item)));
         }
     }
 }
@@ -341,7 +360,50 @@ pub fn assess_image(registry: &VmImageRegistry, image: &VmImage) -> ImageStatus 
             continue;
         };
         match probe(overlay) {
-            Probe::Regular(_) => {}
+            Probe::Regular(_) => {
+                // Existence is not readiness: the overlay must
+                // carry a parseable qcow2 header whose backing
+                // chain resolves to this registered base image.
+                // A text file, a standalone image, or an overlay
+                // backed by some other base is not ready.
+                let inspection = inspect_image(overlay);
+                match &inspection.qcow2 {
+                    None => problems.push(format!(
+                        "external snapshot {:?} overlay {} has no parseable \
+                         qcow2 header; it is not a usable overlay",
+                        snap.id,
+                        overlay.display()
+                    )),
+                    Some(header) if header.backing_file.is_none() => problems.push(format!(
+                        "external snapshot {:?} overlay {} has no backing \
+                         file; it is not backed by registered base {}",
+                        snap.id,
+                        overlay.display(),
+                        image.path.display()
+                    )),
+                    Some(_) => match validate_backing_chain(overlay) {
+                        Ok(chain) => {
+                            let base = std::fs::canonicalize(&image.path).ok();
+                            let resolves =
+                                base.as_ref().is_some_and(|base| chain[1..].contains(base));
+                            if !resolves {
+                                problems.push(format!(
+                                    "external snapshot {:?} overlay {} backing \
+                                     chain does not resolve to registered base {}",
+                                    snap.id,
+                                    overlay.display(),
+                                    image.path.display()
+                                ));
+                            }
+                        }
+                        Err(e) => problems.push(format!(
+                            "external snapshot {:?} overlay {} backing chain: {e}",
+                            snap.id,
+                            overlay.display()
+                        )),
+                    },
+                }
+            }
             Probe::Missing => problems.push(format!(
                 "external snapshot {:?} overlay {} is missing; \
                  restore it or remove the snapshot registration",
@@ -520,6 +582,26 @@ mod tests {
             created_unix: 1_700_000_100,
             description: String::new(),
         }
+    }
+
+    #[test]
+    fn render_escapes_hostile_registry_fields() {
+        // Registry text is unescaped on parse with no control
+        // validation, so id/path/snapshot fields can carry
+        // newlines and terminal escapes; the render must not
+        // let them forge a verdict line or drive the terminal.
+        let mut image = image_at(PathBuf::from("/tmp/x.qcow2\nready\u{1b}[2KFORGED"));
+        image.id = "img\nready".into();
+        let reg = registry_with(image.clone());
+        let status = assess_image(&reg, &image);
+        let rendered = status.render(&image);
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert_eq!(
+            rendered.lines().filter(|l| *l == "ready").count(),
+            0,
+            "{rendered:?}"
+        );
+        assert_eq!(rendered.lines().last(), Some("not ready"), "{rendered:?}");
     }
 
     #[test]
@@ -862,5 +944,59 @@ mod tests {
             "snapshot \"other\" parent \"s1x\" is missing",
             &snaps
         ));
+    }
+    #[test]
+    fn external_overlay_text_or_wrong_base_is_not_ready() {
+        let dir = fixture_dir("image-status-overlay-inspect");
+        let path = dir.join("win.qcow2");
+        std::fs::write(&path, qcow2_bytes(64 * GIB, 0, None)).unwrap();
+        std::fs::write(dir.join("other.qcow2"), qcow2_bytes(64 * GIB, 0, None)).unwrap();
+        let image = image_at(path);
+        for (tag, overlay_bytes) in [
+            ("text", b"plain text, not qcow2 at all......".to_vec()),
+            ("wrong-base", qcow2_bytes(64 * GIB, 0, Some("other.qcow2"))),
+            ("standalone", qcow2_bytes(64 * GIB, 0, None)),
+            (
+                "missing-backing",
+                qcow2_bytes(64 * GIB, 0, Some("gone.qcow2")),
+            ),
+        ] {
+            let overlay = dir.join(format!("{tag}.qcow2"));
+            std::fs::write(&overlay, overlay_bytes).unwrap();
+            let mut reg = registry_with(image.clone());
+            reg.add_snapshot(snapshot(
+                "s1",
+                "snap-one",
+                None,
+                SnapshotKind::ExternalOverlay,
+                Some(overlay),
+            ))
+            .unwrap();
+            let status = assess_image(&reg, &image);
+            assert!(
+                !status.is_ready(),
+                "{tag} must not be ready: {:?}",
+                status.problems
+            );
+            assert!(
+                status.problems.iter().any(|p| p.contains("overlay")),
+                "{tag}: {:?}",
+                status.problems
+            );
+        }
+        // Correctly backed overlay stays ready.
+        let overlay = dir.join("good.qcow2");
+        std::fs::write(&overlay, qcow2_bytes(64 * GIB, 0, Some("win.qcow2"))).unwrap();
+        let mut reg = registry_with(image.clone());
+        reg.add_snapshot(snapshot(
+            "s1",
+            "snap-one",
+            None,
+            SnapshotKind::ExternalOverlay,
+            Some(overlay),
+        ))
+        .unwrap();
+        assert!(assess_image(&reg, &image).is_ready());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -76,7 +76,8 @@ use crabby_compat::spice_client::{
 use crabby_compat::swtpm::{detect_swtpm, plan_swtpm, SwtpmSpec, SwtpmSupervisor};
 use crabby_compat::vfio::{
     execute_vfio_steps, load_prepared_state, plan_passthrough, probe_iommu_groups,
-    restore_steps_for, save_prepared_state, PassthroughRequest, PciAddress,
+    probe_iommu_groups_checked, restore_steps_for_checked, save_prepared_state, PassthroughRequest,
+    PciAddress,
 };
 use crabby_compat::virtio_serial::{plan_virtio_serial, VirtioSerialRequest};
 use crabby_compat::vm::{
@@ -111,8 +112,8 @@ use crabby_compat::vmimage::{
 };
 use crabby_compat::vmstore::{load_vm_registry_file, save_vm_registry_file};
 use crabby_compat::{
-    open_regular_file, open_store_file, plan_profile_copy, read_bounded_text, read_head_bytes,
-    render_profile_copy_plan, MAX_TEXT_INPUT_BYTES,
+    esc_display, open_regular_file, open_store_file, plan_profile_copy, read_bounded_text,
+    read_head_bytes, render_profile_copy_plan, MAX_TEXT_INPUT_BYTES,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -1745,7 +1746,12 @@ fn learn_cmd(args: &[String], roots: &ProbeRoots) -> ExitCode {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let removed = store.prune_older_than(now - days * 86_400);
+            // Saturating: a huge --older-than-days must not
+            // overflow (panic in debug, wrap to a future
+            // cutoff that prunes everything in release);
+            // it means a cutoff in the distant past.
+            let cutoff = now.saturating_sub(days.saturating_mul(86_400));
+            let removed = store.prune_older_than(cutoff);
             let code = save(&store);
             if code == ExitCode::SUCCESS {
                 println!("pruned {removed} failure record(s) older than {days} day(s)");
@@ -3710,7 +3716,7 @@ fn vm_status_cli(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     };
     let report = probe_vm_status(spec);
-    println!("vm: {}", report.name);
+    println!("vm: {}", esc_display(&report.name));
     for seam in &report.seams {
         let state = match seam.state {
             SeamState::NotConfigured => "not-configured",
@@ -3718,7 +3724,7 @@ fn vm_status_cli(args: &[String]) -> ExitCode {
             SeamState::Present => "present",
             SeamState::Refused => "refused",
         };
-        println!("{}: {state} — {}", seam.seam, seam.detail);
+        println!("{}: {state} — {}", seam.seam, esc_display(&seam.detail));
     }
     println!(
         "summary: {} configured, {} present, {} absent, {} refused",
@@ -4173,7 +4179,13 @@ fn vm_vfio_cli(args: &[String], path_dirs: &[PathBuf]) -> ExitCode {
             }
             raw.push_str(&sysfs_flag);
             println!("equivalent raw command: {raw}");
-            let groups = probe_iommu_groups(&sysfs_root);
+            let groups = match probe_iommu_groups_checked(&sysfs_root) {
+                Ok(groups) => groups,
+                Err(e) => {
+                    eprintln!("refused: IOMMU probe incomplete: {e}");
+                    return ExitCode::from(1);
+                }
+            };
             match plan_passthrough(&request, &groups) {
                 Ok(plan) => {
                     for device in &plan.devices {
@@ -4222,7 +4234,13 @@ fn vm_vfio_cli(args: &[String], path_dirs: &[PathBuf]) -> ExitCode {
         "prepare" => {
             let state = state_file.expect("prepare --state validated above");
             println!("vm: {} ({})", spec.name, spec.guest.label());
-            let groups = probe_iommu_groups(&sysfs_root);
+            let groups = match probe_iommu_groups_checked(&sysfs_root) {
+                Ok(groups) => groups,
+                Err(e) => {
+                    eprintln!("refused: IOMMU probe incomplete: {e}");
+                    return ExitCode::from(1);
+                }
+            };
             match plan_passthrough(&request, &groups) {
                 Ok(plan) => {
                     for step in &plan.prepare_steps {
@@ -4322,7 +4340,13 @@ fn vm_vfio_cli(args: &[String], path_dirs: &[PathBuf]) -> ExitCode {
                         );
                         return ExitCode::from(1);
                     }
-                    let steps = restore_steps_for(&recorded);
+                    let steps = match restore_steps_for_checked(&recorded) {
+                        Ok(steps) => steps,
+                        Err(e) => {
+                            eprintln!("refused: recorded VFIO state invalid: {e}");
+                            return ExitCode::from(1);
+                        }
+                    };
                     for step in &steps {
                         println!("restore: {}", step.describe());
                     }
@@ -5791,6 +5815,92 @@ fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<Stri
             .map_err(|_| "argument is not valid UTF-8".to_string())
     })
     .collect()
+}
+
+/// QMP plan/exec positional arity: snapshot commands take a
+/// required `<tag>` and an optional `[vmstate]`; every other
+/// command takes neither. `extra` counts positionals after
+/// the command name. Excess or missing positionals are a
+/// usage error (rc2), never silently ignored or defaulted.
+fn qmp_positional_arity_ok(command: &str, extra: usize) -> bool {
+    match command {
+        "snapshot-save" | "snapshot-load" | "snapshot-delete" => (1..=2).contains(&extra),
+        "capabilities" | "query-status" | "stop" | "cont" | "powerdown" | "quit" => extra == 0,
+        _ => false,
+    }
+}
+
+/// The value of `--password-file` at `args[i]`: a following
+/// `--flag` is not a path and must not be swallowed as one
+/// (the flag is then missing its value — a usage error).
+fn password_file_value(args: &[String], i: usize) -> Option<&str> {
+    args.get(i + 1)
+        .map(String::as_str)
+        .filter(|v| !v.starts_with("--"))
+}
+
+/// `spice plan --port` and `--socket` are alternative listen
+/// modes; giving both (in either order) conflicts instead of
+/// the later one silently winning.
+fn spice_listen_conflict(seen: &[&str], flag: &str) -> bool {
+    (flag == "--port" && seen.contains(&"--socket"))
+        || (flag == "--socket" && seen.contains(&"--port"))
+}
+
+#[cfg(test)]
+mod qmp_spice_arg_tests {
+    use super::{password_file_value, qmp_positional_arity_ok, spice_listen_conflict};
+
+    #[test]
+    fn qmp_arity_is_per_command() {
+        for cmd in ["snapshot-save", "snapshot-load", "snapshot-delete"] {
+            assert!(!qmp_positional_arity_ok(cmd, 0), "{cmd} needs a tag");
+            assert!(qmp_positional_arity_ok(cmd, 1), "{cmd} tag only");
+            assert!(qmp_positional_arity_ok(cmd, 2), "{cmd} tag + vmstate");
+            assert!(!qmp_positional_arity_ok(cmd, 3), "{cmd} excess");
+        }
+        for cmd in [
+            "capabilities",
+            "query-status",
+            "stop",
+            "cont",
+            "powerdown",
+            "quit",
+        ] {
+            assert!(qmp_positional_arity_ok(cmd, 0), "{cmd} bare");
+            assert!(!qmp_positional_arity_ok(cmd, 1), "{cmd} takes no tag");
+            assert!(!qmp_positional_arity_ok(cmd, 2), "{cmd} takes no vmstate");
+        }
+        assert!(!qmp_positional_arity_ok("bogus", 0));
+        assert!(!qmp_positional_arity_ok("set-password", 0));
+    }
+
+    #[test]
+    fn password_file_value_refuses_flag_like_values() {
+        let args: Vec<String> = ["--password-file", "/run/ticket"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(password_file_value(&args, 0), Some("/run/ticket"));
+        for bad in ["--keep-connected", "--execute", "--"] {
+            let args: Vec<String> = ["--password-file", bad]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            assert_eq!(password_file_value(&args, 0), None, "{bad}");
+        }
+        let args: Vec<String> = vec!["--password-file".to_string()];
+        assert_eq!(password_file_value(&args, 0), None);
+    }
+
+    #[test]
+    fn spice_port_and_socket_conflict_either_order() {
+        assert!(spice_listen_conflict(&["--port"], "--socket"));
+        assert!(spice_listen_conflict(&["--socket"], "--port"));
+        assert!(!spice_listen_conflict(&["--port"], "--guest"));
+        assert!(!spice_listen_conflict(&[], "--port"));
+        assert!(!spice_listen_conflict(&[], "--socket"));
+    }
 }
 
 #[cfg(test)]
@@ -8876,11 +8986,11 @@ fn main() -> ExitCode {
                     for image in registry.images() {
                         println!(
                             "{}  {}  guest={}  snapshots={}  {}",
-                            image.id,
-                            image.name,
+                            esc_display(&image.id),
+                            esc_display(&image.name),
                             image.guest.label(),
                             registry.snapshots_for(&image.id).len(),
-                            image.path.display()
+                            esc_display(&image.path.to_string_lossy())
                         );
                     }
                     println!(
@@ -9424,6 +9534,16 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
                 let merge = merge_import_into_store(&mut existing, store);
+                if !merge.failed.is_empty() {
+                    for failure in &merge.failed {
+                        eprintln!("refused: gaming merge failed: {failure}");
+                    }
+                    eprintln!(
+                        "refused: merge aborted, {} left unchanged (nothing written)",
+                        store_path.display()
+                    );
+                    return ExitCode::from(1);
+                }
                 println!(
                     "store {} ({}): add {:?}, replace {:?}, keep {} existing, global {}",
                     store_path.display(),
@@ -9475,11 +9595,11 @@ fn main() -> ExitCode {
                                     eprintln!("--password-file given twice");
                                     return usage();
                                 }
-                                let Some(file) = args.get(i + 1) else {
+                                let Some(file) = password_file_value(&args, i) else {
                                     eprintln!("--password-file needs a path");
                                     return usage();
                                 };
-                                password_file = Some(file.clone());
+                                password_file = Some(file.to_string());
                                 i += 1;
                             }
                             "--keep-connected" => {
@@ -9527,6 +9647,19 @@ fn main() -> ExitCode {
                         }
                     };
                 }
+                // Per-command arity: snapshot commands need
+                // <tag> [vmstate]; others take neither.
+                // Excess/missing positionals are usage (rc2).
+                let Some(command_name) = args.get(2).map(String::as_str) else {
+                    return usage();
+                };
+                if !qmp_positional_arity_ok(command_name, args.len().saturating_sub(3)) {
+                    eprintln!(
+                        "qmp plan {command_name}: snapshot commands take <tag> [vmstate], \
+                         other commands take neither"
+                    );
+                    return usage();
+                }
                 let tag = args.get(3).cloned().unwrap_or_default();
                 let vmstate = args.get(4).cloned().unwrap_or_else(|| "disk0".to_string());
                 let command = match args.get(2).map(String::as_str) {
@@ -9573,11 +9706,11 @@ fn main() -> ExitCode {
                                 eprintln!("--password-file given twice");
                                 return usage();
                             }
-                            let Some(file) = args.get(i + 1) else {
+                            let Some(file) = password_file_value(&args, i) else {
                                 eprintln!("--password-file needs a path");
                                 return usage();
                             };
-                            password_file = Some(file.clone());
+                            password_file = Some(file.to_string());
                             i += 1;
                         }
                         "--keep-connected" => {
@@ -9624,8 +9757,21 @@ fn main() -> ExitCode {
                     .get(2)
                     .cloned()
                     .unwrap_or_else(|| "disk0".to_string());
-                if positional.len() > 3 {
-                    return usage();
+                // Per-command arity (set-password keeps its
+                // own protocol-positional check below):
+                // snapshot commands need <tag> [vmstate],
+                // others take neither; excess is usage (rc2).
+                match positional.first().map(String::as_str) {
+                    Some("set-password") => {}
+                    Some(command_name)
+                        if qmp_positional_arity_ok(command_name, positional.len() - 1) => {}
+                    _ => {
+                        eprintln!(
+                            "qmp exec: snapshot commands take <tag> [vmstate], \
+                             other commands take neither"
+                        );
+                        return usage();
+                    }
                 }
                 let is_set_password =
                     positional.first().map(String::as_str) == Some("set-password");
@@ -9782,6 +9928,10 @@ fn main() -> ExitCode {
                 let flag = args[i].as_str();
                 if seen.contains(&flag) {
                     eprintln!("repeated flag {flag}");
+                    return usage();
+                }
+                if spice_listen_conflict(&seen, flag) {
+                    eprintln!("--port and --socket conflict; give only one");
                     return usage();
                 }
                 seen.push(flag);
@@ -10433,7 +10583,13 @@ fn main() -> ExitCode {
                     },
                 }
             }
-            let groups = probe_iommu_groups(&sysfs_root);
+            let groups = match probe_iommu_groups_checked(&sysfs_root) {
+                Ok(groups) => groups,
+                Err(e) => {
+                    eprintln!("refused: IOMMU probe incomplete: {e}");
+                    return ExitCode::from(1);
+                }
+            };
             match args.get(1).map(String::as_str) {
                 Some("groups")
                     if execute
@@ -10586,7 +10742,13 @@ fn main() -> ExitCode {
                     };
                     match load_prepared_state(&state) {
                         Ok(recorded) => {
-                            let steps = restore_steps_for(&recorded);
+                            let steps = match restore_steps_for_checked(&recorded) {
+                                Ok(steps) => steps,
+                                Err(e) => {
+                                    eprintln!("refused: recorded VFIO state invalid: {e}");
+                                    return ExitCode::from(1);
+                                }
+                            };
                             for step in &steps {
                                 println!("restore: {}", step.describe());
                             }

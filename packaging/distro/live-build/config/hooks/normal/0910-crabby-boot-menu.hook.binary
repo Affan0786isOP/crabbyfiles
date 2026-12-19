@@ -130,10 +130,12 @@ done
 # persistent-storage params (stripped whole-token, see above),
 # so a rescue boot can never mount or mutate the persistent
 # volume by accident. Derived from the first live entry like the
-# persistent entry above; guarded and idempotent. Honest scope:
-# this is the boot entry only -- the recovery session tooling
-# that consumes crabby.recovery=1 is still owed, and the entry
-# is labelled prototype accordingly.
+# persistent entry above; guarded and idempotent. The recovery
+# session tooling that consumes crabby.recovery=1 exists
+# (crabby-recovery --boot-status, crabby-recovery-status, and
+# the first-boot hook skipping recovery boots without consuming
+# its marker); restore/reset execution stays disabled and
+# helper-gated, and the entry is labelled prototype accordingly.
 for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
   cfg_ok "$grub_cfg" || continue
   grep -q 'Crabby Linux (recovery' "$grub_cfg" 2>/dev/null && continue

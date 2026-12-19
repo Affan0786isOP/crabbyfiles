@@ -67,11 +67,20 @@ impl Default for LookingGlassRequest {
 /// (the device requires it). Matches the documented table:
 /// 1920x1080 -> 32, 2560x1440 -> 64, 3840x2160 -> 128.
 pub fn shm_size_mib(width: u32, height: u32) -> u32 {
-    let frames = u64::from(width) * u64::from(height) * 4 * 2;
-    let needed = frames + 10 * 1024 * 1024;
+    // Saturating throughout: plan-time validation bounds the
+    // dimensions, but direct callers and spec probes may hand
+    // in hostile values, and sizing must never panic or wrap
+    // to a small file that then matches the expected size.
+    let frames = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(8);
+    let needed = frames.saturating_add(10 * 1024 * 1024);
     let mut mib = 32u64;
-    while mib * 1024 * 1024 < needed {
-        mib *= 2;
+    while mib.saturating_mul(1024 * 1024) < needed {
+        mib = mib.saturating_mul(2);
+        if mib > u64::from(u32::MAX) {
+            return u32::MAX;
+        }
     }
     mib as u32
 }
@@ -368,7 +377,7 @@ pub struct WrittenConfig {
 /// are preflighted before either is written, so a refusal
 /// leaves no partial config; a symlinked or non-file target is
 /// refused, as is a symlinked config directory (or parent
-/// component) and a pre-existing temp path; an existing file
+/// component); an existing file
 /// with different contents is refused, never clobbered (it may be the user's own config);
 /// an identical file is left untouched. Writes are atomic
 /// (temp + rename, mode 0644). Installs nothing else: no
@@ -396,18 +405,9 @@ pub fn write_looking_glass_config(
             continue;
         }
         let path = dir.join(name);
-        // The atomic-write temp name is predictable (pid-based);
-        // a pre-planted symlink there would be written through
-        // by fs::write. Any existing temp path refuses here, in
-        // preflight, so no partial config is written.
-        let tmp = path.with_extension(format!("crabby-tmp-{}", std::process::id()));
-        if std::fs::symlink_metadata(&tmp).is_ok() {
-            errors.push(format!(
-                "config temp path {} already exists; refusing to write through it",
-                tmp.display()
-            ));
-            continue;
-        }
+        // No temp-path preflight: the write phase creates a
+        // uniquely named temp with create_new, so a planted
+        // link/fifo at any guessable temp name is inert.
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 errors.push(format!(
@@ -458,21 +458,7 @@ pub fn write_looking_glass_config(
         if !needs_write {
             continue;
         }
-        let tmp = path.with_extension(format!("crabby-tmp-{}", std::process::id()));
-        let write = (|| -> Result<(), String> {
-            std::fs::write(&tmp, contents)
-                .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
-                    .map_err(|e| format!("cannot set {} mode 0644: {e}", tmp.display()))?;
-            }
-            std::fs::rename(&tmp, path)
-                .map_err(|e| format!("cannot install {}: {e}", path.display()))
-        })();
-        if let Err(e) = write {
-            let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = write_config_file(path, contents) {
             return Err(vec![e]);
         }
         written[index] = true;
@@ -483,6 +469,100 @@ pub fn write_looking_glass_config(
         client_ini_written: written[0],
         tmpfiles_written: written[1],
     })
+}
+
+/// Atomically install one preflighted config file (temp +
+/// rename, mode 0644 on Unix). Preflight proved the target
+/// absent; the write phase must not trust that snapshot: the
+/// temp file is uniquely named and created with `create_new`
+/// (O_EXCL), so a symlink or fifo swapped onto a predictable
+/// temp path after preflight is never written through or
+/// blocked on, permissions are set on the open handle (never
+/// by path), the parent components are re-checked, and a
+/// target that appeared since preflight is refused rather
+/// than clobbered by the rename. Matches the clipboard-seam
+/// writer's guarded-IO shape.
+fn write_config_file(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    crate::detection::refuse_symlinked_dir_components(parent, "config dir")?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("{} has no file name", path.display()))?
+        .to_string_lossy()
+        .into_owned();
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut last_collision = String::new();
+    for _ in 0..16 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(
+            ".{file_name}.crabby-tmp-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+        }
+        let mut file = match opts.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_collision = format!("cannot create {}: {e}", tmp.display());
+                continue;
+            }
+            Err(e) => return Err(format!("cannot create {}: {e}", tmp.display())),
+        };
+        // From here the temp file is ours; remove it on any
+        // failure so no partial config lingers.
+        let install = (|| -> Result<(), String> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Creation mode is masked by umask; set 0644
+                // exactly, on the handle.
+                file.set_permissions(std::fs::Permissions::from_mode(0o644))
+                    .map_err(|e| format!("cannot set {} mode 0644: {e}", tmp.display()))?;
+            }
+            file.write_all(contents.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+            drop(file);
+            // The target was absent at preflight; anything
+            // there now arrived during the write and is not
+            // ours to replace.
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "config target {} appeared during the write; \
+                         refusing to clobber it (re-run to compare)",
+                        path.display()
+                    ))
+                }
+                Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+            }
+            std::fs::rename(&tmp, path)
+                .map_err(|e| format!("cannot install {}: {e}", path.display()))
+        })();
+        if install.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return install;
+    }
+    Err(format!(
+        "cannot create a unique config temp file next to {}: {last_collision}",
+        path.display()
+    ))
 }
 
 /// Honest presence probe: is an executable named `name` in any of
@@ -900,6 +980,17 @@ mod tests {
     }
 
     #[test]
+    fn shm_size_hostile_dimensions_saturate_not_overflow() {
+        // Direct API / hand-built spec dimensions bypass the
+        // plan-time range check (vm_status probes a spec as-is):
+        // sizing must saturate, never panic or wrap to a small
+        // file that then looks like the expected size.
+        assert_eq!(shm_size_mib(u32::MAX, u32::MAX), u32::MAX);
+        assert_eq!(shm_size_mib(u32::MAX, 4320), 268_435_456);
+        assert_eq!(shm_size_mib(0, 0), 32);
+    }
+
+    #[test]
     fn default_plan_fragments_and_config() {
         let plan = plan_looking_glass(&LookingGlassRequest::default()).unwrap();
         assert_eq!(plan.shm_size_mib, 32);
@@ -1095,22 +1186,27 @@ mod tests {
                     .unwrap_err();
             assert!(errors[0].contains("symlinked component"), "{errors:?}");
             assert!(!target.join("client.ini").exists());
-            // A pre-planted symlink at the predictable temp path
-            // is refused in preflight; its target stays intact
-            // and no partial config is written.
+            // A pre-planted symlink at the old predictable temp
+            // path is inert: the write uses a unique create_new
+            // temp, so the victim stays intact and the config
+            // lands as a plain file.
             let victim = dir.join("victim.ini");
             std::fs::write(&victim, "keep\n").unwrap();
             let tmp = written
                 .client_ini_path
                 .with_extension(format!("crabby-tmp-{}", std::process::id()));
             std::os::unix::fs::symlink(&victim, &tmp).unwrap();
-            let errors =
-                write_looking_glass_config(&req, "crabby", &client_dir, &tmpfiles_dir).unwrap_err();
-            assert!(errors[0].contains("temp path"), "{errors:?}");
+            let written =
+                write_looking_glass_config(&req, "crabby", &client_dir, &tmpfiles_dir).unwrap();
+            assert!(written.client_ini_written && written.tmpfiles_written);
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
-            assert!(!written.client_ini_path.exists());
-            assert!(!written.tmpfiles_path.exists());
+            assert!(!std::fs::symlink_metadata(&written.client_ini_path)
+                .unwrap()
+                .file_type()
+                .is_symlink());
             std::fs::remove_file(&tmp).unwrap();
+            std::fs::remove_file(&written.client_ini_path).unwrap();
+            std::fs::remove_file(&written.tmpfiles_path).unwrap();
         }
         // Oversized existing config is refused by the length
         // gate, intact, with no partial config.
@@ -1232,6 +1328,50 @@ mod tests {
         std::fs::write(&fake, "#!/bin/sh\nsleep 30\n").unwrap();
         let outcome = spawn_client(&plan, std::time::Duration::from_millis(200)).unwrap();
         assert!(outcome.timed_out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The write phase runs after preflight, so a link or fifo
+    /// swapped onto the (predictable) temp path in between must
+    /// not be written through or block the install: the victim
+    /// stays intact and the config still lands as a plain file.
+    #[cfg(unix)]
+    #[test]
+    fn config_write_survives_temp_path_swap() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-lg-tmpswap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("client.ini");
+        let predictable_tmp = target.with_extension(format!("crabby-tmp-{}", std::process::id()));
+        // Symlink swap: victim must not be truncated/written.
+        let victim = dir.join("victim.ini");
+        std::fs::write(&victim, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&victim, &predictable_tmp).unwrap();
+        write_config_file(&target, "[app]\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "[app]\n");
+        assert!(
+            !std::fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "installed config must be a plain file, not the planted link"
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        // Fifo swap: install must complete, never block on open.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::remove_file(&predictable_tmp).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&predictable_tmp)
+            .status()
+            .unwrap()
+            .success());
+        write_config_file(&target, "[app]\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "[app]\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

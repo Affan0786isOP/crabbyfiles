@@ -631,7 +631,7 @@ impl AgentApi {
     /// must never pass through the facade — execution is CLI
     /// (`--rotate-signing-key <job>:<fingerprint>
     /// --signing-key-file <new-seed>`), which also repoints
-    /// auto-sign custody. Bus registration is chief-batch work.
+    /// auto-sign custody.
     pub fn rotation_plan(
         &mut self,
         job_id: &str,
@@ -2674,6 +2674,13 @@ impl AgentApi {
                 } else {
                     control_reason.clone()
                 },
+            ),
+            mk(
+                "rotation_plan",
+                "Signing-key rotation plan for a job (snapshots, current keys, blockers, confirmation fingerprint; plan only, execution is CLI with the seed file)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
             ),
             mk(
                 "apply_retention",
