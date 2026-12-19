@@ -666,19 +666,22 @@ mod tests {
 
     #[test]
     fn duplicate_successes_and_unnormalized_keys_are_problems() {
-        let store = parse(&format!(
+        // Duplicate and zero-count success lines are corrupt
+        // at parse time now (counted as skipped, first entry
+        // wins); the status must still refuse ready on the
+        // corrupt-line count plus the unnormalized key that
+        // parse deliberately keeps for diagnosis.
+        let (store, skipped) = FailureStore::parse(&format!(
             "C\ton\nS\tgame.exe\twine:wine\t1\nS\tgame.exe\twine:wine\t2\n\
              S\tzero.exe\twine:wine\t0\nF\tGame.exe\twine:wine\tcrash\t{}\tsegfault\n",
             NOW - 5
         ));
-        let status = assess_learn_status(&store, NOW, 0, None);
+        assert_eq!(skipped, 2);
+        assert_eq!(store.success_entries(), 1);
+        let status = assess_learn_status(&store, NOW, skipped, None);
         let joined = status.problems.join("\n");
-        assert!(joined.contains("duplicate success entries x2"), "{joined}");
+        assert!(joined.contains("2 corrupt store line(s)"), "{joined}");
         assert!(joined.contains("not a normalized key"), "{joined}");
-        assert!(
-            status.warnings.iter().any(|w| w.contains("zero count")),
-            "{status:?}"
-        );
         assert!(!status.ready());
     }
 

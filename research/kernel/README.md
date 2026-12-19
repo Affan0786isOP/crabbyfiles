@@ -78,7 +78,7 @@ probe decode against a synthetic config space, the boundary-tag
 heap allocator, scheduler policy (RR/priority/aging/sleep/
 preemption contract), ELF64 parsing + load planning, syscall
 dispatch + user-pointer validation, and TSS field offsets.
-**181 unit tests, all passing** (`cargo test` in this directory;
+**209 unit tests, all passing** (`cargo test` in this directory;
 count re-verified 2026-12-19 — it drifts as core models land, so
 trust `cargo test` over this number).
 
@@ -105,6 +105,25 @@ now requires each marker exactly once in emission order and does
 not grep an oversize/unmeasurable serial log. Boot-shell wiring
 for these rules still needs a fresh QEMU/UEFI boot to be called
 boot-verified.
+
+Hostile-input round 4 (2026-12-19, host evidence only) audited
+the remaining core modules with seeded corpus/model tests:
+MADT capacity truncation, duplicate LAPIC/IOAPIC ids, a second
+LAPIC address override, non-ISA/reserved override encodings, and
+exception vectors programmed as IRQs are refused; misaligned
+`BootInfo` map/RSDP/runtime pointers fail validation; a
+design-only or capability-denied driver no longer shadows a
+bindable lower-scoring driver, and duplicate named drivers /
+log-injecting descriptor strings are rejected; forged
+kind-mismatched VMAs vouch for nothing, brk cannot grow over an
+existing VMA or invent a heap for an imageless space, and exit
+codes saturate instead of truncating to success; the scheduler
+requires a live excepted task for "all exited", sleepers do not
+wake at tick saturation, and re-picks/yields are accounted
+honestly; TSS descriptor limits never claim past the TSS,
+handlerless IDT gates encode as missing, and null/non-canonical
+TSS stack tops are refused; `align_up` hostile alignments and a
+zero-capacity ring log no longer panic or under-report drops.
 
 The hardware-touching shell (`crates/crabby-boot-uefi`) contains
 hand-written raw UEFI structs and the only `unsafe` in the

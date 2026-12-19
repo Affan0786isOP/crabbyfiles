@@ -168,6 +168,7 @@ pub mod leap20;
 pub mod leap21;
 pub mod leap22;
 pub mod leap22_formats;
+pub mod leap23;
 pub mod lineage;
 pub mod markdown;
 pub mod metrics;
@@ -571,4 +572,21 @@ pub use leap22_formats::{
     PromFindingKind, PromHit, PromMetric, PromReport, ProtoCensus, ProtoFindingKind, ProtoHit,
     ProtoReport, ProtoType, MAX_FORMAT_TOKENS, MAX_GRAPHQL_DEFINITIONS, MAX_GRAPHQL_DEPTH,
     MAX_PROM_METRICS, MAX_PROM_SAMPLES, MAX_PROTO_FIELDS, MAX_PROTO_TYPES,
+};
+
+pub use leap23::{
+    k8s_census_history, k8s_report_entry, k8s_report_text, k8s_summary_lines, nginx_census_history,
+    nginx_report_entry, nginx_report_text, nginx_summary_lines, openapi_census_history,
+    openapi_report_entry, openapi_report_text, openapi_summary_lines, pgn_census_history,
+    pgn_report_entry, pgn_report_text, pgn_summary_lines, subtitle_census_history,
+    subtitle_report_entry, subtitle_report_text, subtitle_summary_lines, tf_census_history,
+    tf_report_entry, tf_report_text, tf_summary_lines, K8sCensus, K8sContainer, K8sDocument,
+    K8sFindingKind, K8sHit, K8sReport, NginxCensus, NginxFindingKind, NginxHit, NginxReport,
+    NginxServer, NginxUpstream, OpenApiCensus, OpenApiFindingKind, OpenApiHit, OpenApiOperation,
+    OpenApiReport, PgnCensus, PgnFindingKind, PgnGame, PgnHit, PgnReport, SubtitleCensus,
+    SubtitleFindingKind, SubtitleHit, SubtitleReport, TfBlock, TfCensus, TfFindingKind, TfHit,
+    TfReport, MAX_K8S_CONTAINERS, MAX_K8S_DOCUMENTS, MAX_LEAP23_ENTRIES, MAX_LEAP23_EXAMINED,
+    MAX_LEAP23_LINES, MAX_LEAP23_LISTED, MAX_LEAP23_PARSE_BYTES, MAX_LEAP23_SCAN_BYTES,
+    MAX_LEAP23_SENSITIVITY_SCAN_BYTES, MAX_LEAP23_TOKENS, MAX_NGINX_SERVERS,
+    MAX_OPENAPI_OPERATIONS, MAX_PGN_GAMES, MAX_SUBTITLE_CUES, MAX_TF_BLOCKS,
 };

@@ -783,3 +783,241 @@ fn metadata_forgery_capped() {
         Some(512.0 / (44100.0 * 4.0))
     );
 }
+
+// ---- Round 3: timing/URL/art/model-cap reproductions ----
+
+#[test]
+fn round3_subtitle_fractional_hour_minute_rejected() {
+    // Fraction belongs on seconds only: "1.5:30" is not a
+    // stamp (lyrics already reject it), and a bare ".5"
+    // seconds component is not a timestamp either.
+    let sheet = crate::subtitles::CueSheet::parse(
+        crate::subtitles::SubtitleFormat::Srt,
+        "1\n1.5:30,000 --> 3:00,000\nFractional minute\n\n\
+         2\n00:1.5:30,000 --> 00:02:00,000\nFractional middle\n\n\
+         3\n00:00:.500 --> 00:00:02,000\nBare fraction\n\n\
+         4\n00:00:03,000 --> 00:00:04,000\nReal\n",
+    );
+    assert_eq!(sheet.cues.len(), 1, "{:?}", sheet.cues);
+    assert_eq!(sheet.cues[0].text, "Real");
+}
+
+#[test]
+fn round3_embedded_cue_text_and_times_capped() {
+    // Embedded cues bypassed the sidecar text cap and the
+    // one-week plausibility bound: a forged container cue
+    // could retain megabytes of text and show for years.
+    let track = crate::mp4::Mp4SubtitleCues {
+        track_id: 1,
+        sample_entry: "tx3g".to_string(),
+        cues: vec![
+            crate::mp4::Mp4SubtitleCue {
+                start_secs: 1.0,
+                end_secs: Some(2.0),
+                text: "x".repeat(200_000),
+            },
+            crate::mp4::Mp4SubtitleCue {
+                start_secs: 10.0,
+                end_secs: Some(1.0e12),
+                text: "forever".to_string(),
+            },
+            crate::mp4::Mp4SubtitleCue {
+                start_secs: 1.0e12,
+                end_secs: Some(1.0e12 + 10.0),
+                text: "far future".to_string(),
+            },
+        ],
+    };
+    let sheet = crate::subtitles::CueSheet::from_mp4(&track, None);
+    assert_eq!(sheet.cues.len(), 1, "{:?}", sheet.cues.len());
+    assert!(sheet.cues[0].text.chars().count() <= crate::subtitles::MAX_CUE_TEXT_CHARS);
+}
+
+#[test]
+fn round3_playlist_export_path_cannot_inject_entries() {
+    // A track path containing a newline was written raw into
+    // M3U/PLS exports, forging extra entries on re-import;
+    // a relative path starting with '#' became a comment.
+    let mut lib = crate::library::Library::new();
+    let mut ids = Vec::new();
+    for p in [
+        "/music/evil\n#EXTINF:1,Forged\n/forged.mp3",
+        "#hidden.mp3",
+        "/music/ok.mp3",
+    ] {
+        let t = crate::track::Track::from_path(0, std::path::PathBuf::from(p), 1).unwrap();
+        ids.push(lib.insert(t));
+    }
+    let mut playlist = crate::playlist::Playlist::new("Mix");
+    playlist.track_ids = ids;
+    let m3u = crate::playlist_io::export_m3u(&playlist, &lib, None);
+    let parsed = crate::playlist_io::parse_m3u(&m3u.text);
+    assert_eq!(parsed.entries.len(), 3, "{}", m3u.text);
+    assert!(
+        parsed.entries.iter().all(|e| e.location != "/forged.mp3"),
+        "{}",
+        m3u.text
+    );
+    let pls = crate::playlist_io::export_pls(&playlist, &lib, None);
+    let parsed = crate::playlist_io::parse_pls(&pls.text);
+    assert_eq!(parsed.entries.len(), 3, "{}", pls.text);
+}
+
+#[test]
+fn round3_playlist_url_scheme_and_localhost_handling() {
+    let entry = |loc: &str| crate::playlist_io::PlaylistEntry {
+        location: loc.to_string(),
+        title: None,
+        duration_secs: None,
+    };
+    // Scheme without "//" is still remote, never a local file
+    // named "http:..." resolved against the playlist folder.
+    assert!(entry("http:example.invalid/x.mp3").is_remote());
+    assert_eq!(
+        entry("http:example.invalid/x.mp3").local_path(std::path::Path::new("/music")),
+        None
+    );
+    assert!(entry("javascript:alert(1)").is_remote());
+    // A scheme must start with a letter: "123://x" is not one.
+    assert!(!entry("123://x.mp3").is_remote());
+    // file://localhost.evil/... is a host, not localhost:
+    // stripping the prefix left a relative ".evil/..." path.
+    let p = entry("file://localhost.evil.example/share/x.mp3")
+        .local_path(std::path::Path::new("/music"));
+    assert_eq!(
+        p,
+        Some(std::path::PathBuf::from(
+            "//localhost.evil.example/share/x.mp3"
+        ))
+    );
+    // Real localhost and file: forms still resolve.
+    assert_eq!(
+        entry("file://localhost/music/x.mp3").local_path(std::path::Path::new("/m")),
+        Some(std::path::PathBuf::from("/music/x.mp3"))
+    );
+    assert_eq!(
+        entry("file:///music/x%20y.mp3").local_path(std::path::Path::new("/m")),
+        Some(std::path::PathBuf::from("/music/x y.mp3"))
+    );
+    // Percent-decoded NUL/control in a file URL is refused,
+    // not handed to the filesystem layer as a path.
+    assert_eq!(
+        entry("file:///music/x%00.mp3").local_path(std::path::Path::new("/m")),
+        None
+    );
+    // Windows drive paths stay local.
+    assert!(!entry("C:/music/x.mp3").is_remote());
+    assert!(entry("C:/music/x.mp3")
+        .local_path(std::path::Path::new("/m"))
+        .is_some());
+}
+
+#[test]
+fn round3_cover_art_dimension_bomb_rejected() {
+    // PNG header claiming 100000x100000 in a tiny APIC: the
+    // byte cap alone lets a decoder allocate gigabytes.
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&100_000u32.to_be_bytes());
+    png.extend_from_slice(&100_000u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut apic = vec![0u8];
+    apic.extend_from_slice(b"image/png\0");
+    apic.push(3);
+    apic.extend_from_slice(b"cover\0");
+    apic.extend_from_slice(&png);
+    let mut tag = Vec::new();
+    tag.extend_from_slice(b"APIC");
+    tag.extend_from_slice(&(apic.len() as u32).to_be_bytes());
+    tag.extend_from_slice(&[0, 0]);
+    tag.extend_from_slice(&apic);
+    let mut head = b"ID3".to_vec();
+    head.extend_from_slice(&[3, 0, 0]);
+    let size = tag.len();
+    head.extend_from_slice(&[
+        ((size >> 21) & 0x7f) as u8,
+        ((size >> 14) & 0x7f) as u8,
+        ((size >> 7) & 0x7f) as u8,
+        (size & 0x7f) as u8,
+    ]);
+    head.extend_from_slice(&tag);
+    assert!(
+        crate::track::extract_cover_art(&head).is_none(),
+        "dimension bomb accepted as cover art"
+    );
+}
+
+#[test]
+fn round3_recently_played_count_saturates() {
+    // A restored play count at u32::MAX (hostile session
+    // file) panicked on the next play in debug builds.
+    let mut recent = crate::playlist::RecentlyPlayed::new(3);
+    recent.restore(vec![(7, 100, u32::MAX)]);
+    recent.record(7, 200);
+    assert_eq!(recent.play_count(7), u32::MAX);
+}
+
+#[test]
+fn round3_lyrics_offset_overflow_clamps_not_zeroes() {
+    // [offset:] past i64 range used to parse-fail to 0
+    // instead of clamping like every other large offset.
+    let lyrics = crate::lyrics::parse_lrc("[offset:+99999999999999999999999]\n[00:01.00]line\n");
+    assert_eq!(lyrics.offset_ms, 60_000);
+    assert_eq!(lyrics.lines[0].at_secs, Some(61.0));
+    // Bare-fraction seconds are not a stamp.
+    let lyrics = crate::lyrics::parse_lrc("[00:.50]not a stamp\n[00:05.00]real\n");
+    assert_eq!(
+        lyrics.lines.iter().filter(|l| l.at_secs.is_some()).count(),
+        1
+    );
+}
+
+#[test]
+fn round3_seeded_text_corpus_invariants() {
+    // Round-3 seeds: URL-heavy playlists, fractional stamps,
+    // entity-heavy XSPF, offset floods. Invariants: entry
+    // locations carry no control chars, cue/lyric times are
+    // plausible, exports re-import to the written count.
+    let seeds: Vec<&[u8]> = vec![
+        b"#EXTM3U\nfile://localhost.evil.example/x.mp3\nhttp:example.invalid/y.mp3\nfile:///m/%00.mp3\nC:/m/z.mp3\n",
+        b"<playlist xmlns=\"http://xspf.org/ns/0/\"><trackList><track><location>a&#10;b.mp3</location><title>&#65;&#x42;</title></track></trackList></playlist>",
+        b"1\n1.5:30,000 --> 00:02:00,000\nFractional\n\n2\n00:00:01,000 --> 00:00:02,000\nReal\n",
+        b"[offset:+99999999999999999999]\n[00:.50]bad\n[00:01.00]line\n",
+    ];
+    for (i, seed) in seeds.iter().enumerate() {
+        for v in corpus(seed, 0x33AA + i as u64, 300) {
+            let text = String::from_utf8_lossy(&v);
+            for fmt in [
+                crate::playlist_io::PlaylistFormat::M3u,
+                crate::playlist_io::PlaylistFormat::Pls,
+                crate::playlist_io::PlaylistFormat::Xspf,
+            ] {
+                let parsed = crate::playlist_io::parse_playlist(&text, fmt);
+                for e in &parsed.entries {
+                    assert!(
+                        !e.location.chars().any(|c| matches!(c, '\0' | '\n' | '\r')),
+                        "control char in location {:?}",
+                        e.location
+                    );
+                    if let Some(p) = e.local_path(std::path::Path::new("/music")) {
+                        assert!(
+                            !p.to_string_lossy()
+                                .chars()
+                                .any(|c| matches!(c, '\0' | '\n' | '\r')),
+                            "control char in local path {p:?}"
+                        );
+                    }
+                }
+            }
+            let sheet =
+                crate::subtitles::CueSheet::parse(crate::subtitles::SubtitleFormat::Srt, &text);
+            for cue in &sheet.cues {
+                assert!(cue.end_secs <= MAX_PLAUSIBLE_SECS);
+                assert!(cue.text.chars().count() <= crate::subtitles::MAX_CUE_TEXT_CHARS);
+            }
+            let lyrics = crate::lyrics::parse_lrc(&text);
+            assert!(lyrics.offset_ms.abs() <= 60_000);
+        }
+    }
+}

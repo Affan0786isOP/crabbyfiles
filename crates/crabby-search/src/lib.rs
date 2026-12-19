@@ -79,8 +79,8 @@ pub use model::{
     MAX_ITEM_TITLE_CHARS, MAX_QUERY_TOKENS, MAX_SEARCH_QUERY_CHARS,
 };
 pub use overlay::{
-    empty_state_message, hotkey_conflict, EscapeResult, HotkeyChord, OverlayState, ProviderHealth,
-    RecentQueries,
+    empty_state_message, hotkey_conflict, sanitize_query_text, EscapeResult, HotkeyChord,
+    OverlayState, ProviderHealth, RecentQueries, MAX_PROVIDERS, MAX_PROVIDER_LABEL_CHARS,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use providers::{

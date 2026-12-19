@@ -35,6 +35,12 @@ pub const LVT_TIMER_PERIODIC: u32 = 1 << 17;
 /// plus the spurious vector (low byte, must have low 4 bits set on
 /// some CPUs — 0xFF satisfies that).
 pub fn svr_value(spurious_vector: u8) -> u32 {
+    // Vectors 0..32 are CPU exceptions: programming one as the
+    // spurious vector aliases an exception handler. Refuse by
+    // leaving the LAPIC software-disabled (0) instead.
+    if spurious_vector < 32 {
+        return 0;
+    }
     (1 << 8) | spurious_vector as u32
 }
 
@@ -43,7 +49,9 @@ pub fn lvt_timer_value(vector: u8, periodic: bool, masked: bool) -> u32 {
     if periodic {
         v |= LVT_TIMER_PERIODIC;
     }
-    if masked {
+    // An exception vector must never be delivered as a timer
+    // IRQ; mask it rather than alias the exception handler.
+    if masked || vector < 32 {
         v |= LVT_MASKED;
     }
     v
@@ -113,7 +121,8 @@ pub fn ioapic_redir_entry(
     if trigger == Trigger::Level {
         low |= 1 << 15;
     }
-    if masked {
+    // Exception vectors (0..32) are masked, never delivered.
+    if masked || vector < 32 {
         low |= 1 << 16;
     }
     let high = (dest_lapic_id as u32) << 24;
@@ -249,6 +258,7 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
     info.pcat_compat = flags & 1 != 0;
 
     let mut off = 44usize;
+    let mut seen_lapic_override = false;
     while off + 2 <= length {
         let entry_type = bytes[off];
         let entry_len = bytes[off + 1] as usize;
@@ -275,9 +285,16 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                 {
                     let apic_id = e[3];
                     let eflags = u32::from_le_bytes(e[4..8].try_into().unwrap());
-                    if info.lapic_count < info.lapic_ids.len() {
-                        info.lapic_ids[info.lapic_count] = apic_id;
+                    // Capacity truncation and duplicate ids are
+                    // both false-complete CPU inventories: reject
+                    // the table rather than silently drop a CPU
+                    // or count one APIC id twice.
+                    if info.lapic_count >= info.lapic_ids.len()
+                        || info.lapic_ids[..info.lapic_count].contains(&apic_id)
+                    {
+                        return Err(MadtError::BadEntry);
                     }
+                    info.lapic_ids[info.lapic_count] = apic_id;
                     info.lapic_count += 1;
                     if eflags & 0b11 != 0 {
                         info.lapic_enabled_count += 1;
@@ -297,21 +314,32 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                 if info.ioapics[..info.ioapic_count]
                     .iter()
                     .flatten()
-                    .any(|p| p.gsi_base == gsi_base || p.address == address)
+                    .any(|p| p.gsi_base == gsi_base || p.address == address || p.id == e[2])
                 {
                     return Err(MadtError::BadEntry);
                 }
-                if info.ioapic_count < info.ioapics.len() {
-                    info.ioapics[info.ioapic_count] = Some(IoApicInfo {
-                        id: e[2],
-                        address,
-                        gsi_base,
-                    });
-                    info.ioapic_count += 1;
+                // A dropped IOAPIC is dropped IRQ routing the
+                // caller believes it has: fail closed.
+                if info.ioapic_count >= info.ioapics.len() {
+                    return Err(MadtError::BadEntry);
                 }
+                info.ioapics[info.ioapic_count] = Some(IoApicInfo {
+                    id: e[2],
+                    address,
+                    gsi_base,
+                });
+                info.ioapic_count += 1;
             }
             2 => {
                 // Interrupt Source Override: bus, source, gsi, flags.
+                // Only bus 0 (ISA) with an ISA source IRQ is an ISA
+                // override; anything else must not reroute ISA IRQs.
+                let iflags = u16::from_le_bytes(e[8..10].try_into().unwrap());
+                // Polarity/trigger value 2 is reserved, not the
+                // bus default: guessing high/edge misroutes.
+                if e[2] != 0 || e[3] > 15 || iflags & 0b11 == 2 || (iflags >> 2) & 0b11 == 2 {
+                    return Err(MadtError::BadEntry);
+                }
                 if info.overrides[..info.override_count]
                     .iter()
                     .flatten()
@@ -319,25 +347,31 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                 {
                     return Err(MadtError::BadEntry);
                 }
-                if info.override_count < info.overrides.len() {
-                    let iflags = u16::from_le_bytes(e[8..10].try_into().unwrap());
-                    info.overrides[info.override_count] = Some(IrqOverride {
-                        source_irq: e[3],
-                        gsi: u32::from_le_bytes(e[4..8].try_into().unwrap()),
-                        polarity: match iflags & 0b11 {
-                            3 => Polarity::ActiveLow,
-                            _ => Polarity::ActiveHigh, // 0 = bus default (ISA: high)
-                        },
-                        trigger: match (iflags >> 2) & 0b11 {
-                            3 => Trigger::Level,
-                            _ => Trigger::Edge, // 0 = bus default (ISA: edge)
-                        },
-                    });
-                    info.override_count += 1;
+                if info.override_count >= info.overrides.len() {
+                    return Err(MadtError::BadEntry);
                 }
+                info.overrides[info.override_count] = Some(IrqOverride {
+                    source_irq: e[3],
+                    gsi: u32::from_le_bytes(e[4..8].try_into().unwrap()),
+                    polarity: match iflags & 0b11 {
+                        3 => Polarity::ActiveLow,
+                        _ => Polarity::ActiveHigh, // 0 = bus default, 1 = high
+                    },
+                    trigger: match (iflags >> 2) & 0b11 {
+                        3 => Trigger::Level,
+                        _ => Trigger::Edge, // 0 = bus default, 1 = edge
+                    },
+                });
+                info.override_count += 1;
             }
             5 => {
                 // Local APIC Address Override: reserved u16, addr u64.
+                // A second override is last-wins ambiguity over
+                // where every LAPIC register write goes.
+                if seen_lapic_override {
+                    return Err(MadtError::BadEntry);
+                }
+                seen_lapic_override = true;
                 info.lapic_address = u64::from_le_bytes(e[4..12].try_into().unwrap());
             }
             _ => {} // NMI sources, x2APIC, etc.: not needed yet.
@@ -547,5 +581,177 @@ mod hostile_round3_tests {
         let b = madt(&[(1, &a), (2, &o1), (2, &o2)]);
         let len = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
         assert_eq!(parse_madt(&b[..len]), Err(MadtError::BadEntry));
+    }
+}
+
+#[cfg(test)]
+mod hostile_round4_tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+
+    fn build(entries: &[&[u8]]) -> Vec<u8> {
+        let total = 44 + entries.iter().map(|e| e.len()).sum::<usize>();
+        let mut b = std::vec![0u8; total];
+        b[0..4].copy_from_slice(b"APIC");
+        b[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        b[8] = 5;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        let mut off = 44;
+        for e in entries {
+            b[off..off + e.len()].copy_from_slice(e);
+            off += e.len();
+        }
+        let s: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+        b
+    }
+    fn lapic(uid: u8, id: u8) -> [u8; 8] {
+        let mut e = [0u8; 8];
+        e[1] = 8;
+        e[2] = uid;
+        e[3] = id;
+        e[4] = 1;
+        e
+    }
+    fn ioapic(id: u8, addr: u32, gsi: u32) -> [u8; 12] {
+        let mut e = [0u8; 12];
+        e[0] = 1;
+        e[1] = 12;
+        e[2] = id;
+        e[4..8].copy_from_slice(&addr.to_le_bytes());
+        e[8..12].copy_from_slice(&gsi.to_le_bytes());
+        e
+    }
+    fn override_irq(bus: u8, src: u8, gsi: u32, flags: u16) -> [u8; 10] {
+        let mut e = [0u8; 10];
+        e[0] = 2;
+        e[1] = 10;
+        e[2] = bus;
+        e[3] = src;
+        e[4..8].copy_from_slice(&gsi.to_le_bytes());
+        e[8..10].copy_from_slice(&flags.to_le_bytes());
+        e
+    }
+
+    #[test]
+    fn madt_capacity_truncation_is_not_false_complete() {
+        // 5th IOAPIC / 17th override / 33rd LAPIC used to be
+        // silently dropped while parse_madt returned Ok, so the
+        // caller routed IRQs (or counted CPUs) from a partial
+        // table it believed was complete.
+        let ios: Vec<[u8; 12]> = (0..5)
+            .map(|i| ioapic(i, 0xFEC0_0000 + i as u32 * 0x1_0000, i as u32 * 24))
+            .collect();
+        let refs: Vec<&[u8]> = ios.iter().map(|e| &e[..]).collect();
+        assert_eq!(parse_madt(&build(&refs)), Err(MadtError::BadEntry));
+
+        let ovs: Vec<[u8; 10]> = (0..17)
+            .map(|i| override_irq(0, (i % 16) as u8, i as u32, 0))
+            .collect();
+        // 17 overrides cannot all be distinct ISA sources; the
+        // duplicate/capacity error must fire either way, not Ok.
+        let refs: Vec<&[u8]> = ovs.iter().map(|e| &e[..]).collect();
+        assert_eq!(parse_madt(&build(&refs)), Err(MadtError::BadEntry));
+
+        let laps: Vec<[u8; 8]> = (0..33).map(|i| lapic(i as u8, i as u8)).collect();
+        let refs: Vec<&[u8]> = laps.iter().map(|e| &e[..]).collect();
+        assert_eq!(parse_madt(&build(&refs)), Err(MadtError::BadEntry));
+    }
+
+    #[test]
+    fn madt_ambiguous_and_reserved_entries_rejected() {
+        // Duplicate LAPIC id: two CPUs claiming one APIC id.
+        let a = lapic(0, 3);
+        let b = lapic(1, 3);
+        assert_eq!(parse_madt(&build(&[&a, &b])), Err(MadtError::BadEntry));
+        // Duplicate IOAPIC id at different addresses/GSI bases.
+        let a = ioapic(2, 0xFEC0_0000, 0);
+        let b = ioapic(2, 0xFEC1_0000, 24);
+        assert_eq!(parse_madt(&build(&[&a, &b])), Err(MadtError::BadEntry));
+        // Second LAPIC address override: last-wins ambiguity.
+        let mut o1 = [0u8; 12];
+        o1[0] = 5;
+        o1[1] = 12;
+        o1[4..12].copy_from_slice(&0xFEE0_0000u64.to_le_bytes());
+        let mut o2 = o1;
+        o2[4..12].copy_from_slice(&0xFEE1_0000u64.to_le_bytes());
+        assert_eq!(parse_madt(&build(&[&o1, &o2])), Err(MadtError::BadEntry));
+        // Non-ISA bus override must not reroute an ISA IRQ.
+        let o = override_irq(1, 1, 9, 0);
+        assert_eq!(parse_madt(&build(&[&o])), Err(MadtError::BadEntry));
+        // Source IRQ beyond the ISA range is not an ISA override.
+        let o = override_irq(0, 200, 9, 0);
+        assert_eq!(parse_madt(&build(&[&o])), Err(MadtError::BadEntry));
+        // Reserved polarity/trigger encodings (2) are not the
+        // bus default; guessing active-high/edge misroutes.
+        let o = override_irq(0, 1, 9, 2);
+        assert_eq!(parse_madt(&build(&[&o])), Err(MadtError::BadEntry));
+        let o = override_irq(0, 1, 9, 2 << 2);
+        assert_eq!(parse_madt(&build(&[&o])), Err(MadtError::BadEntry));
+        // The defined encodings still parse.
+        let o = override_irq(0, 1, 9, 3 | (3 << 2));
+        let info = parse_madt(&build(&[&o])).unwrap();
+        assert_eq!(
+            info.gsi_for_isa_irq(1),
+            (9, Polarity::ActiveLow, Trigger::Level)
+        );
+    }
+
+    #[test]
+    fn exception_vectors_never_programmed_as_irqs() {
+        // Vectors 0..32 are CPU exceptions; delivering a timer or
+        // IOAPIC interrupt there aliases an exception handler.
+        assert_eq!(svr_value(0), 0);
+        assert_eq!(svr_value(31), 0);
+        assert_eq!(svr_value(0xFF), 0x1FF);
+        assert!(lvt_timer_value(14, true, false) & LVT_MASKED != 0);
+        assert!(lvt_timer_value(0x20, true, false) & LVT_MASKED == 0);
+        let (low, _) = ioapic_redir_entry(8, 0, Polarity::ActiveHigh, Trigger::Edge, false);
+        assert!(low & LVT_MASKED != 0);
+        let (low, _) = ioapic_redir_entry(0x21, 0, Polarity::ActiveHigh, Trigger::Edge, false);
+        assert!(low & LVT_MASKED == 0);
+    }
+
+    #[test]
+    fn seeded_madt_mutations_never_panic() {
+        // Deterministic xorshift corpus: mutate a valid table,
+        // fix the checksum half the time (so mutations reach the
+        // entry walk), and require Ok-with-consistent-counts or
+        // Err — never a panic or counts past capacity.
+        let a = lapic(0, 0);
+        let io = ioapic(2, 0xFEC0_0000, 0);
+        let ov = override_irq(0, 0, 2, 0);
+        let seed_table = build(&[&a, &io, &ov]);
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..4000 {
+            let mut b = seed_table.clone();
+            for _ in 0..(next() % 4 + 1) {
+                let pos = (next() as usize) % b.len();
+                b[pos] = next() as u8;
+            }
+            if i % 2 == 0 && b.len() > 9 {
+                b[9] = 0;
+                let s: u8 = b.iter().fold(0u8, |acc, &x| acc.wrapping_add(x));
+                b[9] = 0u8.wrapping_sub(s);
+            }
+            if let Ok(info) = parse_madt(&b) {
+                assert!(info.ioapic_count <= info.ioapics.len());
+                assert!(info.override_count <= info.overrides.len());
+                assert!(info.lapic_count <= info.lapic_ids.len());
+                assert!(info.lapic_enabled_count <= info.lapic_count);
+                assert!(info.lapic_address != 0 && info.lapic_address % 4096 == 0);
+            }
+            // Truncations at every length class.
+            let cut = (next() as usize) % (seed_table.len() + 1);
+            let _ = parse_madt(&seed_table[..cut]);
+        }
     }
 }

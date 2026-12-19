@@ -863,3 +863,105 @@ mod hostile_tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+mod hostile_round4_tests {
+    extern crate std;
+    use super::*;
+
+    #[test]
+    fn seeded_alloc_free_reserve_model() {
+        // Bitmap model over an order-6 span (64 frames): random
+        // alloc/free/reserve must never hand out a frame twice,
+        // never hand out a reserved frame, and accounting must
+        // always sum to the span.
+        let mut state = 0x77AA_3311_CCDD_5522u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let base = 0x40_0000u64;
+        let mut buf = [0u64; 8];
+        let mut a = BuddyFrameAllocator::new(&mut buf, base, 6).unwrap();
+        // frame -> 0 free, 1 allocated, 2 reserved
+        let mut model = [0u8; 64];
+        let mut live: std::vec::Vec<(u64, u32)> = std::vec::Vec::new();
+        for _ in 0..6000 {
+            match next() % 4 {
+                0 => {
+                    let order = (next() % 8) as u32; // sometimes > span order
+                    if let Some(addr) = a.allocate(order) {
+                        assert!(order <= 6);
+                        assert_eq!(addr % (PAGE_SIZE << order), 0);
+                        let first = ((addr - base) / PAGE_SIZE) as usize;
+                        for f in first..first + (1usize << order) {
+                            assert_eq!(model[f], 0, "frame {f} handed out twice/reserved");
+                            model[f] = 1;
+                        }
+                        live.push((addr, order));
+                    }
+                }
+                1 => {
+                    if !live.is_empty() {
+                        let idx = (next() as usize) % live.len();
+                        let (addr, order) = live.swap_remove(idx);
+                        a.free(addr, order).unwrap();
+                        let first = ((addr - base) / PAGE_SIZE) as usize;
+                        for f in first..first + (1usize << order) {
+                            assert_eq!(model[f], 1);
+                            model[f] = 0;
+                        }
+                    }
+                }
+                2 => {
+                    // Reserve a random frame range (unaligned
+                    // start/len included); it may legitimately
+                    // fail over a live allocation, changing nothing.
+                    let start = base + (next() % 70) * PAGE_SIZE + (next() % PAGE_SIZE);
+                    let len = (next() % 8) * PAGE_SIZE + (next() % PAGE_SIZE);
+                    let before = model;
+                    match a.reserve_range(start, len) {
+                        Ok(()) => {
+                            let lo = start.max(base);
+                            let hi = start.saturating_add(len).min(base + 64 * PAGE_SIZE);
+                            if lo < hi && len > 0 {
+                                let first = ((lo - base) / PAGE_SIZE) as usize;
+                                let last = ((hi - base).div_ceil(PAGE_SIZE)) as usize;
+                                for f in first..last {
+                                    assert_ne!(model[f], 1, "reserved live frame {f}");
+                                    model[f] = 2;
+                                }
+                            }
+                        }
+                        Err(_) => assert_eq!(model, before),
+                    }
+                }
+                _ => {
+                    // Hostile free of a random address/order: an
+                    // error, or (rarely) a real block — in which
+                    // case the model must agree it was allocated.
+                    let addr = base + (next() % 80) * PAGE_SIZE;
+                    let order = (next() % 8) as u32;
+                    if a.free(addr, order).is_ok() {
+                        let first = ((addr - base) / PAGE_SIZE) as usize;
+                        assert!(first + (1usize << order) <= 64);
+                        for f in first..first + (1usize << order) {
+                            assert_eq!(model[f], 1);
+                            model[f] = 0;
+                        }
+                        live.retain(|&(x, o)| !(x == addr && o == order));
+                    }
+                }
+            }
+            let free = model.iter().filter(|&&s| s == 0).count() as u64;
+            let alloc = model.iter().filter(|&&s| s == 1).count() as u64;
+            let reserved = model.iter().filter(|&&s| s == 2).count() as u64;
+            assert_eq!(a.free_frames(), free);
+            assert_eq!(a.allocated_frames(), alloc);
+            assert_eq!(a.reserved_frames(), reserved);
+            assert_eq!(free + alloc + reserved, 64);
+        }
+    }
+}

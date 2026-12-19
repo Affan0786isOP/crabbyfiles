@@ -62,6 +62,9 @@ pub enum BootInfoError {
     BadFramebuffer,
     /// Memory map descriptor size smaller than the known descriptor.
     BadMemoryMap,
+    /// RSDP / runtime-services pointer is misaligned for the
+    /// structure it claims to point at.
+    BadPointer,
 }
 
 impl BootInfo {
@@ -132,6 +135,10 @@ impl BootInfo {
         // UEFI memory descriptor v1 is 40 bytes; descriptor size may
         // be larger (future fields) but never smaller.
         if self.memory_map_addr == 0
+            // Descriptors carry u64 fields; the buffer the
+            // bootloader allocated is 8-byte aligned, so a
+            // misaligned address is a corrupt handoff.
+            || self.memory_map_addr % 8 != 0
             // efi_main allocates a 64 KiB map buffer; a larger
             // claimed map slices past that allocation.
             || self.memory_map_size > 64 * 1024
@@ -149,6 +156,13 @@ impl BootInfo {
                 .is_none()
         {
             return Err(BootInfoError::BadMemoryMap);
+        }
+        // 0 means "firmware gave none" for both; a nonzero RSDP
+        // is a 16-byte-aligned ACPI structure and Runtime
+        // Services is a pointer table, so anything else is a
+        // forged/corrupt pointer the kernel must not dereference.
+        if self.rsdp_addr % 16 != 0 || self.runtime_services_addr % 8 != 0 {
+            return Err(BootInfoError::BadPointer);
         }
         Ok(())
     }
@@ -280,5 +294,86 @@ mod hostile_round3_tests {
         b.memory_descriptor_size = 8192;
         b.memory_map_size = 8192;
         assert_eq!(b.validate(), Err(BootInfoError::BadMemoryMap));
+    }
+}
+
+#[cfg(test)]
+mod hostile_round4_tests {
+    use super::*;
+    fn valid() -> BootInfo {
+        let mut b = BootInfo::new();
+        b.memory_map_addr = 0x1000;
+        b.memory_map_size = 40 * 16;
+        b.memory_descriptor_size = 40;
+        b.memory_descriptor_version = 1;
+        b
+    }
+    #[test]
+    fn pointer_alignment_forgery_rejected() {
+        // The memory-map buffer is walked as u64-field
+        // descriptors, the RSDP is a 16-byte-aligned ACPI
+        // structure, and Runtime Services is a pointer table:
+        // a misaligned address for any of them is a forged or
+        // corrupt handoff, not a table to dereference.
+        let mut b = valid();
+        b.memory_map_addr = 0x1001;
+        assert_eq!(b.validate(), Err(BootInfoError::BadMemoryMap));
+        let mut b = valid();
+        b.rsdp_addr = 0xE_0001;
+        assert!(b.validate().is_err());
+        let mut b = valid();
+        b.rsdp_addr = 0xE_0010;
+        assert_eq!(b.validate(), Ok(()));
+        let mut b = valid();
+        b.runtime_services_addr = 0x7F00_0004;
+        assert!(b.validate().is_err());
+        let mut b = valid();
+        b.runtime_services_addr = 0x7F00_0000;
+        assert_eq!(b.validate(), Ok(()));
+    }
+
+    #[test]
+    fn seeded_bootinfo_mutations_never_panic() {
+        let mut state = 0x0BAD_5EED_0BAD_5EEDu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..4000 {
+            let mut b = valid();
+            // Randomize one or two fields from hostile values.
+            let vals = [0, 1, 2, 40, 4096, 64 * 1024, u64::MAX, u64::MAX - 3, next()];
+            for _ in 0..2 {
+                let v = vals[(next() as usize) % vals.len()];
+                match next() % 12 {
+                    0 => b.magic = v,
+                    1 => b.version = v as u32,
+                    2 => b.framebuffer_present = v as u32,
+                    3 => b.framebuffer.base = v,
+                    4 => b.framebuffer.size_bytes = v,
+                    5 => b.framebuffer.width = v as u32,
+                    6 => b.framebuffer.height = v as u32,
+                    7 => b.framebuffer.stride_pixels = v as u32,
+                    8 => b.framebuffer.pixel_format = v as u32,
+                    9 => b.memory_map_addr = v,
+                    10 => b.memory_map_size = v,
+                    _ => b.memory_descriptor_size = v,
+                }
+            }
+            if b.validate().is_ok() {
+                // Anything accepted must satisfy the geometry the
+                // console slice construction relies on.
+                if b.framebuffer_present != 0 {
+                    let fb = &b.framebuffer;
+                    let need = (fb.stride_pixels as u64) * (fb.height as u64) * 4;
+                    assert!(need <= fb.size_bytes);
+                    assert!(fb.base.checked_add(fb.size_bytes).is_some());
+                }
+                assert!(b.memory_map_size <= 64 * 1024);
+                assert_eq!(b.memory_map_size % b.memory_descriptor_size, 0);
+            }
+        }
     }
 }

@@ -49,6 +49,7 @@ pub mod lifecycle;
 pub mod lifecycle_status;
 pub mod looking_glass;
 pub mod media;
+pub(crate) mod png_inflate;
 pub mod prefix;
 pub mod prefix_status;
 pub mod probe;
@@ -135,7 +136,8 @@ pub use learn_status::{
 };
 pub use learning::{
     classify_failure, load_store_file, program_key, save_store_file, FailureKind, FailureRecord,
-    FailureStore, LearningConsent, Recommendation, Suggestion, MAX_SIGNATURE_LEN, MAX_STORE_BYTES,
+    FailureStore, LearningConsent, Recommendation, Suggestion, MAX_EXCLUDED_PROGRAMS,
+    MAX_SIGNATURE_LEN, MAX_STORE_BYTES, MAX_SUCCESS_ENTRIES,
 };
 pub use lifecycle::{
     load_ledger_file, observed_state, save_ledger_file, LifecycleLedger, LifecycleState,
@@ -153,7 +155,7 @@ pub use prefix::{
     plan_create_prefix, plan_delete_prefix, plan_remove_drive_mapping, register_prefix_path,
     save_registry_file, DriveMapping, DriveMappingReport, ManagedPrefix, PrefixArch,
     PrefixCreateReport, PrefixDeleteReport, PrefixHealth, PrefixInspection, PrefixKind, PrefixPlan,
-    PrefixRegistry,
+    PrefixRegistry, MAX_REGISTERED_PREFIXES,
 };
 pub use probe::{
     apply_probed_version, parse_version_output, plan_version_probe, read_proton_version_file,
@@ -162,6 +164,7 @@ pub use probe::{
 pub use profile::{
     apply_store, apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode,
     DllOverride, ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
+    MAX_PROFILES,
 };
 pub use profile_copy::{plan_profile_copy, render_profile_copy_plan, ProfileCopyPlan};
 pub use qmp::{

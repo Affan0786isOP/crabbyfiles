@@ -144,6 +144,13 @@ pub struct Registry<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> {
     device_count: usize,
 }
 
+/// Descriptor strings end up in boot logs: bounded length and
+/// printable ASCII only, so a forged descriptor cannot inject
+/// fake log lines or make registration scan unbounded text.
+fn string_ok(s: &str) -> bool {
+    s.len() <= 64 && s.bytes().all(|b| (0x20..0x7F).contains(&b))
+}
+
 impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, MAX_DEVICES> {
     pub const fn new() -> Self {
         Registry {
@@ -172,7 +179,12 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
             }
             Bus::Acpi | Bus::Platform => d.pci_rules.is_empty() && !d.named_id.is_empty(),
         };
-        if d.name.is_empty() || !d.requires.is_known() || !bus_shape_ok {
+        if d.name.is_empty()
+            || !string_ok(d.name)
+            || !string_ok(d.named_id)
+            || !d.requires.is_known()
+            || !bus_shape_ok
+        {
             return Err(RegistryError::InvalidDescriptor);
         }
         if self
@@ -182,6 +194,18 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
             .any(|existing| existing.name == d.name)
         {
             return Err(RegistryError::DuplicateDriver(d.name));
+        }
+        // Two drivers for one named (ACPI/platform) device is
+        // first-wins tie shadowing; PCI overlap stays legal
+        // because scores disambiguate it.
+        if d.bus != Bus::Pci
+            && self
+                .drivers
+                .iter()
+                .flatten()
+                .any(|existing| existing.bus == d.bus && existing.named_id == d.named_id)
+        {
+            return Err(RegistryError::InvalidDescriptor);
         }
         if self.driver_count >= MAX_DRIVERS {
             return Err(RegistryError::Full);
@@ -203,7 +227,7 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
                 d.pci_id.is_none() && d.pci_address.is_none() && !d.named_id.is_empty()
             }
         };
-        if !bus_shape_ok {
+        if !bus_shape_ok || !string_ok(d.named_id) || !string_ok(d.label) {
             return Err(RegistryError::InvalidDescriptor);
         }
         // One registration per physical device: a duplicate would
@@ -258,13 +282,15 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
     /// Decide the binding for one device under a capability policy.
     /// `granted` is the set of capabilities policy allows *any*
     /// driver to hold right now (e.g. DMA withheld until the IOMMU
-    /// is configured).
+    /// is configured). The highest-scoring *bindable* driver wins;
+    /// design-only/denied is reported only when nothing can bind.
     pub fn bind(&self, device_idx: usize, granted: Capabilities) -> BindingState {
         let device = match self.devices.get(device_idx).and_then(|d| d.as_ref()) {
             Some(d) => d,
             None => return BindingState::Unmatched,
         };
         let mut best: Option<(usize, u32)> = None;
+        let mut best_bindable: Option<(usize, u32)> = None;
         for (i, driver) in self.drivers.iter().enumerate() {
             let driver = match driver {
                 Some(d) => d,
@@ -274,7 +300,19 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
                 if best.map_or(true, |(_, s)| score > s) {
                     best = Some((i, score));
                 }
+                // A design-only or capability-denied best match
+                // must not shadow a lower-scoring driver that can
+                // actually bind under current policy.
+                if driver.stage != DriverStage::DesignOnly
+                    && granted.contains(driver.requires)
+                    && best_bindable.map_or(true, |(_, s)| score > s)
+                {
+                    best_bindable = Some((i, score));
+                }
             }
+        }
+        if let Some((i, score)) = best_bindable {
+            return BindingState::Bound { driver: i, score };
         }
         match best {
             None => BindingState::Unmatched,
@@ -585,5 +623,120 @@ mod hostile_round3_tests {
         };
         r.register_device(plat).unwrap();
         assert!(r.register_device(plat).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hostile_round4_tests {
+    use super::*;
+    use crate::pci::MatchRule;
+
+    static EXACT_RULES: &[MatchRule] = &[MatchRule::exact(0x144D, 0xA804)];
+    static CLASS_RULES: &[MatchRule] = &[MatchRule::class(0x01, 0x08, 0x02)];
+
+    fn nvme_device(r: &mut Registry<16, 16>) -> usize {
+        r.register_device(DeviceDescriptor {
+            bus: Bus::Pci,
+            pci_id: PciId::from_config_dwords(0xA804_144D, 0x0108_0200),
+            pci_address: Some(PciAddress::new(0, 0, 4, 0)),
+            named_id: "",
+            label: "nvme0",
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn unbindable_best_match_does_not_shadow_bindable_driver() {
+        // A design-only exact-match driver used to win over a
+        // working class-match driver, leaving the device unbound
+        // (and a denied exact match likewise shadowed a driver
+        // whose capabilities policy did grant).
+        let mut r = Registry::<16, 16>::new();
+        r.register_driver(DriverDescriptor {
+            name: "nvme-design",
+            bus: Bus::Pci,
+            pci_rules: EXACT_RULES,
+            named_id: "",
+            requires: Capabilities::NONE,
+            stage: DriverStage::DesignOnly,
+        })
+        .unwrap();
+        r.register_driver(DriverDescriptor {
+            name: "nvme-class",
+            bus: Bus::Pci,
+            pci_rules: CLASS_RULES,
+            named_id: "",
+            requires: Capabilities::MMIO,
+            stage: DriverStage::ProbeOnly,
+        })
+        .unwrap();
+        let dev = nvme_device(&mut r);
+        match r.bind(dev, Capabilities::MMIO) {
+            BindingState::Bound { driver, .. } => {
+                assert_eq!(r.driver(driver).unwrap().name, "nvme-class")
+            }
+            other => panic!("expected Bound nvme-class, got {other:?}"),
+        }
+
+        // Same shadowing through capability denial.
+        let mut r = Registry::<16, 16>::new();
+        r.register_driver(DriverDescriptor {
+            name: "nvme-dma",
+            bus: Bus::Pci,
+            pci_rules: EXACT_RULES,
+            named_id: "",
+            requires: Capabilities::MMIO.union(Capabilities::DMA),
+            stage: DriverStage::ProbeOnly,
+        })
+        .unwrap();
+        r.register_driver(DriverDescriptor {
+            name: "nvme-class",
+            bus: Bus::Pci,
+            pci_rules: CLASS_RULES,
+            named_id: "",
+            requires: Capabilities::MMIO,
+            stage: DriverStage::ProbeOnly,
+        })
+        .unwrap();
+        let dev = nvme_device(&mut r);
+        assert!(matches!(
+            r.bind(dev, Capabilities::MMIO),
+            BindingState::Bound { .. }
+        ));
+        // With no bindable driver, denial is still reported
+        // against the best match, not hidden as Unmatched.
+        assert!(matches!(
+            r.bind(dev, Capabilities::NONE),
+            BindingState::Denied { .. }
+        ));
+    }
+
+    #[test]
+    fn duplicate_named_driver_and_hostile_strings_rejected() {
+        let mut r = Registry::<16, 16>::new();
+        r.register_driver(builtin::SERIAL_16550).unwrap();
+        // A second driver claiming the same platform device
+        // under a different name: first-wins tie shadowing.
+        let mut shadow = builtin::SERIAL_16550;
+        shadow.name = "serial-shadow";
+        assert_eq!(
+            r.register_driver(shadow),
+            Err(RegistryError::InvalidDescriptor)
+        );
+        // Log-injection / unbounded strings in descriptors.
+        let mut d = builtin::GOP_FRAMEBUFFER;
+        d.name = "gop\nFAKE BOOT OK";
+        assert_eq!(r.register_driver(d), Err(RegistryError::InvalidDescriptor));
+        let dev = DeviceDescriptor {
+            bus: Bus::Platform,
+            pci_id: None,
+            pci_address: None,
+            named_id: "COM1\nFAKE",
+            label: "com1",
+        };
+        assert_eq!(
+            r.register_device(dev),
+            Err(RegistryError::InvalidDescriptor)
+        );
     }
 }

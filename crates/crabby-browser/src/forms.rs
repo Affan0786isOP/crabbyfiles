@@ -1766,9 +1766,32 @@ line two</textarea>
 /// Submit a form through the engine fetch: GET navigation or
 /// POST with the encoded body. Cookies, cache, and redirect
 /// method-rewriting all apply as for any navigation.
+///
+/// This entry point has no document context, so it cannot
+/// apply the page's CSP; shell code submitting a real page
+/// form must use [`submit_form_from_document`] instead.
 pub fn submit_form(
     form: &Form,
     submitter: Option<usize>,
+) -> Result<crate::engine::Fetched, crate::engine::FetchError> {
+    submit_form_inner(form, submitter, None)
+}
+
+/// [`submit_form`] gated by the document's CSP
+/// (`form-action`, sandbox `allow-forms`,
+/// `upgrade-insecure-requests`) and sending `Origin` on POST.
+pub fn submit_form_from_document(
+    form: &Form,
+    submitter: Option<usize>,
+    document: &Document,
+) -> Result<crate::engine::Fetched, crate::engine::FetchError> {
+    submit_form_inner(form, submitter, Some(document))
+}
+
+fn submit_form_inner(
+    form: &Form,
+    submitter: Option<usize>,
+    document: Option<&Document>,
 ) -> Result<crate::engine::Fetched, crate::engine::FetchError> {
     let problems = form.validate_for_submitter(submitter);
     if !problems.is_empty() {
@@ -1777,21 +1800,31 @@ pub fn submit_form(
             problems.join("; ")
         )));
     }
-    let submission = form
+    let mut submission = form
         .build_submission(submitter, None)
         .map_err(crate::engine::FetchError::Unsupported)?;
+    if let Some(document) = document {
+        submission.url = document
+            .csp
+            .check_form_action(&document.source_url, &submission.url)
+            .map_err(crate::engine::FetchError::Unsupported)?;
+    }
     match submission.method {
         FormMethod::Get => crate::engine::fetch(&submission.url),
-        FormMethod::Post => crate::engine::fetch_request(
-            &submission.url,
-            &crate::engine::HttpRequest::post(
+        FormMethod::Post => {
+            let mut request = crate::engine::HttpRequest::post(
                 submission
                     .content_type
                     .as_deref()
                     .unwrap_or("application/x-www-form-urlencoded"),
                 submission.body,
-            ),
-        ),
+            );
+            if let Some(document) = document {
+                request.origin = crate::web_security::origin_of(&document.source_url);
+                request.credentials = crate::engine::CredentialsMode::Include;
+            }
+            crate::engine::fetch_request(&submission.url, &request)
+        }
         FormMethod::Dialog => Err(crate::engine::FetchError::Unsupported(
             "method=dialog forms do not submit".into(),
         )),

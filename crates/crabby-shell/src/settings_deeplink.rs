@@ -199,7 +199,15 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
         return Err("settings link must be crabby-settings://<page>[/<row>]".into());
     }
     let mut parts = rest.split('/');
-    let page = parts.next().unwrap_or("");
+    // Page heads are identifiers, not display text: module slugs
+    // and core page ids are lower-case, so `SETTINGS://Display`,
+    // `Multitasking` and `System.Display` must land where their
+    // lower-case spellings do instead of resolving the category
+    // (via the alias table) but losing the module-header focus,
+    // or failing outright for module/core heads. Row ids keep
+    // their case: they can carry file names.
+    let page_owned = parts.next().unwrap_or("").to_ascii_lowercase();
+    let page = page_owned.as_str();
     let row = parts.next();
     if parts.next().is_some() {
         return Err("settings link has too many path segments".into());
@@ -269,6 +277,16 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
         }
         Some(_) => return Err("invalid settings row id in link".into()),
     };
+    // Normalization can lengthen a row (`notifications/<row>`
+    // becomes `ext.notifications.<row>`). Re-validate the final
+    // form so every accepted link round-trips through `to_uri`:
+    // previously a 96-char row under a module head produced a
+    // canonical URI that this same parser then rejected.
+    if let Some(r) = &row {
+        if !valid_row_id(r) {
+            return Err("invalid settings row id in link".into());
+        }
+    }
     Ok(SettingsDeepLink {
         category,
         slug: category_slug(category),
@@ -493,5 +511,25 @@ mod tests {
         ] {
             assert!(parse_settings_deeplink(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn case_insensitive_heads_and_round_trip_row_bound() {
+        // Module/core heads resolve in any case, with focus.
+        let m = parse_settings_deeplink("MULTITASKING").unwrap();
+        assert_eq!(m.row.as_deref(), Some("ext.multitasking.__header"));
+        let c = parse_settings_deeplink("settings://System.Display").unwrap();
+        assert_eq!(c.category, Category::Display);
+        let d = parse_settings_deeplink("SETTINGS://DISPLAY").unwrap();
+        assert_eq!(d.category, Category::Display);
+        assert_eq!(d.row, None);
+        // A row that only exceeds the bound after module
+        // normalization is rejected up front, so every accepted
+        // link round-trips through to_uri.
+        let long_row = "a".repeat(MAX_ROW_ID_CHARS);
+        assert!(parse_settings_deeplink(&format!("settings://notifications/{long_row}")).is_err());
+        let ok_row = "a".repeat(MAX_ROW_ID_CHARS - "ext.notifications.".len());
+        let link = parse_settings_deeplink(&format!("settings://notifications/{ok_row}")).unwrap();
+        assert_eq!(parse_settings_deeplink(&link.to_uri()).unwrap(), link);
     }
 }

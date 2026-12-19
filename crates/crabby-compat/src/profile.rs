@@ -260,6 +260,10 @@ pub struct AppProfile {
 /// validates here is never silently truncated at plan time.
 /// Env reserves one extra-env slot for the rendered
 /// `WINEDLLOVERRIDES` entry.
+/// Cap on per-app profiles in one store, so a hostile or
+/// corrupted store file cannot materialize an unbounded
+/// profile list (the file itself is also byte-capped).
+pub const MAX_PROFILES: usize = 256;
 pub const MAX_PROFILE_ENV: usize = crate::launch::MAX_EXTRA_ENV - 1;
 pub const MAX_PROFILE_ARGS: usize = 256;
 pub const MAX_PROFILE_DLL_OVERRIDES: usize = 64;
@@ -355,6 +359,30 @@ pub struct ResolvedProfile {
     pub provenance: Vec<String>,
 }
 
+/// Header-field bounds shared by `add`, `parse`, and save
+/// re-validation: ids/names/patterns/notes are identifiers
+/// and labels, never unbounded free text (a 1 MiB store line
+/// must not become a 1 MiB profile name rendered everywhere).
+fn profile_header_error(profile: &AppProfile) -> Option<String> {
+    let pattern = match &profile.matcher {
+        ProfileMatch::ExactPath(s) | ProfileMatch::FileName(s) | ProfileMatch::Extension(s) => s,
+    };
+    if profile.id.is_empty() || profile.id.len() > 128 {
+        Some("profile id must be 1..=128 bytes".into())
+    } else if profile.name.len() > 256 {
+        Some(format!("profile {:?} name exceeds 256 bytes", profile.id))
+    } else if pattern.is_empty() || pattern.len() > 4096 {
+        Some(format!(
+            "profile {:?} match pattern must be 1..=4096 bytes",
+            profile.id
+        ))
+    } else if profile.notes.len() > 4096 {
+        Some(format!("profile {:?} notes exceed 4096 bytes", profile.id))
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProfileStore {
     pub global: CompatSettings,
@@ -371,8 +399,13 @@ impl ProfileStore {
     }
 
     pub fn add(&mut self, profile: AppProfile) -> Result<(), String> {
-        if profile.id.is_empty() {
-            return Err("profile id is empty".into());
+        if self.profiles.len() >= MAX_PROFILES {
+            return Err(format!(
+                "profile store is full ({MAX_PROFILES} profiles); remove one first"
+            ));
+        }
+        if let Some(err) = profile_header_error(&profile) {
+            return Err(err);
         }
         if self.profiles.iter().any(|p| p.id == profile.id) {
             return Err(format!("profile id {:?} already exists", profile.id));
@@ -495,10 +528,19 @@ impl ProfileStore {
     }
 
     pub fn parse(text: &str) -> (Self, usize) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Section {
+            None,
+            Global,
+            Profile(usize),
+            /// A corrupt/duplicate/over-cap header: its setting
+            /// lines are skipped and counted, never leaked into
+            /// the previous section (global or another profile).
+            Dead,
+        }
         let mut store = Self::new();
         let mut skipped = 0usize;
-        // Index into profiles for the current section; None = global.
-        let mut current: Option<usize> = None;
+        let mut current = Section::None;
         let mut seen_global = false;
         for line in text.lines() {
             let line = line.trim_end_matches('\r');
@@ -508,8 +550,15 @@ impl ProfileStore {
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
                 ["G"] => {
-                    current = None;
-                    seen_global = true;
+                    if seen_global {
+                        // A second global section is corruption,
+                        // not a silent overwrite/append.
+                        skipped += 1;
+                        current = Section::Dead;
+                    } else {
+                        seen_global = true;
+                        current = Section::Global;
+                    }
                 }
                 ["A", id, name, kind, pattern, notes] => {
                     let matcher = match *kind {
@@ -518,29 +567,50 @@ impl ProfileStore {
                         "ext" => Some(ProfileMatch::Extension(unesc(pattern))),
                         _ => None,
                     };
-                    match matcher {
-                        Some(matcher) => {
-                            store.profiles.push(AppProfile {
-                                id: unesc(id),
-                                name: unesc(name),
-                                matcher,
-                                settings: CompatSettings::default(),
-                                notes: unesc(notes),
-                            });
-                            current = Some(store.profiles.len() - 1);
+                    let profile = matcher.map(|matcher| AppProfile {
+                        id: unesc(id),
+                        name: unesc(name),
+                        matcher,
+                        settings: CompatSettings::default(),
+                        notes: unesc(notes),
+                    });
+                    match profile {
+                        Some(profile)
+                            if store.profiles.len() < MAX_PROFILES
+                                && profile_header_error(&profile).is_none()
+                                && !store.profiles.iter().any(|p| p.id == profile.id) =>
+                        {
+                            store.profiles.push(profile);
+                            current = Section::Profile(store.profiles.len() - 1);
                         }
-                        None => skipped += 1,
+                        _ => {
+                            skipped += 1;
+                            current = Section::Dead;
+                        }
                     }
                 }
                 ["K", key, value] | ["D", key, value] | ["E", key, value] => {
-                    if !seen_global && current.is_none() {
+                    let settings = match current {
+                        Section::Global => &mut store.global,
+                        Section::Profile(i) => &mut store.profiles[i].settings,
+                        Section::None | Section::Dead => {
+                            skipped += 1;
+                            continue;
+                        }
+                    };
+                    // Per-section count caps at parse time: an
+                    // over-cap list is skipped line by line and
+                    // counted, never materialized whole for
+                    // resolve/apply to clone and scan.
+                    let over_cap = match f[0] {
+                        "D" => settings.dll_overrides.len() >= MAX_PROFILE_DLL_OVERRIDES,
+                        "E" => settings.env.len() >= MAX_PROFILE_ENV,
+                        _ => false,
+                    };
+                    if over_cap {
                         skipped += 1;
                         continue;
                     }
-                    let settings = match current {
-                        Some(i) => &mut store.profiles[i].settings,
-                        None => &mut store.global,
-                    };
                     let ok = match (f[0], *key) {
                         ("K", "runtime") => ProfileRuntime::from_text(&unesc(value))
                             .map(|r| settings.runtime = Some(r))
@@ -585,13 +655,18 @@ impl ProfileStore {
                     }
                 }
                 ["R", arg] => {
-                    if !seen_global && current.is_none() {
+                    let settings = match current {
+                        Section::Global => &mut store.global,
+                        Section::Profile(i) => &mut store.profiles[i].settings,
+                        Section::None | Section::Dead => {
+                            skipped += 1;
+                            continue;
+                        }
+                    };
+                    if settings.args.len() >= MAX_PROFILE_ARGS {
                         skipped += 1;
-                        continue;
-                    }
-                    match current {
-                        Some(i) => store.profiles[i].settings.args.push(unesc(arg)),
-                        None => store.global.args.push(unesc(arg)),
+                    } else {
+                        settings.args.push(unesc(arg));
                     }
                 }
                 _ => skipped += 1,
@@ -630,6 +705,8 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
         req.fsync = v;
     }
     let mut overrides: Vec<String> = Vec::new();
+    let mut dropped_dll = 0usize;
+    let mut first_dropped_dll: Option<String> = None;
     for o in &s.dll_overrides {
         if overrides.len() >= MAX_PROFILE_DLL_OVERRIDES {
             notes.push(format!(
@@ -640,17 +717,30 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
         if dll_name_allowed(&o.dll) {
             overrides.push(format!("{}={}", o.dll, o.mode.token()));
         } else {
-            notes.push(format!(
-                "dropped invalid DLL override {:?}: must be a base name like d3d11",
-                o.dll
-            ));
+            // Counted, not noted per item: a hand-built store
+            // with a flood of invalid entries must not expand
+            // into a flood of notes. The first offender is
+            // named (truncated) so the note stays actionable.
+            dropped_dll += 1;
+            if first_dropped_dll.is_none() {
+                first_dropped_dll = Some(o.dll.chars().take(64).collect());
+            }
         }
+    }
+    if dropped_dll > 0 {
+        notes.push(format!(
+            "dropped {dropped_dll} invalid DLL override(s) (first: {:?}): \
+             must be base names like d3d11",
+            first_dropped_dll.unwrap_or_default()
+        ));
     }
     if !overrides.is_empty() {
         req.extra_env
             .push(("WINEDLLOVERRIDES".into(), overrides.join(";")));
     }
     let mut env_applied = 0usize;
+    let mut dropped_env = 0usize;
+    let mut first_dropped_env: Option<String> = None;
     for (k, v) in &s.env {
         if env_applied >= MAX_PROFILE_ENV {
             notes.push(format!(
@@ -658,18 +748,30 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
             ));
             break;
         }
-        if !crate::launch::env_key_allowed(k) {
-            notes.push(format!("dropped profile env key {k:?}: not allowed"));
-        } else if !crate::launch::env_value_allowed(v) {
-            notes.push(format!(
-                "dropped profile env key {k}: value contains NUL/newline or exceeds 4096 bytes"
-            ));
+        if !crate::launch::env_key_allowed(k) || !crate::launch::env_value_allowed(v) {
+            // Values are never echoed in notes (env can carry
+            // secrets); drops are counted in one summary note
+            // naming only the first key (truncated), rather
+            // than one note per entry.
+            dropped_env += 1;
+            if first_dropped_env.is_none() {
+                first_dropped_env = Some(k.chars().take(64).collect());
+            }
         } else {
             req.extra_env.push((k.clone(), v.clone()));
             env_applied += 1;
         }
     }
+    if dropped_env > 0 {
+        notes.push(format!(
+            "dropped {dropped_env} profile env entr{} (first key: {:?}): key not allowed \
+             or value contains NUL/newline or exceeds 4096 bytes",
+            if dropped_env == 1 { "y" } else { "ies" },
+            first_dropped_env.unwrap_or_default()
+        ));
+    }
     let mut args: Vec<String> = Vec::new();
+    let mut dropped_args = 0usize;
     for arg in &s.args {
         if args.len() >= MAX_PROFILE_ARGS {
             notes.push(format!(
@@ -680,8 +782,13 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
         if arg_allowed(arg) {
             args.push(arg.clone());
         } else {
-            notes.push("dropped profile arg: exceeds 8192 bytes or contains NUL".into());
+            dropped_args += 1;
         }
+    }
+    if dropped_args > 0 {
+        notes.push(format!(
+            "dropped {dropped_args} profile arg(s): exceeds 8192 bytes or contains NUL"
+        ));
     }
     if !args.is_empty() {
         args.extend(req.args.iter().cloned());
@@ -814,7 +921,61 @@ pub fn load_profile_store_file(path: &Path) -> std::io::Result<(ProfileStore, us
 /// the prefix/image/VM registries: writing through a symlink
 /// could clobber an unrelated file, and profiles can carry
 /// local paths and env values.
+/// Re-validate a store about to be saved, mirroring the
+/// VM/image registries: `global` is a pub field and `parse`
+/// deliberately keeps item-level problems for status to
+/// surface, so save is the last gate. Profile count,
+/// duplicate/empty/over-long headers, invalid settings
+/// (global included), and a serialized form over the load
+/// cap are refused rather than written as a store the
+/// loader or launch plan would then reject piecemeal.
+pub(crate) fn validate_profile_store_for_save(store: &ProfileStore) -> std::io::Result<String> {
+    let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    if store.profiles().len() > MAX_PROFILES {
+        return Err(invalid(format!(
+            "profile store holds {} profiles (max {MAX_PROFILES}); refusing to save",
+            store.profiles().len()
+        )));
+    }
+    let global_errors = validate_settings(&store.global);
+    if !global_errors.is_empty() {
+        return Err(invalid(format!(
+            "global profile settings are invalid ({}); refusing to save",
+            global_errors.join("; ")
+        )));
+    }
+    for (i, profile) in store.profiles().iter().enumerate() {
+        if let Some(err) = profile_header_error(profile) {
+            return Err(invalid(format!("{err}; refusing to save")));
+        }
+        if store.profiles()[..i].iter().any(|p| p.id == profile.id) {
+            return Err(invalid(format!(
+                "profile {:?} is registered twice; refusing to save",
+                profile.id
+            )));
+        }
+        let errors = validate_settings(&profile.settings);
+        if !errors.is_empty() {
+            return Err(invalid(format!(
+                "profile {:?} settings are invalid ({}); refusing to save",
+                profile.id,
+                errors.join("; ")
+            )));
+        }
+    }
+    let text = store.to_text();
+    if text.len() as u64 > MAX_PROFILE_STORE_BYTES {
+        return Err(invalid(format!(
+            "serialized profile store is {} bytes, over the {MAX_PROFILE_STORE_BYTES}-byte \
+             load cap; refusing to save",
+            text.len()
+        )));
+    }
+    Ok(text)
+}
+
 pub fn save_profile_store_file(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
+    let text = validate_profile_store_for_save(store)?;
     refuse_symlinked_store_parent(path, "profile store")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -853,7 +1014,7 @@ pub fn save_profile_store_file(path: &Path, store: &ProfileStore) -> std::io::Re
         }
         let mut file = opts.open(&tmp)?;
         created = true;
-        file.write_all(store.to_text().as_bytes())?;
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)

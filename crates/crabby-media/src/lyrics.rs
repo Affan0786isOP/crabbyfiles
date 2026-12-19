@@ -68,12 +68,41 @@ fn parse_timestamp(tag: &str) -> Option<f64> {
     {
         return None;
     }
+    // Seconds fraction needs digits on both sides of the
+    // dot: "[00:.50]" and "[00:05.]" are not stamps.
+    if let Some((int, frac)) = rest.split_once('.') {
+        if int.is_empty() || frac.is_empty() {
+            return None;
+        }
+    }
     let mins: f64 = mm.parse().ok()?;
     let secs: f64 = rest.parse().ok()?;
     if !(0.0..=599.0).contains(&mins) || !(0.0..60.0).contains(&secs) {
         return None;
     }
     Some(mins * 60.0 + secs)
+}
+
+/// `[offset:+ms]`: signed integer milliseconds, clamped to
+/// ±60 s. A magnitude past i64 range clamps like any other
+/// large offset instead of parse-failing to zero; non-digit
+/// junk is no offset.
+fn parse_offset_ms(v: &str) -> i64 {
+    let (sign, digits) = match v.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, v.strip_prefix('+').unwrap_or(v)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    let mut magnitude: i64 = 0;
+    for b in digits.bytes() {
+        magnitude = magnitude
+            .saturating_mul(10)
+            .saturating_add((b - b'0') as i64)
+            .min(60_000);
+    }
+    sign * magnitude
 }
 
 pub fn parse_lrc(text: &str) -> Lyrics {
@@ -95,7 +124,7 @@ pub fn parse_lrc(text: &str) -> Lyrics {
                 match k.trim().to_ascii_lowercase().as_str() {
                     "ti" => out.title = Some(cap_chars(v.trim(), MAX_LYRIC_META_CHARS)),
                     "ar" => out.artist = Some(cap_chars(v.trim(), MAX_LYRIC_META_CHARS)),
-                    "offset" => offset_ms = v.trim().parse().unwrap_or(0).clamp(-60_000, 60_000),
+                    "offset" => offset_ms = parse_offset_ms(v.trim()),
                     _ => {}
                 }
             }

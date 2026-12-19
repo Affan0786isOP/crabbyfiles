@@ -56,7 +56,8 @@ use crabby_notes::markdown::Block;
 use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
     export_all_markdown_with_attachments, export_note_markdown_to_new_file,
-    export_notebook_markdown_with_attachments, import_markdown_dir_with_attachments, link_summary,
+    export_enex, export_notebook_markdown_with_attachments, import_enex_to_dir,
+    import_markdown_dir_with_attachments, link_summary, MAX_ENEX_BYTES,
     load_or_create_store, load_sync_state, now_unix, orphan_notes, outgoing_links, parse_markdown,
     related_notes, relative_date, rename_note, restore_revision_rewriting_links,
     rewrite_inbound_links, save_store, save_sync_state, slugify, sync_with_folder, tr_chrome,
@@ -759,6 +760,17 @@ fn editor_action_rect(i: usize, editor: Rect) -> Rect {
 /// Expand a leading `~/` (picker presets and typed paths use
 /// it; without this it resolves as a literal `~` folder beside
 /// the store). Bare `~` and `~/...` only — no `~user`.
+/// Read an ENEX file with the parser's byte cap enforced
+/// before allocation; non-UTF-8 is a named error.
+fn read_enex_file(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.len() > MAX_ENEX_BYTES as u64 {
+        return Err(format!("{} exceeds the {MAX_ENEX_BYTES}-byte ENEX cap", path.display()));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 ENEX text", path.display()))
+}
+
 fn expand_home(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     if s == "~" || s.starts_with("~/") {
@@ -1886,6 +1898,56 @@ impl App {
                     }
                 }
             }
+            "export-enex" => {
+                let base = self
+                    .store_path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let notes: Vec<&crabby_notes::Note> =
+                    self.store.notes.iter().filter(|n| !n.trashed).collect();
+                let (enex, warnings) = export_enex(&notes, now, &|att| {
+                    // Attachment bytes beside the store; an
+                    // oversized or unreadable file exports as a
+                    // body reference only (named in warnings).
+                    let path = base.join(&att.relative_path);
+                    let meta = std::fs::metadata(&path).ok()?;
+                    if !meta.is_file() || meta.len() > crabby_notes::MAX_ENEX_RESOURCE_BYTES as u64
+                    {
+                        return None;
+                    }
+                    std::fs::read(path).ok()
+                });
+                // Never overwrite an earlier export.
+                let mut path = base.join("crabby-notes-export.enex");
+                let mut n = 2;
+                while path.exists() {
+                    path = base.join(format!("crabby-notes-export ({n}).enex"));
+                    n += 1;
+                }
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .and_then(|mut f| {
+                        use std::io::Write;
+                        f.write_all(enex.as_bytes())
+                    }) {
+                    Ok(()) => {
+                        self.status = format!(
+                            "Exported {} live notes as ENEX to {}{}",
+                            notes.len(),
+                            path.display(),
+                            if warnings.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({} attachment files missing on disk)", warnings.len())
+                            }
+                        )
+                    }
+                    Err(e) => self.status = format!("ENEX export failed: {e}"),
+                }
+            }
             "import-dir" => {
                 // Import folder beside the store file (cwd in
                 // demo): drop an export folder's .md files (plus
@@ -1909,9 +1971,49 @@ impl App {
                         base.join(p)
                     }
                 };
-                if !dir.is_dir() {
+                if dir.is_file()
+                    && dir
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("enex"))
+                {
+                    // Evernote migration: an .enex file path in
+                    // the import picker imports ENEX instead of a
+                    // markdown folder.
+                    match read_enex_file(&dir) {
+                        Ok(text) => match import_enex_to_dir(
+                            &mut self.store,
+                            &text,
+                            Some("Evernote"),
+                            &base.join("attachments"),
+                            now,
+                        ) {
+                            Ok(report) => {
+                                let msg = format!(
+                                    "Imported {} notes and {} attachment files from {}{}",
+                                    report.note_ids.len(),
+                                    report.resources_written,
+                                    dir.display(),
+                                    if report.warnings.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" ({} warnings)", report.warnings.len())
+                                    }
+                                );
+                                self.view = View::All;
+                                self.query.clear();
+                                self.after_change(msg);
+                                self.selected = report.note_ids.first().copied();
+                                self.buf_note = None;
+                                self.sync_buffers();
+                                self.panel = Some(Panel::Library);
+                            }
+                            Err(e) => self.status = format!("ENEX import failed: {e}"),
+                        },
+                        Err(e) => self.status = format!("ENEX import failed: {e}"),
+                    }
+                } else if !dir.is_dir() {
                     self.status = format!(
-                        "No import folder yet: create {} and put .md files in it, then Import again.",
+                        "No import folder yet: create {} and put .md files in it, or type an .enex file path, then Import again.",
                         dir.display());
                 } else {
                     match import_markdown_dir_with_attachments(&mut self.store, &dir, &base, now) {
@@ -2420,6 +2522,7 @@ impl App {
                             || id.starts_with("notebook-delete:")
                             || id == "export-all"
                             || id == "export-notebook"
+                            || id == "export-enex"
                             || id == "import-dir"
                             || id == "import-path"
                             || id == "sync-path"
@@ -2704,7 +2807,8 @@ fn panel_label(app: &App, id: &str) -> String {
         "rev:snapshot" => "Snapshot now".into(),
         "export-all" => "Export all notes as markdown".into(),
         "export-notebook" => "Export notebook live notes as markdown".into(),
-        "import-dir" => "Import markdown notes from the import folder".into(),
+        "export-enex" => "Export all live notes as Evernote ENEX".into(),
+        "import-dir" => "Import markdown folder or Evernote ENEX file".into(),
         "import-path" => format!("Import folder path, {}", app.import_path),
         "sync-path" => format!("Sync folder path, {}", app.sync_path),
         "sync-folder" => "Sync with folder".into(),
@@ -4573,6 +4677,17 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 pal,
                 false,
             );
+            y += 42.0;
+            panel_button(
+                app,
+                text,
+                p,
+                Rect::new(x, y, inner_w, 34.0),
+                "Export all (.enex)",
+                "export-enex".into(),
+                pal,
+                false,
+            );
             y += 44.0;
             // Import picker: editable folder path (empty = the
             // historical crabby-notes-import/ beside the store).
@@ -5451,6 +5566,8 @@ struct Args {
     locale: Option<Locale>,
     import_dir: Option<PathBuf>,
     sync_folder: Option<PathBuf>,
+    import_enex: Option<PathBuf>,
+    export_enex: Option<PathBuf>,
 }
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
@@ -5462,6 +5579,8 @@ fn parse_args() -> Result<Args, String> {
         locale: None,
         import_dir: None,
         sync_folder: None,
+        import_enex: None,
+        export_enex: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -5501,6 +5620,12 @@ fn parse_args() -> Result<Args, String> {
             "--sync-folder" => {
                 a.sync_folder = Some(PathBuf::from(value(&mut it, "--sync-folder")?))
             }
+            "--import-enex" => {
+                a.import_enex = Some(PathBuf::from(value(&mut it, "--import-enex")?))
+            }
+            "--export-enex" => {
+                a.export_enex = Some(PathBuf::from(value(&mut it, "--export-enex")?))
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -5512,6 +5637,7 @@ Crabby Notes — notebooks, tags and markdown notes on the Crabby engine
 
 Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo] [--locale en|fr|de|es]
                     [--import-dir DIR] [--sync-folder DIR]
+                    [--import-enex FILE] [--export-enex FILE]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -5523,6 +5649,8 @@ Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo] [--locale
   --locale <code>  Chrome language en|fr|de|es (env CRABBY_NOTES_LOCALE)
   --import-dir <d> Import .md notes (+attachments) from DIR into --store, exit
   --sync-folder <d> Folder-sync --store with DIR (manifest+blobs), exit
+  --import-enex <f> Import an Evernote .enex export into --store, exit
+  --export-enex <f> Export live notes as Evernote .enex (new file), exit
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_NOTES_RENDER works too)
   --help           This text
@@ -5601,9 +5729,15 @@ fn main() {
     };
 
     let mut store = store;
-    if args.import_dir.is_some() || args.sync_folder.is_some() {
+    if args.import_dir.is_some()
+        || args.sync_folder.is_some()
+        || args.import_enex.is_some()
+        || args.export_enex.is_some()
+    {
         let Some(path) = &store_path else {
-            eprintln!("crabby-notes: --import-dir/--sync-folder need --store PATH");
+            eprintln!(
+                "crabby-notes: --import-dir/--sync-folder/--import-enex/--export-enex need --store PATH"
+            );
             std::process::exit(2);
         };
         let base = path
@@ -5674,6 +5808,71 @@ fn main() {
                 }
                 Err(e) => {
                     eprintln!("crabby-notes: folder sync failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(file) = &args.import_enex {
+            let file = expand_home(file);
+            match read_enex_file(&file).and_then(|text| {
+                import_enex_to_dir(
+                    &mut store,
+                    &text,
+                    Some("Evernote"),
+                    &base.join("attachments"),
+                    now_unix(),
+                )
+                .map_err(|e| e.to_string())
+            }) {
+                Ok(r) => {
+                    for w in &r.warnings {
+                        eprintln!("crabby-notes: warning: {w}");
+                    }
+                    println!(
+                        "imported {} notes, {} attachment files from {}",
+                        r.note_ids.len(),
+                        r.resources_written,
+                        file.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("crabby-notes: ENEX import failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(file) = &args.export_enex {
+            let file = expand_home(file);
+            let notes: Vec<&crabby_notes::Note> =
+                store.notes.iter().filter(|n| !n.trashed).collect();
+            let (enex, warnings) = export_enex(&notes, now_unix(), &|att| {
+                let path = base.join(&att.relative_path);
+                let meta = std::fs::metadata(&path).ok()?;
+                if !meta.is_file() || meta.len() > crabby_notes::MAX_ENEX_RESOURCE_BYTES as u64 {
+                    return None;
+                }
+                std::fs::read(path).ok()
+            });
+            for w in &warnings {
+                eprintln!("crabby-notes: warning: {w}");
+            }
+            // create_new: an existing export is never clobbered.
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    f.write_all(enex.as_bytes())
+                });
+            match written {
+                Ok(()) => println!(
+                    "exported {} live notes as ENEX to {}",
+                    notes.len(),
+                    file.display()
+                ),
+                Err(e) => {
+                    eprintln!("crabby-notes: ENEX export failed: {e}");
                     std::process::exit(1);
                 }
             }
@@ -6468,6 +6667,58 @@ mod gui_wiring_tests {
         assert_eq!(selected.title, "Imported note");
         assert_eq!(selected.attachments.len(), 1);
         assert!(selected.attachments[0].sha256_hex.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enex_import_and_export_actions_round_trip() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notes-gui-enex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = demo_app();
+        app.store_path = Some(dir.join("store.txt"));
+        // Import: an .enex path in the import picker.
+        let enex_path = dir.join("evernote.enex");
+        std::fs::write(
+            &enex_path,
+            "<en-export><note><title>From Evernote</title><content><![CDATA[\
+             <en-note><div>migrated&nbsp;body</div></en-note>]]></content>\
+             <tag>imported</tag></note></en-export>",
+        )
+        .unwrap();
+        app.import_path = enex_path.to_string_lossy().into_owned();
+        let before = app.store.notes.len();
+        app.panel_action("import-dir");
+        assert!(
+            app.status.starts_with("Imported 1 notes and 0 attachment files"),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.store.notes.len(), before + 1);
+        let selected = app.store.note(app.selected.unwrap()).unwrap();
+        assert_eq!(selected.title, "From Evernote");
+        assert!(selected.body.contains("migrated"), "{}", selected.body);
+        assert!(app.store.notebooks.iter().any(|n| n.name == "Evernote"));
+        // Hostile ENEX: named failure, nothing imported.
+        std::fs::write(
+            &enex_path,
+            "<!DOCTYPE en-export [<!ENTITY a \"x\">]><en-export></en-export>",
+        )
+        .unwrap();
+        app.panel_action("import-dir");
+        assert!(app.status.starts_with("ENEX import failed"), "{}", app.status);
+        assert_eq!(app.store.notes.len(), before + 1);
+        // Export: new file beside the store, never overwritten.
+        app.panel_action("export-enex");
+        let exported = dir.join("crabby-notes-export.enex");
+        assert!(exported.is_file(), "{}", app.status);
+        let text = std::fs::read_to_string(&exported).unwrap();
+        assert!(text.contains("<en-export"), "{text}");
+        assert!(text.contains("From Evernote"), "{text}");
+        app.panel_action("export-enex");
+        assert!(dir.join("crabby-notes-export (2).enex").is_file());
+        assert_eq!(std::fs::read_to_string(&exported).unwrap(), text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

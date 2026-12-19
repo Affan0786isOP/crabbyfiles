@@ -130,9 +130,14 @@ impl AddressSpace {
             space.push(vma);
         }
         space.brk_current = space.brk_start;
+        // No valid image segment means no process image: brk
+        // must not invent a heap at USER_VA_MIN.
+        let has_image = space.vma_count > 0;
         // Clamp: brk must never grow into the guard page, the user
         // stack, or past the user-space ceiling.
-        space.brk_max = if space.brk_start <= guard_start {
+        space.brk_max = if !has_image {
+            space.brk_start
+        } else if space.brk_start <= guard_start {
             space
                 .brk_start
                 .saturating_add(BRK_MAX_GROWTH)
@@ -179,10 +184,33 @@ impl AddressSpace {
             Some(end) if end <= USER_VA_MAX => {}
             _ => return false,
         }
+        let stack_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+        let brk_page_end = self
+            .brk_current
+            .div_ceil(PAGE_SIZE)
+            .saturating_mul(PAGE_SIZE);
+        let brk_ok = self.brk_invariants_ok();
         self.live_vmas().iter().flatten().any(|v| {
             // A forged VMA (unaligned, inverted, unknown/W+X
             // flags, outside user space) vouches for nothing.
-            v.start < v.end
+            // Kind is part of the shape: a "Brk" VMA over text
+            // or an executable "Stack" VMA is forged whatever
+            // its geometry, because from_image/brk only ever
+            // create RW stack/brk regions in their own ranges.
+            let kind_ok = match v.kind {
+                VmaKind::Image => true,
+                VmaKind::Stack => {
+                    v.flags == pf::R | pf::W && v.start >= stack_start && v.end <= USER_STACK_TOP
+                }
+                VmaKind::Brk => {
+                    brk_ok
+                        && v.flags == pf::R | pf::W
+                        && v.start >= self.brk_start
+                        && v.end <= brk_page_end
+                }
+            };
+            kind_ok
+                && v.start < v.end
                 && v.start.is_multiple_of(PAGE_SIZE)
                 && v.end.is_multiple_of(PAGE_SIZE)
                 && v.start >= USER_VA_MIN
@@ -241,6 +269,18 @@ impl AddressSpace {
         // No slot for the Brk VMA: advancing brk_current anyway
         // would map pages pointer validation does not vouch for.
         if brk_vmas == 0 && page_end > self.brk_start && self.vma_count >= MAX_VMAS {
+            return self.brk_current;
+        }
+        // Growing must not create an RW heap over an existing
+        // image/stack VMA (forged brk_start inside text passes
+        // the field invariants but not this).
+        if page_end > self.brk_start
+            && self
+                .live_vmas()
+                .iter()
+                .flatten()
+                .any(|v| v.kind != VmaKind::Brk && v.start < page_end && self.brk_start < v.end)
+        {
             return self.brk_current;
         }
         self.brk_current = requested;
@@ -442,7 +482,16 @@ pub struct SyscallContext<'a> {
 /// effects are returned as actions for the shell to perform.
 pub fn dispatch(number: u64, a0: u64, a1: u64, a2: u64, ctx: &mut SyscallContext) -> SyscallAction {
     match number {
-        sys::EXIT => SyscallAction::Exit(a0 as i32),
+        // Saturate, never truncate: exit(2^32) must not wrap
+        // through `as i32` into Exit(0) success. Sign-extended
+        // negative codes (a0 as i64 in i32 range) stay negative.
+        sys::EXIT => SyscallAction::Exit(if a0 <= i32::MAX as u64 {
+            a0 as i32
+        } else if (a0 as i64) >= i32::MIN as i64 && (a0 as i64) < 0 {
+            a0 as i64 as i32
+        } else {
+            i32::MAX
+        }),
         sys::WRITE => {
             let (fd, ptr, len) = (a0, a1, a2);
             if fd != 1 && fd != 2 {
@@ -744,5 +793,165 @@ mod hostile_round3_tests {
         assert_eq!(space.brk(guard_start + PAGE_SIZE), guard_start);
         space.brk_max = stack_bottom;
         assert!(!space.brk_invariants_ok());
+    }
+}
+
+#[cfg(test)]
+mod hostile_round4_tests {
+    use super::*;
+    use crate::elf;
+
+    fn image() -> elf::ElfImage {
+        let mut segments = [None; elf::MAX_LOAD_SEGMENTS];
+        segments[0] = Some(elf::LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x1000,
+            file_offset: 0,
+            filesz: 0x1000,
+            flags: pf::R | pf::X,
+        });
+        segments[1] = Some(elf::LoadSegment {
+            vaddr: 0x401000,
+            memsz: 0x1000,
+            file_offset: 0x1000,
+            filesz: 0x1000,
+            flags: pf::R | pf::W,
+        });
+        elf::ElfImage {
+            entry: 0x400000,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 2,
+            map_start: 0x400000,
+            map_end: 0x402000,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 2,
+        }
+    }
+
+    #[test]
+    fn exit_code_never_truncates_to_success() {
+        // exit(2^32) used to truncate through `as i32` to
+        // Exit(0): a failing process reporting success.
+        let mut space = AddressSpace::from_image(&image());
+        let mut ctx = SyscallContext {
+            pid: 1,
+            ticks: 0,
+            space: &mut space,
+        };
+        assert_eq!(
+            dispatch(sys::EXIT, 0, 0, 0, &mut ctx),
+            SyscallAction::Exit(0)
+        );
+        assert_eq!(
+            dispatch(sys::EXIT, 3, 0, 0, &mut ctx),
+            SyscallAction::Exit(3)
+        );
+        for code in [1u64 << 32, (1u64 << 32) + 5, 1u64 << 63, i64::MAX as u64] {
+            match dispatch(sys::EXIT, code, 0, 0, &mut ctx) {
+                SyscallAction::Exit(c) => assert_ne!(c, 0, "code {code:#x}"),
+                other => panic!("expected Exit, got {other:?}"),
+            }
+        }
+        // Sign-extended negative codes stay negative.
+        assert_eq!(
+            dispatch(sys::EXIT, u64::MAX, 0, 0, &mut ctx),
+            SyscallAction::Exit(-1)
+        );
+    }
+
+    #[test]
+    fn forged_kind_vmas_vouch_for_nothing() {
+        let mut space = AddressSpace::from_image(&image());
+        // Forged Brk VMA over the text page: validate_range used
+        // to accept any well-shaped VMA, so this granted write
+        // access to R+X text through the syscall pointer check.
+        let slot = space.vma_count;
+        space.vmas[slot] = Some(Vma {
+            start: 0x400000,
+            end: 0x401000,
+            flags: pf::R | pf::W,
+            kind: VmaKind::Brk,
+        });
+        space.vma_count += 1;
+        assert!(!space.validate_range(0x400000, 16, pf::W));
+        // Forged executable Stack VMA over the real stack.
+        let stack_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+        space.vmas[slot] = Some(Vma {
+            start: stack_start,
+            end: USER_STACK_TOP,
+            flags: pf::R | pf::X,
+            kind: VmaKind::Stack,
+        });
+        assert!(!space.validate_range(stack_start, 16, pf::X));
+        // The real stack and a real brk heap still validate.
+        assert!(space.validate_range(stack_start, 16, pf::R | pf::W));
+        space.vmas[slot] = None;
+        space.vma_count -= 1;
+        assert_eq!(space.brk(0x403000), 0x403000);
+        assert!(space.validate_range(0x402800, 16, pf::R | pf::W));
+    }
+
+    #[test]
+    fn brk_growth_over_existing_vma_refused() {
+        // Forged brk_start inside the text segment with a
+        // self-consistent ceiling: growing would create an RW
+        // Brk VMA over R+X text.
+        let mut space = AddressSpace::from_image(&image());
+        space.brk_start = 0x400000;
+        space.brk_current = 0x400000;
+        space.brk_max = 0x400000 + BRK_MAX_GROWTH;
+        assert!(space.brk_invariants_ok());
+        assert_eq!(space.brk(0x401000), 0x400000);
+        assert!(!space.validate_range(0x400000, 16, pf::W));
+    }
+
+    #[test]
+    fn imageless_space_has_no_brk_heap() {
+        // No valid load segment: brk must not invent a heap at
+        // USER_VA_MIN for a process with no image.
+        let mut img = image();
+        img.segment_count = 0;
+        let mut space = AddressSpace::from_image(&img);
+        let cur = space.brk(0);
+        assert_eq!(space.brk(cur + 0x1000), cur);
+        assert!(!space.validate_range(cur, 16, pf::R | pf::W));
+    }
+
+    #[test]
+    fn seeded_syscall_corpus_never_panics_or_escapes() {
+        let mut state = 0xFEED_FACE_1234_5678u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut space = AddressSpace::from_image(&image());
+        for _ in 0..4000 {
+            let number = next() % 10;
+            let (a0, a1, a2) = (next(), next(), next());
+            let mut ctx = SyscallContext {
+                pid: next(),
+                ticks: next(),
+                space: &mut space,
+            };
+            match dispatch(number, a0, a1, a2, &mut ctx) {
+                SyscallAction::Write { ptr, len } => {
+                    assert!(len <= WRITE_MAX);
+                    assert!(len == 0 || (USER_VA_MIN..USER_VA_MAX).contains(&ptr));
+                }
+                SyscallAction::Brk(v) => assert!(v <= USER_STACK_TOP),
+                SyscallAction::Return(v) => {
+                    if number == sys::GETPID || number == sys::UPTIME {
+                        assert!(v >= 0);
+                    }
+                }
+                _ => {}
+            }
+            assert!(space.brk_invariants_ok());
+        }
     }
 }

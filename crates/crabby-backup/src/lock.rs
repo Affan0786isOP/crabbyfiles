@@ -250,7 +250,14 @@ impl JobLock {
     /// derives it from the snapshot layout). Creates the
     /// directory if missing.
     pub fn acquire(job_dir: &Path, operation: &str) -> Result<Self> {
-        fs::create_dir_all(job_dir)?;
+        // Ancestors are the caller's chosen destination chain;
+        // the job directory itself must be real, or a planted
+        // symlink there redirects the lock and every write the
+        // operation behind it makes.
+        if let Some(parent) = job_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        crate::ensure_real_dir(job_dir)?;
         let owner = new_owner(operation);
         let raw = owner.to_text();
         let job_lock = job_dir.join(JOB_LOCK_NAME);

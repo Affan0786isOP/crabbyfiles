@@ -349,6 +349,13 @@ impl Form {
             ));
         }
         for (name, values) in fields {
+            if values.is_empty() {
+                // No <value> element: not an instruction to
+                // clear the field (an explicit empty <value>
+                // is), so report it skipped, never applied.
+                skipped.push(name);
+                continue;
+            }
             let result = if values.len() > 1 {
                 let refs: Vec<&str> = values.iter().map(|v| v.as_str()).collect();
                 self.set_choice(&name, &refs)
@@ -386,15 +393,136 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn xml_unescape(s: &str) -> String {
-    s.replace("&#9;", "\t")
-        .replace("&#10;", "\n")
-        .replace("&#13;", "\r")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+/// Longest fully-qualified field name `parse_form` can
+/// produce (33 levels of 512-char local names plus dots).
+/// XFDF names are decoded capped one char past this, so an
+/// overlong name matches nothing instead of truncating onto
+/// a different field that happens to be its prefix.
+const MAX_XFDF_NAME_CHARS: usize = 33 * 512 + 32;
+
+/// Single-pass XML entity decoding (named + numeric/hex
+/// character references), output capped at `max_chars` so a
+/// hostile value is never materialised whole just to be
+/// truncated afterwards. Unknown/invalid entities stay
+/// literal; `&amp;lt;` decodes once, to `&lt;`.
+fn xml_unescape_capped(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut rest = s;
+    while chars < max_chars {
+        let Some(at) = rest.find('&') else {
+            let take = max_chars - chars;
+            out.extend(rest.chars().take(take));
+            break;
+        };
+        let head: String = rest[..at].chars().take(max_chars - chars).collect();
+        chars += head.chars().count();
+        out.push_str(&head);
+        if chars >= max_chars {
+            break;
+        }
+        let tail = &rest[at..];
+        let Some(end) = tail.find(';').filter(|&e| e <= 12) else {
+            out.push('&');
+            chars += 1;
+            rest = &tail[1..];
+            continue;
+        };
+        let ent = &tail[1..end];
+        let decoded = match ent {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => ent
+                .strip_prefix("#x")
+                .or_else(|| ent.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                chars += 1;
+            }
+            None => {
+                let literal: String = tail[..=end].chars().take(max_chars - chars).collect();
+                chars += literal.chars().count();
+                out.push_str(&literal);
+            }
+        }
+        rest = &tail[end + 1..];
+    }
+    out
+}
+
+/// End of the opening tag starting at `s[0] == '<'`
+/// (index just past `>`), respecting quoted attribute
+/// values that may contain `>`. `None` if unterminated.
+fn xml_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '>' => return Some(i + 1),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Attribute value from an opening tag's text: `name="x"`,
+/// `name='x'` and `name = "x"` spellings all count.
+fn xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let mut search = 0;
+    while let Some(at) = tag[search..].find(attr).map(|i| i + search) {
+        let before_ok = at == 0
+            || !tag[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'));
+        let mut rest = tag[at + attr.len()..].trim_start();
+        if before_ok {
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                rest = after_eq.trim_start();
+                if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    let value = &rest[quote.len_utf8()..];
+                    if let Some(end) = value.find(quote) {
+                        return Some(&value[..end]);
+                    }
+                }
+            }
+        }
+        search = at + attr.len();
+    }
+    None
+}
+
+/// Next `<tag` whole-tag opening in `s`, skipping XML
+/// comments (a `<field>` inside `<!-- ... -->` is not a
+/// field). Returns the index of `<`.
+fn find_xml_tag(s: &str, tag: &str) -> Option<usize> {
+    let needle = format!("<{tag}");
+    let mut from = 0;
+    loop {
+        let at = s[from..].find('<').map(|i| i + from)?;
+        if s[at..].starts_with("<!--") {
+            let end = s[at + 4..].find("-->").map(|i| at + 4 + i + 3)?;
+            from = end;
+            continue;
+        }
+        if s[at..].starts_with(&needle) {
+            let after = &s[at + needle.len()..];
+            if after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/') {
+                return Some(at);
+            }
+        }
+        from = at + 1;
+    }
 }
 
 /// `(fields, truncated)`: `truncated` is set when the field
@@ -405,64 +533,80 @@ fn xml_unescape(s: &str) -> String {
 /// cap first would apply a shortened value and report it as
 /// imported whole. Value count past the choice cap likewise
 /// keeps one extra marker value so the set is refused whole.
+/// A field with no `<value>` element yields an empty value
+/// list, which the importer reports skipped rather than
+/// applying as a clear.
 fn parse_xfdf_fields(xfdf: &str) -> (Vec<(String, Vec<String>)>, bool) {
     let mut out = Vec::new();
     let mut rest = xfdf;
     let mut truncated = false;
     loop {
-        let Some(at) = rest.find("<field") else {
+        let Some(at) = find_xml_tag(rest, "field") else {
             break;
         };
-        // `<field` must be a whole tag name, not `<fieldset`
-        // or a mention inside a value.
-        let after_tag = &rest[at + "<field".len()..];
-        if !after_tag.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/') {
-            rest = after_tag;
-            continue;
-        }
         if out.len() >= MAX_XFDF_FIELDS {
             truncated = true;
             break;
         }
         rest = &rest[at..];
-        // The name attribute belongs to this tag: searching
-        // the whole remainder would adopt a later field's
-        // name (and its values) for a nameless field.
-        let tag_end = rest.find('>').unwrap_or(rest.len());
-        let Some(name_at) = rest[..tag_end].find("name=\"") else {
-            rest = &rest[tag_end..];
+        let Some(tag_len) = xml_tag_end(rest) else {
+            break;
+        };
+        let tag = &rest[..tag_len];
+        let self_closing = tag.trim_end_matches('>').trim_end().ends_with('/');
+        let Some(name_raw) = xml_attr(tag, "name") else {
+            rest = &rest[tag_len..];
             continue;
         };
-        let after = &rest[name_at + 6..];
-        let Some(name_end) = after.find('"') else {
+        let name = xml_unescape_capped(name_raw, MAX_XFDF_NAME_CHARS + 1);
+        if self_closing {
+            out.push((name, Vec::new()));
+            rest = &rest[tag_len..];
+            continue;
+        }
+        let body_start = tag_len;
+        let Some(close) = rest[body_start..].find("</field>").map(|i| body_start + i) else {
             break;
         };
-        let name = xml_unescape(&after[..name_end]);
-        let Some(close) = rest.find("</field>") else {
-            break;
-        };
-        let body = &rest[..close];
+        let body = &rest[body_start..close];
         let mut values = Vec::new();
         let mut vrest = body;
-        loop {
-            let Some(vat) = vrest.find("<value>") else {
+        while let Some(vat) = find_xml_tag(vrest, "value") {
+            vrest = &vrest[vat..];
+            let Some(vtag_len) = xml_tag_end(vrest) else {
                 break;
             };
-            vrest = &vrest[vat + 7..];
-            let Some(vend) = vrest.find("</value>") else {
-                break;
-            };
-            if values.len() > MAX_CHOICE_VALUES {
-                break;
+            if vrest[..vtag_len]
+                .trim_end_matches('>')
+                .trim_end()
+                .ends_with('/')
+            {
+                if values.len() <= MAX_CHOICE_VALUES {
+                    values.push(String::new());
+                }
+                vrest = &vrest[vtag_len..];
+                continue;
             }
-            values.push(truncate_chars(
-                &xml_unescape(&vrest[..vend]),
-                MAX_FIELD_VALUE_CHARS + 1,
-            ));
-            vrest = &vrest[vend + 8..];
+            let Some(vend) = vrest[vtag_len..].find("</value>") else {
+                break;
+            };
+            let inner = &vrest[vtag_len..vtag_len + vend];
+            if values.len() <= MAX_CHOICE_VALUES {
+                let value = match inner
+                    .trim()
+                    .strip_prefix("<![CDATA[")
+                    .and_then(|c| c.strip_suffix("]]>"))
+                {
+                    // CDATA is literal text, never entity-decoded.
+                    Some(literal) => truncate_chars(literal, MAX_FIELD_VALUE_CHARS + 1),
+                    None => xml_unescape_capped(inner, MAX_FIELD_VALUE_CHARS + 1),
+                };
+                values.push(value);
+            }
+            vrest = &vrest[vtag_len + vend + "</value>".len()..];
         }
-        out.push((truncate_chars(&name, 1025), values));
-        rest = &rest[close + 8..];
+        out.push((name, values));
+        rest = &rest[close + "</field>".len()..];
     }
     (out, truncated)
 }
@@ -546,23 +690,37 @@ fn dict_value<'a>(dict: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
+/// Refs retained from one array value. Kids/Annots/Fields
+/// arrays past this are a flood, not a form.
+const MAX_REFS_PER_ARRAY: usize = 100_000;
+
 fn parse_refs(value: &str) -> Vec<u32> {
     // Brackets stick to the first/last tokens: "[5 0 R 6 0 R]".
-    let tokens: Vec<&str> = value
+    // Streamed with a 3-token window: collecting every token
+    // of a hostile multi-megabyte array first is the alloc
+    // this cap exists to prevent.
+    let mut out = Vec::new();
+    let mut window: [&str; 3] = ["", "", ""];
+    let mut filled = 0usize;
+    for tok in value
         .split_whitespace()
         .map(|t| t.trim_matches(['[', ']', '<', '>']))
         .filter(|t| !t.is_empty())
-        .collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 2 < tokens.len() + 1 && i + 2 <= tokens.len().saturating_sub(1) {
-        if tokens.get(i + 2) == Some(&"R") {
-            if let Ok(n) = tokens[i].parse::<u32>() {
-                out.push(n);
-            }
-            i += 3;
+    {
+        if filled < 3 {
+            window[filled] = tok;
+            filled += 1;
         } else {
-            i += 1;
+            window = [window[1], window[2], tok];
+        }
+        if filled == 3 && window[2] == "R" {
+            if let Ok(n) = window[0].parse::<u32>() {
+                out.push(n);
+                if out.len() >= MAX_REFS_PER_ARRAY {
+                    break;
+                }
+            }
+            filled = 0;
         }
     }
     out
@@ -576,15 +734,25 @@ fn parse_pdf_string(raw: &str) -> Option<String> {
         let mut depth = 1i32;
         let mut i = 0;
         let mut out: Vec<u8> = Vec::new();
+        // Stored bytes are capped (callers truncate to at
+        // most MAX_FIELD_VALUE_CHARS, UTF-16BE is 2 bytes
+        // per char); scanning continues past the cap so the
+        // matching close paren is still honoured.
+        let store_cap = 2 * (MAX_FIELD_VALUE_CHARS + 1);
+        let push = |out: &mut Vec<u8>, b: u8| {
+            if out.len() < store_cap {
+                out.push(b);
+            }
+        };
         while i < bytes.len() {
             match bytes[i] {
                 b'\\' if i + 1 < bytes.len() => {
                     let next = bytes[i + 1];
                     match next {
-                        b'n' => out.push(b'\n'),
-                        b'r' => out.push(b'\r'),
-                        b't' => out.push(b'\t'),
-                        b'(' | b')' | b'\\' => out.push(next),
+                        b'n' => push(&mut out, b'\n'),
+                        b'r' => push(&mut out, b'\r'),
+                        b't' => push(&mut out, b'\t'),
+                        b'(' | b')' | b'\\' => push(&mut out, next),
                         b'0'..=b'7' => {
                             let mut val = (next - b'0') as u32;
                             let mut used = 1;
@@ -596,16 +764,16 @@ fn parse_pdf_string(raw: &str) -> Option<String> {
                                 val = val * 8 + (bytes[i + 1 + used] - b'0') as u32;
                                 used += 1;
                             }
-                            out.push(val as u8);
+                            push(&mut out, val as u8);
                             i += used;
                         }
-                        _ => out.push(next),
+                        _ => push(&mut out, next),
                     }
                     i += 2;
                 }
                 b'(' => {
                     depth += 1;
-                    out.push(b'(');
+                    push(&mut out, b'(');
                     i += 1;
                 }
                 b')' => {
@@ -613,11 +781,11 @@ fn parse_pdf_string(raw: &str) -> Option<String> {
                     if depth == 0 {
                         return Some(decode_pdf_string(&out));
                     }
-                    out.push(b')');
+                    push(&mut out, b')');
                     i += 1;
                 }
                 b => {
-                    out.push(b);
+                    push(&mut out, b);
                     i += 1;
                 }
             }
@@ -625,14 +793,19 @@ fn parse_pdf_string(raw: &str) -> Option<String> {
         None
     } else if raw.starts_with('<') && !raw.starts_with("<<") {
         let end = raw.find('>')?;
-        let hex: String = raw[1..end]
-            .chars()
-            .filter(|c| c.is_ascii_hexdigit())
-            .collect();
         let mut bytes = Vec::new();
-        let mut chars = hex.chars();
-        while let (Some(a), Some(b)) = (chars.next(), chars.next()) {
-            bytes.push(u8::from_str_radix(&format!("{a}{b}"), 16).ok()?);
+        let mut nibble: Option<u8> = None;
+        for c in raw[1..end].chars().filter(|c| c.is_ascii_hexdigit()) {
+            let v = c.to_digit(16)? as u8;
+            match nibble {
+                None => nibble = Some(v),
+                Some(hi) => {
+                    if bytes.len() < 2 * (MAX_FIELD_VALUE_CHARS + 1) {
+                        bytes.push((hi << 4) | v);
+                    }
+                    nibble = None;
+                }
+            }
         }
         Some(decode_pdf_string(&bytes))
     } else {
@@ -640,19 +813,31 @@ fn parse_pdf_string(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_string_array(raw: &str) -> Vec<String> {
+/// Strings retained from one `/Opt` or choice `/V` array:
+/// materialising every string of a hostile array before
+/// the caller's cap is the alloc escape. Pair nesting is
+/// two levels in real files; deeper is refused, not
+/// recursed into.
+fn parse_string_array(raw: &str, max: usize) -> Vec<String> {
+    parse_string_array_depth(raw, max, 0)
+}
+
+fn parse_string_array_depth(raw: &str, max: usize, depth: usize) -> Vec<String> {
     // [(a) (b)] or [[(export) (display)] ...]: display wins.
     let mut out = Vec::new();
+    if depth > 4 {
+        return out;
+    }
     let mut rest = raw.trim();
     if let Some(inner) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
         rest = inner.trim();
     }
-    while !rest.is_empty() {
+    while !rest.is_empty() && out.len() < max {
         if rest.starts_with('[') {
             // Pair: take the last string in the pair.
             let Some(end) = rest.find(']') else { break };
             let pair = &rest[1..end];
-            let strings = parse_string_array(pair);
+            let strings = parse_string_array_depth(pair, 2, depth + 1);
             if let Some(last) = strings.last() {
                 out.push(last.clone());
             }
@@ -755,7 +940,7 @@ fn parse_value(raw: &str, kind: FieldKind) -> FieldValue {
         }
         FieldKind::Choice => {
             if raw.starts_with('[') {
-                FieldValue::Choice(parse_string_array(raw))
+                FieldValue::Choice(parse_string_array(raw, MAX_CHOICE_VALUES))
             } else if let Some(s) = parse_pdf_string(raw) {
                 FieldValue::Choice(vec![s])
             } else {
@@ -923,7 +1108,11 @@ fn collect_field(
     let mut subfields: Vec<u32> = Vec::new();
     for kid in &kids {
         match objects.get(kid) {
-            Some(kdict) if dict_value(kdict, "T").is_some() => subfields.push(*kid),
+            Some(kdict) if dict_value(kdict, "T").is_some() => {
+                if subfields.len() < MAX_FORM_FIELDS {
+                    subfields.push(*kid);
+                }
+            }
             Some(kdict) => {
                 if let (Some(page), Some(rect)) = (
                     widget_page.get(kid),
@@ -943,7 +1132,9 @@ fn collect_field(
                         })
                     }),
                 ) {
-                    widgets.push((*page, rect));
+                    if widgets.len() < MAX_WIDGETS_PER_FIELD {
+                        widgets.push((*page, rect));
+                    }
                 }
             }
             None => {}
@@ -1009,9 +1200,8 @@ fn collect_field(
                     .and_then(|v| v.split_whitespace().next()?.parse().ok()),
                 options: dict_value(dict, "Opt")
                     .map(|v| {
-                        parse_string_array(v)
+                        parse_string_array(v, MAX_FIELD_OPTIONS)
                             .into_iter()
-                            .take(MAX_FIELD_OPTIONS)
                             .map(|o| truncate_chars(&o, 4096))
                             .collect()
                     })
@@ -1083,10 +1273,16 @@ fn locate_fields(
     let mut subfields = Vec::new();
     for kid in &kids {
         match objects.get(kid) {
-            Some(kdict) if dict_value(kdict, "T").is_some() => subfields.push(*kid),
+            Some(kdict) if dict_value(kdict, "T").is_some() => {
+                if subfields.len() < MAX_FORM_FIELDS {
+                    subfields.push(*kid);
+                }
+            }
             Some(kdict) => {
-                let (w, h) = rect_size(kdict).unwrap_or((0.0, 0.0));
-                widgets.push((*kid, w, h));
+                if widgets.len() < MAX_WIDGETS_PER_FIELD {
+                    let (w, h) = rect_size(kdict).unwrap_or((0.0, 0.0));
+                    widgets.push((*kid, w, h));
+                }
             }
             None => {}
         }
@@ -1226,27 +1422,39 @@ fn widget_appearance(field: &FormField, w: f32, h: f32, on: bool) -> String {
             if !shown.is_empty() {
                 let size = (h * 0.62).clamp(6.0, 12.0);
                 let max_chars = (((w - 6.0) / (size * 0.5)) as usize).max(1);
+                // Line count is capped during generation and
+                // the running line length is tracked, not
+                // recounted per word: recounting made wrapping
+                // quadratic in the (capped but large) value.
+                const MAX_APPEARANCE_LINES: usize = 1000;
                 let mut lines: Vec<String> = Vec::new();
                 if field.multiline {
-                    for para in shown.lines() {
+                    'paras: for para in shown.lines() {
                         let mut line = String::new();
+                        let mut line_chars = 0usize;
                         for word in para.split_whitespace() {
-                            if !line.is_empty()
-                                && line.chars().count() + 1 + word.chars().count() > max_chars
-                            {
+                            let word_chars = word.chars().count();
+                            if line_chars > 0 && line_chars + 1 + word_chars > max_chars {
                                 lines.push(std::mem::take(&mut line));
+                                line_chars = 0;
+                                if lines.len() >= MAX_APPEARANCE_LINES {
+                                    break 'paras;
+                                }
                             }
-                            if !line.is_empty() {
+                            if line_chars > 0 {
                                 line.push(' ');
+                                line_chars += 1;
                             }
                             line.push_str(word);
+                            line_chars += word_chars;
                         }
-                        lines.push(line);
+                        if lines.len() < MAX_APPEARANCE_LINES {
+                            lines.push(line);
+                        }
                     }
                 } else {
                     lines.push(shown.chars().take(max_chars).collect());
                 }
-                lines.truncate(1000);
                 let leading = size * 1.25;
                 let first_baseline = if field.multiline {
                     h - size - 3.0

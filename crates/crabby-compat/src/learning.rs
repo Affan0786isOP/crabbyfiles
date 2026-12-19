@@ -17,6 +17,24 @@ use crate::detection::{RuntimeInstall, RuntimeKind};
 use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc};
 
 pub const MAX_RECORDS: usize = 512;
+/// Caps on the other store collections, mirroring
+/// [`MAX_RECORDS`]: a hostile or corrupted store file must
+/// not materialize unbounded exclusions/success entries
+/// (exclusion checks are linear scans on every record).
+pub const MAX_EXCLUDED_PROGRAMS: usize = 512;
+pub const MAX_SUCCESS_ENTRIES: usize = 512;
+/// Field bounds for stored program keys / runtime ids:
+/// program keys are file names, runtime ids are identifiers.
+const MAX_PROGRAM_KEY_LEN: usize = 256;
+const MAX_RUNTIME_ID_LEN: usize = 128;
+
+fn program_key_ok(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_PROGRAM_KEY_LEN
+}
+
+fn runtime_id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_RUNTIME_ID_LEN && !id.chars().any(char::is_control)
+}
 
 /// Cap on a store file read from disk: 512 records with bounded
 /// signatures fit far below this; anything larger is not a store
@@ -200,6 +218,11 @@ pub fn normalize_signature(stderr_tail: &str) -> String {
             break;
         }
     }
+    // The last push (a multi-byte char or "<path>") can cross
+    // the cap; the stored signature must never exceed it.
+    while out.len() > MAX_SIGNATURE_LEN {
+        out.pop();
+    }
     out.trim().to_string()
 }
 
@@ -312,7 +335,10 @@ impl FailureStore {
     /// excluded.
     pub fn exclude_program(&mut self, program: &std::path::Path) -> bool {
         let key = program_key(program);
-        if self.excluded.contains(&key) {
+        if !program_key_ok(&key)
+            || self.excluded.contains(&key)
+            || self.excluded.len() >= MAX_EXCLUDED_PROGRAMS
+        {
             false
         } else {
             self.excluded.push(key);
@@ -394,7 +420,7 @@ impl FailureStore {
         // store lines downstream, so refuse to record it at all.
         // Persistence escaping below is the second line of defence
         // for program names, which legitimately may contain them.
-        if runtime_id.chars().any(char::is_control) {
+        if !runtime_id_ok(runtime_id) || !program_key_ok(&program_key(program)) {
             return None;
         }
         if !self.recording_allowed(program) {
@@ -417,7 +443,7 @@ impl FailureStore {
 
     /// Record a success if consent allows; false when not recorded.
     pub fn record_success(&mut self, program: &std::path::Path, runtime_id: &str) -> bool {
-        if runtime_id.chars().any(char::is_control) {
+        if !runtime_id_ok(runtime_id) || !program_key_ok(&program_key(program)) {
             return false;
         }
         if !self.recording_allowed(program) {
@@ -430,6 +456,8 @@ impl FailureStore {
             .find(|(p, r, _)| *p == key && r == runtime_id)
         {
             entry.2 = entry.2.saturating_add(1);
+        } else if self.successes.len() >= MAX_SUCCESS_ENTRIES {
+            return false;
         } else {
             self.successes.push((key, runtime_id.to_string(), 1));
         }
@@ -690,6 +718,7 @@ impl FailureStore {
     pub fn parse(text: &str) -> (Self, usize) {
         let mut store = Self::new();
         let mut skipped = 0usize;
+        let mut seen_consent = false;
         for line in text.lines() {
             let line = line.trim_end();
             if line.is_empty() || line.starts_with('#') {
@@ -698,33 +727,83 @@ impl FailureStore {
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
                 // Absent in pre-consent v1 files: consent stays Off
-                // (the default), records remain readable.
-                ["C", consent] => match LearningConsent::from_str(consent) {
-                    Some(c) => store.consent = c,
-                    None => skipped += 1,
-                },
+                // (the default), records remain readable. A
+                // second consent line is corruption, not a flip:
+                // the first line wins and the rest are counted.
+                ["C", consent] => {
+                    if seen_consent {
+                        skipped += 1;
+                    } else {
+                        seen_consent = true;
+                        match LearningConsent::from_str(consent) {
+                            Some(c) => store.consent = c,
+                            None => skipped += 1,
+                        }
+                    }
+                }
                 ["X", program] => {
                     let program = unesc(program);
-                    if !store.excluded.contains(&program) {
+                    if program_key_ok(&program)
+                        && !store.excluded.contains(&program)
+                        && store.excluded.len() < MAX_EXCLUDED_PROGRAMS
+                    {
                         store.excluded.push(program);
+                    } else {
+                        skipped += 1;
                     }
                 }
                 ["F", program, runtime, kind, at, signature] => {
+                    let program = unesc(program);
+                    let runtime = unesc(runtime);
+                    let signature = unesc(signature);
                     match (FailureKind::from_str(kind), at.parse::<i64>()) {
-                        (Some(kind), Ok(at_unix)) => store.records.push(FailureRecord {
-                            program: unesc(program),
-                            runtime_id: unesc(runtime),
-                            kind,
-                            signature: unesc(signature),
-                            at_unix,
-                        }),
+                        (Some(kind), Ok(at_unix))
+                            if program_key_ok(&program)
+                                && runtime_id_ok(&runtime)
+                                && signature.len() <= MAX_SIGNATURE_LEN =>
+                        {
+                            store.records.push(FailureRecord {
+                                program,
+                                runtime_id: runtime,
+                                kind,
+                                signature,
+                                at_unix,
+                            });
+                            // Keep only the newest MAX_RECORDS
+                            // without materializing the whole
+                            // file first: drain in batches.
+                            if store.records.len() > MAX_RECORDS * 2 {
+                                let excess = store.records.len() - MAX_RECORDS;
+                                store.records.drain(..excess);
+                            }
+                        }
                         _ => skipped += 1,
                     }
                 }
-                ["S", program, runtime, count] => match count.parse::<u32>() {
-                    Ok(n) => store.successes.push((unesc(program), unesc(runtime), n)),
-                    Err(_) => skipped += 1,
-                },
+                ["S", program, runtime, count] => {
+                    let program = unesc(program);
+                    let runtime = unesc(runtime);
+                    match count.parse::<u32>() {
+                        // Duplicate pairs: the first entry is
+                        // the one successes_for/record_success
+                        // see, so later duplicates are corrupt
+                        // lines, counted — never silently
+                        // shadowed counts.
+                        Ok(n)
+                            if n > 0
+                                && program_key_ok(&program)
+                                && runtime_id_ok(&runtime)
+                                && store.successes.len() < MAX_SUCCESS_ENTRIES
+                                && !store
+                                    .successes
+                                    .iter()
+                                    .any(|(p, r, _)| *p == program && *r == runtime) =>
+                        {
+                            store.successes.push((program, runtime, n));
+                        }
+                        _ => skipped += 1,
+                    }
+                }
                 _ => skipped += 1,
             }
         }
@@ -734,7 +813,6 @@ impl FailureStore {
         }
         (store, skipped)
     }
-
     pub fn records(&self) -> &[FailureRecord] {
         &self.records
     }
@@ -791,7 +869,53 @@ pub fn load_store_file(path: &std::path::Path) -> std::io::Result<(FailureStore,
 /// target is refused (writing through it could clobber an
 /// unrelated file), and the result is owner-only (0600) on Unix
 /// because it records which programs the user runs.
+/// Re-validate a store about to be saved, mirroring the
+/// other text stores: collection caps, field bounds,
+/// duplicate success pairs, and a serialized form over the
+/// load cap are refused rather than written.
+fn validate_store_for_save(store: &FailureStore) -> std::io::Result<String> {
+    let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    if store.records.len() > MAX_RECORDS
+        || store.excluded.len() > MAX_EXCLUDED_PROGRAMS
+        || store.successes.len() > MAX_SUCCESS_ENTRIES
+    {
+        return Err(invalid(
+            "failure-learning store exceeds its collection caps; refusing to save".into(),
+        ));
+    }
+    if store.excluded.iter().any(|k| !program_key_ok(k))
+        || store.records.iter().any(|r| {
+            !program_key_ok(&r.program)
+                || !runtime_id_ok(&r.runtime_id)
+                || r.signature.len() > MAX_SIGNATURE_LEN
+        })
+        || store.successes.iter().enumerate().any(|(i, (p, r, n))| {
+            *n == 0
+                || !program_key_ok(p)
+                || !runtime_id_ok(r)
+                || store.successes[..i]
+                    .iter()
+                    .any(|(op, or, _)| op == p && or == r)
+        })
+    {
+        return Err(invalid(
+            "failure-learning store holds out-of-bounds or duplicate entries; refusing to save"
+                .into(),
+        ));
+    }
+    let text = store.to_text();
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(invalid(format!(
+            "serialized failure-learning store is {} bytes, over the {MAX_STORE_BYTES}-byte \
+             load cap; refusing to save",
+            text.len()
+        )));
+    }
+    Ok(text)
+}
+
 pub fn save_store_file(path: &std::path::Path, store: &FailureStore) -> std::io::Result<()> {
+    let text = validate_store_for_save(store)?;
     refuse_symlinked_store_parent(path, "failure-learning store")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -830,7 +954,7 @@ pub fn save_store_file(path: &std::path::Path, store: &FailureStore) -> std::io:
         }
         let mut file = opts.open(&tmp)?;
         created = true;
-        file.write_all(store.to_text().as_bytes())?;
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
