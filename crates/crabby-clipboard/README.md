@@ -251,6 +251,16 @@ the read-gated `pipeline_preview` verb.
   add/pin/delete/clear/clear-sensitive behind permissions
   (+ confirmation for destructive actions), content-free
   stats, bounded audit with dedupe/eviction notes.
+- Leap-12 depth: `markdown` (safe Markdown<->HTML/plain,
+  outline/TOC, link audit), `cards` (vCard/iCalendar
+  parse/validate/render), `fuzzy` (typo-tolerant search +
+  suggestions), `handoff` (cross-device handoff planning:
+  channels, frames, resume, expiry), `schedule`
+  (retention scheduling: per-kind TTLs, grace, quiet
+  hours, pin review). Sensitive entries are refused or
+  excluded-and-uncounted in all of these; read-gated agent
+  verbs: `markdown_convert`, `card_summary`,
+  `fuzzy_search`, `handoff_plan`, `schedule_report`.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 - No localisation yet: the suite has no i18n framework to

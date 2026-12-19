@@ -40,6 +40,7 @@ use crate::bundle::{
     pack_bundle, serialize_bundle, validate_recipe, Recipe, RecipeReport, Representation,
 };
 use crate::capture::{simulate_capture, CaptureConfig, CaptureReport, Observation};
+use crate::cards::{card_summary_for_entry, CardKind};
 use crate::collections::{diff_entries, ranked_search, DiffLine, RankedHit};
 use crate::convert::{convert_entry_value, ValueKind};
 use crate::dlp::{preset_policy, simulate_policy, Channel, Destination, DlpSimulation};
@@ -47,7 +48,9 @@ use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
 use crate::fingerprint::{dedupe_clusters, ClusterReport, DEFAULT_CLUSTER_THRESHOLD};
 use crate::forensics::{reconstruct_timeline, ForensicConfig, TimelineReport};
 use crate::frecency::{rank_frecency, FrecencyWeights, RankedEntry};
+use crate::fuzzy::{fuzzy_search, FuzzyReport};
 use crate::grid::{convert_entry_grid, GridConversion, GridFormat};
+use crate::handoff::{plan_handoff, HandoffChannel, HandoffPlan};
 use crate::insights::{
     conversion_report_for_entry, explain_match, explain_query, history_report, near_duplicates,
     retention_forecast, ConversionReport, HistoryReport, MatchExplanation, NearDuplicateReport,
@@ -56,6 +59,7 @@ use crate::insights::{
 use crate::interchange::{parse_cf_html, CfHtml};
 use crate::journal::{plan_bulk, BulkAction, BulkPlan};
 use crate::langdetect::{analyze_entry, LanguageReport};
+use crate::markdown::{convert_entry_markdown, MarkdownConversion};
 use crate::metrics::{entry_metrics, TextMetrics};
 use crate::mime::{negotiate_mime, NegotiatedMime};
 use crate::model::RetentionPolicy;
@@ -67,6 +71,7 @@ use crate::paste::{
     PasteTarget, SequenceSeparator,
 };
 use crate::query::{search_history, QueryReport};
+use crate::schedule::{schedule_report, SchedulePolicy, ScheduleReport};
 use crate::share::{
     expand_template, negotiate_format, plan_import_conflicts, redact_entry, ImportCandidate,
     ImportConflictPolicy, ImportPlan, NegotiatedPayload, RedactionPolicy, RedactionReport,
@@ -643,6 +648,41 @@ impl AgentApi {
             ActionInfo {
                 name: "language_report",
                 description: "Leap-11 script/language/directionality report for one entry; sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "markdown_convert",
+                description: "Leap-12 convert one entry Markdown->HTML/plain or HTML->Markdown (safe subset, unsafe links dropped); sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "card_summary",
+                description: "Leap-12 detect/summarise one entry as a vCard or iCalendar event; sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "fuzzy_search",
+                description: "Leap-12 typo-tolerant search (edit distance/phonetic/initials) with diagnostics; sensitive entries never searched or counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "handoff_plan",
+                description: "Leap-12 cross-device handoff plan for a channel (budget, frames, expiry); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "schedule_report",
+                description: "Leap-12 retention schedule report for a preset (grace, quiet hours, projection, pin review); sensitive entries excluded, never counted",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -2167,6 +2207,160 @@ impl AgentApi {
         })
     }
 
+    /// Shared Leap-12 read gate: audits refusals with
+    /// the action name only, never entry text.
+    fn read_gate(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if self.permissions.can_read {
+            return Ok(());
+        }
+        self.log(
+            now,
+            action,
+            "no read permission".into(),
+            false,
+            "no state changed",
+        );
+        Err("permission denied: agent may not read clipboard history".into())
+    }
+
+    fn leap12_entry(&mut self, action: &str, id: u64, now: i64) -> Result<Entry, String> {
+        self.read_gate(action, now)?;
+        self.history.get(id).cloned().ok_or_else(|| {
+            self.log(
+                now,
+                action,
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            format!("no entry with id {id}")
+        })
+    }
+
+    /// Leap-12 Markdown conversion; sensitive refused.
+    pub fn markdown_convert(&mut self, id: u64, token: &str, now: i64) -> Result<String, String> {
+        let entry = self.leap12_entry("markdown_convert", id, now)?;
+        let conversion = MarkdownConversion::from_token(token).ok_or_else(|| {
+            self.log(
+                now,
+                "markdown_convert",
+                "bad conversion".into(),
+                false,
+                "no state changed",
+            );
+            "unknown markdown conversion".to_string()
+        })?;
+        convert_entry_markdown(&entry, conversion).map_err(|e| {
+            self.log(
+                now,
+                "markdown_convert",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-12 vCard/iCalendar summary; sensitive refused.
+    pub fn card_summary(&mut self, id: u64, now: i64) -> Result<(CardKind, String), String> {
+        let entry = self.leap12_entry("card_summary", id, now)?;
+        card_summary_for_entry(&entry).map_err(|e| {
+            self.log(
+                now,
+                "card_summary",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-12 typo-tolerant search; sensitive entries
+    /// are never searched or counted.
+    pub fn fuzzy_search(
+        &mut self,
+        query: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<FuzzyReport, String> {
+        self.read_gate("fuzzy_search", now)?;
+        fuzzy_search(&self.history, query, limit).map_err(|e| {
+            self.log(
+                now,
+                "fuzzy_search",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-12 handoff plan; sensitive entries excluded
+    /// even when explicitly requested by id.
+    pub fn handoff_plan(
+        &mut self,
+        ids: &[u64],
+        token: &str,
+        ttl: i64,
+        now: i64,
+    ) -> Result<HandoffPlan, String> {
+        self.read_gate("handoff_plan", now)?;
+        let channel = HandoffChannel::from_token(token).ok_or_else(|| {
+            self.log(
+                now,
+                "handoff_plan",
+                "bad channel".into(),
+                false,
+                "no state changed",
+            );
+            "unknown handoff channel".to_string()
+        })?;
+        plan_handoff(&self.history, ids, channel, ttl, now).map_err(|e| {
+            self.log(
+                now,
+                "handoff_plan",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-12 retention schedule report for a preset;
+    /// sensitive entries excluded, never counted.
+    pub fn schedule_report(
+        &mut self,
+        preset: &str,
+        days: usize,
+        now: i64,
+    ) -> Result<ScheduleReport, String> {
+        self.read_gate("schedule_report", now)?;
+        let policy = SchedulePolicy::preset(preset).ok_or_else(|| {
+            self.log(
+                now,
+                "schedule_report",
+                "bad preset".into(),
+                false,
+                "no state changed",
+            );
+            "unknown schedule preset".to_string()
+        })?;
+        schedule_report(&self.history, &policy, now, days).map_err(|e| {
+            self.log(
+                now,
+                "schedule_report",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -3235,5 +3429,76 @@ mod tests {
             .is_err());
         assert!(denied.frecency_rank("balanced", 5, 302).is_err());
         assert!(denied.language_report(note_id, 303).is_err());
+    }
+
+    #[test]
+    fn leap12_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let note_id = add(
+            &mut history,
+            "# Invoice\n\nSee [docs](https://example.com).",
+            100,
+        );
+        let card_id = add(
+            &mut history,
+            "BEGIN:VCARD\nVERSION:4.0\nFN:Ada Lovelace\nEMAIL:ada@example.com\nEND:VCARD",
+            101,
+        );
+        let secret_id = add(&mut history, "password: hunter2secret", 102);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let html = api.markdown_convert(note_id, "to-html", 200).unwrap();
+        assert!(html.contains("<h1>Invoice</h1>"), "{html}");
+        assert!(api.markdown_convert(note_id, "explode", 201).is_err());
+        assert!(api.markdown_convert(secret_id, "to-html", 202).is_err());
+        let (kind, summary) = api.card_summary(card_id, 203).unwrap();
+        assert_eq!(kind, CardKind::VCard);
+        assert!(summary.contains("Ada Lovelace"));
+        assert!(api.card_summary(secret_id, 204).is_err());
+        let report = api.fuzzy_search("invoce", 10, 205).unwrap();
+        assert_eq!(report.scanned, 2);
+        assert!(report.hits.iter().all(|h| h.id != secret_id));
+        let plan = api
+            .handoff_plan(&[note_id, secret_id], "qr", 600, 206)
+            .unwrap();
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(plan.entries[0].id, note_id);
+        assert!(api.handoff_plan(&[], "smoke-signals", 600, 207).is_err());
+        let schedule = api.schedule_report("default", 7, 208).unwrap();
+        assert_eq!(schedule.scanned, 2);
+        assert!(api.schedule_report("bogus", 7, 209).is_err());
+        for name in [
+            "markdown_convert",
+            "card_summary",
+            "fuzzy_search",
+            "handoff_plan",
+            "schedule_report",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        // Audit never carries entry text.
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.markdown_convert(note_id, "to-html", 300).is_err());
+        assert!(denied.card_summary(card_id, 301).is_err());
+        assert!(denied.fuzzy_search("invoice", 5, 302).is_err());
+        assert!(denied.handoff_plan(&[], "qr", 60, 303).is_err());
+        assert!(denied.schedule_report("default", 7, 304).is_err());
     }
 }
