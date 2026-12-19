@@ -2522,6 +2522,85 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell host-leg executors (2026-12-19, chief/shell-next28)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels,
+      agent::, core::, settings_applet_backends, host_exec)
+      103 passed (96 base + 7 new host_exec tests: repair
+      scan ok/corrupt/migration/future counts, wrong-token
+      refusal, quarantine rename-aside + backup, migration
+      to canonical, future-schema untouched, token
+      single-plan, reset with backup, journal counts-only,
+      scoped-dir refusals; probe allowlist length, env/D-Bus
+      unavailable-never-healthy with empty session env, real
+      /proc kernel probe, fixed-argv command probes honest
+      status; layout export/diff counts-only/apply/rollback
+      with wrong-token refusals and tampered-bundle refusal;
+      measured perf rows/percentiles/budget-proxy, probe
+      file cleanup; extension verify checksum-verified/
+      mismatch/revoked/unsigned, credentials capability
+      refused, grant ledger token/undeclared/revoked
+      refusals; guest shared-device rules, isolation proof,
+      wipe token, primary untouched, symlinked guest state
+      refused; agent assess-only with every execute-shaped
+      op refused); shell bin 36 passed; crabby-agent
+      shell_apps 11 + catalog_pin 1 passed (catalog pin
+      measured 847 = 845 + 2). CLI smoke in an isolated
+      HOME/scoped state dir only: repair scan/execute/
+      reset-plan/reset incl. wrong-token exit 1, probes run
+      (6 available / 6 unavailable on this VM: no
+      Wayland/X11/D-Bus session, no lpstat; systemctl
+      --version real), layout export/diff/apply/rollback
+      incl. refusals, perf measure (real timings), extension
+      seed-demo/verify/grant (undeclared network refused)/
+      ledger, guest seed-demo/proof/wipe incl. refusal,
+      assess plan ok / assess execute-op exit 1 / unknown
+      op exit 2; journal/ledger/export/state files 0600.
+      What was really executed: everything above inside
+      isolated test HOME / explicitly scoped state dirs and
+      read-only host probes; what is modelled: see
+      CORE_SUITE_GAPS shell-next28 table (no compositor/
+      session/CUPS/IME/kiosk/accessibility leg, no D-Bus
+      call, no cryptographic signature, no sandbox
+      enforcement, no display-manager session). 18
+      screenshots (hostexec probes/state-repair/
+      perf-measured/extension-verify/layout-diff/
+      guest-isolation x Light/Dark/Glass, real executor
+      results from the isolated HOME via
+      CRABBY_HOSTEXEC_CARD) read visually, all 18 final
+      renders (opaque Glass, no overlap/truncation/tofu;
+      long rows shortened and re-rendered after first
+      reads); gallery header == refs == disk == 2397
+      (2382 headings, 15 pre-existing grouped entries
+      untouched, refs/disk sets identical, no duplicate
+      refs; settings TOC 339 to 357). Pre-existing
+      warnings/failures documented, not chased: dead-code
+      warnings in settings.rs/settings_control_applets.rs/
+      shell_surfaces.rs, crabby-calendar warnings, the
+      shell-next23 unreachable-pattern warning in main.rs,
+      and the pre-existing crabby-agent calculator
+      expected-value typo failure (not in the scoped
+      filter). Re-runs disclosed: host_exec lib tests run
+      once after two compile fixes; filtered lib/bin/agent
+      suites, then lib/bin/agent re-run after screenshot
+      row shortening (103/36/12 passed; two stale test
+      assertions updated for the shortened rows); CLI smoke twice (second run captured
+      full log); renders re-run after row shortening.
+- [ ] Real-host proof: repair/quarantine/migrate/reset
+      against a real user profile with the shell running;
+      probes and applies against a real compositor,
+      logind/session, CUPS, indexer, IME, kiosk and
+      accessibility bus incl. D-Bus name ownership;
+      layout apply visible in a live compositor; measured
+      startup/frame/memory on real hardware; extension
+      runtime with sandbox enforcement and cryptographic
+      signature verification against real packages; guest
+      sessions in a real display manager with wipe on
+      sign-out; GUI pointer/keyboard interaction with the
+      executor card buttons; screen-reader pass;
+      native-speaker i18n review; high-DPI; Windows/macOS/
+      Linux real-host runs. No live enforcement beyond the
+      scoped execution is claimed until then.
 ## Shell extension-host/host-leg-executor/state-repair/consistency-audit/perf-budget/guest-session (2026-12-19, chief/shell-next27)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_panels 35,

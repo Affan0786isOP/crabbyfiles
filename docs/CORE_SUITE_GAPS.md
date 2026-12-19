@@ -2093,6 +2093,50 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell host-leg executors, chief/shell-next28)
+
+Audit of base 5615ec5a (panel/design backlog empty; the
+next27 panels were models/plans only, `idle_actuators` is
+the pre-existing argv-plan executor seam for idle actions,
+applet backends are guarded state files, and the hostlegs
+registry held probe plans as data): all six executor
+candidates built for real where provable offline in the
+new `host_exec` module, no substitution, existing panels
+not rebuilt. Executed vs modelled per leg:
+
+| Leg | Executed for real (scoped state dir) | Still modelled / owed |
+|---|---|---|
+| State repair | integrity scan of the actual 29 panel state files, schema detection (explicit `schema=N`, legacy/non-canonical = migration-available, future refused), quarantine rename-aside execution, migration to canonical current schema, per-surface reset, backup-before-repair copies, journal | repair against a real user's live profile; retention pruning of backups |
+| Diagnostics probes | fixed read-only allowlist: /proc kernel/uptime/memory/load, sysfs power-supply count, env presence (redacted), D-Bus socket stat, fixed-argv `lpstat -r`/`systemctl --version` (no shell, 2s timeout, output cap/redaction); absent = unavailable | D-Bus name ownership calls, compositor/session/CUPS/indexer/IME/kiosk/accessibility leg probes and applies |
+| Layout apply | bundle export, diff preview (counts/changed keys), apply execution with backup-before-apply, rollback execution restoring the backup | compositor applying the layout live |
+| Measured performance | local harness: panel parse/serialize, scoped state load/save, search-corpus query; warmup + samples, nearest-rank p50/p95/max, budget comparison labelled proxy | real startup/frame/memory measurement on hardware |
+| Extension verification | offline manifest structure, declared-file checksum chain, signature-structure check, trust states (checksum-verified/unsigned/mismatch/revoked), revocation list, capability grant ledger recording | cryptographic signature verification, extension runtime, sandbox enforcement (grants are recorded decisions, not enforcement; nothing executes third-party code) |
+| Guest isolation | per-user state-dir isolation proof, shared-device rule enforcement in the model, scoped guest wipe execution (guest `.txt` state only, symlinks/subdirs refused, primary untouched) | display-manager guest sessions, switching, sign-in (no credential handled) |
+
+Safety: executors only touch a scoped shell state
+directory (absolute, no parent components, symlinked
+components refused); destructive ops (quarantine, migrate,
+reset, layout apply/rollback, grant recording, guest
+wipe) require a confirm token bound to the hash of the
+exact plan shown, backup first where a copy is kept, and
+never delete user files (guest wipe deletes only the
+scoped guest state files it listed, by design, keeping no
+copy). Card buttons run only non-destructive legs; chrome
+i18n en/es/fr/de/ar for the new executor buttons (Arabic
+next27 strings corrected from German). Agent verbs
+`hostexec_state` (sensitive, counts/journal tails) and
+`hostexec_assess` (host-confirmation-only, plan/assess
+only) — agents cannot execute probes/repairs/resets/
+applies/wipes or grant capabilities, asserted in tests;
+no credential/unlock/power-execute/extension-execute
+verb exists. Catalog 845 to 847 measured from the pin
+test. Remaining shell backlog: compositor/session/CUPS/
+indexer/IME/kiosk/accessibility host legs, extension
+runtime/sandbox enforcement with cryptographic
+verification, display-manager guest enforcement, and
+real-host proof in TESTING_BACKLOG. No live enforcement
+beyond the scoped execution above is claimed.
+
 ## Closed 2026-12-19 (Shell extension-host/host-leg-executor/state-repair/consistency-audit/perf-budget/guest-session, chief/shell-next27)
 
 Executor/host-leg audit against base a4c8436b (panel

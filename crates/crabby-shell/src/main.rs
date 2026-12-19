@@ -51,6 +51,11 @@
 //!   CRABBY_SETTINGS_CONFIRM=<row-id>  (seed the confirmation dialog
 //!                     for screenshot QA, e.g. storage.empty_trash)
 //!   CRABBY_SETTINGS_QUERY=<text>  (seed Settings search)
+//!   CRABBY_HOSTEXEC_CARD=probes|staterepair|perf|extensions|
+//!     layout|guest (render-only: run that non-destructive
+//!     host leg in the scoped state dir and show its executed
+//!     rows on the matching card; destructive legs stay
+//!     host-confirmed CLI only)
 //!   CRABBY_SETTINGS_SCROLL=<n>    (seed Settings scroll offset)
 //!   CRABBY_SETTINGS_LINK=settings://<category>/<row-id> (deep-link)
 //!   CRABBY_SEARCH_QUERY=<text>  (seed Search overlay query;
@@ -10833,12 +10838,12 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
         (
             "shell.host-leg-executor-depth.open",
             shell.locale.t("host_leg_executor").to_string(),
-            format!("Host-leg executor: {} leg(s), probes {}, journal {}; search host-leg-executor-depth for probe plans and fallbacks", shell.host_leg_executor.state.items.len(), shell.host_leg_executor.state.pref("probe_mode"), shell.host_leg_executor.state.pref("journal_enabled")),
+            format!("Host-leg executor: {} leg(s), probes {}, journal {}; search host-leg-executor-depth to run allowlisted probes and see executor results", shell.host_leg_executor.state.items.len(), shell.host_leg_executor.state.pref("probe_mode"), shell.host_leg_executor.state.pref("journal_enabled")),
         ),
         (
             "shell.state-repair-depth.open",
             shell.locale.t("shell_state_repair").to_string(),
-            format!("State repair: {} state file(s), quarantine {}, backup {}; search state-repair-depth for integrity, migration and reset plans", shell.shell_state_repair.state.items.len(), shell.shell_state_repair.state.pref("quarantine_mode"), shell.shell_state_repair.state.pref("backup_before_repair")),
+            format!("State repair: {} state file(s), quarantine {}, backup {}; search state-repair-depth to run the real integrity scan", shell.shell_state_repair.state.items.len(), shell.shell_state_repair.state.pref("quarantine_mode"), shell.shell_state_repair.state.pref("backup_before_repair")),
         ),
         (
             "shell.consistency-audit-depth.open",
@@ -10848,7 +10853,7 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
         (
             "shell.perf-budget-depth.open",
             shell.locale.t("shell_perf_budget").to_string(),
-            format!("Performance budgets: {} surface(s), memory {}MB, startup {}ms; search perf-budget-depth for estimates and warnings", shell.shell_perf_budget.state.items.len(), shell.shell_perf_budget.state.pref("memory_budget_mb"), shell.shell_perf_budget.state.pref("startup_budget_ms")),
+            format!("Performance budgets: {} surface(s), memory {}MB, startup {}ms; search perf-budget-depth for estimates and measured timings", shell.shell_perf_budget.state.items.len(), shell.shell_perf_budget.state.pref("memory_budget_mb"), shell.shell_perf_budget.state.pref("startup_budget_ms")),
         ),
         (
             "shell.guest-session-depth.open",
@@ -12269,12 +12274,124 @@ fn humanize_surface_row(row: &str) -> String {
         "active_power_plan" => format!("Active power plan: {rest}"),
         "about" => format!("About: {rest}"),
         "load_error" => format!("State file problem: {rest}"),
+        "executor" => format!("Executor: {rest}"),
+        "scan" => format!("Scan executed: {rest}"),
+        "finding" => format!("Finding: {rest}"),
+        "probes" => format!("Probes executed: {rest}"),
+        "probe" => format!("Probe {rest}"),
+        "perf" => format!("Measured: {rest}"),
+        "measured" => format!("Measured {rest}"),
+        "budget-compare" => format!("Budget compare: {rest}"),
+        "extension-verify" => format!("Verify executed: {rest}"),
+        "extension-detail" => format!("Detail: {rest}"),
+        "grant-ledger" => format!("Grant ledger: {rest}"),
+        "layout-diff" => format!("Layout diff executed: {rest}"),
+        "diff" => format!("Diff {rest}"),
+        "guest-isolation" => format!("Isolation proof executed: {rest}"),
+        "honesty" => format!("Honesty: {rest}"),
         _ => row.replace('_', " "),
     }
 }
 
 /// Grouped applet/registry card content (shell-next21): pick
 /// the human summary rows, append the honest host-leg note.
+/// Scoped host-executor state dir (shell-next28): the
+/// guarded applet-backend state dir, or CRABBY_HOSTEXEC_DIR
+/// for isolated QA. Executors refuse anything outside it.
+fn hostexec_state_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("CRABBY_HOSTEXEC_DIR") {
+        if !dir.trim().is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    crabby_shell::settings_applet_backends::default_roots().state_dir
+}
+
+/// Run a non-destructive host leg from a card button and
+/// return its executed rows. Destructive legs (quarantine,
+/// migrate, reset, layout apply/rollback, grant recording,
+/// guest wipe) are host-confirmed CLI only.
+fn hostexec_card_rows(leg: &str) -> Vec<String> {
+    use crabby_shell::host_exec;
+    let dir = hostexec_state_dir();
+    let now = unix_now();
+    let result = match leg {
+        "probes" => {
+            let outcomes = host_exec::run_probes(&|k| std::env::var(k).ok());
+            let available = outcomes.iter().filter(|o| o.status == "available").count();
+            host_exec::journal(
+                &dir,
+                "probes",
+                "run",
+                &format!("{available} of {} probes available", outcomes.len()),
+                now,
+            );
+            Ok(host_exec::probe_rows(&outcomes))
+        }
+        "staterepair" => host_exec::scan_state_dir(&dir).map(|scan| {
+            host_exec::journal(
+                &dir,
+                "staterepair",
+                "scan",
+                &format!(
+                    "{} ok, {} migration-available, {} corrupt",
+                    scan.count("ok"),
+                    scan.count("migration-available"),
+                    scan.count("corrupt")
+                ),
+                now,
+            );
+            scan.rows()
+        }),
+        "perf" => host_exec::measure_perf(&dir, 25, now),
+        "extensions" => {
+            host_exec::verify_extension(&dir.join("extensions").join("demo")).map(|verify| {
+                host_exec::journal(
+                    &dir,
+                    "extensions",
+                    "verify",
+                    &format!("{} trust {}", verify.id, verify.trust),
+                    now,
+                );
+                let mut rows = verify.rows();
+                rows.extend(host_exec::ledger_rows(&dir));
+                rows
+            })
+        }
+        "layout" => std::fs::read_to_string(dir.join("layout_export.txt"))
+            .ok()
+            .filter(|b| !b.trim().is_empty())
+            .map(Ok)
+            .unwrap_or_else(|| host_exec::export_layout(&dir))
+            .and_then(|bundle| host_exec::diff_layout(&dir, &bundle))
+            .map(|diff| {
+                host_exec::journal(
+                    &dir,
+                    "layout",
+                    "diff",
+                    &format!("{} surface(s) would change", diff.changed),
+                    now,
+                );
+                diff.rows
+            }),
+        "guest" => host_exec::guest_proof(&dir.join("users")).map(|rows| {
+            host_exec::journal(
+                &dir.join("users"),
+                "guest",
+                "proof",
+                "isolation proof executed",
+                now,
+            );
+            rows
+        }),
+        _ => Err(format!("unknown host leg {leg}")),
+    };
+    match result {
+        Ok(rows) => rows,
+        Err(e) => vec![format!("executor:refused: {e}")],
+    }
+}
+
 fn group_card21(
     lines: &[String],
     prefixes: &[&str],
@@ -12285,6 +12402,30 @@ fn group_card21(
 ) -> (String, Vec<String>, Vec<String>) {
     let rows: Vec<String> = if lines.is_empty() {
         vec![empty.to_string()]
+    } else if lines.iter().any(|r| {
+        r.starts_with("scan:")
+            || r.starts_with("probes:")
+            || r.starts_with("perf:")
+            || r.starts_with("extension-verify:")
+            || r.starts_with("layout-diff:")
+            || r.starts_with("guest-isolation:")
+    }) {
+        // Shell-next28 executor result view: real executed
+        // rows (scan findings, probe outcomes incl.
+        // unavailable, measured timings, verify trust, diff,
+        // isolation proof), confirm tokens hidden from cards.
+        lines
+            .iter()
+            .filter(|r| {
+                !r.starts_with("confirm_token:")
+                    && !r.starts_with("plan_hash:")
+                    && !r.starts_with("diff_hash:")
+                    && !r.starts_with("verify_hash:")
+                    && !r.starts_with("wipe_plan_hash:")
+            })
+            .take(9)
+            .map(|r| humanize_surface_row(r))
+            .collect()
     } else if lines.iter().any(|r| r.starts_with("plan")) {
         lines
             .iter()
@@ -12292,13 +12433,19 @@ fn group_card21(
             .map(|r| humanize_surface_row(r))
             .collect()
     } else {
-        lines
+        let mut picked: Vec<String> = lines
             .iter()
-            .filter(|r| prefixes.iter().any(|k| r.starts_with(k)))
-            .take(9)
+            .filter(|r| prefixes.iter().any(|k| r.starts_with(k)) || r.starts_with("executor:"))
             .map(|r| humanize_surface_row(r))
-            .chain(std::iter::once(note.to_string()))
-            .collect()
+            .collect();
+        // Keep the executor journal tail visible on the card.
+        if let Some(pos) = picked.iter().position(|r| r.starts_with("Executor:")) {
+            let entry = picked.remove(pos);
+            picked.insert(1.min(picked.len()), entry);
+        }
+        picked.truncate(9);
+        picked.push(note.to_string());
+        picked
     };
     (title, rows, buttons)
 }
@@ -13658,12 +13805,12 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             &["snapshots:", "snapshot:", "scope:", "privacy:"],
             shell.locale.t("shell_layout_backup").into(),
             vec![
-                "Export plan".into(),
+                shell.locale.t("layout_diff").into(),
                 "Diff plan".into(),
                 "Privacy plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Counts and scopes only; secrets and contents always excluded.",
+            "Layout export/diff execute on scoped state; apply/rollback host-confirmed, contents counts-only.",
             "Shell layout backup state loads on the next surface poll.",
         ),
         "kiosk-depth" => group_card21(
@@ -13710,12 +13857,12 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             &["extensions:", "extension:", "sandbox:", "privacy:"],
             shell.locale.t("shell_extension_host").into(),
             vec![
-                "Inventory plan".into(),
+                shell.locale.t("verify_extension").into(),
                 "Sandbox plan".into(),
                 "Trust plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Manifests only; no third-party code runs or is granted access.",
+            "Offline checksum verification executes; no third-party code runs, grants are recorded decisions.",
             "Extension host state loads on the next surface poll.",
         ),
         "host-leg-executor-depth" => group_card21(
@@ -13723,12 +13870,12 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             &["legs:", "leg:", "journal:", "privacy:"],
             shell.locale.t("host_leg_executor").into(),
             vec![
-                "Registry plan".into(),
+                shell.locale.t("run_probes").into(),
                 "Probe plan".into(),
                 "Journal plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Probe plans are data; executor legs run them with confirmation.",
+            "Allowlisted read-only probes execute; absent services report unavailable, never fake-healthy.",
             "Host-leg executor state loads on the next surface poll.",
         ),
         "state-repair-depth" => group_card21(
@@ -13736,12 +13883,12 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             &["state_files:", "statefile:", "repair:", "privacy:"],
             shell.locale.t("shell_state_repair").into(),
             vec![
-                "Scan plan".into(),
+                shell.locale.t("run_scan").into(),
                 "Quarantine plan".into(),
                 "Migration plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Rename-aside quarantine, never deletes; backup before repair.",
+            "Real scan executes; quarantine/migrate/reset are host-confirmed CLI, rename-aside, never deletes.",
             "State repair state loads on the next surface poll.",
         ),
         "consistency-audit-depth" => group_card21(
@@ -13762,12 +13909,12 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             &["budgets:", "budget:", "warnings:", "privacy:"],
             shell.locale.t("shell_perf_budget").into(),
             vec![
-                "Budget plan".into(),
+                shell.locale.t("measure_perf").into(),
                 "Startup plan".into(),
                 "Warnings plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Labelled estimates only; no telemetry or live measurement.",
+            "Measured harness executes locally with labelled methodology; panel figures stay estimates.",
             "Performance budget state loads on the next surface poll.",
         ),
         "guest-session-depth" => group_card21(
@@ -13775,12 +13922,12 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             &["accounts:", "account:", "isolation:", "privacy:"],
             shell.locale.t("guest_session_depth").into(),
             vec![
-                "Guest plan".into(),
+                shell.locale.t("guest_proof").into(),
                 "Isolation plan".into(),
                 "Switching plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Guest state isolated and wiped on sign-out; plans only.",
+            "Isolation proof executes in the scoped users root; wipe is host-confirmed CLI only.",
             "Guest session state loads on the next surface poll.",
         ),
         _ => {
@@ -17182,9 +17329,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         "Input privacy: typed content never logged".into();
                                 }
                                 ("layout-backup-depth", 0) => {
-                                    shell.layoutbackup_lines =
-                                        shell.shell_layout_backup.plan_rows("export-plan", "");
-                                    shell.status = "Layout export: preview only".into();
+                                    shell.layoutbackup_lines = hostexec_card_rows("layout");
+                                    shell.status = "Layout export/diff executed".into();
                                 }
                                 ("layout-backup-depth", 1) => {
                                     shell.layoutbackup_lines =
@@ -17246,9 +17392,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "High contrast: preview only".into();
                                 }
                                 ("extension-host-depth", 0) => {
-                                    shell.extensions_lines =
-                                        shell.shell_extension_host.plan_rows("inventory-plan", "");
-                                    shell.status = "Extension inventory: manifest only".into();
+                                    shell.extensions_lines = hostexec_card_rows("extensions");
+                                    shell.status = "Extension verify executed offline".into();
                                 }
                                 ("extension-host-depth", 1) => {
                                     shell.extensions_lines =
@@ -17258,18 +17403,19 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 ("extension-host-depth", 2) => {
                                     shell.extensions_lines =
                                         shell.shell_extension_host.plan_rows("trust-plan", "");
-                                    shell.status = "Extension trust: preview only".into();
+                                    shell.status =
+                                        "Extension trust plan; Verify executes offline".into();
                                 }
                                 ("host-leg-executor-depth", 0) => {
-                                    shell.hostlegs_lines =
-                                        shell.host_leg_executor.plan_rows("registry-plan", "");
-                                    shell.status = "Host legs: registry preview".into();
+                                    shell.hostlegs_lines = hostexec_card_rows("probes");
+                                    shell.status = "Allowlisted probes executed read-only".into();
                                 }
                                 ("host-leg-executor-depth", 1) => {
                                     shell.hostlegs_lines =
                                         shell.host_leg_executor.plan_rows("probe-plan", "");
                                     shell.status =
-                                        "Probe plans: data only, nothing executed".into();
+                                        "Probe plan preview; Run probes executes the allowlist"
+                                            .into();
                                 }
                                 ("host-leg-executor-depth", 2) => {
                                     shell.hostlegs_lines =
@@ -17277,15 +17423,14 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "Executor journal: preview only".into();
                                 }
                                 ("state-repair-depth", 0) => {
-                                    shell.staterepair_lines =
-                                        shell.shell_state_repair.plan_rows("scan-plan", "");
-                                    shell.status = "State scan: report only".into();
+                                    shell.staterepair_lines = hostexec_card_rows("staterepair");
+                                    shell.status = "State integrity scan executed".into();
                                 }
                                 ("state-repair-depth", 1) => {
                                     shell.staterepair_lines =
                                         shell.shell_state_repair.plan_rows("quarantine-plan", "");
                                     shell.status =
-                                        "Quarantine: rename-aside plan, never deletes".into();
+                                        "Quarantine plan; execute is host-confirmed CLI".into();
                                 }
                                 ("state-repair-depth", 2) => {
                                     shell.staterepair_lines =
@@ -17309,14 +17454,14 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "Gallery coverage: report only".into();
                                 }
                                 ("perf-budget-depth", 0) => {
-                                    shell.perfbudget_lines =
-                                        shell.shell_perf_budget.plan_rows("budget-plan", "");
-                                    shell.status = "Performance budgets: estimates only".into();
+                                    shell.perfbudget_lines = hostexec_card_rows("perf");
+                                    shell.status = "Performance measured locally".into();
                                 }
                                 ("perf-budget-depth", 1) => {
                                     shell.perfbudget_lines =
                                         shell.shell_perf_budget.plan_rows("startup-plan", "");
-                                    shell.status = "Startup budget: estimate only".into();
+                                    shell.status =
+                                        "Startup budget estimate; Measure runs the harness".into();
                                 }
                                 ("perf-budget-depth", 2) => {
                                     shell.perfbudget_lines =
@@ -17324,14 +17469,14 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "Budget warnings: preview only".into();
                                 }
                                 ("guest-session-depth", 0) => {
-                                    shell.guestsession_lines =
-                                        shell.guest_session_depth.plan_rows("guest-plan", "");
-                                    shell.status = "Guest session: preview only".into();
+                                    shell.guestsession_lines = hostexec_card_rows("guest");
+                                    shell.status = "Guest isolation proof executed".into();
                                 }
                                 ("guest-session-depth", 1) => {
                                     shell.guestsession_lines =
                                         shell.guest_session_depth.plan_rows("isolation-plan", "");
-                                    shell.status = "Guest isolation: preview only".into();
+                                    shell.status =
+                                        "Guest isolation plan; proof executes in scope".into();
                                 }
                                 ("guest-session-depth", 2) => {
                                     shell.guestsession_lines =
@@ -20328,7 +20473,11 @@ fn surfaces_cli(args: &[String]) -> i32 {
         perfbudget add <label> --confirm | guestsession add <label>:<kind> --confirm | \
         extensions|hostlegs|staterepair|consistency|perfbudget|guestsession remove <id> --confirm | \
         extensions|hostlegs|staterepair|consistency|perfbudget|guestsession move <id> <delta> --confirm | \
-        extensions|hostlegs|staterepair|consistency|perfbudget|guestsession reset --confirm";
+        extensions|hostlegs|staterepair|consistency|perfbudget|guestsession reset --confirm | \
+        hostexec repair scan|execute <confirm-token>|reset-plan <module>|reset <module> <confirm-token> | \
+        hostexec probes run | hostexec layout export|diff|apply <confirm-token>|rollback-plan <backup>|rollback <backup> <confirm-token> | \
+        hostexec perf measure | hostexec extensions seed-demo|verify|grant <capability> <confirm-token>|revoke-grant <capability> <confirm-token>|ledger | \
+        hostexec guest seed-demo|proof|wipe <confirm-token> | hostexec assess <repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan>";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -22828,10 +22977,179 @@ fn surfaces_cli(args: &[String]) -> i32 {
             };
             outcome_code(&PanelSurface::load(kind).apply(action, true))
         }
+        ["hostexec", rest @ ..] => hostexec_cli(rest, now),
         _ => {
             eprintln!("{USAGE}");
             2
         }
+    }
+}
+
+/// Host-leg executor CLI (shell-next28). Destructive ops
+/// need the confirm token bound to the exact plan hash that
+/// the scan/diff/proof/verify step printed; there is no
+/// --confirm shortcut and no agent path to any of this.
+fn hostexec_cli(args: &[&str], now: i64) -> i32 {
+    use crabby_shell::host_exec;
+    let dir = hostexec_state_dir();
+    let print = |rows: Vec<String>| -> i32 {
+        for row in rows {
+            println!("{row}");
+        }
+        0
+    };
+    let fail = |e: String| -> i32 {
+        eprintln!("surfaces hostexec: {e}");
+        1
+    };
+    let usage = || -> i32 {
+        eprintln!("surfaces hostexec: usage: hostexec repair scan|execute <token>|reset-plan <module>|reset <module> <token> | probes run | layout export|diff|apply <token>|rollback-plan <backup>|rollback <backup> <token> | perf measure | extensions seed-demo|verify|grant <cap> <token>|revoke-grant <cap> <token>|ledger | guest seed-demo|proof|wipe <token> | assess <plan>");
+        2
+    };
+    match args {
+        ["repair", "scan"] => match host_exec::scan_state_dir(&dir) {
+            Ok(scan) => {
+                host_exec::journal(&dir, "staterepair", "scan", &format!("{} ok, {} migration-available, {} corrupt", scan.count("ok"), scan.count("migration-available"), scan.count("corrupt")), now);
+                print(scan.rows())
+            }
+            Err(e) => fail(e),
+        },
+        ["repair", "execute", token] => match host_exec::execute_repair(&dir, token, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["repair", "reset-plan", module] => match host_exec::reset_plan(&dir, module) {
+            Ok((_, plan)) => print(vec![
+                format!("reset-plan:{module}:reset to defaults with backup first; nothing deleted"),
+                format!("plan_hash:{plan}"),
+                format!("confirm_token:{}", host_exec::confirm_token(&plan)),
+            ]),
+            Err(e) => fail(e),
+        },
+        ["repair", "reset", module, token] => {
+            match host_exec::execute_reset(&dir, module, token, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["probes", "run"] => {
+            let outcomes = host_exec::run_probes(&|k| std::env::var(k).ok());
+            let available = outcomes.iter().filter(|o| o.status == "available").count();
+            host_exec::journal(&dir, "probes", "run", &format!("{available} of {} probes available", outcomes.len()), now);
+            print(host_exec::probe_rows(&outcomes))
+        }
+        ["layout", "export"] => match host_exec::export_layout(&dir) {
+            Ok(bundle) => {
+                let path = dir.join("layout_export.txt");
+                match crabby_shell::settings_applet_backends::write_atomic_0600(&path, &bundle) {
+                    Ok(()) => {
+                        host_exec::journal(&dir, "layout", "export", "layout bundle exported to scoped dir", now);
+                        print(vec!["layout-export:executed; bundle written to layout_export.txt in the scoped state dir (0600); contents stay local".into()])
+                    }
+                    Err(e) => fail(e),
+                }
+            }
+            Err(e) => fail(e),
+        },
+        ["layout", "diff"] => {
+            let bundle = std::fs::read_to_string(dir.join("layout_export.txt")).unwrap_or_default();
+            if bundle.is_empty() {
+                return fail("layout diff refused: no layout_export.txt in the scoped state dir; run hostexec layout export first".into());
+            }
+            match host_exec::diff_layout(&dir, &bundle) {
+                Ok(diff) => {
+                    host_exec::journal(&dir, "layout", "diff", &format!("{} surface(s) would change", diff.changed), now);
+                    print(diff.rows)
+                }
+                Err(e) => fail(e),
+            }
+        }
+        ["layout", "apply", token] => {
+            let bundle = std::fs::read_to_string(dir.join("layout_export.txt")).unwrap_or_default();
+            if bundle.is_empty() {
+                return fail("layout apply refused: no layout_export.txt in the scoped state dir".into());
+            }
+            match host_exec::apply_layout(&dir, &bundle, token, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["layout", "rollback-plan", backup] => match host_exec::rollback_plan(&dir, backup) {
+            Ok(plan) => print(vec![
+                format!("rollback-plan:{backup}:restore backup-before-apply state; current state backed up first"),
+                format!("plan_hash:{plan}"),
+                format!("confirm_token:{}", host_exec::confirm_token(&plan)),
+            ]),
+            Err(e) => fail(e),
+        },
+        ["layout", "rollback", backup, token] => {
+            match host_exec::rollback_layout(&dir, backup, token, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["perf", "measure"] => match host_exec::measure_perf(&dir, 25, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["extensions", "seed-demo"] => {
+            match host_exec::seed_demo_extension(&dir.join("extensions").join("demo")) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["extensions", "verify"] => {
+            match host_exec::verify_extension(&dir.join("extensions").join("demo")) {
+                Ok(verify) => {
+                    host_exec::journal(&dir, "extensions", "verify", &format!("{} trust {}", verify.id, verify.trust), now);
+                    let mut rows = verify.rows();
+                    for cap in &verify.capabilities {
+                        rows.push(format!("grant_token:{cap}:{} (host-confirmed grant recording)", host_exec::grant_token(&verify, cap, true)));
+                    }
+                    print(rows)
+                }
+                Err(e) => fail(e),
+            }
+        }
+        ["extensions", "grant", cap, token] => {
+            match host_exec::verify_extension(&dir.join("extensions").join("demo")) {
+                Ok(verify) => match host_exec::record_grant(&dir, &verify, cap, true, token, now) {
+                    Ok(rows) => print(rows),
+                    Err(e) => fail(e),
+                },
+                Err(e) => fail(e),
+            }
+        }
+        ["extensions", "revoke-grant", cap, token] => {
+            match host_exec::verify_extension(&dir.join("extensions").join("demo")) {
+                Ok(verify) => match host_exec::record_grant(&dir, &verify, cap, false, token, now) {
+                    Ok(rows) => print(rows),
+                    Err(e) => fail(e),
+                },
+                Err(e) => fail(e),
+            }
+        }
+        ["extensions", "ledger"] => print(host_exec::ledger_rows(&dir)),
+        ["guest", "seed-demo"] => match host_exec::seed_demo_guest(&dir.join("users")) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["guest", "proof"] => match host_exec::guest_proof(&dir.join("users")) {
+            Ok(rows) => {
+                host_exec::journal(&dir.join("users"), "guest", "proof", "isolation proof executed", now);
+                print(rows)
+            }
+            Err(e) => fail(e),
+        },
+        ["guest", "wipe", token] => match host_exec::guest_wipe(&dir.join("users"), token, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["assess", op] => match host_exec::agent_assess(op) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        _ => usage(),
     }
 }
 
@@ -22991,6 +23309,39 @@ fn main() {
                     },
                     now,
                 );
+            }
+        }
+        // QA seed (render only): run a non-destructive host
+        // leg for real in the scoped (isolated) state dir and
+        // show its executed rows on the matching card.
+        if let Ok(leg) = std::env::var("CRABBY_HOSTEXEC_CARD") {
+            let rows = hostexec_card_rows(&leg);
+            match leg.as_str() {
+                "probes" => {
+                    shell.hostlegs_lines = rows;
+                    shell.settings_query = "host-leg-executor-depth".into();
+                }
+                "staterepair" => {
+                    shell.staterepair_lines = rows;
+                    shell.settings_query = "state-repair-depth".into();
+                }
+                "perf" => {
+                    shell.perfbudget_lines = rows;
+                    shell.settings_query = "perf-budget-depth".into();
+                }
+                "extensions" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                "layout" => {
+                    shell.layoutbackup_lines = rows;
+                    shell.settings_query = "layout-backup-depth".into();
+                }
+                "guest" => {
+                    shell.guestsession_lines = rows;
+                    shell.settings_query = "guest-session-depth".into();
+                }
+                _ => {}
             }
         }
         shell.clipboard.push("https://crabbyfiles.com");

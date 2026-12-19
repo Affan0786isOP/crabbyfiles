@@ -1174,10 +1174,10 @@ impl AgentApi {
             ("shelldiag", "Shell diagnostics state: component health estimates, state-file findings counts, counter and redacted-export prefs (sensitive read; paths/contents never returned)", "Apply a diagnostics action: set a tightening preference (tighten-only for agents; confirmation-gated; cannot enable counters, unredact exports or fake component health)"),
             ("a11yshortcuts", "Accessibility shortcuts state: magnifier/narrator/contrast/sticky bindings, conflict counts and contrast prefs (sensitive read)", "Apply an accessibility-shortcut action: disable a shortcut or set a tightening preference (tighten-only for agents; confirmation-gated; cannot enable/rebind shortcuts, enable high contrast or disable conflict checks)"),
             ("extensions", "Extension host state: manifest inventory, trust states, declared vs granted capabilities, sandbox defaults (sensitive read; labels redacted, third-party code never executed)", "Apply an extension-host action: disable an extension, clear declared capabilities or remove an extension (tighten-only for agents; confirmation-gated; cannot enable the host or extensions, grant capabilities or change trust; no extension-execute op exists)"),
-            ("hostlegs", "Host-leg executor state: leg registry health/fallback/probe kinds and journal prefs (sensitive read; labels redacted, probes are plan data)", "Apply a host-leg action: strengthen a leg fallback or tighten journal/timeout prefs (tighten-only for agents; confirmation-gated; cannot fake leg health, weaken fallbacks or execute probes)"),
-            ("staterepair", "Shell state repair state: state-file schema/status/planned-action counts and quarantine/backup prefs (sensitive read; labels redacted, paths/contents never returned)", "Apply a state-repair action: plan a scan or tighten backup/confirm prefs (tighten-only for agents; confirmation-gated; cannot fake integrity, choose quarantine/migrate/reset or execute repairs)"),
+            ("hostlegs", "Host-leg executor state: leg registry health/fallback/probe kinds, journal prefs and executor journal tail (sensitive read; labels redacted, allowlisted probes execute host-side only)", "Apply a host-leg action: strengthen a leg fallback or tighten journal/timeout prefs (tighten-only for agents; confirmation-gated; cannot fake leg health, weaken fallbacks or execute probes)"),
+            ("staterepair", "Shell state repair state: state-file schema/status/planned-action counts, quarantine/backup prefs and executor journal tail (sensitive read; labels redacted, paths/contents never returned)", "Apply a state-repair action: plan a scan or tighten backup/confirm prefs (tighten-only for agents; confirmation-gated; cannot fake integrity, choose quarantine/migrate/reset or execute repairs)"),
             ("consistency", "Cross-surface consistency audit state: seam completeness and finding severity counts (sensitive read; labels redacted, report-only)", "Apply a consistency-audit action: tighten audit scope prefs (tighten-only for agents; confirmation-gated; cannot fake severity/seams or auto-fix findings)"),
-            ("perfbudget", "Shell performance budget state: per-surface memory/CPU/startup estimates and budget thresholds (sensitive read; labels redacted, estimates labelled, no telemetry)", "Apply a performance-budget action: lower budgets/thresholds or reduce animation (tighten-only for agents; confirmation-gated; cannot fake estimates or status)"),
+            ("perfbudget", "Shell performance budget state: per-surface memory/CPU/startup estimates, budget thresholds and measured-harness journal tail (sensitive read; labels redacted, estimates labelled, measured figures labelled, no telemetry)", "Apply a performance-budget action: lower budgets/thresholds or reduce animation (tighten-only for agents; confirmation-gated; cannot fake estimates or status)"),
             ("guestsession", "Guest/multi-user session state: account kinds, isolation and guest prefs (sensitive read; labels redacted, no credential handled)", "Apply a guest-session action: disable a guest account or tighten isolation/wipe prefs (tighten-only for agents; confirmation-gated; cannot enable guest sessions, weaken isolation or switch users)"),
             ("greeter", "Lock greeter state: user counts/roles, sign-in option presence flags, lock notification/media/widget exposure prefs (sensitive read; user labels redacted, no credential handled)", "Apply a lock greeter action: set a preference (tighten-only for agents; confirmation-gated; cannot expose lock content or enable sign-in options/power menu; no unlock/credential/power op exists)"),
         ] {
@@ -1246,6 +1246,16 @@ impl AgentApi {
                 _ => "guestsession_apply",
             };
         }
+        // Shell-next28 host-leg executors: assess-only for
+        // agents. State is a sensitive counts/journal-tail
+        // read; assess returns plan rows and refuses every
+        // execute-shaped op. Probes, repairs, resets, layout
+        // applies, guest wipes and capability grants are
+        // host-confirmed CLI/panel execution only.
+        v.push(read("Host executor state: leg registry counts and executor journal tails for repair/probes/layout/perf/extensions/guest (sensitive read; counts and module names only, contents and paths never returned)"));
+        v.last_mut().unwrap().name = "hostexec_state";
+        v.push(control("Assess a host-executor leg plan (repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan; confirmation-gated, host-confirmation-only; plan/assess only — cannot execute probes, repairs, resets, layout applies, guest wipes or grant capabilities)"));
+        v.last_mut().unwrap().name = "hostexec_assess";
         v
     }
 
@@ -4729,6 +4739,37 @@ impl AgentApi {
         Ok(out)
     }
 
+    pub fn hostexec_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Host executor state")?;
+        let dir = crate::settings_applet_backends::default_roots().state_dir;
+        let mut rows = vec![format!(
+            "hostexec:6 leg(s) execute host-side in a scoped state dir (repair, probes, layout, perf, extensions, guest); agent seam is assess-only"
+        )];
+        for leg in ["staterepair", "probes", "layout", "perf", "extensions"] {
+            match crate::host_exec::journal_tail(&dir, leg) {
+                Some(entry) => rows.push(format!("executor:{leg}:last run executed: {entry}")),
+                None => rows.push(format!("executor:{leg}:no run recorded yet")),
+            }
+        }
+        match crate::host_exec::journal_tail(&dir.join("users"), "guest") {
+            Some(entry) => rows.push(format!("executor:guest:last run executed: {entry}")),
+            None => rows.push("executor:guest:no run recorded yet".into()),
+        }
+        rows.push("privacy:counts and module names only; contents, paths and secrets never cross the agent seam".into());
+        Ok(rows)
+    }
+    pub fn hostexec_assess(
+        &mut self,
+        op: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("hostexec_assess", confirmed, now)?;
+        let rows = crate::host_exec::agent_assess(op)?;
+        self.log(now, "hostexec_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no probe, repair, reset, apply, wipe or grant ran");
+        Ok(rows)
+    }
+
     /// Shared panel op parsing for GUI/CLI/agent (one
     /// grammar). No capture, paste, insert, share-send,
     /// credential, PIN or unlock op exists.
@@ -7387,6 +7428,8 @@ mod tests {
             "perfbudget_apply",
             "guestsession_state",
             "guestsession_apply",
+            "hostexec_state",
+            "hostexec_assess",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }
@@ -7397,7 +7440,12 @@ mod tests {
                 || n.contains("print_execute")
                 || n.contains("cancel_execute")
                 || n.contains("power_execute")
-                || n.contains("reset_execute")),
+                || n.contains("reset_execute")
+                || n.contains("probe_execute")
+                || n.contains("repair_execute")
+                || n.contains("layout_apply_execute")
+                || n.contains("guest_wipe_execute")
+                || n.contains("extension_execute")),
             "no credential/unlock/print/cancel/power/reset-execute verb may exist"
         );
         let _ = std::fs::remove_dir_all(&dir);

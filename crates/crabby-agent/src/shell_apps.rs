@@ -222,6 +222,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "consistency_state"
                 | "perfbudget_state"
                 | "guestsession_state"
+                | "hostexec_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -307,7 +308,7 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                         | "staterepair_apply"
                         | "consistency_apply"
                         | "perfbudget_apply"
-                        | "guestsession_apply"
+                        | "guestsession_apply" | "hostexec_assess"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1662,7 +1663,9 @@ impl SemanticApp for ShellApp {
                     | "staterepair_state"
                     | "consistency_state"
                     | "perfbudget_state"
-                    | "guestsession_state" => (false, schema(&[])),
+                    | "guestsession_state"
+                    | "hostexec_state" => (false, schema(&[])),
+                    "hostexec_assess" => (true, schema(&[("op", "string", true)])),
                     "sound_apply"
                     | "power_apply"
                     | "focus_apply"
@@ -4644,6 +4647,23 @@ impl SemanticApp for ShellApp {
                     .guestsession_apply(action, confirmed, now)
                     .map_err(err)?;
                 mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling guest sessions or weakening isolation is user-only; no session was started or switched")
+            }
+            "hostexec_state" => {
+                let rows = self.api.hostexec_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostexec_assess" => {
+                let rows = self
+                    .api
+                    .hostexec_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: probes, repairs, resets, layout applies, guest wipes and capability grants are host-confirmed execution only; nothing ran")
             }
             other => Err(unknown("shell", other)),
         }

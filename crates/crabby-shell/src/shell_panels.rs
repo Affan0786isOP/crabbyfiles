@@ -12,6 +12,17 @@
 //! multi-user/guest session depth (models and plans only;
 //! third-party code is never executed, probes/repairs/resets
 //! are never run from a panel, estimates are labelled).
+//! Shell-next28 adds the first real host legs in
+//! `host_exec` (state-repair scan/quarantine/migrate/reset,
+//! allowlisted read-only probes, layout export/diff/apply/
+//! rollback, measured performance, extension checksum
+//! verification + grant ledger, guest isolation proof/wipe)
+//! executing only inside a scoped state directory with
+//! confirm tokens bound to plan hashes; these panels show
+//! the executor journal tail and their card buttons run the
+//! non-destructive legs (scan/probes/measure/verify/diff/
+//! proof), while destructive execution is host-confirmed
+//! CLI only and never an agent verb.
 //! Standalone crabby-widgets / crabby-clipboard
 //! apps exist but the shell panels had no GUI/CLI/agent seam.
 //!
@@ -206,7 +217,7 @@ impl PanelKind {
                 "input-method host leg owed (input-method model stored; nothing was typed, composed or logged)"
             }
             PanelKind::LayoutBackup => {
-                "shell layout host leg owed (layout snapshot model stored; no layout was exported, imported or applied, secrets and contents excluded)"
+                "compositor layout proof owed (layout export/diff/apply/rollback execute in host_exec on scoped state files with backup-first and diff-bound confirm tokens; contents counts-only for agents)"
             }
             PanelKind::Kiosk => {
                 "compositor/session kiosk host leg owed (assigned-access model stored; kiosk was not enabled, disabled or enforced live)"
@@ -218,22 +229,22 @@ impl PanelKind {
                 "input/accessibility host leg owed (shortcut model stored; no shortcut, contrast, magnifier or narrator changed live)"
             }
             PanelKind::Extensions => {
-                "extension host leg owed (manifest/sandbox model stored; no third-party code was installed, enabled or executed, no capability was granted)"
+                "extension runtime/sandbox enforcement owed (offline checksum verification and grant-ledger recording execute in host_exec; no third-party code is installed, enabled or executed, grants are recorded decisions, not enforcement)"
             }
             PanelKind::HostLegs => {
-                "host executor legs owed (leg registry and probe plans stored as data; no probe, command or D-Bus call was executed from the panel)"
+                "compositor/session/CUPS/indexer/IME/kiosk/accessibility legs owed (allowlisted read-only probes execute in host_exec with fixed argv/timeout/redaction; absent services report unavailable, no D-Bus call is made)"
             }
             PanelKind::StateRepair => {
-                "state repair host leg owed (integrity/migration model stored; no file was quarantined, migrated, reset, backed up or deleted)"
+                "real-host repair proof owed (scan/quarantine-rename-aside/migrate/reset execute in host_exec inside a scoped state dir with backup-first and confirm tokens; nothing is ever deleted)"
             }
             PanelKind::Consistency => {
                 "consistency audit is report-only (findings model stored; nothing was auto-fixed, renamed or deleted)"
             }
             PanelKind::PerfBudget => {
-                "performance measurement host leg owed (budget model stored; figures are labelled estimates, nothing was sampled or measured live)"
+                "real-host frame/startup measurement owed (local measured harness executes in host_exec with labelled methodology/percentiles; panel figures remain labelled estimates, proxies are labelled)"
             }
             PanelKind::GuestSession => {
-                "display-manager/session host leg owed (guest/multi-user model stored; no session was started, switched, wiped or signed in, no credential was handled)"
+                "display-manager/session enforcement owed (guest isolation proof and scoped guest wipe execute in host_exec; no session is started, switched or signed in, no credential is handled)"
             }
         }
     }
@@ -4034,6 +4045,34 @@ impl PanelSurface {
                 );
             }
         }
+        // Shell-next28: executor journal tail for the legs
+        // that now execute for real in host_exec. Counts and
+        // module names only; in-memory surfaces say so.
+        let exec_leg = match kind {
+            PanelKind::Extensions => Some("extensions"),
+            PanelKind::HostLegs => Some("probes"),
+            PanelKind::StateRepair => Some("staterepair"),
+            PanelKind::LayoutBackup => Some("layout"),
+            PanelKind::PerfBudget => Some("perf"),
+            PanelKind::GuestSession => Some("guest"),
+            _ => None,
+        };
+        if let Some(leg) = exec_leg {
+            let tail = self.roots.as_ref().and_then(|r| {
+                let dir = if leg == "guest" {
+                    r.state_dir.join("users")
+                } else {
+                    r.state_dir.clone()
+                };
+                crate::host_exec::journal_tail(&dir, leg)
+            });
+            match tail {
+                Some(entry) => out.push(format!("executor:last {leg} run executed: {entry}")),
+                None => out.push(format!(
+                    "executor:no {leg} run recorded yet; card button runs the non-destructive leg, destructive execution is host-confirmed CLI (surfaces hostexec)"
+                )),
+            }
+        }
         if let Some(e) = &self.load_error {
             out.push(format!("load_error:{e}"));
         }
@@ -4886,7 +4925,7 @@ impl PanelSurface {
             }
             (PanelKind::Extensions, "trust-plan") => {
                 out.push("plan_trust:trust states are signed, unsigned, revoked and unknown; revoked or unknown extensions stay quarantined and cannot be enabled".into());
-                preview(&mut out, "no signature was verified live");
+                preview(&mut out, "verification executes offline in host_exec (checksum/structure evidence, not cryptographic trust); this plan row verified nothing");
             }
             (PanelKind::HostLegs, "registry-plan") => {
                 out.push(format!("plan_registry:{} host leg(s) registered (compositor, session/power, CUPS, indexer, IME, kiosk, accessibility, layout, diagnostics); fallback mode {}", s.items.len(), s.pref("fallback_mode")));
@@ -4902,7 +4941,7 @@ impl PanelSurface {
                     "plan_probe:probe mode {}; exact probe data: {probes}",
                     s.pref("probe_mode")
                 ));
-                preview(&mut out, "no probe, command or D-Bus call was executed");
+                preview(&mut out, "allowlisted read-only probes execute in host_exec (fixed argv, timeout, redaction; absent = unavailable); this plan row executed nothing");
             }
             (PanelKind::HostLegs, "health-plan") => {
                 out.push("plan_health:leg health is unknown until the executor leg probes it; modelled health is never presented as measured".into());
@@ -4918,11 +4957,11 @@ impl PanelSurface {
             }
             (PanelKind::HostLegs, "executor-plan") => {
                 out.push(format!("plan_executor:executor timeout {}s, confirm before execute {}; execution is a host-leg action with confirmation, never a panel, CLI or agent action", s.pref("timeout_secs"), s.pref("confirm_before_execute")));
-                preview(&mut out, "nothing was executed");
+                preview(&mut out, "execution is host-confirmed in host_exec with plan-bound confirm tokens; agents are assess-only");
             }
             (PanelKind::StateRepair, "scan-plan") => {
                 out.push(format!("plan_scan:integrity scan across {} modelled state file(s), scan on start {}; guarded files refuse symlink/corrupt content and contents are never shown", s.items.len(), s.pref("scan_on_start")));
-                preview(&mut out, "no state file was read or repaired");
+                preview(&mut out, "the real scan executes in host_exec on the scoped state dir; this plan row read nothing");
             }
             (PanelKind::StateRepair, "quarantine-plan") => {
                 out.push(format!("plan_quarantine:corrupt files are quarantined via {} (rename-aside with a timestamp suffix, never deleted) after a backup, with user confirmation", s.pref("quarantine_mode")));
@@ -4970,7 +5009,7 @@ impl PanelSurface {
             }
             (PanelKind::PerfBudget, "budget-plan") => {
                 out.push(format!("plan_budget:memory budget {}MB across {} surface(s); per-surface figures are labelled estimates, not measurements", s.pref("memory_budget_mb"), s.items.len()));
-                preview(&mut out, "nothing was sampled or measured");
+                preview(&mut out, "the measured harness executes in host_exec with labelled methodology; panel figures stay estimates");
             }
             (PanelKind::PerfBudget, "startup-plan") => {
                 out.push(format!("plan_startup:startup-time budget {}ms shell-wide; per-surface startup estimates show where the budget would go", s.pref("startup_budget_ms")));
@@ -5010,7 +5049,7 @@ impl PanelSurface {
             }
             (PanelKind::GuestSession, "wipe-plan") => {
                 out.push(format!("plan_wipe:wipe guest state on sign-out {}; wiping is a session-leg plan, the panel never deletes another user's state", s.pref("wipe_on_signout")));
-                preview(&mut out, "nothing was wiped or deleted");
+                preview(&mut out, "scoped guest wipe executes in host_exec with a file-list-bound confirm token; this plan row wiped nothing");
             }
             (PanelKind::GuestSession, "privacy-plan") => {
                 out.push("plan_privacy:no credential is handled here; account labels are redacted for agents and guest isolation cannot be weakened by an agent".into());

@@ -7,6 +7,53 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell host-leg executors: repair/probes/layout/measured-perf/extension-verify/guest-isolation (2026-12-19)
+- **First real host legs** behind the shell-next27 panels
+  (`host_exec`, all six candidates built, no substitution):
+  state-repair integrity scan of the actual guarded panel
+  state files in a scoped directory with schema detection,
+  rename-aside quarantine execution (never deletes),
+  migration execution to canonical current schema and
+  per-surface reset-to-default, backup copy first;
+  diagnostics probes from a fixed read-only allowlist
+  (`/proc`/sysfs facts, environment presence redacted,
+  D-Bus socket stat, fixed-argv `lpstat -r` /
+  `systemctl --version`, no shell, 2s timeout, output cap
+  and redaction; absent services report unavailable, never
+  fake-healthy); layout export/diff/apply/rollback
+  execution on scoped state files (diff counts and changed
+  pref keys only); a measured performance harness (panel
+  parse/serialize, scoped state load/save, search-corpus
+  query; labelled methodology, percentiles, budget
+  comparison labelled proxy, no telemetry); extension
+  manifest signature-structure and checksum-chain
+  verification offline with trust states, revocation-list
+  handling and a capability grant ledger that records host
+  decisions (FNV-1a checksum evidence, explicitly not a
+  cryptographic signature; nothing executes third-party
+  code); guest per-user state-dir isolation proof,
+  shared-device rule enforcement and scoped guest wipe
+  execution (no credentials). Destructive execution needs
+  a confirm token bound to the exact plan hash shown
+  (scan/diff/verify/proof), via CLI `surfaces hostexec
+  repair|probes|layout|perf|extensions|guest|assess`;
+  card buttons run only the non-destructive legs
+  (Run scan / Run probes / Measure / Verify / Layout diff /
+  Isolation proof, chrome i18n en/es/fr/de/ar, Arabic
+  next27 chrome strings corrected from German). Two agent
+  verbs `hostexec_state` (sensitive, counts/journal tails
+  only) and `hostexec_assess` (host-confirmation-only,
+  plan/assess only; agents cannot execute probes, repairs,
+  resets, applies or wipes or grant capabilities; catalog
+  845 to 847, measured from the pin test). Executors touch
+  only a scoped state directory (absolute, symlinked
+  components refused), journal counts/module names only,
+  state files 0600. Remaining shell backlog: compositor/
+  session/CUPS/indexer/IME/kiosk/accessibility legs,
+  extension runtime/sandbox enforcement, display-manager
+  guest enforcement and real-host proof. No live
+  enforcement beyond the scoped execution above is claimed.
+
 ### Shell extension-host/host-leg-executor/state-repair/consistency-audit/perf-budget/guest-session panels (2026-12-19)
 - **Six whole shell panels end-to-end**, the layer below
   the panels, from an audit of base a4c8436b: no extension/

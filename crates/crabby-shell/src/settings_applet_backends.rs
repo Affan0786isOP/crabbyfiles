@@ -293,7 +293,7 @@ pub(crate) fn read_bounded_regular(path: &Path) -> Result<Option<String>, String
 /// Atomic owner-only write: parent components must be plain
 /// directories, an existing symlink target is refused, the temp
 /// file is `create_new` 0600 beside the target, then renamed.
-pub(crate) fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
+pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     refuse_symlinked_components(dir)?;
