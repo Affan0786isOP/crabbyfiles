@@ -25,6 +25,15 @@ owed; Leap-27 (chief/bos-next12) wires the GUI Timeline
 dialog (read-only report lines — chain/growth/churn/
 most-changed/deleted — plus typed file-history path,
 en/es/de/fr, Light/Dark/Glass; nothing restores from it);
+Leap-28 (chief/bos-next13) replaces the typed-only path
+with a file picker (candidates from every snapshot incl.
+deleted/recoverable, most-changed first, type-to-filter,
+click or Up/Down, exact-path history only, en/es/de/fr)
+and wires agent/bus `backup.timeline_report` (sensitive
+read, bounded lines + exact total, audited) plus the
+previously facade-only `backup.daemon_status` /
+`orchestration_plan` (runs nothing) / `plan_repair`
+(stateful) / `execute_repair` (confirmation, plan-bound);
 Leap-7 added the read-only
 `--timeline <id>` CLI report — chain health, growth, churn,
 most-changed, deleted/recoverable, optional `--timeline-file`
@@ -32,7 +41,7 @@ history, `--timeline-at` point-in-time + restore-to-time plan
 vs latest, `--timeline-quota` forecast, bounded rows), scheduling due
 assessment, daemon tick, per-job inter-process lock with
 plan/confirm break, encrypted `.crabenc` exports, in-window job
-editor, progress/cancel, en/es/fr/de chrome (228 labels),
+editor, progress/cancel, en/es/fr/de chrome (233 labels),
 strict `--locale`, `--version`, diff detail with moved-file/
 kind-change detection plus the `KeepNewer` conflict policy and
 restore dry-run report (Leap-9: `--diff`, `--restore-plan

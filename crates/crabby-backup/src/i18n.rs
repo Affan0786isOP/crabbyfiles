@@ -243,6 +243,11 @@ pub const KEYS: &[&str] = &[
     "a11y.timeline_dialog",
     "a11y.timeline_summary",
     "a11y.close_timeline",
+    "timeline.pick_label",
+    "timeline.pick_none",
+    "timeline.pick_showing",
+    "status.timeline_picked",
+    "a11y.timeline_pick",
 ];
 
 fn catalog(language: &str, key: &str) -> Option<&'static str> {
@@ -564,7 +569,7 @@ const EN: &[(&str, &str)] = &[
     ("action.timeline", "Timeline..."),
     ("dialog.timeline_title", "Snapshot timeline"),
     ("timeline.file_label", "File history path"),
-    ("timeline.file_hint", "Optional: relative path for version history, then Enter"),
+    ("timeline.file_hint", "Filter files, or type an exact relative path, then Enter"),
     ("timeline.refresh", "Refresh"),
     ("timeline.no_snapshots", "No snapshots yet for {name}."),
     ("timeline.run_first", "Run a backup twice to see growth, churn and deleted-file recovery here. Read-only; nothing is restored from this dialog."),
@@ -574,6 +579,11 @@ const EN: &[(&str, &str)] = &[
     ("a11y.timeline_dialog", "Snapshot timeline dialog"),
     ("a11y.timeline_summary", "Timeline: {summary}"),
     ("a11y.close_timeline", "Close timeline"),
+    ("timeline.pick_label", "Pick a file for its version history (type to filter, click or Up/Down):"),
+    ("timeline.pick_none", "No file in this timeline matches the filter."),
+    ("timeline.pick_showing", "Showing {shown} of {total} file(s), most-changed first."),
+    ("status.timeline_picked", "Timeline file: {path}"),
+    ("a11y.timeline_pick", "Pick timeline file {path}"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -820,6 +830,11 @@ const ES: &[(&str, &str)] = &[
     ("a11y.timeline_dialog", "Diálogo de historial"),
     ("a11y.timeline_summary", "Historial: {summary}"),
     ("a11y.close_timeline", "Cerrar historial"),
+    ("timeline.pick_label", "Elige un archivo para ver sus versiones (escribe para filtrar, clic o flechas):"),
+    ("timeline.pick_none", "Ningún archivo del historial coincide con el filtro."),
+    ("timeline.pick_showing", "Mostrando {shown} de {total} archivo(s), más cambiados primero."),
+    ("status.timeline_picked", "Archivo del historial: {path}"),
+    ("a11y.timeline_pick", "Elegir archivo del historial {path}"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -1066,6 +1081,11 @@ const DE: &[(&str, &str)] = &[
     ("a11y.timeline_dialog", "Snapshot-Verlauf-Dialog"),
     ("a11y.timeline_summary", "Verlauf: {summary}"),
     ("a11y.close_timeline", "Verlauf schließen"),
+    ("timeline.pick_label", "Datei für den Versionverlauf wählen (tippen zum Filtern, Klick oder Pfeile):"),
+    ("timeline.pick_none", "Keine Datei im Verlauf passt zum Filter."),
+    ("timeline.pick_showing", "{shown} von {total} Datei(en), meistgeänderte zuerst."),
+    ("status.timeline_picked", "Verlaufsdatei: {path}"),
+    ("a11y.timeline_pick", "Verlaufsdatei {path} wählen"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1312,6 +1332,11 @@ const FR: &[(&str, &str)] = &[
     ("a11y.timeline_dialog", "Dialogue d'historique"),
     ("a11y.timeline_summary", "Historique : {summary}"),
     ("a11y.close_timeline", "Fermer l'historique"),
+    ("timeline.pick_label", "Choisissez un fichier pour ses versions (tapez pour filtrer, clic ou flèches) :"),
+    ("timeline.pick_none", "Aucun fichier de l'historique ne correspond au filtre."),
+    ("timeline.pick_showing", "{shown} sur {total} fichier(s), plus modifiés d'abord."),
+    ("status.timeline_picked", "Fichier d'historique : {path}"),
+    ("a11y.timeline_pick", "Choisir le fichier d'historique {path}"),
 ];
 
 #[cfg(test)]

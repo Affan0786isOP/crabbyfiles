@@ -2316,3 +2316,26 @@ app, the testing still owed before the app can be called done.
       never run) and on a battery laptop (VM has no battery)
 - [ ] Native-speaker review of new es/de/fr strings
       (Office picker, Backup timeline, Store host dialog)
+
+## Backup + Office + Store Leap-28 agent/bus + picker + host legs (2026-12-19, chief/bos-next13)
+- [x] Offline tests: Office DV choices/apply gates, contents/
+      insert, stats, timing, deck replace; Backup timeline
+      picker candidates/dialog pick, timeline_report facade;
+      Store Windows/pmset decoder honesty; catalog pin 746
+      measured on bos-next12 base f8d30463 (730 actual,
+      stale 691 pin corrected, + 16)
+- [x] Light/Dark/Glass renders visually verified:
+      office-dv-picker (localised current marker),
+      backup-timeline (file picker), store-host
+      (gallery recount exact in commit)
+- [ ] Real-host proof: Windows GetSystemPowerStatus +
+      GetDiskFreeSpaceExW and macOS pmset/statvfs legs on
+      real hardware (decoders unit-tested only; never run),
+      battery laptop charge/discharge transitions, metered/
+      user-active sources still named unknown everywhere
+- [ ] Real pointer/screen-reader proof: Backup timeline
+      picker rows + Up/Down cycling, Office picker marker
+      in es/de/fr; native-speaker review of new strings
+- [ ] Bus end-to-end with a live host grant/confirmation
+      flow for the 16 new verbs (catalog/descriptor/dispatch
+      unit-covered; no live agent session run)

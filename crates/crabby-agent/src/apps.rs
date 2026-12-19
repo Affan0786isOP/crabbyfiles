@@ -4455,6 +4455,71 @@ impl SemanticApp for OfficeApp {
                 "Document lint plan across Writer/Sheets/Slides (heading structure, placeholders, tables, sheet names/formula errors, slide density) with score and first findings; read-only, fixes nothing (sensitive: document content, explicit grant)",
                 schema(&[]),
             ),
+            desc_sensitive(
+                "office",
+                "sheets_dv_choices",
+                "Data-validation dropdown choices for one cell plus its current value (sheet is a 0-based tab index); honest refusal with no dropdown list rule (sensitive: document content, explicit grant)",
+                schema(&[("sheet", "integer", true), ("addr", "string", true)]),
+            ),
+            desc(
+                "office",
+                "sheets_dv_apply_choice",
+                "Apply an exact listed dropdown choice to one cell through validation (Stop rules honoured, unlisted/wrong-case refused; in-process state, not undoable)",
+                true,
+                true,
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("addr", "string", true),
+                    ("choice", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_contents",
+                "Writer table of contents from headings (bounded rows, exact total, no page numbers: no true pagination) (sensitive: document content, explicit grant)",
+                schema(&[]),
+            ),
+            desc(
+                "office",
+                "writer_insert_contents",
+                "Insert a generated table of contents at a block index (clamped; honest refusal with no headings; in-process state, not undoable)",
+                true,
+                true,
+                schema(&[("at", "integer", false)]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_stats",
+                "Writer statistics: words/chars/sentences/paragraphs/headings/tables and reading/speaking minutes (sensitive: document content, explicit grant)",
+                schema(&[]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_timing",
+                "Slides presenter timing estimate from speaker-notes word counts (bounded rows, exact total; wpm clamped 60..=240, transition_secs capped; an estimate, not a rehearsal) (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("wpm", "integer", false),
+                    ("transition_secs", "integer", false),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_pivot",
+                "Pivot builder read over a sheet rectangle from a spec (rows:Region values:sum:Sales): summary + bounded CSV; materialising stays a host/GUI action, mutates nothing (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("range", "string", true),
+                    ("spec", "string", true),
+                ]),
+            ),
+            desc(
+                "office",
+                "slides_replace_all",
+                "Deck-wide replace across shape text and speaker notes (growth-capped; in-process state, not undoable)",
+                true,
+                true,
+                schema(&[("needle", "string", true), ("replacement", "string", true)]),
+            ),
             desc(
                 "office",
                 "slides_set_notes",
@@ -4520,6 +4585,35 @@ impl SemanticApp for OfficeApp {
                 theirs_text: arg_str(args, "theirs_text")?.to_string(),
             },
             "lint_plan" => A::LintPlan,
+            "sheets_dv_choices" => A::SheetDvChoices {
+                sheet: idx("sheet")?,
+                addr: arg_str(args, "addr")?.to_string(),
+            },
+            "sheets_dv_apply_choice" => A::SheetDvApplyChoice {
+                sheet: idx("sheet")?,
+                addr: arg_str(args, "addr")?.to_string(),
+                choice: arg_str(args, "choice")?.to_string(),
+            },
+            "writer_contents" => A::WriterContents,
+            "writer_insert_contents" => A::WriterInsertContents {
+                at: opt_u64(args, "at").unwrap_or(0) as usize,
+            },
+            "writer_stats" => A::WriterStats,
+            "slides_timing" => A::SlidesTiming {
+                wpm: opt_u64(args, "wpm").unwrap_or(130).min(u64::from(u32::MAX)) as u32,
+                transition_secs: opt_u64(args, "transition_secs")
+                    .unwrap_or(0)
+                    .min(u64::from(u32::MAX)) as u32,
+            },
+            "sheets_pivot" => A::SheetPivot {
+                sheet: idx("sheet")?,
+                range: arg_str(args, "range")?.to_string(),
+                spec: arg_str(args, "spec")?.to_string(),
+            },
+            "slides_replace_all" => A::SlidesReplaceAll {
+                needle: arg_str(args, "needle")?.to_string(),
+                replacement: arg_str(args, "replacement")?.to_string(),
+            },
             "slides_set_notes" => A::SlideSetNotes {
                 slide: idx("slide")?,
                 notes: arg_str(args, "notes")?.to_string(),
@@ -5358,11 +5452,33 @@ mod catalog_pin_tests {
             "calendar.presence_ooo_conflicts",
             "calendar.presence_next_up",
             "mail.assess_message_safety",
+            // Leap-28 BOS agent/bus wiring (730 measured on base + 16 = 746):
+            // office DV picker/contents/stats/timing/pivot/
+            // deck replace, backup timeline report + daemon/
+            // orchestration/repair, store remote/import-preview/
+            // uninstall-plan reads. Batch verbs deliberately
+            // excluded (Leap-26 collision surface).
+            "office.sheets_dv_choices",
+            "office.sheets_dv_apply_choice",
+            "office.writer_contents",
+            "office.writer_insert_contents",
+            "office.writer_stats",
+            "office.slides_timing",
+            "office.sheets_pivot",
+            "office.slides_replace_all",
+            "backup.timeline_report",
+            "backup.daemon_status",
+            "backup.orchestration_plan",
+            "backup.plan_repair",
+            "backup.execute_repair",
+            "store.remote_status",
+            "store.import_preview",
+            "store.uninstall_plan",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 691; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 746; // 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
 }

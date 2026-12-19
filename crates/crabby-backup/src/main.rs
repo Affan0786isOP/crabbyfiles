@@ -1228,7 +1228,7 @@ impl App {
                     d.x() + 24.0,
                     d.y() + 56.0,
                     d.width() - 48.0,
-                    (d.height() - 190.0).max(24.0),
+                    (d.height() - 430.0).max(24.0),
                 ),
                 "timeline-summary",
                 HitMeta::button(tr(
@@ -1249,6 +1249,21 @@ impl App {
                 ))
                 .role(ui::Role::TextField),
             );
+            let (candidates, _total) = self.timeline_candidates();
+            for (i, rect) in timeline_picker_rects(d, candidates.len())
+                .into_iter()
+                .enumerate()
+            {
+                let path = &candidates[i];
+                self.hits.push_semantic(
+                    rect,
+                    format!("timeline-pick:{i}"),
+                    HitMeta::button(tr(&self.locale, "a11y.timeline_pick", &[("path", path)]))
+                        .role(ui::Role::ListItem)
+                        .group(tr(&self.locale, "timeline.pick_label", &[]))
+                        .selected(path == self.timeline_file.trim()),
+                );
+            }
             let (refresh, close) = timeline_button_rects(d);
             self.hits.push_semantic(
                 refresh,
@@ -1687,6 +1702,16 @@ impl App {
                 self.timeline_dialog = false;
                 self.pending_focus = Some("timeline-open".into());
             }
+            _ if id.starts_with("timeline-pick:") => {
+                if let Ok(i) = id["timeline-pick:".len()..].parse::<usize>() {
+                    let (candidates, _) = self.timeline_candidates();
+                    if let Some(path) = candidates.get(i) {
+                        self.timeline_file = path.clone();
+                        self.status = tr(&self.locale, "status.timeline_picked", &[("path", path)]);
+                        self.pending_focus = Some("timeline-file".into());
+                    }
+                }
+            }
             "timeline-refresh" => {
                 // Report recomputes from disk on every draw;
                 // refresh just re-states it in the status line.
@@ -1899,6 +1924,29 @@ impl App {
                     } else {
                         A11yKey::Tab
                     });
+                    return true;
+                }
+                Key::Down | Key::Up if in_field => {
+                    // Cycle picker candidates (most-changed
+                    // first); picking sets the exact path.
+                    let (candidates, _) = self.timeline_candidates();
+                    if !candidates.is_empty() {
+                        let current = candidates
+                            .iter()
+                            .position(|c| c == self.timeline_file.trim());
+                        let next = match (key, current) {
+                            (Key::Down, Some(i)) => (i + 1) % candidates.len(),
+                            (Key::Down, None) => 0,
+                            (_, Some(0)) | (_, None) => candidates.len() - 1,
+                            (_, Some(i)) => i - 1,
+                        };
+                        self.timeline_file = candidates[next].clone();
+                        self.status = tr(
+                            &self.locale,
+                            "status.timeline_picked",
+                            &[("path", &self.timeline_file.clone())],
+                        );
+                    }
                     return true;
                 }
                 Key::Char(c)
@@ -2917,6 +2965,38 @@ impl App {
     /// most-changed, deleted/recoverable), bounded rows, plus
     /// one file's version history when a path is typed.
     /// Read-only; honest empty state with no snapshots.
+    /// Timeline file-picker candidates (Leap-28): paths from
+    /// every snapshot (latest + deleted/recoverable),
+    /// most-changed first, filtered by the typed text unless
+    /// it is already an exact path. Bounded rows + exact total.
+    fn timeline_candidates(&self) -> (Vec<String>, usize) {
+        let job = if self.real {
+            self.selected_job()
+        } else {
+            Self::demo_job()
+        };
+        let snapshots = list_snapshots(&job);
+        if snapshots.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let manifests: Vec<_> = snapshots.into_iter().map(|s| s.manifest).collect();
+        match Timeline::new(manifests) {
+            Ok(timeline) => {
+                let typed = self.timeline_file.trim();
+                // Exact path selected: show it alone so the
+                // picker confirms the choice instead of
+                // re-filtering to near matches.
+                let (rows, total) = timeline.picker_candidates(typed, 5);
+                if rows.iter().any(|r| r == typed) {
+                    (vec![typed.to_string()], 1)
+                } else {
+                    (rows, total)
+                }
+            }
+            Err(_) => (Vec::new(), 0),
+        }
+    }
+
     fn timeline_lines(&self) -> Vec<String> {
         let job = if self.real {
             self.selected_job()
@@ -2938,12 +3018,17 @@ impl App {
         match Timeline::new(manifests) {
             Ok(timeline) => {
                 let file = self.timeline_file.trim();
+                // Only an exact picked/typed path gets a
+                // history section; a partial filter is picker
+                // input, not a claim about a file.
+                let exact = !file.is_empty()
+                    && timeline
+                        .picker_candidates(file, 5)
+                        .0
+                        .iter()
+                        .any(|r| r == file);
                 timeline.report_lines(&TimelineReportOptions {
-                    file: if file.is_empty() {
-                        None
-                    } else {
-                        Some(file.to_string())
-                    },
+                    file: if exact { Some(file.to_string()) } else { None },
                     at_unix: None,
                     quota_bytes: None,
                     limit: 5,
@@ -3100,13 +3185,34 @@ fn health_close_rect(d: Rect) -> Rect {
     Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
 }
 fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
-    let lines = app.timeline_lines().len().min(16);
+    let lines = app.timeline_lines().len().min(12);
+    let candidates = app.timeline_candidates().0.len().max(1);
     let dw = (w - 160.0).min(760.0);
-    let dh = (210.0 + lines as f32 * 23.0).min(h - 80.0);
+    // Report lines + picker label/rows/count + filter field
+    // + buttons, sized to what is shown, inside the modal.
+    let dh = (270.0 + lines as f32 * 23.0 + candidates as f32 * 32.0)
+        .max(420.0)
+        .min(h - 40.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 fn timeline_field_rect(d: Rect) -> Rect {
     Rect::new(d.x() + 24.0, d.bottom() - 112.0, d.width() - 48.0, 38.0)
+}
+/// Picker rows (up to 5) directly above the filter field.
+fn timeline_picker_rects(d: Rect, count: usize) -> Vec<Rect> {
+    let field = timeline_field_rect(d);
+    let count = count.min(5);
+    let start = field.y() - 36.0 - count as f32 * 32.0;
+    (0..count)
+        .map(|i| {
+            Rect::new(
+                d.x() + 24.0,
+                start + i as f32 * 32.0,
+                d.width() - 48.0,
+                28.0,
+            )
+        })
+        .collect()
 }
 fn timeline_button_rects(d: Rect) -> (Rect, Rect) {
     (
@@ -4510,8 +4616,8 @@ fn draw_timeline_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         pal.muted,
     );
     let mut ly = d.y() + 74.0;
-    for line in lines.iter().take(16) {
-        if ly > d.bottom() - 132.0 {
+    for line in lines.iter().take(12) {
+        if ly > d.bottom() - 240.0 {
             break;
         }
         text.draw(
@@ -4524,13 +4630,13 @@ fn draw_timeline_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         );
         ly += 23.0;
     }
-    if lines.len() > 16 {
+    if lines.len() > 12 {
         text.draw(
             p,
             &tr(
                 &app.locale,
                 "timeline.more",
-                &[("count", &(lines.len() - 16).to_string())],
+                &[("count", &(lines.len() - 12).to_string())],
             ),
             d.x() + 24.0,
             ly,
@@ -4538,7 +4644,68 @@ fn draw_timeline_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
             pal.faint,
         );
     }
+    // File picker (Leap-28): label, candidate rows (click or
+    // Up/Down in the filter field), honest showing/total.
+    let (candidates, total) = app.timeline_candidates();
     let field = timeline_field_rect(d);
+    text.draw(
+        p,
+        &text.fit(
+            &tr(&app.locale, "timeline.pick_label", &[]),
+            12.5,
+            d.width() - 48.0,
+        ),
+        d.x() + 24.0,
+        field.y() - 50.0 - candidates.len().max(1) as f32 * 32.0,
+        12.5,
+        pal.muted,
+    );
+    if candidates.is_empty() {
+        text.draw(
+            p,
+            &tr(&app.locale, "timeline.pick_none", &[]),
+            d.x() + 24.0,
+            field.y() - 68.0,
+            12.5,
+            pal.faint,
+        );
+    }
+    for (i, rect) in timeline_picker_rects(d, candidates.len())
+        .into_iter()
+        .enumerate()
+    {
+        let path = &candidates[i];
+        let selected = path == app.timeline_file.trim();
+        if selected {
+            p.rounded_rect(rect, 8.0, pal.panel_alt);
+            p.border(rect, 8.0, 1.4, CRAB);
+        } else if rect.contains(app.hover) {
+            p.rounded_rect(rect, 8.0, pal.panel_alt);
+        }
+        text.draw(
+            p,
+            &text.fit(path, 13.0, rect.width() - 24.0),
+            rect.x() + 12.0,
+            rect.center().y + 4.5,
+            13.0,
+            pal.text,
+        );
+    }
+    text.draw(
+        p,
+        &tr(
+            &app.locale,
+            "timeline.pick_showing",
+            &[
+                ("shown", &candidates.len().to_string()),
+                ("total", &total.to_string()),
+            ],
+        ),
+        d.x() + 24.0,
+        field.y() - 16.0,
+        12.0,
+        pal.faint,
+    );
     let focused = app.a11y.focused_id() == Some("timeline-file");
     p.rounded_rect(field, 8.0, pal.panel_alt);
     p.border(
@@ -7305,7 +7472,20 @@ mod gui_wiring_tests {
         assert!(ids.contains(&"timeline-file"), "{ids:?}");
         assert!(ids.contains(&"timeline-close"), "{ids:?}");
         assert!(!ids.contains(&"run-backup"), "modal: {ids:?}");
-        // Typing a file path filters to its history; Esc closes.
+        // Picker rows are registered; picking sets exact path.
+        let (candidates, total) = app.timeline_candidates();
+        assert!(
+            !candidates.is_empty() && total >= candidates.len(),
+            "{candidates:?}"
+        );
+        assert!(
+            ids.iter().any(|i| i.starts_with("timeline-pick:")),
+            "{ids:?}"
+        );
+        app.activate("timeline-pick:0");
+        assert_eq!(app.timeline_file, candidates[0]);
+        app.timeline_file.clear();
+        // Typing filters the picker; Esc closes.
         app.pending_focus = Some("timeline-file".into());
         app.sync_a11y(1180.0, 760.0);
         for c in "notes".chars() {

@@ -60,7 +60,7 @@ use crate::{
     BundleTrustPolicy, ChainHealth, Churn, ConflictPolicy, DeletedFile, FileEntry, FileVersion,
     GcPlan, GfsDecision, HistoryEntry, JobDraft, QuotaForecast, RestorePlan, RestoreReport,
     RunReport, SharedGcPlan, SharedGcReport, SharedStorePlan, SharedStorePolicy, SnapshotDiff,
-    SnapshotGrowth, Timeline, TimelineRestorePlan, VerifyReport,
+    SnapshotGrowth, Timeline, TimelineReportOptions, TimelineRestorePlan, VerifyReport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -241,6 +241,20 @@ impl From<ChainHealth> for ChainHealthView {
             digest_mismatches_total,
         }
     }
+}
+
+/// Aggregate timeline report (Leap-28): the same bounded
+/// report lines the GUI Timeline dialog and `--timeline` CLI
+/// show (chain/growth/churn/most-changed/deleted, plus one
+/// file's history when asked), as one read-only audited verb
+/// so an agent need not stitch five reads together. Lines are
+/// capped at [`MAX_AGENT_LIST`] with the exact total kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineReportView {
+    pub job_id: String,
+    pub snapshots: usize,
+    pub lines: Vec<String>,
+    pub lines_total: usize,
 }
 
 /// Point-in-time listing (Leap-6): the snapshot in effect at a
@@ -1399,6 +1413,61 @@ impl AgentApi {
         Ok(versions)
     }
 
+    /// Aggregate timeline report for one job (Leap-28),
+    /// matching the GUI dialog / `--timeline` lines. Optional
+    /// `file` adds that path's version history; `limit` bounds
+    /// each report section (clamped by the engine). Read-only;
+    /// audited; restores nothing.
+    pub fn timeline_report(
+        &mut self,
+        job_id: &str,
+        file: Option<&str>,
+        limit: usize,
+        now: i64,
+    ) -> Result<TimelineReportView, String> {
+        self.read_gate("timeline_report", now)?;
+        if let Some(file) = file {
+            if file.chars().count() > 4096 {
+                self.log(
+                    now,
+                    "timeline_report",
+                    format!("{job_id}: file path over agent limit refused"),
+                    false,
+                    "no state changed",
+                );
+                return Err("file path over the 4096-character agent limit".into());
+            }
+        }
+        let timeline = self.timeline(job_id)?;
+        let mut lines = timeline.report_lines(&TimelineReportOptions {
+            file: file.filter(|f| !f.trim().is_empty()).map(str::to_string),
+            at_unix: None,
+            quota_bytes: None,
+            limit: Self::bounded_limit(limit),
+        });
+        let lines_total = lines.len();
+        lines.truncate(MAX_AGENT_LIST);
+        let view = TimelineReportView {
+            job_id: job_id.to_string(),
+            snapshots: timeline.snapshots().len(),
+            lines,
+            lines_total,
+        };
+        self.log(
+            now,
+            "timeline_report",
+            format!(
+                "{job_id}: {} snapshot(s), {} report line(s), {} returned",
+                view.snapshots,
+                view.lines_total,
+                view.lines.len()
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(view)
+    }
+
     /// Deleted-file recovery candidates: paths absent from the
     /// snapshot in effect at `at_unix` (default latest), each
     /// with its last recoverable version. Read-only; audited.
@@ -2472,6 +2541,13 @@ impl AgentApi {
             mk(
                 "file_history",
                 "Every version of one path across snapshots (bounded)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "timeline_report",
+                "Aggregate timeline report lines (chain/growth/churn/most-changed/deleted, optional file history), bounded; restores nothing",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),

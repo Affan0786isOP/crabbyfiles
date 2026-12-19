@@ -423,7 +423,14 @@ external dependencies, no telemetry):
   Writer Insert > Contents (one undo step, honest no-heading
   no-op) and Review > Stats panel, Slides Show/Review >
   Timing panel, and deck-wide Find/Replace prompts cycling
-  shape-text/notes hits. Bus verbs for them are still owed;
+  shape-text/notes hits. Leap-28 (chief/bos-next13) wires
+  agent/bus verbs for them: `office.writer_contents` /
+  `writer_insert_contents` (write, confirmation) /
+  `writer_stats` / `slides_timing` / `slides_replace_all`
+  (write, confirmation) plus the previously facade-only
+  `office.sheets_pivot`; reads are sensitive, writes are
+  confirmation-gated and audited, catalog pin measured on
+  the bos-next12 base (730 measured on base, stale 691 pin corrected, + 16 BOS verbs = 746).
   ROW()/COLUMN() with no argument and bracket-relative R1C1
   ADDRESS need a host cell the evaluator does not carry and
   are honest `#VALUE!`.
@@ -499,7 +506,12 @@ external dependencies, no telemetry):
   highlighted, Up/Down + Enter or click applies through
   `dv_apply_choice`, Esc closes unchanged, honest refusal
   with no list rule or an empty list, en/es/de/fr chrome,
-  Light/Dark/Glass). Agent/bus verbs are still owed.
+  Light/Dark/Glass). Leap-28 wires agent/bus
+  `office.sheets_dv_choices` (sensitive read, current value
+  + bounded choices, honest no-rule/empty refusal) and
+  `office.sheets_dv_apply_choice` (write + confirmation,
+  exact listed spelling only, Stop rules honoured, audited)
+  and localises the picker (current) marker en/es/de/fr.
 
 - **Leap-24 ODS conditional formatting + data validation**:
   `.ods` export writes standard `style:map` conditions

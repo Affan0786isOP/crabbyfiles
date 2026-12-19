@@ -403,6 +403,13 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "{0} : {1:?} refusé par une règle ; le sélecteur reste ouvert.",
     ),
     (
+        "dv.picker.current",
+        "current",
+        "actual",
+        "aktuell",
+        "actuel",
+    ),
+    (
         "dv.picker.closed",
         "Picker closed. Cell unchanged.",
         "Selector cerrado. Celda sin cambios.",

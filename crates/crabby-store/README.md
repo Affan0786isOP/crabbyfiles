@@ -109,9 +109,22 @@ wires the GUI: Updates > Host conditions opens a modal
 dialog with the probe's observed/unknown lines, pending
 count and the Notify-policy consequence, Probe again
 re-reads sysfs, en/es/fr/de chrome, Light/Dark/Glass
-(`--view host` renders it). Bus registration is still owed;
-nothing executes a plan automatically, and non-Linux hosts
-report all-unknown.
+(`--view host` renders it); `store.host_conditions` is on
+the bus (read-only, audited). Leap-28 (chief/bos-next13)
+adds honest Windows/macOS legs: Windows
+GetSystemPowerStatus (AC/battery/charging) +
+GetDiskFreeSpaceExW free disk, macOS allowlisted
+`/usr/bin/pmset -g batt` + statvfs free disk (also closing
+the macOS preflight free-space unknown), Linux sysfs +
+statvfs free disk; metered/user-active have no allowlisted
+unprivileged source on any leg and stay named unknown.
+Pure decoders are unit-tested everywhere; the Windows/macOS
+legs have not run on real hardware (owed). Leap-28 also
+wires bus reads `store.remote_status` (no fetch),
+`store.import_preview` (applies nothing) and
+`store.uninstall_plan` (removes nothing); batch execution
+verbs remain unwired here. Nothing executes a plan
+automatically.
 
 ## Agent API
 

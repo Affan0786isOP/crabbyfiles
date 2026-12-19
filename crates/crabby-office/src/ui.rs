@@ -6894,10 +6894,11 @@ fn draw_dv_picker_overlay(
         } else if r.contains(app.hover) {
             p.rounded_rect(r, 8.0, pal.chip);
         }
-        let mark = if choices[i].eq_ignore_ascii_case(&current) {
-            "  (current)"
+        let is_current = choices[i].eq_ignore_ascii_case(&current);
+        let mark = if is_current {
+            format!("  ({})", app.locale.t("dv.picker.current"))
         } else {
-            ""
+            String::new()
         };
         text.draw(
             p,
@@ -6910,10 +6911,19 @@ fn draw_dv_picker_overlay(
         app.hits.push_semantic(
             r,
             format!("dv-choice:{i}"),
-            HitMeta::button(format!("{}: {}", addr.name(), choices[i]))
-                .role(ui::Role::ListItem)
-                .group(app.locale.t("dv.picker.title").replace("{0}", &addr.name()))
-                .selected(i == highlight),
+            HitMeta::button(if is_current {
+                format!(
+                    "{}: {} ({})",
+                    addr.name(),
+                    choices[i],
+                    app.locale.t("dv.picker.current")
+                )
+            } else {
+                format!("{}: {}", addr.name(), choices[i])
+            })
+            .role(ui::Role::ListItem)
+            .group(app.locale.t("dv.picker.title").replace("{0}", &addr.name()))
+            .selected(i == highlight),
         );
     }
     draw_overlay_buttons(app, text, p, card, pal, &[("act:dv-pick-close", "Cancel")]);

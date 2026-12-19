@@ -109,6 +109,48 @@ pub enum OfficeAction {
         spec: String,
     },
     LintPlan,
+    /// Leap-28 DV picker read: dropdown choices for one cell
+    /// (fixed order / live range values, bounded by the model)
+    /// plus the cell's current display value. Read-only;
+    /// honest refusal when no dropdown list rule covers it.
+    SheetDvChoices {
+        sheet: usize,
+        addr: String,
+    },
+    /// Leap-28 DV picker apply (write): exact listed spelling
+    /// only, through `Sheet::dv_apply_choice`, so a Stop rule
+    /// cannot be smuggled past. One undo step in the model.
+    SheetDvApplyChoice {
+        sheet: usize,
+        addr: String,
+        choice: String,
+    },
+    /// Leap-28 Writer contents read: heading table of
+    /// contents (block, level, text), bounded rows with the
+    /// exact total. No page numbers (no true pagination).
+    WriterContents,
+    /// Leap-28 Writer insert-contents (write): generated TOC
+    /// at block `at` (clamped), one undo step; honest no-op
+    /// refusal when the document has no headings.
+    WriterInsertContents {
+        at: usize,
+    },
+    /// Leap-28 Writer statistics read: words/chars/sentences/
+    /// paragraphs/headings/tables and reading/speaking minutes.
+    WriterStats,
+    /// Leap-28 Slides timing read: per-slide presenter timing
+    /// estimate from speaker-notes word counts (bounded rows,
+    /// exact total seconds). An estimate, not a rehearsal.
+    SlidesTiming {
+        wpm: u32,
+        transition_secs: u32,
+    },
+    /// Leap-28 deck-wide replace (write): shape text + notes,
+    /// one undo step, growth-capped like writer replace-all.
+    SlidesReplaceAll {
+        needle: String,
+        replacement: String,
+    },
 }
 
 impl OfficeAction {
@@ -120,6 +162,9 @@ impl OfficeAction {
                 | Self::SheetSetCell { .. }
                 | Self::SlideAdd { .. }
                 | Self::SlideSetNotes { .. }
+                | Self::SheetDvApplyChoice { .. }
+                | Self::WriterInsertContents { .. }
+                | Self::SlidesReplaceAll { .. }
         )
     }
 
@@ -141,6 +186,13 @@ impl OfficeAction {
             Self::WriterMergePlan { .. } => "writer.merge_plan",
             Self::SheetPivot { .. } => "sheets.pivot",
             Self::LintPlan => "lint.plan",
+            Self::SheetDvChoices { .. } => "sheets.dv_choices",
+            Self::SheetDvApplyChoice { .. } => "sheets.dv_apply_choice",
+            Self::WriterContents => "writer.contents",
+            Self::WriterInsertContents { .. } => "writer.insert_contents",
+            Self::WriterStats => "writer.stats",
+            Self::SlidesTiming { .. } => "slides.timing",
+            Self::SlidesReplaceAll { .. } => "slides.replace_all",
         }
     }
 }
@@ -467,6 +519,180 @@ impl OfficeAgent {
                     }
                 ))
             }
+            OfficeAction::SheetDvChoices { sheet, addr } => {
+                let sh = models
+                    .sheets
+                    .get(*sheet)
+                    .ok_or_else(|| format!("no sheet {sheet}"))?;
+                let addr = CellAddr::parse(addr).ok_or_else(|| format!("bad cell {addr:?}"))?;
+                let choices = sh.dv_dropdown_choices(addr).ok_or_else(|| {
+                    format!(
+                        "{}!{} has no dropdown list rule; nothing to pick",
+                        sh.name,
+                        addr.name()
+                    )
+                })?;
+                if choices.is_empty() {
+                    return Err(format!(
+                        "{}!{} dropdown list is empty right now; nothing to pick",
+                        sh.name,
+                        addr.name()
+                    ));
+                }
+                Ok(format!(
+                    "{}!{} current={:?} choices({}): {}",
+                    sh.name,
+                    addr.name(),
+                    sh.display(addr),
+                    choices.len(),
+                    choices.join(" | ")
+                ))
+            }
+            OfficeAction::SheetDvApplyChoice {
+                sheet,
+                addr,
+                choice,
+            } => {
+                bounded(choice)?;
+                let addr = CellAddr::parse(addr).ok_or_else(|| format!("bad cell {addr:?}"))?;
+                let sh = models
+                    .sheets
+                    .get_mut(*sheet)
+                    .ok_or_else(|| format!("no sheet {sheet}"))?;
+                if sh.dv_dropdown_choices(addr).is_none() {
+                    return Err(format!(
+                        "{}!{} has no dropdown list rule; choice refused",
+                        sh.name,
+                        addr.name()
+                    ));
+                }
+                if !sh.dv_apply_choice(addr, choice) {
+                    return Err(format!(
+                        "{}!{}: {choice:?} is not an exact listed choice or was refused by a Stop validation rule; cell unchanged",
+                        sh.name,
+                        addr.name()
+                    ));
+                }
+                recalc_workbook(models.sheets);
+                let sh = &models.sheets[*sheet];
+                Ok(format!(
+                    "{}!{} = {} (picked from the validation list)",
+                    sh.name,
+                    addr.name(),
+                    sh.display(addr)
+                ))
+            }
+            OfficeAction::WriterContents => {
+                let toc = models.doc.table_of_contents();
+                let total = toc.len();
+                let rows: Vec<String> = toc
+                    .iter()
+                    .take(200)
+                    .map(|(block, level, text)| format!("block {block} h{level}: {text}"))
+                    .collect();
+                Ok(format!(
+                    "contents: {total} heading(s), {} returned (no page numbers: no true pagination){}",
+                    rows.len(),
+                    if rows.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", rows.join("; "))
+                    }
+                ))
+            }
+            OfficeAction::WriterInsertContents { at } => {
+                if models.doc.table_of_contents().is_empty() {
+                    return Err(
+                        "no headings: contents insertion would be empty; document unchanged".into(),
+                    );
+                }
+                let inserted = models.doc.insert_table_of_contents(*at);
+                Ok(format!(
+                    "inserted contents with {inserted} entr(ies) at block {}",
+                    (*at).min(models.doc.blocks.len())
+                ))
+            }
+            OfficeAction::WriterStats => {
+                let st = models.doc.stats();
+                Ok(format!(
+                    "stats: {} word(s), {} char(s), {} char(s) without spaces, {} sentence(s), {} paragraph(s), {} heading(s), {} title(s), {} list item(s), {} table(s) ({} cell(s)), reading {} min, speaking {} min",
+                    st.words,
+                    st.chars,
+                    st.chars_no_spaces,
+                    st.sentences,
+                    st.paragraphs,
+                    st.headings,
+                    st.titles,
+                    st.list_items,
+                    st.tables,
+                    st.table_cells,
+                    st.reading_minutes,
+                    st.speaking_minutes
+                ))
+            }
+            OfficeAction::SlidesTiming {
+                wpm,
+                transition_secs,
+            } => {
+                if *transition_secs > 3600 {
+                    return Err("transition_secs over the 3600-second agent limit".into());
+                }
+                let plan = models.deck.timing_plan(*wpm, *transition_secs);
+                let total: u32 = plan.iter().map(|t| t.total_secs).sum();
+                let rows: Vec<String> = plan
+                    .iter()
+                    .take(200)
+                    .map(|t| {
+                        format!(
+                            "slide {} {:?}: {} notes word(s), {} slide word(s), speak {}s, total {}s{}",
+                            t.slide + 1,
+                            t.title,
+                            t.notes_words,
+                            t.slide_words,
+                            t.speak_secs,
+                            t.total_secs,
+                            if t.has_notes { "" } else { " (no notes)" }
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "timing estimate (notes words at {} wpm clamped 60..=240, +{}s transition/slide; not a rehearsal): {} slide(s), {} returned, total {}s{}",
+                    (*wpm).clamp(60, 240),
+                    transition_secs,
+                    plan.len(),
+                    rows.len(),
+                    total,
+                    if rows.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", rows.join("; "))
+                    }
+                ))
+            }
+            OfficeAction::SlidesReplaceAll {
+                needle,
+                replacement,
+            } => {
+                if needle.is_empty() {
+                    return Err("empty needle".into());
+                }
+                bounded(needle)?;
+                bounded(replacement)?;
+                let growth_per_hit = replacement
+                    .chars()
+                    .count()
+                    .saturating_sub(needle.chars().count());
+                let hits = models.deck.find(needle).len();
+                if hits.saturating_mul(growth_per_hit) > MAX_REPLACE_GROWTH {
+                    return Err(format!(
+                        "deck replace-all would grow the deck by over {MAX_REPLACE_GROWTH} characters"
+                    ));
+                }
+                let n = models.deck.replace_all(needle, replacement);
+                Ok(format!(
+                    "replaced {n} occurrence(s) across shape text and notes"
+                ))
+            }
         }
     }
 }
@@ -676,5 +902,135 @@ mod tests {
             ghost.contains("value=50") && ghost.contains("spills"),
             "{ghost}"
         );
+    }
+    #[test]
+    fn leap28_dv_contents_stats_timing_and_deck_replace() {
+        let mut doc = Document::demo();
+        let mut sheets = vec![Sheet::new("Sheet1")];
+        sheets[0].set(CellAddr::parse("A1").unwrap(), "Red");
+        assert!(sheets[0].add_dv_rule(
+            crate::sheet::DvRule::parse(
+                "list:Red,Green",
+                CellAddr::parse("A1").unwrap(),
+                CellAddr::parse("A1").unwrap(),
+            )
+            .unwrap()
+        ));
+        let mut deck = Deck::demo();
+        let mut agent = OfficeAgent::new(); // read-only
+        let choices = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetDvChoices {
+                    sheet: 0,
+                    addr: "A1".into(),
+                },
+            )
+            .unwrap();
+        assert!(choices.contains("Red | Green"), "{choices}");
+        assert!(choices.contains("current="), "{choices}");
+        // Apply is a write: refused read-only, cell unchanged.
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetDvApplyChoice {
+                    sheet: 0,
+                    addr: "A1".into(),
+                    choice: "Green".into(),
+                },
+            )
+            .is_err());
+        assert_eq!(sheets[0].display(CellAddr::parse("A1").unwrap()), "Red");
+        // No-rule cell refuses honestly on the read too.
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetDvChoices {
+                    sheet: 0,
+                    addr: "B2".into(),
+                },
+            )
+            .is_err());
+        let contents = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::WriterContents,
+            )
+            .unwrap();
+        assert!(contents.contains("no page numbers"), "{contents}");
+        let stats = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::WriterStats,
+            )
+            .unwrap();
+        assert!(stats.contains("word(s)"), "{stats}");
+        assert!(stats.contains("reading"), "{stats}");
+        let timing = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SlidesTiming {
+                    wpm: 130,
+                    transition_secs: 5,
+                },
+            )
+            .unwrap();
+        assert!(timing.contains("timing estimate"), "{timing}");
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SlidesTiming {
+                    wpm: 130,
+                    transition_secs: 9999,
+                },
+            )
+            .is_err());
+        agent.set_capability(Capability::ReadWrite);
+        let applied = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetDvApplyChoice {
+                    sheet: 0,
+                    addr: "A1".into(),
+                    choice: "Green".into(),
+                },
+            )
+            .unwrap();
+        assert!(applied.contains("Green"), "{applied}");
+        // Unlisted / wrong-case choices refused, cell unchanged.
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetDvApplyChoice {
+                    sheet: 0,
+                    addr: "A1".into(),
+                    choice: "green".into(),
+                },
+            )
+            .is_err());
+        assert_eq!(sheets[0].display(CellAddr::parse("A1").unwrap()), "Green");
+        let before = doc.blocks.len();
+        let inserted = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::WriterInsertContents { at: 0 },
+            )
+            .unwrap();
+        assert!(inserted.contains("inserted contents"), "{inserted}");
+        assert!(doc.blocks.len() > before);
+        let replaced = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SlidesReplaceAll {
+                    needle: "Crabby".into(),
+                    replacement: "CrabbyFiles".into(),
+                },
+            )
+            .unwrap();
+        assert!(replaced.contains("replaced"), "{replaced}");
+        assert!(agent
+            .audit_log()
+            .iter()
+            .any(|a| a.contains("sheets.dv_apply_choice")));
     }
 }

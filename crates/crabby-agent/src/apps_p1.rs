@@ -409,6 +409,16 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-14 drill plan names the selected
                 // snapshot id, like the coverage plan.
                 | "restore_drill_plan"
+                // Leap-28: timeline report lines carry paths;
+                // daemon/orchestration rows carry job ids and
+                // schedule state; repair plan carries paths.
+                | "timeline_report" | "daemon_status"
+                | "orchestration_plan" | "plan_repair"
+        ) | (
+            "store",
+            // Leap-28: remote URLs/source label, import
+            // preview app ids, uninstall plan app ids.
+            "remote_status" | "import_preview" | "uninstall_plan"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10236,6 +10246,37 @@ impl SemanticApp for BackupApp {
                 ),
                 verb("health", false, &[("job_id", "string", true)]),
                 verb("health_all", false, &[]),
+                // Leap-28: aggregate timeline report (GUI dialog
+                // parity), daemon status, orchestration wave
+                // plan (runs nothing), repair plan/execute
+                // (plan stored by facade; execute confirmation-
+                // gated and plan-bound in plan() below).
+                verb(
+                    "timeline_report",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("file", "string", false),
+                        ("limit", "integer", false),
+                    ],
+                ),
+                verb("daemon_status", false, &[]),
+                verb(
+                    "orchestration_plan",
+                    false,
+                    &[
+                        ("max_parallel", "integer", false),
+                        ("cpu_budget", "integer", false),
+                        ("io_budget", "integer", false),
+                        ("byte_budget", "integer", false),
+                        ("window_secs", "integer", false),
+                    ],
+                ),
+                stateful(
+                    "plan_repair",
+                    &[("job_id", "string", true), ("snapshot_id", "string", true)],
+                ),
+                destructive("execute_repair", &[]),
                 verb(
                     "compare",
                     false,
@@ -10481,6 +10522,14 @@ impl SemanticApp for BackupApp {
                     p.plan.summary()
                 ),
                 None => "Bundle import: no pending plan (execute will refuse)".to_string(),
+            },
+            "execute_repair" => match self.api.pending_repair_summary() {
+                Some(p) => format!(
+                    "Repair snapshot {} of job {}: {} ({} repairable, {} unrecoverable; donor bytes re-hashed, unlisted content never deleted)",
+                    p.snapshot_id, p.job_id, p.summary, p.repairable_total,
+                    p.unrecoverable_total
+                ),
+                None => "Repair: no pending plan (execute will refuse)".to_string(),
             },
             other => format!("backup.{other}"),
         })
@@ -11682,6 +11731,157 @@ impl SemanticApp for BackupApp {
                     ("note", Json::s("plan only; nothing copied or deleted")),
                 ]))
             }
+            "timeline_report" => {
+                let view = self
+                    .api
+                    .timeline_report(
+                        arg_str(args, "job_id")?,
+                        opt_str(args, "file"),
+                        opt_u64(args, "limit").unwrap_or(20) as usize,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&view.job_id)),
+                    ("snapshots", Json::Num(view.snapshots as f64)),
+                    ("lines", strs_json(&view.lines)),
+                    ("lines_total", Json::Num(view.lines_total as f64)),
+                    (
+                        "note",
+                        Json::s("read-only aggregate timeline report; nothing restored"),
+                    ),
+                ]))
+            }
+            "daemon_status" => {
+                let items: Vec<Json> = self
+                    .api
+                    .daemon_status(now)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|v| {
+                        Json::obj(vec![
+                            ("job_id", Json::s(&v.job_id)),
+                            ("enabled", Json::Bool(v.enabled)),
+                            ("schedule_label", Json::s(&v.schedule_label)),
+                            ("due_state", Json::s(&v.due_state)),
+                            ("due_label", Json::s(&v.due_label)),
+                            ("missed_occurrences", Json::Num(v.missed_occurrences as f64)),
+                            (
+                                "next_run_unix",
+                                v.next_run_unix
+                                    .map(|n| Json::Num(n as f64))
+                                    .unwrap_or(Json::Null),
+                            ),
+                            (
+                                "consecutive_failures",
+                                Json::Num(v.consecutive_failures as f64),
+                            ),
+                            ("backed_off", Json::Bool(v.backed_off)),
+                            (
+                                "state_error",
+                                v.state_error.as_deref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("jobs", Json::Arr(items))]))
+            }
+            "orchestration_plan" => {
+                let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
+                policy.now_unix = now.max(0) as u64;
+                if let Some(n) = opt_u64(args, "max_parallel") {
+                    policy.max_parallel = (n as usize).clamp(1, 64);
+                }
+                if let Some(n) = opt_u64(args, "cpu_budget") {
+                    policy.cpu_budget = n.min(u64::from(u32::MAX)) as u32;
+                }
+                if let Some(n) = opt_u64(args, "io_budget") {
+                    policy.io_budget = n.min(u64::from(u32::MAX)) as u32;
+                }
+                policy.byte_budget = opt_u64(args, "byte_budget");
+                policy.window_secs = opt_u64(args, "window_secs");
+                let plan = self
+                    .api
+                    .orchestration_plan(&policy, now)
+                    .map_err(classify)?;
+                let waves: Vec<Json> = plan
+                    .waves
+                    .iter()
+                    .map(|w| {
+                        Json::obj(vec![
+                            ("index", Json::Num(w.index as f64)),
+                            (
+                                "job_ids",
+                                Json::Arr(w.jobs.iter().map(|j| Json::s(&j.job_id)).collect()),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("planned", Json::Num(plan.planned_count() as f64)),
+                    ("waves", Json::Arr(waves)),
+                    ("deferred", Json::Num(plan.deferred.len() as f64)),
+                    ("blockers", strs_json(&plan.blockers)),
+                    ("total_est_bytes", Json::Num(plan.total_est_bytes as f64)),
+                    ("makespan_secs", Json::Num(plan.makespan_secs as f64)),
+                    ("fingerprint", Json::s(plan.fingerprint())),
+                    ("note", Json::s("plan only; nothing ran")),
+                ]))
+            }
+            "plan_repair" => {
+                let view = self
+                    .api
+                    .plan_repair(arg_str(args, "job_id")?, arg_str(args, "snapshot_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&view.job_id)),
+                    ("snapshot_id", Json::s(&view.snapshot_id)),
+                    ("summary", Json::s(&view.summary)),
+                    ("fully_repairable", Json::Bool(view.fully_repairable)),
+                    ("repairable", strs_json(&view.repairable)),
+                    ("repairable_total", Json::Num(view.repairable_total as f64)),
+                    ("unrecoverable", strs_json(&view.unrecoverable)),
+                    (
+                        "unrecoverable_total",
+                        Json::Num(view.unrecoverable_total as f64),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "plan only, nothing written; execute_repair runs the pending plan once",
+                        ),
+                    ),
+                ]))
+            }
+            "execute_repair" => {
+                let report = self.api.execute_repair(confirmed, now).map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("snapshot_id", Json::s(&report.snapshot_id)),
+                        ("files_repaired", Json::Num(report.files_repaired as f64)),
+                        ("chunks_restored", Json::Num(report.chunks_restored as f64)),
+                        (
+                            "empty_dirs_recreated",
+                            Json::Num(report.empty_dirs_recreated as f64),
+                        ),
+                        (
+                            "symlinks_recreated",
+                            Json::Num(report.symlinks_recreated as f64),
+                        ),
+                        ("skipped_stale", Json::Num(report.skipped_stale as f64)),
+                        (
+                            "still_unrecoverable",
+                            strs_json(&report.still_unrecoverable),
+                        ),
+                        ("post_ok", Json::Num(report.post_ok as f64)),
+                        ("post_checked", Json::Num(report.post_checked as f64)),
+                        ("post_missing", strs_json(&report.post_missing)),
+                        ("post_corrupt", strs_json(&report.post_corrupt)),
+                        ("summary", Json::s(report.summary())),
+                    ]),
+                    "repaired bytes match manifest hashes; unlisted content was not deleted; no undo",
+                )
+            }
             "inspect_bundle" => {
                 let bundle = PathBuf::from(arg_str(args, "bundle")?);
                 let info = self.api.inspect_bundle(&bundle, now).map_err(classify)?;
@@ -12183,6 +12383,27 @@ impl SemanticApp for StoreApp {
                     ],
                 ),
                 verb("host_conditions", false, &[]),
+                // Leap-28 read-only facade verbs never wired:
+                // remote configuration status (no fetch),
+                // portability import preview (applies nothing),
+                // uninstall plan (removes nothing; batch
+                // execution deliberately excluded).
+                verb("remote_status", false, &[]),
+                verb(
+                    "import_preview",
+                    false,
+                    &[("bundle_text", "string", true), ("policy", "string", false)],
+                ),
+                verb(
+                    "uninstall_plan",
+                    false,
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("cascade_dependents", "boolean", false),
+                        ("remove_orphans", "boolean", false),
+                    ],
+                ),
                 // Leap-12 channel resolution + entitlement
                 // update planners: read-only plans over
                 // caller-supplied offers/entitlement facts;
@@ -12698,6 +12919,120 @@ impl SemanticApp for StoreApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("revoked", Json::Arr(items))]))
+            }
+            "remote_status" => {
+                let view = self.api.remote_status(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("configured", Json::Bool(view.configured)),
+                    (
+                        "source_label",
+                        view.source_label
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "manifest_url",
+                        view.manifest_url
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("mirror_urls", strs_json(&view.mirror_urls)),
+                    (
+                        "pinned_key_configured",
+                        Json::Bool(view.pinned_key_configured),
+                    ),
+                    ("blockers", strs_json(&view.blockers)),
+                    ("note", Json::s("read-only; no network fetch")),
+                ]))
+            }
+            "import_preview" => {
+                let bundle_text = arg_str(args, "bundle_text")?;
+                if bundle_text.len() > 1_000_000 {
+                    return Err(BusError::InvalidInput {
+                        reason: "bundle_text over the 1000000-byte agent limit".into(),
+                    });
+                }
+                let policy = match opt_str(args, "policy").unwrap_or("merge-newer") {
+                    name => crabby_store::ImportPolicy::parse(name).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: format!(
+                                "unknown import policy {name:?} (replace|merge-newer|policy-only)"
+                            ),
+                        }
+                    })?,
+                };
+                let preview = self
+                    .api
+                    .import_preview(bundle_text, policy, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(preview.summary())),
+                    ("noop", Json::Bool(preview.is_noop())),
+                    (
+                        "installed_added",
+                        Json::Arr(
+                            preview
+                                .installed_added
+                                .iter()
+                                .map(|(id, v)| {
+                                    Json::obj(vec![
+                                        ("app_id", Json::s(id)),
+                                        ("version", Json::s(v.to_string())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("installed_removed", strs_json(&preview.installed_removed)),
+                    ("channel_from", Json::s(&preview.channel_from)),
+                    ("channel_to", Json::s(&preview.channel_to)),
+                    ("warnings", strs_json(&preview.warnings)),
+                    (
+                        "note",
+                        Json::s("preview only; nothing applied or persisted"),
+                    ),
+                ]))
+            }
+            "uninstall_plan" => {
+                let requested = str_arr(args, "requested")?;
+                if requested.len() > 256 {
+                    return Err(BusError::InvalidInput {
+                        reason: "requested over the 256-app agent limit".into(),
+                    });
+                }
+                let relations = relations_arg(args)?;
+                let policy = crabby_store::UninstallPolicy {
+                    cascade_dependents: opt_bool(args, "cascade_dependents", false),
+                    remove_orphans: opt_bool(args, "remove_orphans", false),
+                };
+                let plan = self
+                    .api
+                    .uninstall_plan(&requested, &relations, &[], &policy, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(plan.summary())),
+                    ("can_proceed", Json::Bool(plan.can_proceed())),
+                    (
+                        "ordered",
+                        Json::Arr(
+                            plan.ordered
+                                .iter()
+                                .map(|o| {
+                                    Json::obj(vec![
+                                        ("app_id", Json::s(&o.app_id)),
+                                        ("version", Json::s(o.version.to_string())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("blockers", strs_json(&plan.blockers)),
+                    ("warnings", strs_json(&plan.warnings)),
+                    ("kept_orphans", strs_json(&plan.kept_orphans)),
+                    ("note", Json::s("plan only; nothing removed")),
+                ]))
             }
             "host_conditions" => {
                 // Read-only probe of real host facts; fields no

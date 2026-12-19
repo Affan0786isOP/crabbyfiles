@@ -772,10 +772,258 @@ pub fn probe_host_conditions(sys_root: &Path) -> HostProbe {
     }
 }
 
-/// Probe the real host (`/sys` on Linux; elsewhere the tree is
-/// absent and every field reports unknown rather than guessed).
+/// Free bytes on the volume holding the current directory,
+/// via the preflight probe (statvfs Linux/macOS,
+/// GetDiskFreeSpaceExW Windows). `None` stays unknown.
+fn probe_free_disk() -> Option<u64> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    crate::preflight::available_space_bytes(&cwd)
+}
+
+fn with_free_disk(mut probe: HostProbe, source: &str) -> HostProbe {
+    if let Some(free) = probe_free_disk() {
+        probe.conditions.free_disk_bytes = Some(free);
+        probe.unknown.retain(|u| *u != "free_disk_bytes");
+        probe
+            .observed
+            .push(format!("free disk: {free} byte(s) available ({source})"));
+    }
+    probe
+}
+
+/// Windows `SYSTEM_POWER_STATUS` decoding (Leap-28), pure so
+/// it is unit-tested on every platform: ACLineStatus
+/// 0=offline/1=online/255=unknown, BatteryFlag bits
+/// 1=high/2=low/4=critical/8=charging/128=no battery/
+/// 255=unknown, BatteryLifePercent 0..=100 or 255=unknown.
+/// Anything unrecognised stays unknown, never guessed.
+/// Metered-ness (WinRT network cost) and user activity
+/// (last-input) have no allowlisted unprivileged read wired
+/// here and are named unknown.
+pub fn probe_from_windows_power_status(
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+) -> HostProbe {
+    let mut conditions = DeviceConditions::default();
+    let mut observed = Vec::new();
+    let mut unknown = vec!["metered_connection", "user_active", "free_disk_bytes"];
+    let no_battery = battery_flag == 128;
+    match ac_line_status {
+        1 => {
+            conditions.on_battery = false;
+            observed.push("GetSystemPowerStatus: AC online".into());
+        }
+        0 => {
+            conditions.on_battery = !no_battery;
+            observed.push("GetSystemPowerStatus: AC offline".into());
+        }
+        _ => unknown.push("on_battery"),
+    }
+    if no_battery {
+        conditions.on_battery = false;
+        observed.push("GetSystemPowerStatus: no system battery".into());
+    } else if battery_flag == 255 {
+        unknown.push("charging");
+        unknown.push("battery_percent");
+    } else {
+        conditions.charging = battery_flag & 8 != 0;
+        if conditions.charging {
+            conditions.on_battery = false;
+        }
+        observed.push(format!(
+            "GetSystemPowerStatus: battery flag {battery_flag} charging={}",
+            conditions.charging
+        ));
+        if battery_life_percent <= 100 {
+            conditions.battery_percent = Some(battery_life_percent);
+        } else {
+            unknown.push("battery_percent");
+        }
+    }
+    HostProbe {
+        conditions,
+        observed,
+        unknown,
+    }
+}
+
+/// macOS `pmset -g batt` decoding (Leap-28), pure so it is
+/// unit-tested everywhere. Recognises the drawing-from line
+/// and the first internal-battery percent/state; anything
+/// else stays unknown. Metered-ness and user activity have
+/// no allowlisted unprivileged read wired here.
+pub fn probe_from_pmset_batt(text: &str) -> HostProbe {
+    let mut conditions = DeviceConditions::default();
+    let mut observed = Vec::new();
+    let mut unknown = vec!["metered_connection", "user_active", "free_disk_bytes"];
+    let lower = text.to_lowercase();
+    if lower.contains("no batteries available") {
+        conditions.on_battery = false;
+        observed.push("pmset: no batteries available".into());
+        return HostProbe {
+            conditions,
+            observed,
+            unknown,
+        };
+    }
+    let mut saw_source = false;
+    if lower.contains("drawing from 'ac power'") {
+        conditions.on_battery = false;
+        saw_source = true;
+        observed.push("pmset: drawing from AC power".into());
+    } else if lower.contains("drawing from 'battery power'") {
+        conditions.on_battery = true;
+        saw_source = true;
+        observed.push("pmset: drawing from battery power".into());
+    }
+    if !saw_source {
+        unknown.push("on_battery");
+    }
+    // First "NN%;" percent in the battery line.
+    let mut pct: Option<u8> = None;
+    for token in text.split(|c: char| c.is_whitespace() || c == '(') {
+        if let Some(num) = token.strip_suffix("%;").or_else(|| token.strip_suffix('%')) {
+            if let Ok(v) = num.parse::<u8>() {
+                if v <= 100 {
+                    pct = Some(v);
+                    break;
+                }
+            }
+        }
+    }
+    match pct {
+        Some(v) => {
+            conditions.battery_percent = Some(v);
+            observed.push(format!("pmset: battery {v}%"));
+        }
+        None => unknown.push("battery_percent"),
+    }
+    if lower.contains("; charging") || lower.contains("finishing charge") {
+        conditions.charging = true;
+        conditions.on_battery = false;
+        observed.push("pmset: charging".into());
+    } else if lower.contains("; discharging") {
+        conditions.charging = false;
+        conditions.on_battery = true;
+        observed.push("pmset: discharging".into());
+    } else if lower.contains("; charged") {
+        conditions.charging = false;
+        observed.push("pmset: charged".into());
+    } else {
+        unknown.push("charging");
+    }
+    HostProbe {
+        conditions,
+        observed,
+        unknown,
+    }
+}
+
+#[cfg(windows)]
+fn probe_windows_host_conditions() -> HostProbe {
+    #[repr(C)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+    }
+    let mut status = SystemPowerStatus {
+        ac_line_status: 255,
+        battery_flag: 255,
+        battery_life_percent: 255,
+        system_status_flag: 0,
+        battery_life_time: 0,
+        battery_full_life_time: 0,
+    };
+    // SAFETY: status is a valid out-pointer for the documented
+    // SYSTEM_POWER_STATUS layout; no pointers are retained.
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        let mut probe = probe_from_windows_power_status(255, 255, 255);
+        probe
+            .observed
+            .push("GetSystemPowerStatus failed; power fields unknown".into());
+        return with_free_disk(probe, "GetDiskFreeSpaceExW");
+    }
+    with_free_disk(
+        probe_from_windows_power_status(
+            status.ac_line_status,
+            status.battery_flag,
+            status.battery_life_percent,
+        ),
+        "GetDiskFreeSpaceExW",
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_host_conditions() -> HostProbe {
+    // Allowlisted unprivileged read only: the stock pmset
+    // binary by absolute path, fixed arguments, bounded
+    // output. Any failure leaves power fields unknown.
+    let text = std::process::Command::new("/usr/bin/pmset")
+        .args(["-g", "batt"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success() && o.stdout.len() <= 8192)
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let probe = match text {
+        Some(text) => probe_from_pmset_batt(&text),
+        None => {
+            let mut probe = probe_from_pmset_batt("");
+            probe
+                .observed
+                .push("pmset -g batt unavailable; power fields unknown".into());
+            probe
+        }
+    };
+    with_free_disk(probe, "statvfs")
+}
+
+/// Probe the real host (Leap-28 legs): Linux sysfs +
+/// statvfs free disk, Windows GetSystemPowerStatus +
+/// GetDiskFreeSpaceExW, macOS allowlisted `pmset -g batt` +
+/// statvfs. Fields with no allowlisted unprivileged source
+/// (metered, user-active everywhere) are named unknown,
+/// never guessed. Other platforms report all-unknown with
+/// the reason named. Windows/macOS legs are not yet run on
+/// real hardware (owed, TESTING_BACKLOG).
 pub fn probe_real_host_conditions() -> HostProbe {
-    probe_host_conditions(Path::new("/sys"))
+    #[cfg(target_os = "linux")]
+    {
+        with_free_disk(probe_host_conditions(Path::new("/sys")), "statvfs")
+    }
+    #[cfg(windows)]
+    {
+        probe_windows_host_conditions()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        probe_macos_host_conditions()
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        HostProbe {
+            conditions: DeviceConditions::default(),
+            observed: vec![
+                "no host-conditions probe wired for this platform; all fields unknown".into(),
+            ],
+            unknown: vec![
+                "metered_connection",
+                "user_active",
+                "free_disk_bytes",
+                "battery_percent",
+                "on_battery",
+                "charging",
+            ],
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1016,5 +1264,44 @@ mod tests {
         assert_eq!(probe.conditions, DeviceConditions::default());
         assert!(probe.unknown.contains(&"on_battery"));
         assert!(probe.unknown.contains(&"battery_percent"));
+    }
+    #[test]
+    fn leap28_windows_and_macos_probe_decoders_are_honest() {
+        // Windows: AC online, charging, 85%.
+        let p = probe_from_windows_power_status(1, 8 | 1, 85);
+        assert!(!p.conditions.on_battery && p.conditions.charging);
+        assert_eq!(p.conditions.battery_percent, Some(85));
+        assert!(p.unknown.contains(&"metered_connection"));
+        assert!(p.unknown.contains(&"user_active"));
+        // Windows: AC offline discharging low battery.
+        let p = probe_from_windows_power_status(0, 2, 12);
+        assert!(p.conditions.on_battery && !p.conditions.charging);
+        assert_eq!(p.conditions.battery_percent, Some(12));
+        // Windows: no battery / unknown sentinels never guessed.
+        let p = probe_from_windows_power_status(1, 128, 255);
+        assert!(!p.conditions.on_battery);
+        assert_eq!(p.conditions.battery_percent, None);
+        let p = probe_from_windows_power_status(255, 255, 255);
+        assert!(p.unknown.contains(&"on_battery"));
+        assert!(p.unknown.contains(&"battery_percent"));
+        // macOS pmset samples (stock output shape).
+        let p = probe_from_pmset_batt(
+            "Now drawing from 'AC Power'\n -InternalBattery-0 (id=123) 85%; charging; 0:42 remaining present: true\n",
+        );
+        assert!(!p.conditions.on_battery && p.conditions.charging);
+        assert_eq!(p.conditions.battery_percent, Some(85));
+        let p = probe_from_pmset_batt(
+            "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=123) 23%; discharging; 1:10 remaining present: true\n",
+        );
+        assert!(p.conditions.on_battery && !p.conditions.charging);
+        assert_eq!(p.conditions.battery_percent, Some(23));
+        let p = probe_from_pmset_batt("Now drawing from 'AC Power'\nNo batteries available\n");
+        assert!(!p.conditions.on_battery);
+        assert_eq!(p.conditions.battery_percent, None);
+        // Garbage: everything power-related unknown.
+        let p = probe_from_pmset_batt("hello");
+        assert!(p.unknown.contains(&"on_battery"));
+        assert!(p.unknown.contains(&"battery_percent"));
+        assert!(p.unknown.contains(&"charging"));
     }
 }
