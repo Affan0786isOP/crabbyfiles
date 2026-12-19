@@ -146,6 +146,17 @@
 //! fixed/sliding windows, jittered backoff, circuit
 //! breaker).
 //!
+//! Leap-18 adds `leap18`: horology (pendulum circular
+//! error, thermal/gravity rate terms, balance amplitude,
+//! gear-train ratios and approximation, chronometer rate
+//! fitting), Aztec Tonalpohualli/Xiuhpohualli calendars
+//! with the Calendar Round and the Pawukon/weton 210-day
+//! cycle (Galungan/Kuningan/Saraswati/Pagerwesi), exoplanet
+//! transit ephemeris fitting (linear/quadratic, O-C,
+//! duration/depth geometry), Lomb-Scargle/PDM spectral
+//! analysis of uneven samples, and flow-shop scheduling
+//! (Johnson, NEH, CDS) with PERT project analysis.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -163,6 +174,7 @@ pub mod leap14;
 pub mod leap15;
 pub mod leap16;
 pub mod leap17;
+pub mod leap18;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -493,4 +505,37 @@ pub use leap17::{
     CHINESE_ZODIAC17, KSUID_EPOCH17, MAX_BEATS17, MAX_CAUSAL_EVENTS17, MAX_CLOCK_NODES17,
     MAX_EDTF_CHOICES17, MAX_GENERATED_IDS17, MAX_TEMPO_EVENTS17, MAX_TEXT17, MAX_UNIX_MAGNITUDE17,
     UUID_EPOCH_OFFSET_100NS17,
+};
+
+pub use leap18::{
+    a_over_rstar_from_density18, amplitude_decay_q18, aztec_bearer_after18,
+    aztec_combination_occurs18, aztec_default_correlation18, aztec_from_gregorian18,
+    balance_amplitude18, beat_error_ms18, beat_interval18, best_compound_gears18, best_gear_pair18,
+    binned_fold18, bph_to_hz18, calendar_round_position18, cds_order18, circular_error_factor18,
+    daily_aliases18, days_until_pawukon18, days_until_zero_error18, dft_power18, dominant_period18,
+    escape_wheel_rph18, false_alarm_prob18, fit_ephemeris18, fit_quadratic_ephemeris18, fit_rate18,
+    fit_sinusoid18, flowshop_completion18, flowshop_lower_bound18, flowshop_makespan18,
+    flowshop_total_flow18, flowshop_utilisation18, gear_output_rph18, gear_ratio_f64_18,
+    gear_train_ratio18, gravity_at18, gravity_rate18, gregorian_from_aztec18, hz_to_bph18,
+    ingress_duration_hours18, johnson_order18, length_frac_to_correct18, lomb_scargle18,
+    lomb_scargle_grid18, nearest_epoch18, neh_order18, next_aztec_reading18, next_galungan18,
+    next_kuningan18, next_pagerwesi18, next_saraswati18, next_transit18, next_weton18,
+    normal_cdf18, oc_residuals18, pawukon_festivals_between18, pawukon_from_gregorian18,
+    pdm_best_period18, pdm_theta18, pendulum_bph18, pendulum_length18, pendulum_period18,
+    pendulum_period_amplitude18, pert_analyse18, pert_completion_prob18, pert_deadline_for_prob18,
+    pert_expected18, pert_variance18, phase_fold18, planet_radius_earth18, positional_spread18,
+    power_for_fap18, power_reserve_hours18, predicted_transit_sigma18, project_error18,
+    quadratic_period_at18, radius_ratio_from_depth18, rate_from_length_frac18, rate_secs_per_day18,
+    rating_nut_turns18, ratio_convergents18, secs_to_nearest_transit18, spectral_window18,
+    string_length18, thermal_rate18, transit_depth_ppm18, transit_duration_hours18,
+    transit_duty_cycle18, transit_phase18, transit_snr18, transit_time18, transits_between18,
+    transits_needed18, valid_gregorian18, weton_label18, AztecCorrelation18, AztecDate18,
+    EphemerisFit18, FlowJob18, GearPair18, Pawukon18, PawukonFestival18, PertResult18,
+    PertSchedule18, PertTask18, PhaseBin18, QuadraticFit18, RateFit18, RateObs18, SinusoidFit18,
+    SpectralPeak18, TimeSample18, TimedTransit18, TransitEphemeris18, CALENDAR_ROUND_DAYS18,
+    MAX_FLOW_JOBS18, MAX_FLOW_MACHINES18, MAX_GEAR_PAIRS18, MAX_GEAR_TEETH18, MAX_NEH_JOBS18,
+    MAX_PERT_EDGES18, MAX_PERT_TASKS18, MAX_PHASE_BINS18, MAX_RATE_OBS18, MAX_SPECTRAL_GRID18,
+    MAX_SPECTRAL_SAMPLES18, MAX_SPECTRAL_WORK18, MAX_TIMED_TRANSITS18, MAX_TRANSITS18,
+    MAX_UNIX_MAGNITUDE18, PANCAWARA18, PANCA_NEPTU18, PASARAN18, PAWUKON_DAYS18, SAPTAWARA18,
+    SAPTA_NEPTU18, STANDARD_GRAVITY18, TONAL_SIGNS18, WUKU18, XIUH_MONTHS18, YEAR_BEARER_SIGNS18,
 };
