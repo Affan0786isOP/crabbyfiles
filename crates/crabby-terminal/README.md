@@ -285,8 +285,14 @@ usage), never silently ignored. `--help` prints usage;
   chords, redundant entries, bindings that would steal
   shell keys like Ctrl+C), and an `action = chord` override
   parser (`action = none` unbinds) that reports every bad
-  line. Data layer only so far: the event loop still matches
-  the hard-coded defaults, user overrides are not yet wired.
+  line. **Wired**: the event loop dispatches every shortcut
+  through this table; `keybindings.conf` beside the session
+  file (or `CRABBY_TERMINAL_KEYBINDINGS=<path>|off`) overrides
+  chords (`action = chord`, `action = none` unbinds).
+  Shell-reserved or colliding overrides are dropped with a
+  status-bar report and the default kept, so a bad config
+  cannot steal Ctrl+C or leave a chord ambiguous. Actions
+  include split-right/down and the bookmark keys below.
 - **Scrollback bookmarks + highlight spans**
   (`src/bookmarks.rs`, `src/search.rs`, Leap-3): a bounded,
   sorted bookmark set over absolute lines with sanitized
@@ -296,8 +302,13 @@ usage), never silently ignored. `--help` prints usage;
   into painted highlight spans (touching matches one run,
   current match flagged), with per-line span slicing,
   click-to-match lookup, and a match-density summary for a
-  scrollbar strip. Library layer; gutter painting and a
-  bookmark key are follow-ups.
+  scrollbar strip. **Wired**: Ctrl+Shift+B bookmarks the
+  focused pane's cursor/top line (label from the line text),
+  Ctrl+Shift+] / Ctrl+Shift+[ jump next/previous with wrap,
+  bookmarks paint as amber gutter marks + scrollbar ticks,
+  re-anchor when scrollback trims, and count in the status
+  bar. Find highlight spans remain library data (the find
+  card paints matches directly).
 - **Color schemes** (`src/color_scheme.rs`, Leap-3): parse
   `#rgb`/`#rrggbb`/`rgb()` colors and whole `key = color`
   schemes (other terminals' `color0`..`color15` spellings
@@ -306,8 +317,14 @@ usage), never silently ignored. `--help` prints usage;
   default (foreground, cursor, selection, all 16 ANSI), and
   least-change repair of failing colors by blending toward
   black/white. The built-in dark scheme's dim ANSI black is
-  reported as the known failure it is. Not yet wired into
-  the pane palette.
+  reported as the known failure it is. **Wired**:
+  `colors.conf` beside the session file (or
+  `CRABBY_TERMINAL_SCHEME=<path>|off`) loads through
+  validation — a failing scheme is repaired to pass AA and
+  the repair reported, never painted unreadable — and paints
+  pane background, selection, cursor, and the 16 ANSI colors
+  (grid palette slots remapped; truecolor/256-color program
+  colors pass through exact). OSC 10/11 answers follow it.
 
 - **Input/host protocol depth** (Leap-6): an incremental,
   split-chunk-safe mode tracker (`src/input.rs`) runs over
@@ -329,7 +346,10 @@ usage), never silently ignored. `--help` prints usage;
   encoding for keys legacy cannot express (Ctrl+I no longer
   collapses to Tab once a program asks); plain text stays
   on the text path, functional keys keep legacy CSI forms,
-  and key-release reporting awaits platform release events.
+  and key-release reporting now routes platform release
+  events when the program negotiated event types (legacy
+  programs never see a fake press). DECCKM application
+  cursor keys (SS3) are honoured too.
   **Host OSC** (`src/host_osc.rs`): desktop notifications
   OSC 9 / 777 / 99 (kitty metadata + chunked title/body
   assembly, base64 payloads) sanitised at parse time and
@@ -343,10 +363,21 @@ usage), never silently ignored. `--help` prints usage;
   with repeat counts, polite spacing, expiry and
   escape/bidi sanitising, fed by notifications today and
   ready for bell/command-finished/search events. Window
-  wiring still owed: mouse-event routing from the event
-  loop, desktop-notification presentation, progress in the
-  tab strip, and speaking announcements through the AT
-  bridge.
+  **Window wiring done**: mouse press/drag/release/wheel
+  (incl. middle/right) route to a pane whose program enabled
+  tracking — Shift bypasses for selection, Ctrl+click still
+  opens links, Alt+drag still block-selects; wheel falls to
+  alternate-scroll cursor keys (1007 + alt screen), then
+  scrollback. Focus in/out reports on window and pane focus
+  changes. Notifications present in the status bar (tab-
+  titled when from a background tab) through the policy
+  gate; OSC 9;4 progress paints a bar on the tab and labels
+  the status bar; OSC 22 pointer-shape changes are announced
+  there; announcer output publishes as a live status
+  semantic for the AT bridge. Still external: an OS
+  notification-center bridge and a real screen-reader proof
+  (no Orca on this VM) — the status bar is the honest
+  surface until the platform layer grows one.
 
 ## Architecture / honest caveats
 
@@ -389,9 +420,13 @@ usage), never silently ignored. `--help` prints usage;
   CRABBY_TERMINAL_RENDER=out.ppm`). Not yet run on real Windows or
   a real Mac; PowerShell tab verified only in its not-installed
   state on this Linux VM (no `pwsh` here).
-- Not yet: packaging/installer entry; settings beyond font
-  size and theme (the panel deliberately has no inert
-  controls). Chrome is localized en/fr/de/es in
+- Settings panel: font size, theme, cursor blink, and
+  program notifications — all persisted in the session file
+  (`cursor-blink off` / `notifications off` lines older
+  builds skip) and restored on start; the panel has no inert
+  controls. IME preedit paints underlined at the cursor and
+  candidate lists surface in the status bar; commit arrives
+  as text. Not yet: packaging/installer entry. Chrome is localized en/fr/de/es in
   `src/i18n.rs` (Leap-1): `--locale en|fr|de|es` (unsupported
   exits 2), else `CRABBY_TERMINAL_LOCALE`, `CRABBY_LOCALE`,
   `LC_ALL`, `LANG`. Shell output, profile names and engine

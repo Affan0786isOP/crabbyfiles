@@ -686,6 +686,14 @@ pub const WORLD_CITIES: &[WorldCity] = &[
         aliases: "",
     },
     WorldCity {
+        name: "Asuncion",
+        country: "Paraguay",
+        offset_min: -240,
+        lat_deg: -25.26,
+        lon_deg: -57.58,
+        aliases: "asunción",
+    },
+    WorldCity {
         name: "St. John's",
         country: "Canada",
         offset_min: -210,
@@ -716,6 +724,14 @@ pub const WORLD_CITIES: &[WorldCity] = &[
         lat_deg: -23.55,
         lon_deg: -46.63,
         aliases: "são paulo",
+    },
+    WorldCity {
+        name: "Nuuk",
+        country: "Greenland",
+        offset_min: -120,
+        lat_deg: 64.18,
+        lon_deg: -51.72,
+        aliases: "godthab",
     },
     WorldCity {
         name: "Azores",
@@ -852,6 +868,14 @@ pub const WORLD_CITIES: &[WorldCity] = &[
         lat_deg: 60.17,
         lon_deg: 24.94,
         aliases: "",
+    },
+    WorldCity {
+        name: "Kyiv",
+        country: "Ukraine",
+        offset_min: 120,
+        lat_deg: 50.45,
+        lon_deg: 30.52,
+        aliases: "kiev",
     },
     WorldCity {
         name: "Jerusalem",
@@ -2351,7 +2375,7 @@ mod tests {
         assert_eq!(day_part(3), DayPart::Night);
         assert_eq!(day_part(9), DayPart::Morning);
         assert_eq!(day_part(19), DayPart::Evening);
-        assert_eq!(WORLD_CITIES.len(), 85);
+        assert_eq!(WORLD_CITIES.len(), 88);
     }
     #[test]
     fn focus_cycles_advance_and_count() {
@@ -3186,6 +3210,30 @@ fn ics_escape(text: &str) -> String {
     out
 }
 
+/// RFC 5545 line folding: no physical line over 75 octets;
+/// continuations start with one space. Folds on character
+/// boundaries only, so multi-byte labels survive intact.
+fn ics_fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split("\r\n") {
+        if line.is_empty() {
+            continue;
+        }
+        let mut col = 0usize;
+        for c in line.chars() {
+            let w = c.len_utf8();
+            if col + w > 75 {
+                out.push_str("\r\n ");
+                col = 1;
+            }
+            out.push(c);
+            col += w;
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
 fn ics_utc(unix: i64) -> String {
     let c = civil_from_unix(unix, 0);
     format!(
@@ -3233,7 +3281,7 @@ pub fn alarm_ics(alarm: &Alarm, now_unix: i64, offset_min: i32) -> Option<String
     };
     out.push_str(&format!("SUMMARY:{}\r\n", ics_escape(&label)));
     out.push_str("END:VEVENT\r\n");
-    Some(out)
+    Some(ics_fold(&out))
 }
 
 /// All enabled alarms as one iCalendar calendar, soonest
@@ -3251,7 +3299,147 @@ pub fn alarms_ics(alarms: &[Alarm], now_unix: i64, offset_min: i32) -> String {
         }
     }
     out.push_str("END:VCALENDAR\r\n");
-    out
+    ics_fold(&out)
+}
+
+fn ics_local(unix: i64, offset_min: i32) -> String {
+    let c = civil_from_unix(unix, offset_min);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}",
+        c.year, c.month, c.day, c.hour, c.minute, c.second
+    )
+}
+
+fn ics_offset(offset_min: i32) -> String {
+    let sign = if offset_min < 0 { '-' } else { '+' };
+    let a = offset_min.unsigned_abs();
+    format!("{sign}{:02}{:02}", a / 60, a % 60)
+}
+
+/// `VTIMEZONE` for a world-clock city built from the DST
+/// engine's actual transitions: an initial observance plus
+/// one observance per transition from a year before `now`
+/// to eleven years after (bounded by the transition list
+/// cap). Explicit onsets, not an RRULE guess, so abolished
+/// and permanent-offset regimes (Mexico, Brazil, Paraguay)
+/// export exactly as the engine computes them. Beyond the
+/// last listed onset the final offset holds, which matches
+/// the engine only until the next real transition — the
+/// eleven-year horizon is the honest limit of the export.
+fn ics_vtimezone(city: &WorldCity, now_unix: i64) -> (String, String) {
+    let slug: String = city
+        .name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let tzid = format!("Crabby-Clock/{slug}");
+    let from = now_unix.saturating_sub(400 * 86_400);
+    let to = now_unix.saturating_add(11 * 366 * 86_400);
+    let transitions = crate::dst::transitions_between(city, from, to);
+    let mut out = String::from("BEGIN:VTIMEZONE\r\n");
+    out.push_str(&format!("TZID:{tzid}\r\n"));
+    let (mut offset, mut dst) = crate::dst::effective_offset(city, from);
+    let observance = |out: &mut String, onset_unix: i64, from_off: i32, to_off: i32, dst: bool| {
+        out.push_str(if dst {
+            "BEGIN:DAYLIGHT\r\n"
+        } else {
+            "BEGIN:STANDARD\r\n"
+        });
+        // DTSTART is the local wall time at onset read with
+        // the offset in force before the transition.
+        out.push_str(&format!("DTSTART:{}\r\n", ics_local(onset_unix, from_off)));
+        out.push_str(&format!("TZOFFSETFROM:{}\r\n", ics_offset(from_off)));
+        out.push_str(&format!("TZOFFSETTO:{}\r\n", ics_offset(to_off)));
+        out.push_str(&format!("TZNAME:UTC{}\r\n", ics_offset(to_off)));
+        out.push_str(if dst {
+            "END:DAYLIGHT\r\n"
+        } else {
+            "END:STANDARD\r\n"
+        });
+    };
+    observance(&mut out, from, offset, offset, dst);
+    for (instant, dst_after) in transitions {
+        let (new_offset, _) = crate::dst::effective_offset(city, instant);
+        observance(&mut out, instant, offset, new_offset, dst_after);
+        offset = new_offset;
+        dst = dst_after;
+    }
+    let _ = dst;
+    out.push_str("END:VTIMEZONE\r\n");
+    (tzid, out)
+}
+
+/// All enabled alarms as one iCalendar calendar anchored to
+/// `city`'s local wall time, with a `VTIMEZONE` from the DST
+/// engine. Unlike [`alarms_ics`] (UTC-anchored), a weekly
+/// rule here keeps ringing at the alarm's wall-clock time
+/// across DST changes in any importer that honours
+/// `VTIMEZONE`. A snoozed alarm exports as its single snooze
+/// occurrence. Sorted soonest trigger first.
+pub fn alarms_ics_tz(alarms: &[Alarm], now_unix: i64, city: &WorldCity) -> String {
+    let (now_offset, _) = crate::dst::effective_offset(city, now_unix);
+    let mut enabled: Vec<&Alarm> = alarms.iter().filter(|a| a.enabled).collect();
+    enabled.sort_by_key(|a| a.next_trigger(now_unix, now_offset).unwrap_or(i64::MAX));
+    let (tzid, vtimezone) = ics_vtimezone(city, now_unix);
+    let mut out = String::from(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//CrabbyFiles//Crabby Clock//EN\r\n",
+    );
+    out.push_str(&vtimezone);
+    for alarm in enabled {
+        let Some(trigger) = alarm.next_trigger(now_unix, now_offset) else {
+            continue;
+        };
+        let snoozed = alarm
+            .snooze_until_unix
+            .map(|s| s > now_unix)
+            .unwrap_or(false);
+        out.push_str("BEGIN:VEVENT\r\n");
+        out.push_str(&format!(
+            "UID:crabby-clock-alarm-{}@crabbyfiles\r\n",
+            alarm.id
+        ));
+        out.push_str(&format!("DTSTAMP:{}\r\n", ics_utc(now_unix)));
+        if snoozed {
+            let (off, _) = crate::dst::effective_offset(city, trigger);
+            out.push_str(&format!(
+                "DTSTART;TZID={tzid}:{}\r\n",
+                ics_local(trigger, off)
+            ));
+        } else {
+            // Wall-clock date of the next trigger, at the
+            // alarm's own hour/minute: the recurrence then
+            // tracks local time, not the UTC instant.
+            let (off, _) = crate::dst::effective_offset(city, trigger);
+            let date = civil_from_unix(trigger, off);
+            out.push_str(&format!(
+                "DTSTART;TZID={tzid}:{:04}{:02}{:02}T{:02}{:02}00\r\n",
+                date.year,
+                date.month,
+                date.day,
+                alarm.hour.min(23),
+                alarm.minute.min(59)
+            ));
+            if alarm.repeats() {
+                const BYDAY: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+                let days: Vec<&str> = BYDAY
+                    .iter()
+                    .zip(alarm.days.iter())
+                    .filter(|(_, on)| **on)
+                    .map(|(name, _)| *name)
+                    .collect();
+                out.push_str(&format!("RRULE:FREQ=WEEKLY;BYDAY={}\r\n", days.join(",")));
+            }
+        }
+        let label = if alarm.label.trim().is_empty() {
+            "Alarm".to_string()
+        } else {
+            alarm.label.clone()
+        };
+        out.push_str(&format!("SUMMARY:{}\r\n", ics_escape(&label)));
+        out.push_str("END:VEVENT\r\n");
+    }
+    out.push_str("END:VCALENDAR\r\n");
+    ics_fold(&out)
 }
 
 #[cfg(test)]
@@ -3442,5 +3630,41 @@ mod leap3_tests {
         assert!(!calendar.contains("VEVENT"));
         let calendar = alarms_ics(&[wake, once], DEMO_NOW, -300);
         assert_eq!(calendar.matches("BEGIN:VEVENT").count(), 2);
+    }
+
+    #[test]
+    fn alarm_ics_tz_wall_clock_and_folding() {
+        let ny = WORLD_CITIES.iter().find(|c| c.name == "New York").unwrap();
+        let mut wake = Alarm::new(7, "Wake", 7, 30);
+        wake.days = [false, true, true, true, true, true, false];
+        let ics = alarms_ics_tz(&[wake.clone()], DEMO_NOW, ny);
+        // VTIMEZONE with explicit observances from the DST
+        // engine: EST -0500 winter, EDT -0400 summer.
+        assert!(ics.contains("BEGIN:VTIMEZONE\r\n"), "{ics}");
+        assert!(ics.contains("TZID:Crabby-Clock/New-York\r\n"));
+        assert!(ics.contains("TZOFFSETTO:-0500\r\n"));
+        assert!(ics.contains("TZOFFSETTO:-0400\r\n"));
+        assert!(ics.contains("BEGIN:DAYLIGHT\r\n"));
+        // DTSTART is wall time with TZID, not UTC, so the
+        // weekly rule survives the March spring-forward.
+        assert!(
+            ics.contains("DTSTART;TZID=Crabby-Clock/New-York:20261216T073000\r\n"),
+            "{ics}"
+        );
+        assert!(ics.contains("RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\n"));
+        // Spring-forward onset: DTSTART 02:00 read at -0500.
+        assert!(ics.contains("DTSTART:20270314T020000\r\n"), "{ics}");
+        // No-DST city: single standard observance, no DAYLIGHT.
+        let tokyo = WORLD_CITIES.iter().find(|c| c.name == "Tokyo").unwrap();
+        let ics = alarms_ics_tz(&[wake], DEMO_NOW, tokyo);
+        assert!(ics.contains("TZOFFSETTO:+0900\r\n"));
+        assert!(!ics.contains("BEGIN:DAYLIGHT"));
+        // Long multi-byte labels fold at 75 octets on char
+        // boundaries and unfold back to the original line.
+        let long = Alarm::new(9, "réveil ".repeat(30), 6, 0);
+        let ics = alarm_ics(&long, DEMO_NOW, -300).unwrap();
+        assert!(ics.lines().all(|l| l.len() <= 75), "{ics}");
+        let unfolded = ics.replace("\r\n ", "");
+        assert!(unfolded.contains(&format!("SUMMARY:{}", "réveil ".repeat(30))));
     }
 }

@@ -139,6 +139,12 @@ impl PrintSettings {
         self.copies = copies.clamp(1, 99);
     }
 
+    /// Copies actually planned: the field is public, so a
+    /// forged u32::MAX must not expand into a giant plan.
+    fn effective_copies(&self) -> u32 {
+        self.copies.clamp(1, 99)
+    }
+
     /// Expand the range to zero-based page indexes in print
     /// order (duplicates removed, first occurrence wins).
     /// Errors are user-facing strings for the dialog.
@@ -169,7 +175,10 @@ impl PrintSettings {
                 if *page < page_count {
                     Ok(vec![*page])
                 } else {
-                    Err(format!("Current page {} is out of range", page + 1))
+                    Err(format!(
+                        "Current page {} is out of range",
+                        page.saturating_add(1)
+                    ))
                 }
             }
             PageRange::Custom(text) => parse_range(text, page_count),
@@ -197,14 +206,25 @@ impl PrintSettings {
         let (paper_w, paper_h) = self.paper_points_for(page_w, page_h);
         match self.scale {
             PrintScale::ActualSize => 1.0,
-            PrintScale::Custom(s) => s.clamp(0.1, 4.0),
+            // NaN clamp is NaN; a forged custom scale reads
+            // as actual size, finite scales clamp as before.
+            PrintScale::Custom(s) if s.is_finite() => s.clamp(0.1, 4.0),
+            PrintScale::Custom(_) => 1.0,
             PrintScale::FitToPage => {
-                if page_w <= 0.0 || page_h <= 0.0 {
+                if !page_w.is_finite() || !page_h.is_finite() || page_w <= 0.0 || page_h <= 0.0 {
                     return 1.0;
                 }
+                let margin_pt = if margin_pt.is_finite() {
+                    margin_pt.max(0.0)
+                } else {
+                    0.0
+                };
                 let avail_w = (paper_w - margin_pt * 2.0).max(10.0);
                 let avail_h = (paper_h - margin_pt * 2.0).max(10.0);
-                (avail_w / page_w).min(avail_h / page_h)
+                // Tiny page dims would give an astronomical
+                // scale; cap at the custom-scale ceiling's
+                // neighbourhood for the painter.
+                ((avail_w / page_w).min(avail_h / page_h)).clamp(0.01, 100.0)
             }
         }
     }
@@ -236,7 +256,7 @@ impl PrintSettings {
             2
         };
         let mut plan: Vec<SheetSide> = Vec::new();
-        let copies = self.copies.max(1);
+        let copies = self.effective_copies();
         if self.collate || copies == 1 {
             for copy in 0..copies {
                 for (i, side) in sides.iter().enumerate() {
@@ -288,6 +308,9 @@ impl PrintSettings {
         if let Err(e) = self.pages_to_print(page_count) {
             problems.push(e);
         }
+        if !(1..=99).contains(&self.copies) {
+            problems.push("Copies must be between 1 and 99".into());
+        }
         if self.layout == PrintLayout::Booklet && self.duplex == Duplex::OneSided {
             problems.push("Booklet layout needs duplex (two-sided) printing".into());
         }
@@ -315,8 +338,12 @@ impl PrintSettings {
             "{} page{} x {} cop{} on {} ({} sheet{})",
             pages,
             if pages == 1 { "" } else { "s" },
-            self.copies,
-            if self.copies == 1 { "y" } else { "ies" },
+            self.effective_copies(),
+            if self.effective_copies() == 1 {
+                "y"
+            } else {
+                "ies"
+            },
             self.paper.label(),
             sheets,
             if sheets == 1 { "" } else { "s" },
@@ -362,29 +389,37 @@ pub fn booklet_sides(pages: &[usize]) -> Vec<Vec<Option<usize>>> {
 }
 
 pub fn parse_range(text: &str, page_count: usize) -> Result<Vec<usize>, String> {
+    /// A range typed in a dialog is short; a flood of
+    /// repeated ranges must not make dedup quadratic or
+    /// error messages echo unbounded input.
+    const MAX_RANGE_TEXT: usize = 8192;
+    if text.len() > MAX_RANGE_TEXT {
+        return Err("Page range is too long".into());
+    }
     if text.trim().is_empty() {
         return Err("Enter pages like 1-3, 5".into());
     }
     let mut pages: Vec<usize> = Vec::new();
-    let push = |p: usize, pages: &mut Vec<usize>| {
-        if !pages.contains(&p) {
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |p: usize, pages: &mut Vec<usize>| {
+        if seen.insert(p) {
             pages.push(p);
         }
     };
     for part in text.split(',') {
         let part = part.trim();
         if part.is_empty() {
-            return Err(format!("Empty item in page range \"{text}\""));
+            return Err("Empty item in page range".into());
         }
         if let Some((a, b)) = part.split_once('-') {
             let a: usize = a
                 .trim()
                 .parse()
-                .map_err(|_| format!("Bad page number \"{}\"", a.trim()))?;
+                .map_err(|_| "Bad page number in range".to_string())?;
             let b: usize = b
                 .trim()
                 .parse()
-                .map_err(|_| format!("Bad page number \"{}\"", b.trim()))?;
+                .map_err(|_| "Bad page number in range".to_string())?;
             check_page(a, page_count)?;
             check_page(b, page_count)?;
             if a <= b {
@@ -399,7 +434,7 @@ pub fn parse_range(text: &str, page_count: usize) -> Result<Vec<usize>, String> 
         } else {
             let p: usize = part
                 .parse()
-                .map_err(|_| format!("Bad page number \"{part}\""))?;
+                .map_err(|_| "Bad page number in range".to_string())?;
             check_page(p, page_count)?;
             push(p - 1, &mut pages);
         }
@@ -526,5 +561,51 @@ mod tests {
         s.duplex = Duplex::ShortEdge;
         assert!(s.validate(8).is_empty());
         assert_eq!(s.sheet_count(8), 2);
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    #[test]
+    fn proof2_forged_copies_and_current_page() {
+        let mut s = PrintSettings::default();
+        s.copies = u32::MAX;
+        assert_eq!(s.job_plan(1).unwrap().len(), 99);
+        assert!(
+            s.validate(1).iter().any(|p| p.to_lowercase().contains("copies")),
+            "{:?}",
+            s.validate(1)
+        );
+        assert!(s.summary(1).contains("99 copies"), "{}", s.summary(1));
+        s.copies = 0;
+        assert!(s.validate(1).iter().any(|p| p.to_lowercase().contains("copies")));
+        let mut s = PrintSettings::default();
+        s.range = PageRange::Current(usize::MAX);
+        assert!(s.pages_to_print(3).is_err());
+    }
+    #[test]
+    fn proof2_range_flood_and_scale_sanitized() {
+        let flood = "1-1000,".repeat(10_000);
+        let err = parse_range(&flood, 1000).unwrap_err();
+        assert!(
+            err.len() < 200,
+            "error echoes unbounded input: {}",
+            err.len()
+        );
+        assert_eq!(parse_range("1-3,2,5-4", 10).unwrap(), vec![0, 1, 2, 4, 3]);
+        let mut s = PrintSettings::default();
+        s.scale = PrintScale::Custom(f32::NAN);
+        assert!((0.1..=4.0).contains(&s.scale_for(612.0, 792.0, 36.0)));
+        s.scale = PrintScale::FitToPage;
+        for (w, h, m) in [
+            (f32::NAN, 792.0, 36.0),
+            (612.0, f32::INFINITY, 36.0),
+            (612.0, 792.0, f32::NAN),
+            (1e-30, 1e-30, 0.0),
+        ] {
+            let v = s.scale_for(w, h, m);
+            assert!(v.is_finite() && v > 0.0, "{w} {h} {m} -> {v}");
+        }
     }
 }

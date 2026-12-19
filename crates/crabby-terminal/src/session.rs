@@ -18,6 +18,7 @@
 //! answered where the protocol has a reply channel.
 
 use crate::announce::{AnnounceCategory, Announcer, Politeness};
+use crate::bookmarks::BookmarkSet;
 use crate::color_scheme::Rgb;
 use crate::core::TermGrid;
 use crate::host_osc::{
@@ -25,7 +26,8 @@ use crate::host_osc::{
     NotificationAssembler, NotificationGate, Progress,
 };
 use crate::input::{
-    encode_focus, encode_mouse, InputModes, ModeEvent, ModeTracker, MouseEvent, SyncOutput,
+    encode_focus, encode_mouse, InputModes, ModeEvent, ModeTracker, MouseEvent, MouseTracking,
+    SyncOutput,
 };
 use crate::keyboard::{
     encode_modify_other_keys, encode_report, FunctionalKey, KeyEventType, KeyMods, KeyReport,
@@ -270,6 +272,9 @@ pub struct TabSession {
     notification_assembler: NotificationAssembler,
     notification_gate: NotificationGate,
     notifications: VecDeque<Notification>,
+    /// Scrollback bookmarks (absolute lines, re-anchored when
+    /// scrollback trims; see `bookmarks.rs`).
+    pub bookmarks: BookmarkSet,
 }
 
 impl TabSession {
@@ -365,6 +370,7 @@ impl TabSession {
             notification_assembler: NotificationAssembler::new(),
             notification_gate: NotificationGate::new(),
             notifications: VecDeque::new(),
+            bookmarks: BookmarkSet::new(),
         }
     }
 
@@ -767,6 +773,7 @@ impl TabSession {
             // drift by every evicted/cleared line and gutter
             // dots / jump-to-prompt land on the wrong text.
             self.shell.on_scrollback_trim(dropped_delta);
+            self.bookmarks.on_lines_dropped(dropped_delta);
         }
         if self.scroll_offset > 0 {
             let total_after = retained_after + self.grid.dropped_scrollback_lines();
@@ -938,7 +945,7 @@ impl TabSession {
     /// Correct the default dynamic colours (OSC 10/11 query
     /// answers) to the window's actual pane colours.
     pub fn set_default_colors(&mut self, foreground: Rgb, background: Rgb) {
-        self.host_colors = HostColors::new(foreground, background);
+        self.host_colors.set_defaults(foreground, background);
     }
 
     /// One-line input/host summary for status and diagnostics.
@@ -971,6 +978,91 @@ impl TabSession {
     /// DECSET 1004. False when it did not ask.
     pub fn send_focus(&mut self, focused: bool) -> bool {
         let Some(bytes) = encode_focus(&self.input_modes, focused) else {
+            return false;
+        };
+        self.queue_write(&bytes);
+        self.flush_write_queue();
+        true
+    }
+
+    /// Whether the program asked for mouse reports (DECSET
+    /// 1000/1002/1003). The window routes pointer events to
+    /// the program then, keeping Shift as the selection
+    /// bypass (the xterm convention).
+    pub fn wants_mouse(&self) -> bool {
+        self.input_modes.mouse_tracking != MouseTracking::Off
+    }
+
+    /// Whether wheel events should become cursor keys:
+    /// alternate screen + DECSET 1007, and no mouse tracking
+    /// (tracking wins when both are on, as in xterm).
+    pub fn wants_alternate_scroll(&self) -> bool {
+        self.input_modes.alternate_screen
+            && self.input_modes.alternate_scroll
+            && !self.wants_mouse()
+    }
+
+    /// Send `count` wheel-as-cursor-key presses (bounded by
+    /// the caller). Honours DECCKM application cursor mode.
+    pub fn send_wheel_keys(&mut self, down: bool, count: usize) {
+        let key = if down { Key::Down } else { Key::Up };
+        for _ in 0..count.min(64) {
+            if let Some(bytes) = encode_key(key, Modifiers::default(), &self.input_modes) {
+                self.queue_write(&bytes);
+            }
+        }
+        self.flush_write_queue();
+    }
+
+    /// Settings-panel notification switch: when off, queued
+    /// notifications are dropped at drain time (counted as
+    /// refused by the gate), never presented.
+    pub fn set_notifications_enabled(&mut self, enabled: bool) {
+        self.notification_gate.enabled = enabled;
+    }
+
+    pub fn notifications_enabled(&self) -> bool {
+        self.notification_gate.enabled
+    }
+
+    /// Next accessibility announcement due now, on this
+    /// session's own clock (the clock `feed_output` stamps
+    /// announcements with).
+    pub fn next_announcement(&mut self) -> Option<crate::announce::Announcement> {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        self.announcer.next(now_ms)
+    }
+
+    /// Key-release report for programs that negotiated kitty
+    /// event-type reporting (flag 0b00010). Legacy encoding
+    /// cannot express releases, so without the flag this
+    /// sends nothing and returns false — never a fake press.
+    pub fn send_key_release(&mut self, key: Key, mods: Modifiers) -> bool {
+        if mods.meta {
+            return false;
+        }
+        let flags = self.kitty.current();
+        if !flags.contains(KittyFlags::REPORT_EVENT_TYPES) {
+            return false;
+        }
+        let key_mods = KeyMods {
+            shift: mods.shift,
+            alt: mods.alt,
+            ctrl: mods.ctrl,
+            ..KeyMods::NONE
+        };
+        let codepoint = match key {
+            Key::Char(c) => c.to_ascii_lowercase() as u32,
+            Key::Space => ' ' as u32,
+            Key::Enter => FunctionalKey::Enter.codepoint(),
+            Key::Tab => FunctionalKey::Tab.codepoint(),
+            Key::Backspace => FunctionalKey::Backspace.codepoint(),
+            Key::Escape => FunctionalKey::Escape.codepoint(),
+            _ => return false,
+        };
+        let mut report = KeyReport::new(codepoint, key_mods);
+        report.event = KeyEventType::Release;
+        let Some(bytes) = encode_report(&report, flags) else {
             return false;
         };
         self.queue_write(&bytes);
@@ -1041,7 +1133,7 @@ impl TabSession {
             self.flush_write_queue();
             return true;
         }
-        let Some(bytes) = encode_key(key, mods) else {
+        let Some(bytes) = encode_key(key, mods, &self.input_modes) else {
             return false;
         };
         self.scroll_offset = 0;
@@ -1266,7 +1358,7 @@ impl BellScanner {
 
 /// xterm key encoding. `None` for keys the text path owns
 /// (plain/shifted characters and space) and unknown keys.
-fn encode_key(key: Key, mods: Modifiers) -> Option<Vec<u8>> {
+fn encode_key(key: Key, mods: Modifiers, modes: &InputModes) -> Option<Vec<u8>> {
     // xterm modifier parameter: 1 + shift(1) + alt(2) + ctrl(4).
     let modifier = 1 + mods.shift as u8 + 2 * mods.alt as u8 + 4 * mods.ctrl as u8;
     let modified = modifier > 1;
@@ -1297,6 +1389,15 @@ fn encode_key(key: Key, mods: Modifiers) -> Option<Vec<u8>> {
         Key::Tab if mods.shift => b"\x1b[Z".to_vec(),
         Key::Tab => alt_prefix(vec![b'\t']),
         Key::Escape => alt_prefix(vec![0x1b]),
+        // DECCKM application cursor mode: unmodified cursor
+        // keys use SS3 form (ESC O A); modified keys keep the
+        // CSI modifier form, as xterm does.
+        Key::Up if modes.cursor_keys_application && !modified => b"\x1bOA".to_vec(),
+        Key::Down if modes.cursor_keys_application && !modified => b"\x1bOB".to_vec(),
+        Key::Right if modes.cursor_keys_application && !modified => b"\x1bOC".to_vec(),
+        Key::Left if modes.cursor_keys_application && !modified => b"\x1bOD".to_vec(),
+        Key::Home if modes.cursor_keys_application && !modified => b"\x1bOH".to_vec(),
+        Key::End if modes.cursor_keys_application && !modified => b"\x1bOF".to_vec(),
         Key::Up => csi_final(b'A'),
         Key::Down => csi_final(b'B'),
         Key::Right => csi_final(b'C'),
@@ -2678,19 +2779,55 @@ mod tests {
             alt: true,
             ..Default::default()
         };
-        assert_eq!(encode_key(Key::Right, none).unwrap(), b"\x1b[C");
-        assert_eq!(encode_key(Key::Right, ctrl).unwrap(), b"\x1b[1;5C");
-        assert_eq!(encode_key(Key::Left, shift).unwrap(), b"\x1b[1;2D");
-        assert_eq!(encode_key(Key::Delete, alt).unwrap(), b"\x1b[3;3~");
-        assert_eq!(encode_key(Key::F(1), none).unwrap(), b"\x1bOP");
-        assert_eq!(encode_key(Key::F(1), shift).unwrap(), b"\x1b[1;2P");
-        assert_eq!(encode_key(Key::F(5), ctrl).unwrap(), b"\x1b[15;5~");
-        assert_eq!(encode_key(Key::Char('x'), alt).unwrap(), b"\x1bx");
-        assert_eq!(encode_key(Key::Enter, alt).unwrap(), b"\x1b\r");
-        assert_eq!(encode_key(Key::Char('@'), ctrl).unwrap(), vec![0]);
-        assert_eq!(encode_key(Key::Char('?'), ctrl).unwrap(), vec![0x7f]);
-        assert_eq!(encode_key(Key::Tab, shift).unwrap(), b"\x1b[Z");
-        assert!(encode_key(Key::Char('x'), none).is_none());
+        assert_eq!(
+            encode_key(Key::Right, none, &InputModes::new()).unwrap(),
+            b"\x1b[C"
+        );
+        assert_eq!(
+            encode_key(Key::Right, ctrl, &InputModes::new()).unwrap(),
+            b"\x1b[1;5C"
+        );
+        assert_eq!(
+            encode_key(Key::Left, shift, &InputModes::new()).unwrap(),
+            b"\x1b[1;2D"
+        );
+        assert_eq!(
+            encode_key(Key::Delete, alt, &InputModes::new()).unwrap(),
+            b"\x1b[3;3~"
+        );
+        assert_eq!(
+            encode_key(Key::F(1), none, &InputModes::new()).unwrap(),
+            b"\x1bOP"
+        );
+        assert_eq!(
+            encode_key(Key::F(1), shift, &InputModes::new()).unwrap(),
+            b"\x1b[1;2P"
+        );
+        assert_eq!(
+            encode_key(Key::F(5), ctrl, &InputModes::new()).unwrap(),
+            b"\x1b[15;5~"
+        );
+        assert_eq!(
+            encode_key(Key::Char('x'), alt, &InputModes::new()).unwrap(),
+            b"\x1bx"
+        );
+        assert_eq!(
+            encode_key(Key::Enter, alt, &InputModes::new()).unwrap(),
+            b"\x1b\r"
+        );
+        assert_eq!(
+            encode_key(Key::Char('@'), ctrl, &InputModes::new()).unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            encode_key(Key::Char('?'), ctrl, &InputModes::new()).unwrap(),
+            vec![0x7f]
+        );
+        assert_eq!(
+            encode_key(Key::Tab, shift, &InputModes::new()).unwrap(),
+            b"\x1b[Z"
+        );
+        assert!(encode_key(Key::Char('x'), none, &InputModes::new()).is_none());
         // Meta combos belong to the app, not the child.
         let mut tab = cleared_tab(20, 4);
         let meta = Modifiers {
@@ -2702,6 +2839,56 @@ mod tests {
         feed_lines(&mut tab, 0, 12);
         assert!(tab.send_key(Key::PageUp, shift));
         assert!(tab.scroll_offset > 0);
+    }
+
+    #[test]
+    fn decckm_mouse_focus_release_and_bookmark_wiring() {
+        let none = Modifiers::default();
+        // DECCKM: SS3 unmodified, CSI modified, CSI when off.
+        let mut modes = InputModes::new();
+        modes.cursor_keys_application = true;
+        assert_eq!(encode_key(Key::Up, none, &modes).unwrap(), b"\x1bOA");
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(encode_key(Key::Up, ctrl, &modes).unwrap(), b"\x1b[1;5A");
+        assert_eq!(
+            encode_key(Key::Up, none, &InputModes::new()).unwrap(),
+            b"\x1b[A"
+        );
+        let mut tab = cleared_tab(20, 4);
+        assert!(!tab.wants_mouse());
+        assert!(!tab.wants_alternate_scroll());
+        // Alternate scroll needs alt screen + 1007, no tracking.
+        tab.feed_output(b"\x1b[?1049h\x1b[?1007h");
+        assert!(tab.wants_alternate_scroll());
+        tab.feed_output(b"\x1b[?1000h");
+        assert!(tab.wants_mouse());
+        assert!(!tab.wants_alternate_scroll(), "tracking wins");
+        tab.feed_output(b"\x1b[?1000l\x1b[?1049l");
+        assert!(!tab.wants_alternate_scroll());
+        // Key release only under kitty event-type reporting.
+        assert!(!tab.send_key_release(Key::Char('a'), none));
+        tab.feed_output(b"\x1b[>2u");
+        assert!(tab.send_key_release(Key::Char('a'), none));
+        assert!(tab.send_key_release(Key::Enter, none));
+        tab.feed_output(b"\x1b[<u");
+        assert!(!tab.send_key_release(Key::Char('a'), none));
+        // Notifications switch reaches the gate.
+        tab.set_notifications_enabled(false);
+        assert!(!tab.notifications_enabled());
+        tab.feed_output(b"\x1b]9;muted\x07");
+        assert!(tab.drain_notifications(false, 10_000).is_empty());
+        tab.set_notifications_enabled(true);
+        // Bookmarks re-anchor when scrollback trims (ED 3).
+        feed_lines(&mut tab, 0, 12);
+        let total = tab.scrollback_len() + tab.rows();
+        tab.bookmarks.set(total - 1, "last");
+        tab.bookmarks.set(0, "first");
+        tab.feed_output(b"\x1b[3J");
+        assert!(tab.bookmarks.get(0).is_none() || tab.scrollback_len() == 0);
+        assert!(tab.bookmarks.len() <= 1, "trimmed bookmark dropped/shifted");
     }
 
     #[test]

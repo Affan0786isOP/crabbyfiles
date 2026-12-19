@@ -6,10 +6,17 @@
 //! filters) that returns values with their concrete paths.
 //!
 //! Subset honesty: YAML covers block/flow mappings and
-//! sequences, quoted and plain scalars and comments;
-//! anchors, aliases, tags and block scalars are refused
+//! sequences, quoted and plain scalars, comments, literal
+//! and folded block scalars (chomping and indentation
+//! indicators), anchors/aliases with merge keys, and core
+//! `!!str`/`!!int`/`!!float`/`!!bool`/`!!null`/`!!seq`/
+//! `!!map` tags. Alias expansion is charged against the
+//! node budget, so anchor-expansion ("billion laughs")
+//! documents are refused instead of allocating. Custom
+//! tags, directives and multi-document streams are refused
 //! with a clear error rather than misparsed. TOML covers
 //! key/value pairs, tables, array-of-tables, dotted keys,
+//! multiline basic/literal strings,
 //! inline tables, arrays and the scalar types (datetimes
 //! are preserved as strings). Object key order is preserved
 //! as written; duplicate keys are counted (JSON/YAML keep
@@ -468,17 +475,35 @@ struct YamlLine {
 
 fn yaml_lines(text: &str) -> Result<Vec<YamlLine>, String> {
     let mut lines = Vec::new();
+    let mut ended = false;
     for raw in text.lines() {
         if raw.contains('\t') {
             return Err("tabs are not supported in YAML indentation".into());
         }
         let without = strip_comment(raw);
         let trimmed = without.trim();
-        if trimmed.is_empty() || trimmed == "---" {
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "---" {
+            // A document marker is only a marker before any
+            // content. After content it starts a second
+            // document, which this single-value parser must
+            // refuse rather than silently merge.
+            if !lines.is_empty() || ended {
+                return Err("multiple YAML documents are not supported".into());
+            }
             continue;
         }
         if trimmed == "..." {
-            break;
+            ended = true;
+            continue;
+        }
+        if ended {
+            return Err("content after YAML document end".into());
+        }
+        if trimmed.starts_with('%') {
+            return Err("YAML directives are not supported".into());
         }
         let indent = without.len() - without.trim_start().len();
         lines.push(YamlLine {
@@ -492,41 +517,415 @@ fn yaml_lines(text: &str) -> Result<Vec<YamlLine>, String> {
     Ok(lines)
 }
 
-fn yaml_flow(text: &str, depth: usize) -> Result<DataValue, String> {
-    if depth > MAX_DATA_DEPTH {
-        return Err("YAML nested too deeply".into());
-    }
-    let trimmed = text.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('[') && trimmed.ends_with(']') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let mut items = Vec::new();
-        for part in split_flow(inner)? {
-            if !part.trim().is_empty() {
-                items.push(yaml_flow(&part, depth + 1)?);
+/// Is `text` a block-scalar header (`|`, `>`, with optional
+/// chomping `+`/`-` and indentation indicator `1`-`9`, in
+/// either order)? Returns (folded, chomping, indicator).
+fn block_scalar_header(text: &str) -> Option<(bool, char, Option<usize>)> {
+    let mut chars = text.chars();
+    let folded = match chars.next()? {
+        '|' => false,
+        '>' => true,
+        _ => return None,
+    };
+    let mut chomping = ' ';
+    let mut indicator = None;
+    for c in chars {
+        match c {
+            '+' | '-' if chomping == ' ' => chomping = c,
+            '1'..='9' if indicator.is_none() => {
+                indicator = Some(c as usize - '0' as usize);
             }
+            _ => return None,
         }
-        return Ok(DataValue::Arr(items));
     }
-    if trimmed.len() >= 2 && trimmed.starts_with('{') && trimmed.ends_with('}') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let mut pairs = Vec::new();
-        for part in split_flow(inner)? {
-            if part.trim().is_empty() {
+    Some((folded, chomping, indicator))
+}
+
+/// Rewrite YAML block scalars into double-quoted strings on
+/// the header line, consuming the indented raw lines that
+/// follow. Doing this before comment-stripping/trimming is
+/// what preserves `#`, tabs and blank lines inside literal
+/// content. A header is recognised only as the whole value
+/// of a mapping entry, a sequence item, or a bare document,
+/// optionally preceded by one anchor and/or one tag; a `|`
+/// inside a quoted or flow value is never a header because
+/// the value must match the header exactly.
+fn expand_yaml_block_scalars(text: &str) -> Result<String, String> {
+    let raw_lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < raw_lines.len() {
+        let raw = raw_lines[i];
+        let without_comment = strip_comment(raw);
+        let indent = without_comment.len() - without_comment.trim_start().len();
+        let content = without_comment.trim();
+        // Split "prefix value" where prefix is `key:`,
+        // `-`, `- key:`, or empty, and value may carry an
+        // anchor/tag before the header.
+        let (prefix, value) = if let Some(rest) = content.strip_prefix("- ") {
+            match split_key_value(rest) {
+                Some((k, v)) => (format!("- {k}:"), v),
+                None => ("-".to_string(), rest.trim().to_string()),
+            }
+        } else if content == "-" {
+            ("-".to_string(), String::new())
+        } else {
+            match split_key_value(content) {
+                Some((k, v)) => (format!("{k}:"), v),
+                None => (String::new(), content.to_string()),
+            }
+        };
+        let mut tokens: Vec<&str> = value.split_whitespace().collect();
+        let header = tokens.pop().unwrap_or("");
+        let decorations_ok = tokens.len() <= 2
+            && tokens
+                .iter()
+                .all(|t| t.starts_with('&') || t.starts_with('!'));
+        let Some((folded, chomping, indicator)) =
+            block_scalar_header(header).filter(|_| decorations_ok)
+        else {
+            out.push(raw.to_string());
+            i += 1;
+            continue;
+        };
+        // Collect following blank or more-indented lines.
+        let mut collected: Vec<&str> = Vec::new();
+        let mut j = i + 1;
+        while j < raw_lines.len() {
+            let line = raw_lines[j];
+            if line.trim().is_empty() {
+                collected.push(line);
+                j += 1;
                 continue;
             }
-            let (key, value) = split_key_value(&part)
-                .ok_or_else(|| "invalid YAML flow mapping entry".to_string())?;
-            pairs.push((yaml_key(&key)?, yaml_flow(&value, depth + 1)?));
+            let line_indent = line.len() - line.trim_start_matches(' ').len();
+            if line_indent > indent {
+                collected.push(line);
+                j += 1;
+            } else {
+                break;
+            }
         }
-        return Ok(DataValue::Obj(pairs));
+        // Trailing blank lines belong to chomping, not body.
+        let trailing_blanks = collected
+            .iter()
+            .rev()
+            .take_while(|l| l.trim().is_empty())
+            .count();
+        let body_lines = &collected[..collected.len() - trailing_blanks];
+        let content_indent = match indicator {
+            Some(d) => indent + d,
+            None => body_lines
+                .iter()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.len() - l.trim_start_matches(' ').len())
+                .next()
+                .unwrap_or(indent + 1),
+        };
+        if content_indent <= indent {
+            return Err("YAML block scalar indentation indicator too small".into());
+        }
+        let mut dedented: Vec<String> = Vec::new();
+        for line in body_lines {
+            if line.trim().is_empty() {
+                dedented.push(String::new());
+                continue;
+            }
+            let line_indent = line.len() - line.trim_start_matches(' ').len();
+            if line_indent < content_indent {
+                return Err("YAML block scalar line is under-indented".into());
+            }
+            dedented.push(line[content_indent..].to_string());
+        }
+        let mut scalar = if dedented.is_empty() {
+            String::new()
+        } else if folded {
+            let mut folded_text = String::new();
+            for (idx, line) in dedented.iter().enumerate() {
+                if idx == 0 {
+                    folded_text.push_str(line);
+                    continue;
+                }
+                let prev = &dedented[idx - 1];
+                let more_indented = line.starts_with(' ') || prev.starts_with(' ');
+                if prev.is_empty() && !line.is_empty() {
+                    // The blank line already emitted its
+                    // newline; a paragraph break is one
+                    // newline, not two.
+                } else if line.is_empty() || more_indented {
+                    folded_text.push('\n');
+                } else {
+                    folded_text.push(' ');
+                }
+                folded_text.push_str(line);
+            }
+            folded_text
+        } else {
+            dedented.join("\n")
+        };
+        match chomping {
+            '-' => {}
+            '+' => {
+                if !dedented.is_empty() {
+                    scalar.push('\n');
+                }
+                for _ in 0..trailing_blanks {
+                    scalar.push('\n');
+                }
+            }
+            _ => {
+                if !dedented.is_empty() {
+                    scalar.push('\n');
+                }
+            }
+        }
+        if scalar.len() > MAX_DATA_INPUT_BYTES {
+            return Err("YAML block scalar too large".into());
+        }
+        let mut quoted = String::new();
+        json_escape(&scalar, &mut quoted);
+        let mut rewritten = " ".repeat(indent);
+        if !prefix.is_empty() {
+            rewritten.push_str(&prefix);
+            rewritten.push(' ');
+        }
+        for token in &tokens {
+            rewritten.push_str(token);
+            rewritten.push(' ');
+        }
+        rewritten.push_str(&quoted);
+        out.push(rewritten);
+        i = j;
     }
-    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
-        return Ok(DataValue::Str(parse_quoted(trimmed)?));
+    Ok(out.join("\n"))
+}
+
+fn yaml_anchor_name(token: &str) -> Option<&str> {
+    let name = token.strip_prefix('&')?;
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        Some(name)
+    } else {
+        None
     }
-    if trimmed.starts_with(['&', '*', '!', '|', '>', '%']) {
-        return Err("YAML anchors/tags/block scalars are not supported".into());
+}
+
+fn yaml_alias_name(token: &str) -> Option<&str> {
+    let name = token.strip_prefix('*')?;
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        Some(name)
+    } else {
+        None
     }
-    Ok(plain_scalar(trimmed))
+}
+
+/// Apply a YAML core tag to an already-parsed value.
+/// Unknown and custom tags are refused: silently dropping
+/// a tag would misrepresent the document's meaning.
+fn yaml_apply_tag(tag: &str, value: DataValue) -> Result<DataValue, String> {
+    let scalar_text = |value: &DataValue| -> Option<String> {
+        match value {
+            DataValue::Str(s) => Some(s.clone()),
+            DataValue::Int(i) => Some(i.to_string()),
+            DataValue::Float(f) => Some(float_text(*f)),
+            DataValue::Bool(b) => Some(b.to_string()),
+            DataValue::Null => Some("null".to_string()),
+            _ => None,
+        }
+    };
+    match tag {
+        "!!str" => scalar_text(&value)
+            .map(DataValue::Str)
+            .ok_or_else(|| "YAML !!str on a collection".to_string()),
+        "!!int" => match &value {
+            DataValue::Int(_) => Ok(value),
+            DataValue::Str(s) => s
+                .trim()
+                .replace('_', "")
+                .parse::<i64>()
+                .map(DataValue::Int)
+                .map_err(|_| "YAML !!int value is not an integer".to_string()),
+            _ => Err("YAML !!int on a non-scalar".into()),
+        },
+        "!!float" => match &value {
+            DataValue::Float(_) => Ok(value),
+            DataValue::Int(i) => Ok(DataValue::Float(*i as f64)),
+            DataValue::Str(s) => {
+                let f: f64 = s
+                    .trim()
+                    .parse()
+                    .map_err(|_| "YAML !!float value is not a number".to_string())?;
+                if f.is_finite() {
+                    Ok(DataValue::Float(f))
+                } else {
+                    Err("YAML !!float value is not finite".into())
+                }
+            }
+            _ => Err("YAML !!float on a non-scalar".into()),
+        },
+        "!!bool" => match &value {
+            DataValue::Bool(_) => Ok(value),
+            DataValue::Str(s) => match s.trim() {
+                "true" | "True" | "TRUE" => Ok(DataValue::Bool(true)),
+                "false" | "False" | "FALSE" => Ok(DataValue::Bool(false)),
+                _ => Err("YAML !!bool value is not a boolean".into()),
+            },
+            _ => Err("YAML !!bool on a non-scalar".into()),
+        },
+        "!!null" => match &value {
+            DataValue::Null => Ok(value),
+            DataValue::Str(s) if matches!(s.trim(), "" | "~" | "null" | "Null" | "NULL") => {
+                Ok(DataValue::Null)
+            }
+            _ => Err("YAML !!null on a non-null value".into()),
+        },
+        "!!seq" => match value {
+            DataValue::Arr(_) => Ok(value),
+            _ => Err("YAML !!seq on a non-sequence".into()),
+        },
+        "!!map" => match value {
+            DataValue::Obj(_) => Ok(value),
+            _ => Err("YAML !!map on a non-mapping".into()),
+        },
+        _ => Err(format!("unsupported YAML tag {tag}")),
+    }
+}
+
+impl YamlParser {
+    /// Charge a clone (anchor store or alias expansion)
+    /// against the node budget. This is the billion-laughs
+    /// guard: nested anchors cannot expand past the same
+    /// node cap a plain document obeys.
+    fn charge_clone(&mut self, value: &DataValue) -> Result<(), String> {
+        self.clone_nodes = self
+            .clone_nodes
+            .checked_add(value.node_count())
+            .ok_or("YAML alias expansion too large")?;
+        if self.clone_nodes > MAX_DATA_NODES {
+            return Err("YAML alias expansion exceeds the node budget".into());
+        }
+        Ok(())
+    }
+
+    fn store_anchor(&mut self, name: &str, value: &DataValue) -> Result<(), String> {
+        if !self.anchors.contains_key(name) && self.anchors.len() >= 1_024 {
+            return Err("too many YAML anchors".into());
+        }
+        self.charge_clone(value)?;
+        self.anchors.insert(name.to_string(), value.clone());
+        Ok(())
+    }
+
+    /// Split leading `&anchor` / `!!tag` decorations from a
+    /// value. Returns (anchor, tag, rest); rest may be
+    /// empty when the value is a nested block.
+    fn decorations<'a>(
+        text: &'a str,
+    ) -> Result<(Option<&'a str>, Option<&'a str>, &'a str), String> {
+        let mut anchor = None;
+        let mut tag = None;
+        let mut rest = text.trim();
+        loop {
+            let first = rest.split_whitespace().next().unwrap_or("");
+            if let Some(name) = yaml_anchor_name(first) {
+                if anchor.is_some() {
+                    return Err("YAML value has two anchors".into());
+                }
+                anchor = Some(name);
+                rest = rest[first.len()..].trim_start();
+            } else if first.starts_with('!') && first.len() > 1 {
+                if tag.is_some() {
+                    return Err("YAML value has two tags".into());
+                }
+                tag = Some(first);
+                rest = rest[first.len()..].trim_start();
+            } else {
+                break;
+            }
+            if rest.is_empty() {
+                break;
+            }
+        }
+        Ok((anchor, tag, rest))
+    }
+
+    fn finish_decorated(
+        &mut self,
+        anchor: Option<&str>,
+        tag: Option<&str>,
+        value: DataValue,
+    ) -> Result<DataValue, String> {
+        let value = match tag {
+            Some(tag) => yaml_apply_tag(tag, value)?,
+            None => value,
+        };
+        if let Some(name) = anchor {
+            self.store_anchor(name, &value)?;
+        }
+        Ok(value)
+    }
+
+    fn flow(&mut self, text: &str, depth: usize) -> Result<DataValue, String> {
+        if depth > MAX_DATA_DEPTH {
+            return Err("YAML nested too deeply".into());
+        }
+        let (anchor, tag, trimmed) = Self::decorations(text)?;
+        if trimmed.is_empty() && (anchor.is_some() || tag.is_some()) {
+            return Err("YAML anchor/tag without a value".into());
+        }
+        if let Some(name) = yaml_alias_name(trimmed) {
+            if anchor.is_some() {
+                return Err("YAML alias cannot carry an anchor".into());
+            }
+            let value = self
+                .anchors
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("unknown YAML alias *{name}"))?;
+            self.charge_clone(&value)?;
+            return self.finish_decorated(None, tag, value);
+        }
+        if trimmed.len() >= 2 && trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let mut items = Vec::new();
+            for part in split_flow(inner)? {
+                if !part.trim().is_empty() {
+                    items.push(self.flow(&part, depth + 1)?);
+                }
+            }
+            return self.finish_decorated(anchor, tag, DataValue::Arr(items));
+        }
+        if trimmed.len() >= 2 && trimmed.starts_with('{') && trimmed.ends_with('}') {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let mut pairs = Vec::new();
+            for part in split_flow(inner)? {
+                if part.trim().is_empty() {
+                    continue;
+                }
+                let (key, value) = split_key_value(&part)
+                    .ok_or_else(|| "invalid YAML flow mapping entry".to_string())?;
+                pairs.push((yaml_key(&key)?, self.flow(&value, depth + 1)?));
+            }
+            return self.finish_decorated(anchor, tag, DataValue::Obj(pairs));
+        }
+        let value = if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+            DataValue::Str(parse_quoted(trimmed)?)
+        } else if trimmed.starts_with(['&', '*', '!', '|', '>', '%']) {
+            return Err(
+                "unsupported YAML value (bad anchor/alias/tag or block scalar header)".into(),
+            );
+        } else {
+            plain_scalar(trimmed)
+        };
+        self.finish_decorated(anchor, tag, value)
+    }
 }
 
 fn split_flow(inner: &str) -> Result<Vec<String>, String> {
@@ -613,6 +1012,8 @@ struct YamlParser {
     lines: Vec<YamlLine>,
     at: usize,
     duplicates: usize,
+    anchors: HashMap<String, DataValue>,
+    clone_nodes: usize,
 }
 
 impl YamlParser {
@@ -631,7 +1032,8 @@ impl YamlParser {
         } else if split_key_value(&line.content).is_some() {
             self.mapping(line.indent, depth)
         } else {
-            let value = yaml_flow(&line.content, depth)?;
+            let content = line.content.clone();
+            let value = self.flow(&content, depth)?;
             self.at += 1;
             Ok(value)
         }
@@ -658,18 +1060,33 @@ impl YamlParser {
                 let virtual_indent = indent + 2;
                 let mut pairs: Vec<Option<(String, DataValue)>> = Vec::new();
                 let mut seen: HashMap<String, usize> = HashMap::new();
-                self.mapping_entry(&rest, virtual_indent, depth + 1, &mut pairs, &mut seen)?;
+                let mut merged = std::collections::HashSet::new();
+                self.mapping_entry(
+                    &rest,
+                    virtual_indent,
+                    depth + 1,
+                    &mut pairs,
+                    &mut seen,
+                    &mut merged,
+                )?;
                 while let Some(next) = self.lines.get(self.at) {
                     if next.indent != virtual_indent || split_key_value(&next.content).is_none() {
                         break;
                     }
                     let content = next.content.clone();
                     self.at += 1;
-                    self.mapping_entry(&content, virtual_indent, depth + 1, &mut pairs, &mut seen)?;
+                    self.mapping_entry(
+                        &content,
+                        virtual_indent,
+                        depth + 1,
+                        &mut pairs,
+                        &mut seen,
+                        &mut merged,
+                    )?;
                 }
                 items.push(DataValue::Obj(pairs.into_iter().flatten().collect()));
             } else {
-                items.push(yaml_flow(&rest, depth + 1)?);
+                items.push(self.sequence_item_value(&rest, indent, depth)?);
             }
             if items.len() > MAX_DATA_NODES {
                 return Err("YAML sequence too large".into());
@@ -681,15 +1098,41 @@ impl YamlParser {
     fn mapping(&mut self, indent: usize, depth: usize) -> Result<DataValue, String> {
         let mut pairs: Vec<Option<(String, DataValue)>> = Vec::new();
         let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut merged = std::collections::HashSet::new();
         while let Some(line) = self.lines.get(self.at) {
             if line.indent != indent || split_key_value(&line.content).is_none() {
                 break;
             }
             let content = line.content.clone();
             self.at += 1;
-            self.mapping_entry(&content, indent, depth, &mut pairs, &mut seen)?;
+            self.mapping_entry(&content, indent, depth, &mut pairs, &mut seen, &mut merged)?;
         }
         Ok(DataValue::Obj(pairs.into_iter().flatten().collect()))
+    }
+
+    /// A sequence item that is not an inline mapping: a
+    /// flow/scalar value, an alias, or decorations alone
+    /// (`- &anchor`) over a nested block.
+    fn sequence_item_value(
+        &mut self,
+        rest: &str,
+        indent: usize,
+        depth: usize,
+    ) -> Result<DataValue, String> {
+        let (anchor, tag, value_text) = Self::decorations(rest)?;
+        if value_text.is_empty() && (anchor.is_some() || tag.is_some()) {
+            let next_indent = self
+                .lines
+                .get(self.at)
+                .map(|l| l.indent)
+                .unwrap_or(indent + 1);
+            if next_indent <= indent {
+                return Err("YAML anchor/tag without a value".into());
+            }
+            let value = self.block(next_indent, depth + 1)?;
+            return self.finish_decorated(anchor, tag, value);
+        }
+        self.flow(rest, depth + 1)
     }
 
     fn mapping_entry(
@@ -699,11 +1142,15 @@ impl YamlParser {
         depth: usize,
         pairs: &mut Vec<Option<(String, DataValue)>>,
         seen: &mut HashMap<String, usize>,
+        merged: &mut std::collections::HashSet<String>,
     ) -> Result<(), String> {
         let (key, value_text) = split_key_value(content).ok_or("invalid YAML mapping entry")?;
         let key = yaml_key(&key)?;
-        let value = if value_text.is_empty() {
-            match self.lines.get(self.at) {
+        let (anchor, tag, bare_value) = Self::decorations(&value_text)?;
+        let value = if bare_value.is_empty() {
+            // Empty value, or decorations alone over a nested
+            // block (`key: &anchor` then indented mapping).
+            let nested = match self.lines.get(self.at) {
                 Some(next) if next.indent > indent => self.block(next.indent, depth + 1)?,
                 Some(next)
                     if next.indent == indent
@@ -713,14 +1160,55 @@ impl YamlParser {
                     self.sequence(indent, depth + 1)?
                 }
                 _ => DataValue::Null,
+            };
+            if anchor.is_some() || tag.is_some() {
+                if nested == DataValue::Null && tag != Some("!!null") {
+                    // `key: &a` with nothing under it anchors
+                    // null in YAML; that is well-defined.
+                }
+                self.finish_decorated(anchor, tag, nested)?
+            } else {
+                nested
             }
         } else {
-            yaml_flow(&value_text, depth + 1)?
+            self.flow(&value_text, depth + 1)?
         };
+        if key == "<<" {
+            // Merge key: earlier sources win, explicit keys
+            // (before or after) win over merged ones, and a
+            // merged key later overridden explicitly is not a
+            // duplicate.
+            let sources = match value {
+                DataValue::Obj(pairs) => vec![pairs],
+                DataValue::Arr(items) => {
+                    let mut sources = Vec::new();
+                    for item in items {
+                        match item {
+                            DataValue::Obj(pairs) => sources.push(pairs),
+                            _ => return Err("YAML merge source is not a mapping".into()),
+                        }
+                    }
+                    sources
+                }
+                _ => return Err("YAML merge value is not a mapping".into()),
+            };
+            for source in sources {
+                for (merged_key, merged_value) in source {
+                    if !seen.contains_key(&merged_key) {
+                        seen.insert(merged_key.clone(), pairs.len());
+                        merged.insert(merged_key.clone());
+                        pairs.push(Some((merged_key, merged_value)));
+                    }
+                }
+            }
+            return Ok(());
+        }
         // Index map + tombstone: O(1) duplicate handling
         // instead of rescanning all prior pairs per key.
         if let Some(&old) = seen.get(&key) {
-            self.duplicates += 1;
+            if !merged.remove(&key) {
+                self.duplicates += 1;
+            }
             pairs[old] = None;
         }
         seen.insert(key.clone(), pairs.len());
@@ -731,7 +1219,8 @@ impl YamlParser {
 
 pub fn parse_yaml(text: &str) -> Result<ParseOutcome, String> {
     check_input(text)?;
-    let lines = yaml_lines(text)?;
+    let expanded = expand_yaml_block_scalars(text)?;
+    let lines = yaml_lines(&expanded)?;
     if lines.is_empty() {
         return outcome(DataValue::Null, 0);
     }
@@ -739,6 +1228,8 @@ pub fn parse_yaml(text: &str) -> Result<ParseOutcome, String> {
         lines,
         at: 0,
         duplicates: 0,
+        anchors: HashMap::new(),
+        clone_nodes: 0,
     };
     let base = parser.lines[0].indent;
     let value = parser.block(base, 0)?;
@@ -750,14 +1241,200 @@ pub fn parse_yaml(text: &str) -> Result<ParseOutcome, String> {
 
 // ------------------------------------------------------------------- TOML
 
+/// Parse the body of a TOML multiline basic string
+/// (between the triple-quote delimiters): a newline right
+/// after the opening delimiter is trimmed, escapes work as
+/// in a basic string, and a backslash at end of line trims
+/// all following whitespace including newlines.
+fn toml_multiline_basic(body: &str) -> Result<String, String> {
+    let body = body
+        .strip_prefix("\r\n")
+        .or_else(|| body.strip_prefix('\n'))
+        .unwrap_or(body);
+    let mut out = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        // Line-ending backslash: only whitespace may follow
+        // it on the line, then all whitespace is skipped.
+        let mut lookahead = chars.clone();
+        while matches!(lookahead.peek(), Some(' ' | '\t')) {
+            lookahead.next();
+        }
+        if matches!(lookahead.peek(), Some('\n' | '\r')) {
+            while matches!(lookahead.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+                lookahead.next();
+            }
+            chars = lookahead;
+            continue;
+        }
+        let esc = chars.next().ok_or("unterminated TOML escape")?;
+        match esc {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'b' => out.push('\u{0008}'),
+            't' => out.push('\t'),
+            'n' => out.push('\n'),
+            'f' => out.push('\u{000C}'),
+            'r' => out.push('\r'),
+            'e' => out.push('\u{001B}'),
+            'u' | 'U' => {
+                let digits = if esc == 'u' { 4 } else { 8 };
+                let mut value = 0u32;
+                for _ in 0..digits {
+                    let d = chars
+                        .next()
+                        .and_then(|c| c.to_digit(16))
+                        .ok_or("invalid TOML unicode escape")?;
+                    value = value * 16 + d;
+                }
+                out.push(char::from_u32(value).ok_or("invalid TOML unicode escape")?);
+            }
+            _ => return Err("invalid TOML escape".into()),
+        }
+        if out.len() > MAX_DATA_INPUT_BYTES {
+            return Err("TOML string too long".into());
+        }
+    }
+    Ok(out)
+}
+
+/// Rewrite TOML multiline strings (triple-double-quote
+/// basic and triple-single-quote literal) into single-line
+/// basic strings, so the line-oriented parser below never
+/// has to join lines inside a string (which would corrupt
+/// its whitespace and `#` characters). The scan respects
+/// single-line strings and comments, so delimiters inside
+/// them are untouched.
+fn expand_toml_multiline(text: &str) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        if rest.starts_with("\"\"\"") || rest.starts_with("'''") {
+            let basic = rest.starts_with("\"\"\"");
+            let delim = if basic { "\"\"\"" } else { "'''" };
+            // Content may contain one or two quote chars;
+            // the first run of three closes.
+            let after = &rest[3..];
+            let mut close = None;
+            let mut scan = 0usize;
+            while scan < after.len() {
+                if basic && after[scan..].starts_with('\\') {
+                    // An escaped quote cannot start the closer.
+                    scan += 1 + after[scan + 1..].chars().next().map_or(0, char::len_utf8);
+                    continue;
+                }
+                if after[scan..].starts_with(delim) {
+                    close = Some(scan);
+                    break;
+                }
+                scan += after[scan..].chars().next().map_or(1, char::len_utf8);
+            }
+            let Some(close) = close else {
+                return Err("unterminated TOML multiline string".into());
+            };
+            let body = &after[..close];
+            // Quotes right after the closer (up to two) are
+            // content quotes, per TOML's quoting rules.
+            let mut extra = 0usize;
+            while extra < 2
+                && after[close + 3 + extra..].starts_with(if basic { '"' } else { '\'' })
+            {
+                extra += 1;
+            }
+            let value = if basic {
+                let mut body_owned = body.to_string();
+                for _ in 0..extra {
+                    body_owned.push('"');
+                }
+                toml_multiline_basic(&body_owned)?
+            } else {
+                let body = body
+                    .strip_prefix("\r\n")
+                    .or_else(|| body.strip_prefix('\n'))
+                    .unwrap_or(body);
+                let mut value = body.to_string();
+                for _ in 0..extra {
+                    value.push('\'');
+                }
+                value
+            };
+            json_escape(&value, &mut out);
+            i += 3 + close + 3 + extra;
+            continue;
+        }
+        let c = rest.chars().next().expect("non-empty rest");
+        match c {
+            '"' | '\'' => {
+                // Copy a single-line string verbatim.
+                let quote = c;
+                out.push(c);
+                i += c.len_utf8();
+                let mut closed = false;
+                while i < bytes.len() {
+                    let ch = text[i..].chars().next().expect("in bounds");
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    if quote == '"' && ch == '\\' {
+                        if let Some(next) = text[i..].chars().next() {
+                            out.push(next);
+                            i += next.len_utf8();
+                        }
+                    } else if ch == quote {
+                        closed = true;
+                        break;
+                    } else if ch == '\n' {
+                        break;
+                    }
+                }
+                if !closed {
+                    return Err("unterminated TOML string".into());
+                }
+            }
+            '#' => {
+                // Comment: copy to end of line untouched.
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    let ch = text[i..].chars().next().expect("in bounds");
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            _ => {
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn toml_value(text: &str, depth: usize) -> Result<DataValue, String> {
     if depth > MAX_DATA_DEPTH {
         return Err("TOML nested too deeply".into());
     }
     let trimmed = text.trim();
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
-        if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
-            return Err("TOML multiline strings are not supported".into());
+        // Multiline strings normally arrive already rewritten
+        // by expand_toml_multiline; handle a closed one here
+        // too so toml_value is correct standalone.
+        if (trimmed.starts_with("\"\"\"") && trimmed.ends_with("\"\"\"") && trimmed.len() >= 6)
+            || (trimmed.starts_with("'''") && trimmed.ends_with("'''") && trimmed.len() >= 6)
+        {
+            let basic = trimmed.starts_with("\"\"\"");
+            let body = &trimmed[3..trimmed.len() - 3];
+            return Ok(DataValue::Str(if basic {
+                toml_multiline_basic(body)?
+            } else {
+                body.strip_prefix("\r\n")
+                    .or_else(|| body.strip_prefix('\n'))
+                    .unwrap_or(body)
+                    .to_string()
+            }));
         }
         // Literal strings have no escapes.
         if trimmed.starts_with('\'') {
@@ -975,6 +1652,8 @@ fn toml_table<'a>(
 
 pub fn parse_toml(text: &str) -> Result<ParseOutcome, String> {
     check_input(text)?;
+    let expanded = expand_toml_multiline(text)?;
+    let text = expanded.as_str();
     let mut root: Vec<(String, DataValue)> = Vec::new();
     let mut current_path: Vec<String> = Vec::new();
     // Multi-line arrays/inline tables are joined until
@@ -1956,10 +2635,140 @@ mod tests {
     }
 
     #[test]
-    fn yaml_refuses_anchors_and_tabs() {
-        assert!(parse_yaml("a: &anchor 1\nb: *anchor\n").is_err());
+    fn yaml_refuses_tabs_and_unknown_alias() {
+        assert!(parse_yaml("a: *missing\n").is_err());
         assert!(parse_yaml("a:\n\tb: 1\n").is_err());
-        assert!(parse_yaml("a: |\n  block\n").is_err());
+        // Multi-document streams and directives refuse
+        // instead of silently merging documents.
+        assert!(parse_yaml("a: 1\n---\nb: 2\n").is_err());
+        assert!(parse_yaml("%YAML 1.2\n---\na: 1\n").is_err());
+        assert!(parse_yaml("a: 1\n...\nb: 2\n").is_err());
+        assert!(parse_yaml("---\na: 1\n...\n").is_ok());
+    }
+
+    #[test]
+    fn yaml_block_scalars_literal_folded_chomping() {
+        let parsed = parse_yaml(
+            "literal: |\n  line one\n  # not a comment\n\n  line two\nfolded: >\n  word one\n  word two\n\n  new para\nstrip: |-\n  no trailing\nkeep: |+\n  kept\n\n\nnext: 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.value.get("literal"),
+            Some(&DataValue::Str(
+                "line one\n# not a comment\n\nline two\n".into()
+            ))
+        );
+        assert_eq!(
+            parsed.value.get("folded"),
+            Some(&DataValue::Str("word one word two\nnew para\n".into()))
+        );
+        assert_eq!(
+            parsed.value.get("strip"),
+            Some(&DataValue::Str("no trailing".into()))
+        );
+        assert_eq!(
+            parsed.value.get("keep"),
+            Some(&DataValue::Str("kept\n\n\n".into()))
+        );
+        assert_eq!(parsed.value.get("next"), Some(&DataValue::Int(1)));
+        // Indentation indicator + sequence item + anchor.
+        let parsed = parse_yaml("- &a |2\n   indented\n- *a\n").unwrap();
+        assert_eq!(
+            parsed.value,
+            DataValue::Arr(vec![
+                DataValue::Str(" indented\n".into()),
+                DataValue::Str(" indented\n".into()),
+            ])
+        );
+        // A pipe inside a quoted value is not a header.
+        let parsed = parse_yaml("a: \"|\"\n").unwrap();
+        assert_eq!(parsed.value.get("a"), Some(&DataValue::Str("|".into())));
+    }
+
+    #[test]
+    fn yaml_anchors_aliases_merge_and_tags() {
+        let parsed = parse_yaml(
+            "defaults: &defaults\n  retries: 3\n  mode: fast\njob:\n  <<: *defaults\n  mode: slow\ncopy: *defaults\nlist: [&x 1, *x]\ntyped: !!str 42\nnum: !!int \"7\"\n",
+        )
+        .unwrap();
+        let job = parsed.value.get("job").unwrap();
+        assert_eq!(job.get("retries"), Some(&DataValue::Int(3)));
+        // Explicit key wins over the merged one.
+        assert_eq!(job.get("mode"), Some(&DataValue::Str("slow".into())));
+        assert_eq!(parsed.duplicate_keys, 0);
+        assert_eq!(parsed.value.get("copy"), parsed.value.get("defaults"));
+        assert_eq!(
+            parsed.value.get("list"),
+            Some(&DataValue::Arr(vec![DataValue::Int(1), DataValue::Int(1)]))
+        );
+        assert_eq!(
+            parsed.value.get("typed"),
+            Some(&DataValue::Str("42".into()))
+        );
+        assert_eq!(parsed.value.get("num"), Some(&DataValue::Int(7)));
+        // Merge from a sequence of mappings: earlier wins.
+        let parsed =
+            parse_yaml("a: &a {x: 1, y: 1}\nb: &b {y: 2, z: 2}\nc:\n  <<: [*a, *b]\n").unwrap();
+        let c = parsed.value.get("c").unwrap();
+        assert_eq!(c.get("y"), Some(&DataValue::Int(1)));
+        assert_eq!(c.get("z"), Some(&DataValue::Int(2)));
+        // Custom tags refuse rather than being dropped.
+        assert!(parse_yaml("a: !custom 1\n").is_err());
+        assert!(parse_yaml("a: !!set {x: null}\n").is_err());
+        // Anchor redefinition: later value wins for aliases.
+        let parsed = parse_yaml("a: &v 1\nb: &v 2\nc: *v\n").unwrap();
+        assert_eq!(parsed.value.get("c"), Some(&DataValue::Int(2)));
+    }
+
+    #[test]
+    fn yaml_alias_expansion_is_budgeted() {
+        // Billion-laughs shape: each level aliases the
+        // previous nine times. The clone budget must refuse
+        // it instead of allocating the expansion.
+        let mut doc =
+            String::from("a: &a [\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\"]\n");
+        let names = ["b", "c", "d", "e", "f", "g", "h"];
+        let mut prev = "a";
+        for name in names {
+            doc.push_str(&format!(
+                "{name}: &{name} [{p},{p},{p},{p},{p},{p},{p},{p},{p}]\n",
+                p = format!("*{prev}")
+            ));
+            prev = name;
+        }
+        assert!(parse_yaml(&doc).is_err());
+    }
+
+    #[test]
+    fn toml_multiline_strings() {
+        let parsed = parse_toml(
+            "basic = \"\"\"\nfirst line\nsecond # not a comment\n\"\"\"\nliteral = '''\nraw \\n stays\n'''\njoined = \"\"\"one \\\n   two\"\"\"\narr = [\"\"\"x\ny\"\"\", 'z']\nquoted = \"a \\\"\\\"\\\" b\"\n# comment with ''' inside\nplain = 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.value.get("basic"),
+            Some(&DataValue::Str(
+                "first line\nsecond # not a comment\n".into()
+            ))
+        );
+        assert_eq!(
+            parsed.value.get("literal"),
+            Some(&DataValue::Str("raw \\n stays\n".into()))
+        );
+        assert_eq!(
+            parsed.value.get("joined"),
+            Some(&DataValue::Str("one two".into()))
+        );
+        assert_eq!(
+            parsed.value.get("arr"),
+            Some(&DataValue::Arr(vec![
+                DataValue::Str("x\ny".into()),
+                DataValue::Str("z".into()),
+            ]))
+        );
+        assert_eq!(parsed.value.get("plain"), Some(&DataValue::Int(1)));
+        assert!(parse_toml("a = \"\"\"unterminated\n").is_err());
+        assert!(parse_toml("a = '''unterminated\n").is_err());
     }
 
     #[test]

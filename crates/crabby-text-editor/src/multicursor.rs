@@ -108,6 +108,32 @@ impl MultiCursor {
         self.sync(doc);
     }
 
+    /// Restore a saved selection set (session restore):
+    /// offsets clamp to char boundaries inside the current
+    /// text and overlaps merge, so a set saved against a
+    /// since-changed file degrades safely instead of pointing
+    /// outside the document. Returns the restored count.
+    pub fn restore(
+        &mut self,
+        doc: &mut Document,
+        selections: &[(usize, usize)],
+        primary: usize,
+    ) -> usize {
+        if selections.is_empty() {
+            self.reseed(doc);
+            return self.count();
+        }
+        self.sels = selections
+            .iter()
+            .map(|&(anchor, head)| Selection { anchor, head })
+            .collect();
+        self.goal_cols = vec![None; self.sels.len()];
+        self.primary = primary.min(self.sels.len() - 1);
+        self.normalize(doc);
+        self.sync(doc);
+        self.count()
+    }
+
     /// Re-seed from the document after an outside action (click,
     /// find jump, undo) moved the single cursor.
     pub fn reseed(&mut self, doc: &Document) {
@@ -259,9 +285,10 @@ impl MultiCursor {
     /// is selected, else add the next occurrence of the selected
     /// text (wrapping) as a new selection. Occurrences overlapping
     /// an existing selection are skipped, so `"aa"` in `"aaa"` has
-    /// no second occurrence to add. Returns false when every
-    /// occurrence is already selected, and for a multi-line
-    /// selection (occurrence search is single-line only).
+    /// no second occurrence to add. Multi-line selections work:
+    /// the needle may span lines, and overlapping candidates are
+    /// skipped the same way. Returns false when every occurrence
+    /// is already selected.
     pub fn add_next_occurrence(&mut self, doc: &mut Document) -> bool {
         let p = self.primary();
         if p.is_empty() {
@@ -279,7 +306,7 @@ impl MultiCursor {
         }
         let (s, e) = p.range();
         let needle = doc.text[s..e].to_string();
-        if needle.is_empty() || needle.contains('\n') {
+        if needle.is_empty() {
             return false;
         }
         let taken: Vec<(usize, usize)> = self.sels.iter().map(|s| s.range()).collect();
@@ -318,8 +345,8 @@ impl MultiCursor {
     /// selection (or word under cursor), replacing any existing
     /// cursor set; the original selection stays primary.
     /// Occurrences are non-overlapping, left to right; adjacent
-    /// occurrences stay separate selections. A multi-line
-    /// selection is left untouched. Returns the total count.
+    /// occurrences stay separate selections. The selection may
+    /// span lines. Returns the total count.
     pub fn select_all_occurrences(&mut self, doc: &mut Document) -> usize {
         let p = self.primary();
         if p.is_empty() {
@@ -334,7 +361,7 @@ impl MultiCursor {
         }
         let (s, e) = self.primary().range();
         let needle = doc.text[s..e].to_string();
-        if needle.is_empty() || needle.contains('\n') {
+        if needle.is_empty() {
             return self.count();
         }
         let mut sels = Vec::new();
@@ -373,6 +400,40 @@ impl MultiCursor {
             EditKind::Other
         };
         self.edit_all(doc, kind, |_, _| text.to_string());
+    }
+
+    /// Enter at every cursor: newline plus each cursor line's
+    /// indent (and one extra level after `{`/`[`/`(`/`:`),
+    /// mirroring single-cursor `Document::insert_newline` per
+    /// cursor instead of inserting a bare newline. Indents are
+    /// read from the pre-edit text, so cursors on later lines
+    /// are not shifted by earlier cursors' newlines. One undo
+    /// step; selections are replaced like typing.
+    pub fn insert_newline(&mut self, doc: &mut Document) {
+        let replacements: Vec<String> = self
+            .sels
+            .iter()
+            .map(|sel| {
+                let start = sel.range().0;
+                let (line, _) = doc.line_col(start);
+                let (line_start, _) = doc.line_range(line);
+                let line_text = doc.line_text(line);
+                let indent: String = line_text
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
+                let before = &line_text[..start - line_start];
+                let extra = if before.trim_end().ends_with(['{', '[', '(', ':']) {
+                    "    "
+                } else {
+                    ""
+                };
+                format!("\n{indent}{extra}")
+            })
+            .collect();
+        self.edit_all(doc, EditKind::Other, |i, _| {
+            replacements.get(i).cloned().unwrap_or_else(|| "\n".into())
+        });
     }
 
     /// Backspace at every cursor: delete the selection, or the char
@@ -444,11 +505,11 @@ impl MultiCursor {
         self.sync(doc);
     }
 
-    /// Move every cursor left/right by one char, collapsing
-    /// selections to their edge first (like single-cursor arrows).
-    /// Extending a head into a neighbouring selection merges the
-    /// two; collapsing two selections onto one caret merges them.
-    /// Movement is char-wise, not grapheme-cluster-wise.
+    /// Move every cursor left/right by one grapheme cluster,
+    /// collapsing selections to their edge first (like
+    /// single-cursor arrows). Extending a head into a
+    /// neighbouring selection merges the two; collapsing two
+    /// selections onto one caret merges them.
     pub fn move_horizontal(&mut self, doc: &mut Document, delta: isize, extend: bool) {
         for sel in &mut self.sels {
             if extend {
@@ -996,6 +1057,74 @@ mod tests {
         d.multi_move_vertical(1, false);
         assert_eq!(d.multi.count(), 2);
     }
+
+    #[test]
+    fn restore_clamps_saved_selections_to_current_text() {
+        // Saved against a longer file: offsets clamp to char
+        // boundaries inside the current text, overlaps merge,
+        // primary identity is kept.
+        let mut d = doc("éé x");
+        let mut mc = MultiCursor::from_doc(&d);
+        let n = mc.restore(&mut d, &[(0, 2), (4, 999), (5, 5)], 2);
+        assert_eq!(n, 2);
+        // The caret inside the clamped selection is absorbed
+        // into it, and that merged selection stays primary.
+        assert_eq!(mc.primary().range(), (4, 6));
+        assert_eq!(d.cursor, 6);
+        for sel in mc.selections() {
+            assert!(d.text.is_char_boundary(sel.anchor));
+            assert!(d.text.is_char_boundary(sel.head));
+        }
+        // Empty set reseeds from the document caret.
+        assert_eq!(mc.restore(&mut d, &[], 0), 1);
+    }
+
+    #[test]
+    fn multiline_occurrences_add_and_select_all() {
+        // A selection spanning lines is a valid needle now.
+        let mut d = doc("ab\ncd\nxx\nab\ncd\nxx\nab\ncd\n");
+        d.move_to(0, false);
+        d.move_to(5, true); // "ab\ncd"
+        let mut mc = MultiCursor::from_doc(&d);
+        assert!(mc.add_next_occurrence(&mut d));
+        assert_eq!(mc.count(), 2);
+        assert!(mc.add_next_occurrence(&mut d));
+        assert_eq!(mc.count(), 3);
+        assert!(!mc.add_next_occurrence(&mut d));
+        mc.insert(&mut d, "Z");
+        assert_eq!(d.text, "Z\nxx\nZ\nxx\nZ\n");
+        assert!(d.undo());
+        // Select-all with a multi-line needle, non-overlapping.
+        let mut d = doc("a\na\na\na\n");
+        d.move_to(0, false);
+        d.move_to(3, true); // "a\na"
+        let mut mc = MultiCursor::from_doc(&d);
+        assert_eq!(mc.select_all_occurrences(&mut d), 2);
+        // Overlapping candidate ("a\na" at offset 2) is skipped,
+        // exactly like single-line needles.
+        let ranges: Vec<_> = mc.selections().iter().map(|s| s.range()).collect();
+        assert_eq!(ranges, vec![(0, 3), (4, 7)]);
+    }
+
+    #[test]
+    fn enter_copies_indent_at_every_cursor() {
+        let mut d = doc("fn a() {\n    x\n}\nif y:\n        z\n");
+        d.move_to(8, false); // after "{"
+        assert_eq!(d.add_caret_at(14), 2); // after "x" (indented line)
+        d.multi_insert_newline();
+        // Cursor 1: newline + extra level after "{".
+        // Cursor 2: newline + its line's 4-space indent.
+        assert_eq!(d.text, "fn a() {\n    \n    x\n    \n}\nif y:\n        z\n");
+        assert_eq!(d.multi.count(), 2);
+        // One undo step for both newlines.
+        assert!(d.undo());
+        assert_eq!(d.text, "fn a() {\n    x\n}\nif y:\n        z\n");
+        // Single-cursor Enter still auto-indents.
+        let mut d = doc("    x");
+        d.move_to(5, false);
+        d.multi_insert_newline();
+        assert_eq!(d.text, "    x\n    ");
+    }
 }
 
 impl Document {
@@ -1029,6 +1158,16 @@ impl Document {
             self.with_multi(|mc, doc| mc.insert(doc, text));
         } else {
             self.insert(text);
+        }
+    }
+
+    /// Enter: auto-indent newline at every cursor when multi,
+    /// else the single-cursor path.
+    pub fn multi_insert_newline(&mut self) {
+        if self.multi.is_multi() {
+            self.with_multi(|mc, doc| mc.insert_newline(doc));
+        } else {
+            self.insert_newline();
         }
     }
 

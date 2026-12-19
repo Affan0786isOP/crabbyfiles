@@ -1764,16 +1764,16 @@ impl Canvas {
     /// normalized by the centre alpha (like `sharpen`), so
     /// stored RGB in transparent pixels cannot emboss opaque
     /// neighbours; alpha is preserved and fully transparent
-    /// pixels stay transparent black. Destructive-only: it is
-    /// a neighbourhood effect with no adjustment-layer form.
+    /// pixels stay transparent black. Also available
+    /// non-destructively as `Adjustment::Emboss`.
     pub fn emboss(&mut self) {
         self.luma_kernel([[-2, -1, 0], [-1, 0, 1], [0, 1, 2]], 128.0);
     }
 
     /// Edge detect: Sobel gradient magnitude over luma as a
     /// grayscale image (flat areas go black, edges brighten).
-    /// Same premultiplied/alpha rules as [`Canvas::emboss`];
-    /// destructive-only.
+    /// Same premultiplied/alpha rules as [`Canvas::emboss`].
+    /// Also `Adjustment::EdgeDetect`.
     pub fn edge_detect(&mut self) {
         let (w, h) = (self.width as i32, self.height as i32);
         if w == 0 || h == 0 {
@@ -1864,7 +1864,7 @@ impl Canvas {
     /// neighbours and edges fade alpha instead of darkening.
     /// Unlike the fixed 3x3 box `blur`, the radius is real:
     /// sigma 4 spreads a hard edge over roughly 25 pixels.
-    /// Destructive-only neighbourhood effect.
+    /// Also `Adjustment::GaussianBlur`.
     pub fn gaussian_blur(&mut self, sigma: f32) {
         if !sigma.is_finite() || self.width == 0 || self.height == 0 {
             return;
@@ -1933,7 +1933,7 @@ impl Canvas {
     /// median of its neighbourhood, which removes salt-and-
     /// pepper noise and stray specks while keeping hard
     /// edges sharp (unlike blur). A pixel whose median alpha
-    /// is 0 becomes transparent black. Destructive-only.
+    /// is 0 becomes transparent black. Also `Adjustment::Median`.
     pub fn median_filter(&mut self, radius: u32) {
         let radius = radius.clamp(1, 3) as i32;
         let (w, h) = (self.width as i32, self.height as i32);
@@ -2062,7 +2062,7 @@ impl Canvas {
     /// premultiplied average colour, like `blur`'s averaging,
     /// so transparent pixels' stored RGB cannot tint a tile.
     /// A fully transparent tile stays transparent black.
-    /// Destructive-only neighbourhood effect.
+    /// Also `Adjustment::Pixelate`.
     pub fn pixelate(&mut self, block: u32) {
         let block = block.clamp(2, 256);
         let (w, h) = (self.width, self.height);

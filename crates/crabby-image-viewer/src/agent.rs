@@ -45,6 +45,8 @@ use crate::color::{color_info, ColorInfo};
 use crate::edit::EditStack;
 use crate::exif::{format_name, parse_exif_fields, Fields};
 use crate::gallery::{scan_gallery, Gallery};
+use crate::hostile::{audit_image, AuditReport};
+use crate::library::{PhotoEntry, PhotoLibrary};
 use crate::metadata::{
     embed_xmp, iptc_metadata, strip_metadata, xmp_metadata, EmbedReport, IptcMetadata, StripReport,
     XmpMetadata,
@@ -490,6 +492,41 @@ impl AgentApi {
         })
     }
 
+    /// Strict structural audit of one image (container walks,
+    /// CRCs, declared-vs-actual sizes; see [`crate::hostile`]).
+    /// Findings can reveal metadata presence, so this shares
+    /// the EXIF grant and audit trail; the report carries
+    /// finding codes/messages, never pixels or field values.
+    pub fn audit_image(&mut self, index: Option<usize>, now: i64) -> Result<AuditReport, String> {
+        let (_, path, name) = self.sensitive_path("audit_image", index, now)?;
+        let data = match safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file") {
+            Ok(data) => data,
+            Err(e) => {
+                self.log(
+                    now,
+                    "audit_image",
+                    format!("audit of {name:?} failed"),
+                    false,
+                    "read-only",
+                );
+                return Err(format!("cannot read {}: {e}", path.display()));
+            }
+        };
+        let report = audit_image(&data);
+        self.log(
+            now,
+            "audit_image",
+            format!(
+                "audited {name:?}: {} error(s), {} warning(s)",
+                report.error_count(),
+                report.warning_count()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(report)
+    }
+
     pub fn view_state(&self) -> Result<ViewState, String> {
         self.read_gate()?;
         Ok(ViewState {
@@ -700,11 +737,53 @@ impl AgentApi {
         ensure_export_dir(&base).map_err(|e| format!("export folder: {e}"))
     }
 
-    /// Batch-export the gallery (all photos, or duplicate
-    /// keepers only) into `crabby-export/` beside the photos.
-    /// Always-confirm; writes new files only, originals and
-    /// edit sidecars untouched. Favorites scope needs the GUI
-    /// library model and is refused here, honestly.
+    /// Gallery paths marked favorite in the folder's
+    /// `.crabby-library` sidecar (the GUI's curation file).
+    /// Missing sidecar = no favorites; present-but-corrupt or
+    /// symlinked = error, mirroring the GUI's no-clobber rule.
+    fn favorite_paths(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        let Some(base) = self
+            .gallery
+            .paths
+            .first()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        else {
+            return Ok(Vec::new());
+        };
+        let sidecar = base.join(".crabby-library");
+        let text = match safeio::read_text_bounded_nofollow(
+            &sidecar,
+            safeio::MAX_LIBRARY_SIDECAR_BYTES,
+            "library sidecar",
+        ) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("library sidecar unreadable: {e}")),
+        };
+        let mut library = PhotoLibrary::new();
+        for path in &self.gallery.paths {
+            library.insert(PhotoEntry::new(path.clone(), 0));
+        }
+        library
+            .apply_sidecar_checked(&text)
+            .map_err(|e| format!("library sidecar corrupt: {e}"))?;
+        Ok(library
+            .photos()
+            .iter()
+            .filter(|e| e.favorite)
+            .map(|e| e.path.clone())
+            .collect())
+    }
+
+    /// Batch-export the gallery (all photos, duplicate
+    /// keepers, or favorites) into `crabby-export/` beside the
+    /// photos. Always-confirm; writes new files only,
+    /// originals and edit sidecars untouched. Favorites come
+    /// from the same `.crabby-library` sidecar the GUI writes
+    /// (bounded no-follow read, checked apply); a corrupt
+    /// sidecar refuses rather than exporting an empty guess,
+    /// and no favorites is a named refusal, not a silent
+    /// zero-file success.
     pub fn batch_export(
         &mut self,
         settings: BatchSettings,
@@ -712,16 +791,35 @@ impl AgentApi {
         now: i64,
     ) -> Result<BatchReport, String> {
         self.always_confirm_gate("batch_export", confirmed, now)?;
-        if settings.scope == BatchScope::Favorites {
-            self.log(
-                now,
-                "batch_export",
-                "refused: favorites scope needs the GUI library".into(),
-                false,
-                "no state changed",
-            );
-            return Err("favorites scope is not available to agents (GUI library only)".into());
-        }
+        let favorite_paths = if settings.scope == BatchScope::Favorites {
+            match self.favorite_paths() {
+                Ok(paths) if !paths.is_empty() => Some(paths),
+                Ok(_) => {
+                    self.log(
+                        now,
+                        "batch_export",
+                        "refused: no favorite photos in the library sidecar".into(),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(
+                        "batch export: no favorite photos (mark favorites in the GUI first)".into(),
+                    );
+                }
+                Err(e) => {
+                    self.log(
+                        now,
+                        "batch_export",
+                        format!("refused: {e}"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         let dir = match self.export_dir() {
             Ok(dir) => dir,
             Err(e) => {
@@ -735,7 +833,9 @@ impl AgentApi {
                 return Err(e);
             }
         };
-        let paths: Vec<std::path::PathBuf> = if settings.scope == BatchScope::Keepers {
+        let paths: Vec<std::path::PathBuf> = if let Some(favorites) = favorite_paths {
+            favorites
+        } else if settings.scope == BatchScope::Keepers {
             let scan = scan_paths(&self.gallery.paths, DEFAULT_MAX_DISTANCE);
             let non = scan.non_keepers();
             self.gallery
@@ -1066,6 +1166,13 @@ impl AgentApi {
                 exif_reason.clone(),
             ),
             info(
+                "audit_image",
+                "Strict structural audit findings for one image (audited; needs EXIF grant, never pixels)",
+                p.can_read_exif,
+                false,
+                exif_reason.clone(),
+            ),
+            info(
                 "next_image",
                 "Advance to the next image (wraps)",
                 p.can_control,
@@ -1134,7 +1241,7 @@ impl AgentApi {
             ),
             info(
                 "batch_export",
-                "Batch-export gallery photos (all or duplicate keepers) to a crabby-export subfolder; new files only, originals untouched",
+                "Batch-export gallery photos (all, duplicate keepers, or favorites from .crabby-library) to a crabby-export subfolder; new files only, originals untouched",
                 p.can_control,
                 true,
                 if p.can_control {
@@ -1197,6 +1304,24 @@ impl AgentApi {
             info(
                 "edit_image",
                 "Apply a non-destructive edit (crop/turns/flips/adjustments) via the .crabbyedit sidecar; original never modified",
+                p.can_control,
+                true,
+                if p.can_control {
+                    "allowed with explicit confirmation on every call".into()
+                } else {
+                    control_reason.clone()
+                },
+            ),
+            info(
+                "current_edit",
+                "Read the current non-destructive edit stack for one image",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "restore_edit",
+                "Undo an agent edit by restoring the previous .crabbyedit sidecar text exactly",
                 p.can_control,
                 true,
                 if p.can_control {
@@ -2165,14 +2290,58 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("a.png")).unwrap(), png(1));
         let sheet = api.contact_sheet(settings, true, now).unwrap();
         assert!(sheet.exists());
-        // Favorites scope is an honest refusal.
+        // Favorites scope reads the GUI's .crabby-library
+        // sidecar: none marked yet is a named refusal; marking
+        // a.png exports exactly it; a corrupt sidecar refuses.
         let fav = BatchSettings {
             scope: BatchScope::Favorites,
             ..settings
         };
         assert!(api.batch_export(fav, true, now).is_err());
+        std::fs::write(
+            dir.join(".crabby-library"),
+            format!(
+                "crabby-library 1\nphoto\t{}\t1\t5\n",
+                dir.join("a.png").display()
+            ),
+        )
+        .unwrap();
+        let report = api.batch_export(fav, true, now).unwrap();
+        assert_eq!(
+            report.written.len(),
+            1,
+            "favorites only: {:?}",
+            report.failures
+        );
+        assert!(report.written[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("a"));
+        std::fs::write(
+            dir.join(".crabby-library"),
+            "crabby-library 1\nfuture\trecord\n",
+        )
+        .unwrap();
+        assert!(api.batch_export(fav, true, now).is_err());
+        std::fs::remove_file(dir.join(".crabby-library")).unwrap();
+        // audit_image shares the EXIF grant and is catalogued
+        // with current_edit/restore_edit.
+        let report = api.audit_image(Some(0), now).unwrap();
+        assert_eq!(report.format, "PNG");
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "audit_image" && e.ok));
         let actions = api.actions();
-        for name in ["find_duplicates", "batch_export", "contact_sheet"] {
+        for name in [
+            "find_duplicates",
+            "batch_export",
+            "contact_sheet",
+            "audit_image",
+            "current_edit",
+            "restore_edit",
+        ] {
             assert!(
                 actions.iter().any(|a| a.name == name && a.allowed),
                 "{name}"

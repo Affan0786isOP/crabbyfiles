@@ -16,6 +16,7 @@
 //!   crabby-image-viewer [photo-or-folder ...]
 //!   crabby-image-viewer --demo
 //!   crabby-image-viewer --info photo.jpg     (print EXIF, exit)
+//!   crabby-image-viewer --audit photo.jpg    (structural audit, exit 1 on errors)
 //!   crabby-image-viewer --list folder        (print gallery, exit)
 //!
 //! Headless screenshot QA (same pattern as crabby-shell):
@@ -5820,7 +5821,7 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
         {
             match key {
                 Key::Up | Key::Down => {
-                    let delta = if key == Key::Up { 11 } else { 1 };
+                    let delta = if key == Key::Up { EDIT_SLIDERS - 1 } else { 1 };
                     app.edit_focus = (app.edit_focus + delta) % EDIT_SLIDERS;
                     let id = format!("edit-slider:{}", app.edit_focus);
                     if !app.a11y.focus(&id) {
@@ -5987,15 +5988,7 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
                 }
             }
             ',' | '.' if !app.edit_open => {
-                let delta: i64 = if c == '.' { 1 } else { -1 };
-                app.settings.interval_secs = (app.settings.interval_secs as i64 + delta)
-                    .clamp(MIN_INTERVAL_SECS as i64, MAX_INTERVAL_SECS as i64)
-                    as u64;
-                if app.slideshow {
-                    app.slide_deadline =
-                        Instant::now() + Duration::from_secs(app.settings.interval_secs);
-                }
-                app.persist_slideshow_settings();
+                app.adjust_slide_interval(if c == '.' { 1 } else { -1 });
                 app.status = format!(
                     "Slideshow {} \u{b7} ,/. interval, L loop, S shuffle",
                     app.settings.label()
@@ -6093,6 +6086,7 @@ struct Args {
     view: String,
     size: (u32, u32),
     info: Option<PathBuf>,
+    audit: Option<PathBuf>,
     list: Option<PathBuf>,
     duplicates: Option<PathBuf>,
     batch_export: Option<PathBuf>,
@@ -6115,6 +6109,7 @@ fn parse_args() -> Args {
         view: std::env::var("CRABBY_IMAGE_VIEW").unwrap_or_else(|_| "viewer".into()),
         size: (1280, 800),
         info: None,
+        audit: None,
         list: None,
         duplicates: None,
         batch_export: None,
@@ -6145,6 +6140,7 @@ fn parse_args() -> Args {
                 }
             }
             "--info" => args.info = it.next().map(PathBuf::from),
+            "--audit" => args.audit = it.next().map(PathBuf::from),
             "--list" => args.list = it.next().map(PathBuf::from),
             "--duplicates" => args.duplicates = it.next().map(PathBuf::from),
             "--batch-export" => args.batch_export = it.next().map(PathBuf::from),
@@ -6152,7 +6148,7 @@ fn parse_args() -> Args {
             "--recent" => args.recent = true,
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n       crabby-image-viewer --duplicates folder\n       crabby-image-viewer --batch-export folder\n       crabby-image-viewer --contact-sheet folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll/+/- zoom, drag pan, double-click fit/100%, arrows pan when zoomed (navigate when fit),\nG gallery, A albums (search/filter), D library tools (duplicates/batch/contact sheet), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow play/pause, Esc stop,\nC pin/unpin A/B compare, ,/. slideshow interval, L loop, S shuffle, P pause/replay animation, ;/' step animation frames,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --audit photo.jpg\n       crabby-image-viewer --list folder\n       crabby-image-viewer --duplicates folder\n       crabby-image-viewer --batch-export folder\n       crabby-image-viewer --contact-sheet folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll/+/- zoom, drag pan, double-click fit/100%, arrows pan when zoomed (navigate when fit),\nG gallery, A albums (search/filter), D library tools (duplicates/batch/contact sheet), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow play/pause, Esc stop,\nC pin/unpin A/B compare, ,/. slideshow interval, L loop, S shuffle, P pause/replay animation, ;/' step animation frames,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -6626,6 +6622,30 @@ fn main() {
                 }
                 for (label, value) in fields {
                     println!("{label}: {value}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-image-viewer: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(path) = &args.audit {
+        match safeio::read_bounded(path, safeio::MAX_IMAGE_BYTES, "image file") {
+            Ok(data) => {
+                let report = crabby_image_viewer::audit_image(&data);
+                println!("{}: {}", path.display(), report.summary());
+                for finding in &report.findings {
+                    println!(
+                        "  [{}] {}: {}",
+                        finding.severity.label(),
+                        finding.code,
+                        finding.message
+                    );
+                }
+                if report.has_errors() {
+                    std::process::exit(1);
                 }
             }
             Err(e) => {

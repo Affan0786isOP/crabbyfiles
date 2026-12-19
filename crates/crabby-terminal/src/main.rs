@@ -14,7 +14,9 @@
 //!       Alt+R regex, Esc closes) · Ctrl+Shift+L cycle theme ·
 //!       Ctrl+Shift+U reopen closed tab · Ctrl+Shift+D duplicate
 //!       tab · Ctrl+Shift+R rename tab (double-click tab too) ·
-//!       Ctrl+Shift+O copy last command output · Ctrl+Shift+E
+//!       Ctrl+Shift+B bookmark line · Ctrl+Shift+] / [ jump
+//!       bookmarks · Ctrl+Shift+O copy last command output ·
+//!       Ctrl+Shift+E
 //!       export transcript to the tab's directory ·
 //!       Shift+PageUp/Down scrollback · wheel scrolls.
 //!       Alt+Shift+= split right · Alt+Shift+- split down ·
@@ -84,7 +86,13 @@ use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome::{self as suite, HitMeta, Hits};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
+use crabby_terminal::color_scheme::{load_scheme, ColorScheme, Rgb};
 use crabby_terminal::i18n::{tr, trf, Locale};
+use crabby_terminal::input::{MouseButtonKind, MouseEvent, MouseEventKind};
+use crabby_terminal::keybindings::{
+    default_bindings, load_overrides, lookup, Action as BindAction, Binding, Chord as BindChord,
+    Key as BindKey, Modifiers as BindModifiers,
+};
 use crabby_terminal::links::{find_links, link_at, LinkKind};
 use crabby_terminal::panes::{PaneDirection, PaneFocus, SplitLayout, SplitOrientation};
 use crabby_terminal::persistence::{
@@ -323,6 +331,34 @@ struct App {
     /// the overflow buttons page by a screenful.
     tab_page: usize,
     quit: bool,
+    /// Live keybinding table: defaults plus user overrides
+    /// from the config file (keybindings.rs `load_overrides`).
+    bindings: Vec<Binding>,
+    /// Pane color scheme (color_scheme.rs `load_scheme`);
+    /// default until a scheme file is loaded.
+    scheme: ColorScheme,
+    /// A user scheme file was loaded (pane paints with it;
+    /// without one the theme's built-in pane tint stays).
+    scheme_loaded: bool,
+    /// Settings-panel switches, persisted in the session file.
+    cursor_blink: bool,
+    notifications_enabled: bool,
+    /// Window focus (platform `Event::Focus`); gates focus
+    /// reporting (DECSET 1004) and notification presentation.
+    window_focused: bool,
+    /// Pane a mouse press was reported to the program in, so
+    /// motion/release keep reporting there (and selection
+    /// does not also start). Shift bypasses reporting.
+    mouse_report_pane: Option<PaneId>,
+    /// IME preedit (composition) text shown underlined at
+    /// the focused pane's cursor; commit arrives as Text.
+    preedit: Option<String>,
+    /// Latest accessibility announcement drained from a
+    /// pane's announcer, published as a live status semantic.
+    announcement: Option<String>,
+    /// Last pointer shape (OSC 22) seen per focused pane, so
+    /// a change is announced once in the status bar.
+    pointer_shape_seen: Option<String>,
 }
 
 impl App {
@@ -375,6 +411,16 @@ impl App {
             tab_scroll_anchor: 0,
             tab_page: 1,
             quit: false,
+            bindings: default_bindings(),
+            scheme: ColorScheme::default(),
+            scheme_loaded: false,
+            cursor_blink: true,
+            notifications_enabled: true,
+            window_focused: true,
+            mouse_report_pane: None,
+            preedit: None,
+            announcement: None,
+            pointer_shape_seen: None,
         };
         app.open_tab(initial, 100, 30);
         app
@@ -1026,6 +1072,28 @@ impl App {
             "settings-font-increase" => self.set_font_size(self.font_size + 1.0),
             "settings-font-reset" => self.set_font_size(FONT_SIZE),
             "settings-theme-cycle" => self.cycle_theme(),
+            "settings-cursor-blink" => {
+                self.cursor_blink = !self.cursor_blink;
+                self.blink_on = true;
+                self.session_save_pending = true;
+                self.notice = Some(format!(
+                    "Cursor blink {}",
+                    if self.cursor_blink { "on" } else { "off" }
+                ));
+            }
+            "settings-notifications" => {
+                self.notifications_enabled = !self.notifications_enabled;
+                self.session_save_pending = true;
+                self.sync_pane_settings();
+                self.notice = Some(format!(
+                    "Program notifications {}",
+                    if self.notifications_enabled {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ));
+            }
             _ => {}
         }
     }
@@ -1220,6 +1288,218 @@ impl App {
             _ => self.tabs.active_mut(),
         }
     }
+    /// Which pane currently has keyboard focus.
+    fn focused_pane(&self) -> PaneId {
+        match &self.split {
+            Some((layout, _)) if layout.focus == PaneFocus::Secondary => PaneId::Secondary,
+            _ => PaneId::Primary,
+        }
+    }
+
+    /// Focus reporting (DECSET 1004): tell the previously
+    /// focused pane it lost focus and the newly focused one
+    /// it gained it. Only panes whose program asked hear
+    /// anything (`send_focus` is a no-op otherwise), and
+    /// only while the window itself is focused.
+    fn report_focus_change(&mut self, before: PaneId) {
+        let after = self.focused_pane();
+        if before == after || !self.window_focused {
+            return;
+        }
+        match before {
+            PaneId::Primary => {
+                if let Some(tab) = self.tabs.active_mut() {
+                    tab.send_focus(false);
+                }
+            }
+            PaneId::Secondary => {
+                if let Some((_, session)) = &mut self.split {
+                    session.send_focus(false);
+                }
+            }
+        }
+        if let Some(tab) = self.focused_mut() {
+            tab.send_focus(true);
+        }
+    }
+
+    /// Run one keybinding action. Every shortcut the binding
+    /// table names lands here, whether the chord came from
+    /// the defaults or a user override file, so rebinding
+    /// cannot drift from behaviour. Paste is handled by the
+    /// loop (it owns the window/clipboard); CloseTab sets
+    /// `quit` when the last tab closes.
+    fn dispatch_action(&mut self, action: BindAction, cols: usize, rows: usize) {
+        match action {
+            BindAction::NewTab => {
+                self.open_tab(ProfileKind::default_for(Os::current()), cols, rows);
+            }
+            BindAction::CloseTab => {
+                if !self.close_tab(self.tabs.active_index()) {
+                    self.quit = true;
+                }
+            }
+            BindAction::NextTab => self.tabs.cycle(1),
+            BindAction::PrevTab => self.tabs.cycle(-1),
+            BindAction::JumpTab(n) => {
+                if (1..=9).contains(&n) {
+                    self.tabs.activate(n as usize - 1);
+                }
+            }
+            BindAction::ReopenClosedTab => self.reopen_closed_tab(cols, rows),
+            BindAction::DuplicateTab => self.duplicate_tab(cols, rows),
+            BindAction::RenameTab => self.open_rename(),
+            BindAction::Find => {
+                self.find_open = !self.find_open;
+                if self.find_open {
+                    self.refresh_find(true);
+                }
+            }
+            BindAction::CycleTheme => self.cycle_theme(),
+            BindAction::CopyLastCommandOutput => self.copy_last_command_output(),
+            BindAction::ExportTranscript => self.export_transcript(),
+            BindAction::Copy => {
+                if !copy_selection(self) {
+                    self.notice = Some(
+                        "Nothing selected \u{b7} drag over text or double-click a word".into(),
+                    );
+                }
+            }
+            BindAction::Paste => {}
+            BindAction::FontIncrease => self.set_font_size(self.font_size + 1.0),
+            BindAction::FontDecrease => self.set_font_size(self.font_size - 1.0),
+            BindAction::FontReset => self.set_font_size(FONT_SIZE),
+            BindAction::Settings => self.settings_open = !self.settings_open,
+            BindAction::ClosePane => self.close_split(),
+            BindAction::PrevPrompt => self.jump_prompt(false),
+            BindAction::NextPrompt => self.jump_prompt(true),
+            BindAction::ScrollPageUp => {
+                if let Some(tab) = self.focused_mut() {
+                    let page = tab.rows() as isize;
+                    tab.scroll_by(page);
+                }
+            }
+            BindAction::ScrollPageDown => {
+                if let Some(tab) = self.focused_mut() {
+                    let page = tab.rows() as isize;
+                    tab.scroll_by(-page);
+                }
+            }
+            BindAction::SplitRight => self.toggle_split(SplitOrientation::SideBySide, cols, rows),
+            BindAction::SplitDown => self.toggle_split(SplitOrientation::Stacked, cols, rows),
+            BindAction::ToggleBookmark => self.toggle_bookmark(),
+            BindAction::NextBookmark => self.jump_bookmark(true),
+            BindAction::PrevBookmark => self.jump_bookmark(false),
+        }
+    }
+
+    /// Ctrl+Up/Down shell-integration prompt jump.
+    fn jump_prompt(&mut self, forward: bool) {
+        if let Some(tab) = self.focused_mut() {
+            let top = tab.top_line();
+            let target = if forward {
+                tab.shell.next_prompt(top)
+            } else {
+                tab.shell
+                    .prev_prompt(top + tab.rows())
+                    .filter(|&p| p < top + tab.rows())
+                    .or_else(|| tab.shell.prev_prompt(top + 1))
+            };
+            if let Some(line) = target {
+                tab.reveal_line(line);
+            }
+        }
+    }
+
+    /// Bookmark the focused pane's top visible line (the
+    /// cursor line when live), or remove that bookmark.
+    fn toggle_bookmark(&mut self) {
+        let Some(tab) = self.focused_mut() else {
+            return;
+        };
+        let line = if tab.scroll_offset == 0 {
+            tab.scrollback_len() + tab.cursor().1
+        } else {
+            tab.top_line()
+        };
+        let label = tab
+            .visible_line(tab.scroll_offset, line - tab.top_line())
+            .map(|cells| cells.iter().map(|c| c.ch).collect::<String>())
+            .unwrap_or_default();
+        let existed = tab.bookmarks.contains(line);
+        match tab.bookmarks.toggle(line, label.trim()) {
+            Some(_) => {
+                self.notice = Some(format!(
+                    "Bookmarked line {} \u{b7} Ctrl+Shift+] / [ jumps ({} total)",
+                    line + 1,
+                    tab.bookmarks.len()
+                ));
+            }
+            None if existed => {
+                self.notice = Some(format!(
+                    "Bookmark removed (line {}) \u{b7} {} left",
+                    line + 1,
+                    tab.bookmarks.len()
+                ));
+            }
+            None => {
+                self.notice = Some("Bookmark limit reached for this tab".into());
+            }
+        }
+    }
+
+    /// Jump to the next/previous bookmark, wrapping.
+    fn jump_bookmark(&mut self, forward: bool) {
+        let Some(tab) = self.focused_mut() else {
+            return;
+        };
+        if tab.bookmarks.is_empty() {
+            self.notice = Some("No bookmarks \u{b7} Ctrl+Shift+B bookmarks this line".into());
+            return;
+        }
+        let top = tab.top_line();
+        // next_after/prev_before wrap; prev is taken from the
+        // top line so repeated presses walk upward.
+        let target = if forward {
+            tab.bookmarks.next_after(top)
+        } else {
+            tab.bookmarks.prev_before(top)
+        };
+        if let Some(bookmark) = target.cloned() {
+            tab.reveal_line(bookmark.line);
+            self.notice = Some(if bookmark.label.is_empty() {
+                format!("Bookmark line {}", bookmark.line + 1)
+            } else {
+                format!(
+                    "Bookmark line {} \u{b7} {}",
+                    bookmark.line + 1,
+                    bookmark.label
+                )
+            });
+        }
+    }
+
+    /// Apply the loaded scheme's default colours to every
+    /// pane (OSC 10/11 query answers) and the notification
+    /// switch to every pane's gate. Called after config load,
+    /// session restore, and settings toggles; new tabs pick
+    /// both up in `poll_all`'s sync.
+    fn sync_pane_settings(&mut self) {
+        let (fg, bg, notifications) = (
+            self.scheme.foreground,
+            self.scheme.background,
+            self.notifications_enabled,
+        );
+        for tab in self.tabs.iter_mut() {
+            tab.set_default_colors(fg, bg);
+            tab.set_notifications_enabled(notifications);
+        }
+        if let Some((_, session)) = &mut self.split {
+            session.set_default_colors(fg, bg);
+            session.set_notifications_enabled(notifications);
+        }
+    }
+
     fn snapshot_state(&self) -> SessionState {
         let mut state = SessionState::new(
             self.tabs
@@ -1237,6 +1517,8 @@ impl App {
         );
         state.font_size = clamp_font_size(self.font_size);
         state.theme = chrome_theme(self.theme.kind);
+        state.cursor_blink = self.cursor_blink;
+        state.notifications = self.notifications_enabled;
         if let Some((layout, secondary)) = &self.split {
             state.split = Some(SplitState {
                 layout: *layout,
@@ -1256,6 +1538,8 @@ impl App {
     fn restore_state(&mut self, mut state: SessionState, cols: usize, rows: usize) {
         state.repair_cwds(&self.cwd.clone());
         self.font_size = clamp_font_size(state.font_size);
+        self.cursor_blink = state.cursor_blink;
+        self.notifications_enabled = state.notifications;
         // Restored theme applies unless the QA env override
         // named one explicitly (screenshot runs stay exact).
         if std::env::var_os("CRABBY_TERMINAL_THEME").is_none() {
@@ -1394,10 +1678,82 @@ impl App {
             .unwrap_or(0)
             .saturating_sub(secondary_dropped);
         self.apply_selection_trim(PaneId::Secondary, secondary_trimmed);
-        if self.last_blink.elapsed() > Duration::from_millis(530) {
+        if self.cursor_blink && self.last_blink.elapsed() > Duration::from_millis(530) {
             self.last_blink = Instant::now();
             self.blink_on = !self.blink_on;
             dirty = true;
+        }
+        if !self.cursor_blink && !self.blink_on {
+            self.blink_on = true;
+            dirty = true;
+        }
+        // Keep scheme defaults + notification switch on every
+        // pane (new tabs included); set_defaults preserves
+        // program-set dynamic colours.
+        self.sync_pane_settings();
+        dirty |= self.drain_host_events();
+        dirty
+    }
+
+    /// Present what program output asked the host for:
+    /// desktop notifications (OSC 9/777/99, through each
+    /// pane's policy gate), accessibility announcements, and
+    /// pointer-shape changes (OSC 22). Notifications surface
+    /// in the status bar (prefixed with the tab title when
+    /// they came from a background tab); there is no OS
+    /// notification-center bridge in the platform layer, so
+    /// the status bar + announcement is the honest surface.
+    fn drain_host_events(&mut self) -> bool {
+        let mut dirty = false;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let active = self.tabs.active_index();
+        let focused_pane = self.focused_pane();
+        let mut notices: Vec<String> = Vec::new();
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let focused = self.window_focused && i == active && focused_pane == PaneId::Primary;
+            for notification in tab.drain_notifications(focused, now_ms) {
+                let summary = notification.summary();
+                notices.push(if i == active {
+                    summary
+                } else {
+                    format!("{} \u{b7} {summary}", display_title(tab))
+                });
+            }
+            if let Some(announcement) = tab.next_announcement() {
+                self.announcement = Some(announcement.spoken());
+                dirty = true;
+            }
+        }
+        if let Some((_, session)) = &mut self.split {
+            let focused = self.window_focused && focused_pane == PaneId::Secondary;
+            for notification in session.drain_notifications(focused, now_ms) {
+                notices.push(notification.summary());
+            }
+            if let Some(announcement) = session.next_announcement() {
+                self.announcement = Some(announcement.spoken());
+                dirty = true;
+            }
+        }
+        if let Some(last) = notices.into_iter().last() {
+            self.notice = Some(last);
+            dirty = true;
+        }
+        // Pointer shape (OSC 22) of the focused pane.
+        let shape = match &self.split {
+            Some((layout, session)) if layout.focus == PaneFocus::Secondary => {
+                session.pointer_shape.clone()
+            }
+            _ => self.tabs.active().and_then(|t| t.pointer_shape.clone()),
+        };
+        if shape != self.pointer_shape_seen {
+            if let Some(shape) = &shape {
+                self.notice = Some(format!("Pointer shape: {shape}"));
+                dirty = true;
+            }
+            self.pointer_shape_seen = shape;
         }
         dirty
     }
@@ -1555,12 +1911,34 @@ fn profile_rect(i: usize, w: f32) -> Rect {
 /// surface in every theme (Windows Terminal does the same in
 /// light mode); Glass gets a deep-blue tint under its
 /// translucent chrome.
-fn pane_bg(theme: &Theme) -> Color {
-    match theme.kind {
+fn pane_bg(app: &App) -> Color {
+    if app.scheme_loaded {
+        return rgb_color(app.scheme.background);
+    }
+    match app.theme.kind {
         ThemeKind::Glass => Color::rgb(0x0e, 0x1e, 0x36),
         ThemeKind::Light => Color::rgb(0x10, 0x14, 0x1b),
         ThemeKind::Dark => BODY_BG,
     }
+}
+
+/// Scheme `Rgb` as a renderer colour.
+fn rgb_color(c: Rgb) -> Color {
+    Color::rgb(c.r, c.g, c.b)
+}
+
+/// Remap a grid-resolved cell colour through the loaded
+/// scheme (palette slots + default foreground; truecolor
+/// passes through). No scheme loaded = colour unchanged, so
+/// the built-in palette paints exactly as before.
+fn scheme_color(app: &App, color: Color) -> Color {
+    if !app.scheme_loaded {
+        return color;
+    }
+    rgb_color(
+        app.scheme
+            .remap_core_color(Rgb::new(color.r, color.g, color.b)),
+    )
 }
 
 /// Find card geometry: (card, case, word, prev, next, close).
@@ -1607,19 +1985,30 @@ fn settings_button_rect(w: f32) -> Rect {
 }
 
 /// Settings card geometry: (card, decrease, increase, reset,
-/// theme, close). Top-right under the tab bar, like the find
-/// card.
-fn settings_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
+/// theme, cursor-blink, notifications, close). Top-right
+/// under the tab bar, like the find card.
+fn settings_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect, Rect, Rect) {
     let cw = 360.0f32.min(w - 24.0);
-    let card = Rect::new(w - cw - 12.0, tab_bar_h() + 10.0, cw, 196.0);
+    let card = Rect::new(w - cw - 12.0, tab_bar_h() + 10.0, cw, 280.0);
     let btn_y = card.y() + 62.0;
     let decrease = Rect::new(card.x() + 16.0, btn_y, 44.0, 36.0);
     let increase = Rect::new(card.x() + 68.0, btn_y, 44.0, 36.0);
     // Wide enough for fr/de/es reset labels without ellipsis.
     let reset = Rect::new(card.x() + 120.0, btn_y, 140.0, 36.0);
     let theme = Rect::new(card.x() + 16.0, card.y() + 108.0, 220.0, 36.0);
+    let blink = Rect::new(card.x() + 16.0, card.y() + 154.0, 220.0, 36.0);
+    let notifications = Rect::new(card.x() + 16.0, card.y() + 200.0, 260.0, 36.0);
     let close = Rect::new(card.right() - 44.0, card.y() + 10.0, 32.0, 32.0);
-    (card, decrease, increase, reset, theme, close)
+    (
+        card,
+        decrease,
+        increase,
+        reset,
+        theme,
+        blink,
+        notifications,
+        close,
+    )
 }
 const PANE_HEADER_H: f32 = 28.0;
 fn body_area(w: f32, h: f32) -> Rect {
@@ -1664,7 +2053,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let t = &app.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), pane_bg(t));
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), pane_bg(app));
     if t.kind == ThemeKind::Glass {
         // Soft accent glow so translucent chrome has something
         // to composite over (opaque framebuffer, no real blur).
@@ -1697,7 +2086,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         let active = i == app.tabs.active_index();
         let hov = r.contains(app.hover);
         if active {
-            p.rounded_rect(r, 8.0, pane_bg(t));
+            p.rounded_rect(r, 8.0, pane_bg(app));
         } else {
             p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(if hov { 52 } else { 26 }));
         }
@@ -1733,6 +2122,32 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 p.circle_border(badge, 6.5, 1.5, ACCENT);
             }
         }
+        // OSC 9;4 progress: bar along the tab's bottom edge
+        // (red on error, amber paused, accent otherwise;
+        // indeterminate shows a third-width segment).
+        if let Some(progress) = tab.progress {
+            use crabby_terminal::host_osc::ProgressState;
+            let frac = match progress.state {
+                ProgressState::Remove => 0.0,
+                ProgressState::Indeterminate => 0.34,
+                _ => progress.percent as f32 / 100.0,
+            };
+            let color = match progress.state {
+                ProgressState::Remove => ACCENT,
+                ProgressState::Error => Color::rgb(0xf8, 0x51, 0x49),
+                ProgressState::Paused => Color::rgb(0xf2, 0xc9, 0x4c),
+                _ => ACCENT,
+            };
+            p.fill_rect(
+                Rect::new(
+                    r.x() + 8.0,
+                    r.bottom() - 4.0,
+                    (r.width() - 16.0) * frac,
+                    2.5,
+                ),
+                color,
+            );
+        }
         let shown_title = display_title(tab);
         // Narrow tabs reclaim padding so the label keeps a
         // readable run of characters beside dot and close.
@@ -1763,6 +2178,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             ),
             if tab.exited {
                 tr(app.locale, "exited_suffix")
+            } else if tab.progress.is_some() {
+                // Progress label is program-state, not chrome
+                // text; leak-free via a static-ish suffix is
+                // not possible, so it rides the status bar and
+                // the bar itself; name stays localized.
+                tr(app.locale, "activity_suffix")
             } else if !active && tab.has_unseen_bell() {
                 tr(app.locale, "bell_suffix")
             } else if !active && tab.has_unseen_output() {
@@ -2428,7 +2849,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         // theme). Buttons route through App::activate ->
         // set_font_size / cycle_theme, the keyboard paths.
         if app.settings_open {
-            let (card, decrease, increase, reset, theme_btn, close) = settings_layout(w);
+            let (card, decrease, increase, reset, theme_btn, blink_btn, notify_btn, close) =
+                settings_layout(w);
             p.shadow(
                 card,
                 10.0,
@@ -2512,6 +2934,42 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     theme_btn_label.as_str(),
                     "Ctrl+Shift+L",
                 ),
+                (
+                    blink_btn,
+                    "settings-cursor-blink",
+                    if app.cursor_blink {
+                        "cursor_blink_on"
+                    } else {
+                        "cursor_blink_off"
+                    },
+                    tr(
+                        app.locale,
+                        if app.cursor_blink {
+                            "cursor_blink_on"
+                        } else {
+                            "cursor_blink_off"
+                        },
+                    ),
+                    "",
+                ),
+                (
+                    notify_btn,
+                    "settings-notifications",
+                    if app.notifications_enabled {
+                        "notifications_on"
+                    } else {
+                        "notifications_off"
+                    },
+                    tr(
+                        app.locale,
+                        if app.notifications_enabled {
+                            "notifications_on"
+                        } else {
+                            "notifications_off"
+                        },
+                    ),
+                    "",
+                ),
                 (close, "settings-close", "close_settings", "\u{d7}", "Esc"),
             ] {
                 let at_limit = (id == "settings-font-decrease" && app.font_size <= MIN_FONT_SIZE)
@@ -2552,7 +3010,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 &mut p,
                 tr(app.locale, "saved_note"),
                 card.x() + 16.0,
-                card.y() + 168.0,
+                card.y() + 252.0,
                 12.0,
                 t.text_muted,
             );
@@ -2560,7 +3018,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 &mut p,
                 "CRABBY_TERMINAL_SESSION=off disables persistence.",
                 card.x() + 16.0,
-                card.y() + 186.0,
+                card.y() + 270.0,
                 12.0,
                 t.text_muted,
             );
@@ -2632,14 +3090,23 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         } else {
             String::new()
         };
+        let progress_note = match focused_tab.progress {
+            Some(progress) => format!(" \u{b7} {}", progress.label()),
+            None => String::new(),
+        };
+        let bookmark_note = if focused_tab.bookmarks.is_empty() {
+            String::new()
+        } else {
+            format!(" \u{b7} {} bookmark(s)", focused_tab.bookmarks.len())
+        };
         let right = if app.split.is_some() {
             format!(
-                "{cols}\u{d7}{rows}{exit_note}{link_note} \u{b7} {}",
+                "{cols}\u{d7}{rows}{exit_note}{link_note}{progress_note}{bookmark_note} \u{b7} {}",
                 tr(app.locale, "status_hints")
             )
         } else {
             format!(
-                "{cols}\u{d7}{rows}{exit_note}{link_note} \u{b7} {}",
+                "{cols}\u{d7}{rows}{exit_note}{link_note}{progress_note}{bookmark_note} \u{b7} {}",
                 tr(app.locale, "status_hints_find")
             )
         };
@@ -2657,6 +3124,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             "status",
             HitMeta::button(status).role(Role::StatusBar).disabled(true),
         );
+        // Live-region announcement (announce.rs queue drained
+        // in poll_all): published for the AT bridge.
+        if let Some(announcement) = &app.announcement {
+            app.hits.push_semantic(
+                Rect::new(0.0, h - status_h(), w, status_h()),
+                "announcement",
+                HitMeta::button(announcement.clone())
+                    .role(Role::StatusBar)
+                    .disabled(true),
+            );
+        }
     }
     app.a11y.sync_hits(&app.hits);
     let pal = app.a11y.palette(app.theme.kind);
@@ -2851,7 +3329,11 @@ fn draw_pane(
                     let sx = origin_x + from as f32 * cell_w;
                     p.fill_rect(
                         Rect::new(sx, y, (to - from + 1) as f32 * cell_w, cell_h),
-                        Color::rgba(0x26, 0x4f, 0x78, 200),
+                        if app.scheme_loaded {
+                            rgb_color(app.scheme.selection_background).with_alpha(220)
+                        } else {
+                            Color::rgba(0x26, 0x4f, 0x78, 200)
+                        },
                     );
                 }
             }
@@ -2898,6 +3380,20 @@ fn draw_pane(
                 p.circle(Point::new(rect.x() + 6.0, y + cell_h / 2.0), 3.0, color);
             }
         }
+        // Bookmark gutter mark: amber diamond at the left
+        // edge (shell-integration dot sits inside it).
+        if tab.bookmarks.contains(tab.top_line() + row) {
+            let cx = rect.x() + 6.0;
+            let cy = y + cell_h / 2.0;
+            p.fill_rect(
+                Rect::new(cx - 1.0, cy - 5.0, 2.0, 10.0),
+                Color::rgb(0xf2, 0xc9, 0x4c),
+            );
+            p.fill_rect(
+                Rect::new(cx - 5.0, cy - 1.0, 10.0, 2.0),
+                Color::rgb(0xf2, 0xc9, 0x4c),
+            );
+        }
         // Link underlines (URLs, paths, e-mails).
         {
             let text_line: String = line.iter().map(|c| c.ch).collect();
@@ -2918,7 +3414,10 @@ fn draw_pane(
                 break;
             }
             if cell.bg.a != 0 {
-                p.fill_rect(Rect::new(x, y, cell_w + 0.5, cell_h), cell.bg);
+                p.fill_rect(
+                    Rect::new(x, y, cell_w + 0.5, cell_h),
+                    scheme_color(app, cell.bg),
+                );
             }
             if cell.ch != ' ' {
                 let mut buf = [0u8; 4];
@@ -2931,7 +3430,11 @@ fn draw_pane(
                         .is_some_and(|m| {
                             m.line == tab.top_line() + row && col >= m.col && col < m.col + m.len
                         });
-                let fg = if on_current { Color::WHITE } else { cell.fg };
+                let fg = if on_current {
+                    Color::WHITE
+                } else {
+                    scheme_color(app, cell.fg)
+                };
                 text.draw_mono(p, s, x, y + cell_h - 4.0, app.font_size, fg);
                 if cell.bold {
                     text.draw_mono(p, s, x + 0.7, y + cell_h - 4.0, app.font_size, fg);
@@ -2945,7 +3448,11 @@ fn draw_pane(
         let y = origin_y + tab.cursor().1 as f32 * cell_h;
         p.fill_rect(
             Rect::new(x, y, cell_w, cell_h),
-            Color::rgba(214, 222, 235, 200),
+            if app.scheme_loaded {
+                rgb_color(app.scheme.cursor).with_alpha(200)
+            } else {
+                Color::rgba(214, 222, 235, 200)
+            },
         );
         if let Some(cell) = tab
             .visible_line(0, tab.cursor().1)
@@ -2959,8 +3466,31 @@ fn draw_pane(
                     x,
                     y + cell_h - 4.0,
                     app.font_size,
-                    BODY_BG,
+                    pane_bg(app),
                 );
+            }
+        }
+    }
+    // IME preedit: composition text underlined at the cursor
+    // in the focused pane (commit arrives separately as
+    // Text and goes to the shell; nothing is sent yet).
+    if focused {
+        if let Some(preedit) = &app.preedit {
+            if !preedit.is_empty() && tab.scroll_offset == 0 {
+                let x = origin_x + tab.cursor().0 as f32 * cell_w;
+                let y = origin_y + tab.cursor().1 as f32 * cell_h;
+                let shown: String = preedit.chars().take(64).collect();
+                let w = (shown.chars().count() as f32 * cell_w).min(rect.width() - 24.0);
+                p.fill_rect(Rect::new(x, y, w.max(cell_w), cell_h), pane_bg(app));
+                text.draw_mono(
+                    p,
+                    &shown,
+                    x,
+                    y + cell_h - 4.0,
+                    app.font_size,
+                    scheme_color(app, Color::rgb(214, 222, 235)),
+                );
+                p.fill_rect(Rect::new(x, y + cell_h - 2.0, w.max(cell_w), 2.0), ACCENT);
             }
         }
     }
@@ -2988,6 +3518,15 @@ fn draw_pane(
             2.0,
             Color::rgba(171, 178, 191, 130),
         );
+        // Bookmark ticks on the scrollbar track.
+        for bookmark in tab.bookmarks.iter() {
+            let frac = bookmark.line as f32 / total.max(1) as f32;
+            let tick_y = rect.y() + head + 6.0 + track_h * frac;
+            p.fill_rect(
+                Rect::new(rect.right() - 11.0, tick_y, 10.0, 2.0),
+                Color::rgb(0xf2, 0xc9, 0x4c),
+            );
+        }
     }
     if tab.scroll_offset > 0 {
         let label = format!(
@@ -3107,6 +3646,126 @@ fn copy_selection(app: &mut App) -> bool {
     true
 }
 
+/// Platform key event as a keybinding chord. Character keys
+/// lowercase (Shift is its own modifier); `+`/`_` fold to
+/// the `=`/`-` chords the defaults name, so Ctrl++ zooms
+/// and Alt+Shift+_ splits down exactly as before.
+fn chord_from_event(key: Key, modifiers: Modifiers) -> Option<BindChord> {
+    let key = match key {
+        Key::Char(c) => BindKey::Char(match c {
+            '+' => '=',
+            '_' => '-',
+            c => c.to_ascii_lowercase(),
+        }),
+        Key::Tab => BindKey::Tab,
+        Key::Enter => BindKey::Enter,
+        Key::Escape => BindKey::Escape,
+        Key::Space => BindKey::Space,
+        Key::Backspace => BindKey::Backspace,
+        Key::Delete => BindKey::Delete,
+        Key::Home => BindKey::Home,
+        Key::End => BindKey::End,
+        Key::PageUp => BindKey::PageUp,
+        Key::PageDown => BindKey::PageDown,
+        Key::Left => BindKey::Left,
+        Key::Right => BindKey::Right,
+        Key::Up => BindKey::Up,
+        Key::Down => BindKey::Down,
+        Key::F(n) if (1..=24).contains(&n) => BindKey::F(n),
+        _ => return None,
+    };
+    Some(BindChord::new(
+        BindModifiers {
+            ctrl: modifiers.ctrl,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            meta: modifiers.meta,
+        },
+        key,
+    ))
+}
+
+/// Bounded config-file read for keybindings/scheme: regular
+/// files only (a FIFO would block), 256 KiB cap, lossy
+/// UTF-8 (the parsers report bad lines; invalid bytes must
+/// not refuse the whole file).
+fn read_config_text(path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Config path resolution shared by keybindings + scheme:
+/// env var (`off` disables, a path wins), else the named
+/// file beside the session file when it exists.
+fn config_path(env_key: &str, session_path: &Option<PathBuf>, file_name: &str) -> Option<PathBuf> {
+    match std::env::var(env_key).as_deref() {
+        Ok("off") => None,
+        Ok(path) => Some(PathBuf::from(path)),
+        Err(_) => session_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|dir| dir.join(file_name)))
+            .filter(|p| p.exists()),
+    }
+}
+
+/// Report one pointer event to the pane under `pt` when its
+/// program asked for mouse tracking. Returns the pane it
+/// was reported to. Coordinates are 1-based cells (plus
+/// pane-relative pixels for the 1016 encoding); hostile
+/// coordinates clamp into the grid via `cell_at`.
+fn report_mouse(
+    app: &mut App,
+    text: &Text,
+    w: f32,
+    h: f32,
+    pt: Point,
+    kind: MouseEventKind,
+    button: Option<MouseButtonKind>,
+    modifiers: Modifiers,
+) -> Option<PaneId> {
+    let area = body_area(w, h);
+    if !area.contains(pt) {
+        return None;
+    }
+    let (primary_rect, secondary_rect) = pane_rects(app, w, h);
+    let (pane_id, rect, header) = match secondary_rect {
+        Some(r) if r.contains(pt) => (PaneId::Secondary, r, true),
+        _ => (PaneId::Primary, primary_rect, app.split.is_some()),
+    };
+    let event = {
+        let tab = match pane_id {
+            PaneId::Primary => app.tabs.active()?,
+            PaneId::Secondary => app.split.as_ref().map(|(_, t)| t)?,
+        };
+        if !tab.wants_mouse() {
+            return None;
+        }
+        let pos = cell_at(text, app, tab, rect, header, pt);
+        MouseEvent {
+            button,
+            kind,
+            col: pos.col as u32 + 1,
+            row: (pos.line - tab.top_line()) as u32 + 1,
+            pixel: Some((
+                (pt.x - rect.x()).max(0.0) as u32 + 1,
+                (pt.y - rect.y()).max(0.0) as u32 + 1,
+            )),
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            ctrl: modifiers.ctrl,
+        }
+    };
+    let sent = match pane_id {
+        PaneId::Primary => app.tabs.active_mut().map(|t| t.send_mouse(&event)),
+        PaneId::Secondary => app.split.as_mut().map(|(_, t)| t.send_mouse(&event)),
+    };
+    sent.filter(|sent| *sent).map(|_| pane_id)
+}
+
 fn click(
     app: &mut App,
     text: &Text,
@@ -3120,12 +3779,15 @@ fn click(
 ) -> bool {
     let pt = Point::new(x, y);
     if app.settings_open {
-        let (card, decrease, increase, reset, theme_btn, close) = settings_layout(w);
+        let (card, decrease, increase, reset, theme_btn, blink_btn, notify_btn, close) =
+            settings_layout(w);
         for (r, id) in [
             (decrease, "settings-font-decrease"),
             (increase, "settings-font-increase"),
             (reset, "settings-font-reset"),
             (theme_btn, "settings-theme-cycle"),
+            (blink_btn, "settings-cursor-blink"),
+            (notify_btn, "settings-notifications"),
             (close, "settings-close"),
         ] {
             if r.contains(pt) {
@@ -3310,6 +3972,30 @@ fn click(
             .unwrap_or_default();
         (pos, line_text, tab.cwd.clone())
     };
+    // Mouse reporting: a plain press in a pane whose program
+    // enabled tracking (1000/1002/1003) goes to the program;
+    // Shift is the selection bypass, Ctrl+click still opens
+    // links and Alt+drag still block-selects.
+    if !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+        let wants = match pane_id {
+            PaneId::Primary => app.tabs.active().is_some_and(|t| t.wants_mouse()),
+            PaneId::Secondary => app.split.as_ref().is_some_and(|(_, t)| t.wants_mouse()),
+        };
+        if wants {
+            app.selection = None;
+            app.mouse_report_pane = report_mouse(
+                app,
+                text,
+                w,
+                h,
+                pt,
+                MouseEventKind::Press,
+                Some(MouseButtonKind::Left),
+                modifiers,
+            );
+            return true;
+        }
+    }
     if modifiers.ctrl {
         // Ctrl+click opens a detected link under the cursor.
         let links = find_links(line_text.trim_end());
@@ -3372,7 +4058,10 @@ Usage: crabby-terminal [--profile powershell|bash] [--cwd DIR] [--locale en|fr|d
        crabby-terminal --import-profiles FILE\n\
        crabby-terminal --help | --version\n\
 Session persistence: on by default (per-OS config dir);\n\
-CRABBY_TERMINAL_SESSION=<path> relocates it, =off disables it.";
+CRABBY_TERMINAL_SESSION=<path> relocates it, =off disables it.\n\
+Config beside the session file: keybindings.conf (action = chord,\n\
+action = none unbinds) and colors.conf (key = #rrggbb scheme);\n\
+CRABBY_TERMINAL_KEYBINDINGS / CRABBY_TERMINAL_SCHEME relocate or =off.";
 
 fn parse_args() -> (ProfileKind, PathBuf, Option<Locale>) {
     let mut profile = ProfileKind::default_for(Os::current());
@@ -3590,6 +4279,49 @@ fn main() {
             }
             Err(_) => {}
         }
+    }
+    // User config beside the session file (or env-named):
+    // keybinding overrides and a color scheme. Bad lines are
+    // reported in the status bar, never fatal; shell-
+    // reserved/colliding bindings and unreadable colours
+    // are dropped/repaired by the loaders.
+    let mut config_notices: Vec<String> = Vec::new();
+    if let Some(path) = config_path(
+        "CRABBY_TERMINAL_KEYBINDINGS",
+        &session_path,
+        "keybindings.conf",
+    ) {
+        if let Some(text) = read_config_text(&path) {
+            let (bindings, problems) = load_overrides(&text);
+            app.bindings = bindings;
+            config_notices.extend(
+                problems
+                    .into_iter()
+                    .map(|p| format!("keybindings.conf: {p}")),
+            );
+        } else if std::env::var_os("CRABBY_TERMINAL_KEYBINDINGS").is_some() {
+            config_notices.push(format!(
+                "keybindings: cannot read {} (regular file, 256 KiB max)",
+                path.display()
+            ));
+        }
+    }
+    if let Some(path) = config_path("CRABBY_TERMINAL_SCHEME", &session_path, "colors.conf") {
+        if let Some(text) = read_config_text(&path) {
+            let (scheme, problems, _repaired) = load_scheme(&text);
+            app.scheme = scheme;
+            app.scheme_loaded = true;
+            config_notices.extend(problems.into_iter().map(|p| format!("colors.conf: {p}")));
+        } else if std::env::var_os("CRABBY_TERMINAL_SCHEME").is_some() {
+            config_notices.push(format!(
+                "colors: cannot read {} (regular file, 256 KiB max)",
+                path.display()
+            ));
+        }
+    }
+    app.sync_pane_settings();
+    if let Some(first) = config_notices.into_iter().next() {
+        app.notice = Some(first);
     }
     app.poll_all((cols, rows), None);
 
@@ -4233,8 +4965,26 @@ fn main() {
                 h = height;
                 dirty = true;
             }
-            Some(Event::MouseMove { x, y, .. }) => {
+            Some(Event::MouseMove { x, y, modifiers }) => {
                 app.hover = Point::new(x as f32, y as f32);
+                // Motion reporting: drag motion while a
+                // reported press is held, hover motion under
+                // any-event tracking (1003). encode_mouse
+                // gates by the negotiated level.
+                if !app.dragging_divider && !modifiers.shift {
+                    let button = app.mouse_report_pane.map(|_| MouseButtonKind::Left);
+                    let hover = app.hover;
+                    report_mouse(
+                        &mut app,
+                        &text,
+                        w as f32,
+                        h as f32,
+                        hover,
+                        MouseEventKind::Motion,
+                        button,
+                        modifiers,
+                    );
+                }
                 if app.dragging_divider {
                     let area = body_area(w as f32, h as f32);
                     if let Some((layout, _)) = &mut app.split {
@@ -4260,8 +5010,34 @@ fn main() {
                 }
                 dirty = true;
             }
-            Some(Event::MouseUp { .. }) => {
+            Some(Event::MouseUp {
+                x,
+                y,
+                button,
+                modifiers,
+            }) => {
                 app.dragging_divider = false;
+                if app.mouse_report_pane.is_some() || button != MouseButton::Left {
+                    let kind = match button {
+                        MouseButton::Left => MouseButtonKind::Left,
+                        MouseButton::Middle => MouseButtonKind::Middle,
+                        MouseButton::Right => MouseButtonKind::Right,
+                        MouseButton::Other(_) => MouseButtonKind::Left,
+                    };
+                    report_mouse(
+                        &mut app,
+                        &text,
+                        w as f32,
+                        h as f32,
+                        Point::new(x as f32, y as f32),
+                        MouseEventKind::Release,
+                        Some(kind),
+                        modifiers,
+                    );
+                    if button == MouseButton::Left {
+                        app.mouse_report_pane = None;
+                    }
+                }
                 if let Some(sel) = &mut app.selection {
                     if sel.dragging {
                         sel.finish();
@@ -4298,6 +5074,75 @@ fn main() {
                 }
                 dirty = true;
             }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button,
+                modifiers,
+            }) => {
+                // Middle/right presses report to a tracking
+                // program; otherwise they do nothing (no
+                // paste-on-middle-click: clipboard text must
+                // never land in a shell unasked).
+                if !modifiers.shift {
+                    let kind = match button {
+                        MouseButton::Middle => MouseButtonKind::Middle,
+                        MouseButton::Right => MouseButtonKind::Right,
+                        _ => MouseButtonKind::Left,
+                    };
+                    report_mouse(
+                        &mut app,
+                        &text,
+                        w as f32,
+                        h as f32,
+                        Point::new(x as f32, y as f32),
+                        MouseEventKind::Press,
+                        Some(kind),
+                        modifiers,
+                    );
+                }
+                dirty = true;
+            }
+            Some(Event::Focus(focused)) => {
+                app.window_focused = focused;
+                if let Some(tab) = app.focused_mut() {
+                    tab.send_focus(focused);
+                }
+                if !focused {
+                    app.preedit = None;
+                }
+                dirty = true;
+            }
+            Some(Event::Preedit(composition)) => {
+                app.preedit = composition.map(|c| c.text).filter(|t| !t.is_empty());
+                dirty = true;
+            }
+            Some(Event::Candidates(candidates)) => {
+                // Candidate window: surface the highlighted
+                // candidate in the status bar (the platform
+                // IME owns selection keys; commit is Text).
+                if let Some(candidates) = candidates {
+                    if let Some(item) = candidates.items.get(candidates.selected) {
+                        app.notice = Some(format!(
+                            "IME candidate {}/{}: {item}",
+                            candidates.selected + 1,
+                            candidates.items.len()
+                        ));
+                    }
+                }
+                dirty = true;
+            }
+            Some(Event::Key {
+                key,
+                pressed: false,
+                modifiers,
+            }) => {
+                // Release reporting only when the program
+                // negotiated kitty event types.
+                if let Some(tab) = app.focused_mut() {
+                    tab.send_key_release(key, modifiers);
+                }
+            }
             Some(Event::PasteText(pasted)) => {
                 // Bracketed only when the focused pane's program
                 // enabled DECSET 2004; then a multi-line paste is
@@ -4326,22 +5171,81 @@ fn main() {
                 }
                 dirty = true;
             }
-            Some(Event::Wheel { x, y, delta_y, .. }) => {
-                // Scroll the pane under the cursor when split.
-                let area = body_area(w as f32, h as f32);
-                let under = app
-                    .split
-                    .as_ref()
-                    .and_then(|(layout, _)| layout.pane_at(area, Point::new(x as f32, y as f32)));
-                match under {
-                    Some(PaneFocus::Secondary) => {
-                        if let Some((_, session)) = &mut app.split {
-                            session.scroll_by(delta_y.round() as isize);
+            Some(Event::Wheel {
+                x,
+                y,
+                delta_y,
+                modifiers,
+                ..
+            }) => {
+                // Wheel precedence: mouse tracking (report
+                // wheel buttons), then alternate-scroll
+                // (cursor keys in alt screen), then scrollback.
+                // Shift always scrolls scrollback.
+                let pt = Point::new(x as f32, y as f32);
+                let lines = delta_y.abs().round().clamp(0.0, 32.0) as usize;
+                let mut handled = false;
+                if lines > 0 && !modifiers.shift {
+                    let button = if delta_y > 0.0 {
+                        MouseButtonKind::WheelDown
+                    } else {
+                        MouseButtonKind::WheelUp
+                    };
+                    for _ in 0..lines {
+                        if report_mouse(
+                            &mut app,
+                            &text,
+                            w as f32,
+                            h as f32,
+                            pt,
+                            MouseEventKind::Press,
+                            Some(button),
+                            modifiers,
+                        )
+                        .is_some()
+                        {
+                            handled = true;
+                        } else {
+                            break;
                         }
                     }
-                    _ => {
-                        if let Some(tab) = app.tabs.active_mut() {
-                            tab.scroll_by(delta_y.round() as isize);
+                    if !handled {
+                        let area = body_area(w as f32, h as f32);
+                        let secondary = app
+                            .split
+                            .as_ref()
+                            .and_then(|(layout, _)| layout.pane_at(area, pt))
+                            == Some(PaneFocus::Secondary);
+                        let session = if secondary {
+                            app.split.as_mut().map(|(_, s)| s)
+                        } else {
+                            app.tabs.active_mut()
+                        };
+                        if let Some(session) = session {
+                            if session.wants_alternate_scroll() {
+                                session.send_wheel_keys(delta_y > 0.0, lines);
+                                handled = true;
+                            }
+                        }
+                    }
+                }
+                if !handled {
+                    // Scroll the pane under the cursor when split.
+                    let area = body_area(w as f32, h as f32);
+                    let under = app
+                        .split
+                        .as_ref()
+                        .and_then(|(layout, _)| layout.pane_at(area, pt));
+                    match under {
+                        Some(PaneFocus::Secondary) => {
+                            if let Some((_, session)) = &mut app.split {
+                                session.scroll_by(delta_y.round() as isize);
+                            }
+                        }
+                        _ => {
+                            if let Some(tab) = app.tabs.active_mut() {
+                                tab.scroll_by(delta_y.round() as isize);
+                            }
                         }
                     }
                 }
@@ -4466,118 +5370,49 @@ fn main() {
                     }
                 }
                 if !handled {
-                    match key {
-                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'c') => {
-                            if !copy_selection(&mut app) {
-                                app.notice = Some(
-                                    "Nothing selected \u{b7} drag over text or double-click a word"
-                                        .into(),
-                                );
-                            }
-                        }
-                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'v') => {
+                    // Keybinding table dispatch (defaults +
+                    // user overrides): one path for every
+                    // documented shortcut.
+                    let action = chord_from_event(key, modifiers)
+                        .and_then(|chord| lookup(&app.bindings, chord));
+                    match action {
+                        Some(BindAction::Paste) => {
                             window.request_clipboard_text();
                         }
-                        Key::Char(c)
-                            if modifiers.ctrl && !modifiers.alt && (c == '=' || c == '+') =>
-                        {
-                            app.set_font_size(app.font_size + 1.0);
-                        }
-                        Key::Char(c) if modifiers.ctrl && !modifiers.alt && c == '-' => {
-                            app.set_font_size(app.font_size - 1.0);
-                        }
-                        Key::Char(c) if modifiers.ctrl && !modifiers.alt && c == '0' => {
-                            app.set_font_size(FONT_SIZE);
-                        }
-                        Key::Char(c) if modifiers.ctrl && !modifiers.alt && c == ',' => {
-                            app.settings_open = !app.settings_open;
-                        }
-                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'f') => {
-                            app.find_open = !app.find_open;
-                            if app.find_open {
-                                app.refresh_find(true);
-                            }
-                        }
-                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'l') => {
-                            app.cycle_theme();
-                        }
-                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'t') => {
-                            app.open_tab(ProfileKind::default_for(Os::current()), cols, rows);
-                        }
-                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'w') => {
-                            if !app.close_tab(app.tabs.active_index()) {
+                        Some(action) => {
+                            let before = app.focused_pane();
+                            app.dispatch_action(action, cols, rows);
+                            app.report_focus_change(before);
+                            if app.quit {
                                 save_session(&app, &session_path);
                                 break;
                             }
                         }
-                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'u') => {
-                            app.reopen_closed_tab(cols, rows);
-                        }
-                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'d') => {
-                            app.duplicate_tab(cols, rows);
-                        }
-                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'r') => {
-                            app.open_rename();
-                        }
-                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'o') => {
-                            app.copy_last_command_output();
-                        }
-                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'e') => {
-                            app.export_transcript();
-                        }
-                        Key::Tab if modifiers.ctrl => {
-                            app.tabs.cycle(if modifiers.shift { -1 } else { 1 });
-                        }
-                        Key::Char(c)
-                            if modifiers.alt && modifiers.shift && (c == '=' || c == '+') =>
-                        {
-                            app.toggle_split(SplitOrientation::SideBySide, cols, rows);
-                        }
-                        Key::Char(c)
-                            if modifiers.alt && modifiers.shift && (c == '-' || c == '_') =>
-                        {
-                            app.toggle_split(SplitOrientation::Stacked, cols, rows);
-                        }
-                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'x') => {
-                            app.close_split();
-                        }
-                        Key::Up | Key::Down if modifiers.ctrl && !modifiers.shift => {
-                            if let Some(tab) = app.focused_mut() {
-                                let top = tab.top_line();
-                                let target = if key == Key::Up {
-                                    tab.shell
-                                        .prev_prompt(top + tab.rows())
-                                        .filter(|&p| p < top + tab.rows())
-                                        .or_else(|| tab.shell.prev_prompt(top + 1))
-                                } else {
-                                    tab.shell.next_prompt(top)
+                        None => match key {
+                            Key::Left | Key::Right | Key::Up | Key::Down
+                                if modifiers.alt && !modifiers.ctrl =>
+                            {
+                                // Directional pane focus: only
+                                // along the split axis, never
+                                // wraps past the edge pane.
+                                let before = app.focused_pane();
+                                let direction = match key {
+                                    Key::Left => PaneDirection::Left,
+                                    Key::Right => PaneDirection::Right,
+                                    Key::Up => PaneDirection::Up,
+                                    _ => PaneDirection::Down,
                                 };
-                                if let Some(line) = target {
-                                    tab.reveal_line(line);
+                                if let Some((layout, _)) = &mut app.split {
+                                    layout.focus_direction(direction);
+                                }
+                                app.report_focus_change(before);
+                            }
+                            _ => {
+                                if let Some(tab) = app.focused_mut() {
+                                    tab.send_key(key, modifiers);
                                 }
                             }
-                        }
-                        Key::Left | Key::Right | Key::Up | Key::Down if modifiers.alt => {
-                            // Directional: only moves along the split
-                            // axis, never wraps past the edge pane.
-                            let direction = match key {
-                                Key::Left => PaneDirection::Left,
-                                Key::Right => PaneDirection::Right,
-                                Key::Up => PaneDirection::Up,
-                                _ => PaneDirection::Down,
-                            };
-                            if let Some((layout, _)) = &mut app.split {
-                                layout.focus_direction(direction);
-                            }
-                        }
-                        Key::Char(c) if modifiers.alt && c.is_ascii_digit() && c != '0' => {
-                            app.tabs.activate(c as usize - '1' as usize);
-                        }
-                        _ => {
-                            if let Some(tab) = app.focused_mut() {
-                                tab.send_key(key, modifiers);
-                            }
-                        }
+                        },
                     }
                 }
                 if app.session_save_pending {
@@ -4778,6 +5613,16 @@ mod tests {
             tab_scroll_anchor: 0,
             tab_page: 1,
             quit: false,
+            bindings: default_bindings(),
+            scheme: ColorScheme::default(),
+            scheme_loaded: false,
+            cursor_blink: true,
+            notifications_enabled: true,
+            window_focused: true,
+            mouse_report_pane: None,
+            preedit: None,
+            announcement: None,
+            pointer_shape_seen: None,
         }
     }
 
@@ -5185,6 +6030,138 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("Copied command output"));
+    }
+
+    #[test]
+    fn keybinding_dispatch_defaults_and_overrides() {
+        let mut app = test_app();
+        let cs = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        // Default chord resolves and dispatches.
+        let chord = chord_from_event(Key::Char('F'), cs).unwrap();
+        assert_eq!(lookup(&app.bindings, chord), Some(BindAction::Find));
+        app.dispatch_action(BindAction::Find, 100, 30);
+        assert!(app.find_open);
+        app.dispatch_action(BindAction::Find, 100, 30);
+        assert!(!app.find_open);
+        // Ctrl++ folds to the font-increase chord.
+        let chord = chord_from_event(
+            Key::Char('+'),
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(lookup(&app.bindings, chord), Some(BindAction::FontIncrease));
+        // User override replaces the chord; old chord is dead.
+        let (bindings, problems) = load_overrides("find = Ctrl+Alt+F\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        app.bindings = bindings;
+        let old = chord_from_event(Key::Char('f'), cs).unwrap();
+        assert_eq!(lookup(&app.bindings, old), None);
+        // Jump-tab + split + bookmark actions exist in table.
+        for action in [
+            BindAction::JumpTab(1),
+            BindAction::SplitRight,
+            BindAction::ToggleBookmark,
+            BindAction::NextBookmark,
+        ] {
+            assert!(
+                app.bindings.iter().any(|b| b.action == action),
+                "{action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bookmarks_toggle_jump_and_settings_persist() {
+        let mut app = test_app();
+        if let Some(tab) = app.tabs.active_mut() {
+            for i in 0..60 {
+                tab.feed_output(format!("line-{i}\r\n").as_bytes());
+            }
+        }
+        app.dispatch_action(BindAction::ToggleBookmark, 100, 30);
+        assert_eq!(app.tabs.active().unwrap().bookmarks.len(), 1);
+        assert!(app.notice.as_deref().unwrap().contains("Bookmarked line"));
+        app.dispatch_action(BindAction::ToggleBookmark, 100, 30);
+        assert_eq!(app.tabs.active().unwrap().bookmarks.len(), 0);
+        // Settings toggles persist through snapshot/restore data.
+        app.activate("settings-cursor-blink", 100, 30);
+        app.activate("settings-notifications", 100, 30);
+        assert!(!app.cursor_blink && !app.notifications_enabled);
+        let state = app.snapshot_state();
+        assert!(!state.cursor_blink && !state.notifications);
+        let back = SessionState::parse(&state.serialize()).unwrap();
+        assert!(!back.cursor_blink && !back.notifications);
+    }
+
+    #[test]
+    fn host_events_present_notifications_and_progress() {
+        let mut app = test_app();
+        // Background-tab notification + progress + announcement.
+        app.open_tab(ProfileKind::Bash, 100, 30);
+        app.tabs.activate(1);
+        if let Some(tab) = app.tabs.get_mut(0) {
+            tab.feed_output(b"\x1b]9;Build done\x07\x1b]9;4;1;42\x07");
+        }
+        app.poll_all((100, 30), None);
+        assert!(
+            app.notice.as_deref().unwrap_or("").contains("Build done"),
+            "{:?}",
+            app.notice
+        );
+        assert_eq!(
+            app.tabs.get(0).unwrap().progress.map(|p| p.percent),
+            Some(42)
+        );
+        // Mouse reporting gate: only when program asked.
+        let text = Text::load();
+        let pt = Point::new(100.0, 200.0);
+        assert!(report_mouse(
+            &mut app,
+            &text,
+            1280.0,
+            800.0,
+            pt,
+            MouseEventKind::Press,
+            Some(MouseButtonKind::Left),
+            Modifiers::NONE
+        )
+        .is_none());
+        if let Some(tab) = app.tabs.active_mut() {
+            tab.feed_output(b"\x1b[?1000h\x1b[?1006h");
+        }
+        assert!(report_mouse(
+            &mut app,
+            &text,
+            1280.0,
+            800.0,
+            pt,
+            MouseEventKind::Press,
+            Some(MouseButtonKind::Left),
+            Modifiers::NONE
+        )
+        .is_some());
+        // Scheme remap paints palette colours only when loaded.
+        assert_eq!(
+            scheme_color(&app, Color::rgb(224, 108, 117)),
+            Color::rgb(224, 108, 117)
+        );
+        app.scheme_loaded = true;
+        assert_eq!(
+            scheme_color(&app, Color::rgb(224, 108, 117)),
+            rgb_color(app.scheme.ansi[1])
+        );
+        assert_eq!(
+            scheme_color(&app, Color::rgb(1, 2, 3)),
+            Color::rgb(1, 2, 3),
+            "truecolor untouched"
+        );
     }
 
     #[test]

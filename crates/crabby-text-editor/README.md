@@ -47,10 +47,11 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   goal columns and steps over collapsed folds, and the primary
   cursor keeps its identity across edits. Extra
   selections/carets are painted and the status bar shows the
-  cursor count. Limits: occurrence search is single-line only
-  (a multi-line selection is refused, not mangled), movement is
-  char-wise rather than grapheme-cluster-wise, Enter inserts a
-  bare newline at each cursor without copying indent, and
+  cursor count. Occurrence search accepts multi-line
+  selections (overlapping candidates skipped), movement and
+  Backspace/Delete are grapheme-cluster-wise, and Enter
+  copies each cursor line's indent (plus a level after
+  `{`/`[`/`(`/`:`) like single-cursor Enter. Limit:
   primary-only jumps (Home/End, word move, PageUp/Down, Ctrl+A)
   drop the extra cursors instead of editing at stale offsets.
 - **Code folding** (`src/folding.rs`): bracket blocks (`{}`,
@@ -122,9 +123,9 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   in the file, non-UTF-8 Unix paths round-trip losslessly, and
   only absolute config/home roots are honoured for the default
   location. `SessionState::save_to`/`load_from` provide an
-  atomic owner-only (0600 on Unix) write and a capped read;
-  the GUI still writes via its own tmp+rename, so wiring it to
-  `save_to` is the follow-up for end-to-end 0600. Tabs restore
+  atomic owner-only (0600 on Unix) write and a capped read,
+  and the GUI writes through `save_to`, so the session file
+  is owner-only end to end. Tabs restore
   only when no files are
   named on the command line; settings/recent always restore.
   `CRABBY_EDIT_SESSION=<path>` relocates the file,
@@ -136,7 +137,9 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   replacement text on disk in the per-user session file, where
   they can outlive the tab they were searched in (the same file
   already holds unsaved buffer text; `CRABBY_EDIT_SESSION=off`
-  disables all persistence). Undo history is not restored.
+  disables all persistence). Multi-cursor selection sets restore per tab (capped,
+offsets clamped to the restored text). Undo history is
+not restored.
 - **Regex find/replace** (`.*` toggle in the find bar): the
   snippet-transform Pike-VM subset (no lookahead/backreferences;
   unsupported constructs are an error in the status bar, never a
@@ -181,8 +184,11 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   Shift+Alt+Right expands the selection outward — word →
   string content → string with quotes → bracket interior →
   brackets included → line(s) → paragraph → whole document
-  (lexical, strings/comments masked; no shrink-selection, as
-  no selection history is kept). The command palette gains
+  (lexical, strings/comments masked), and Shift+Alt+Left
+  shrinks back down the exact ladder the expansions climbed
+  (the ladder is keyed to the text it was computed on, so
+  editing or clicking away makes shrink refuse instead of
+  selecting stale offsets). The command palette gains
   reverse lines, remove duplicate lines (first occurrence
   kept, exact match, blank lines dedupe like any other),
   convert indentation to spaces/tabs (leading whitespace of
@@ -196,9 +202,12 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   than rounded) and transpose characters (grapheme clusters
   move whole). Line commands act on the selected lines or
   the whole document, each is one undo step, and a no-op
-  takes no undo step and does not dirty the buffer. These
-  are GUI/palette commands; the agent facade does not expose
-  them yet (its catalog is unchanged).
+  takes no undo step and does not dirty the buffer. The
+  agent facade exposes the document-scoped forms as
+  `reverse_lines`, `remove_duplicate_lines`,
+  `convert_indentation`, `adjust_number` (at the caret) and
+  `transpose_chars` (control grant + confirmation, audited
+  counts only).
 - **Save safety** (`src/save.rs`): GUI save, save-as and the
   agent facade share one atomic write (create_new temp in the
   same directory, synced, renamed over the destination;
@@ -237,15 +246,28 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   tabs, and every touched tab is left dirty/unsaved, one undo
   step each: rename never writes to disk by itself, and file
   create/rename/delete operations in an edit are refused by
-  name), Shift+Alt+F format selection/document as one undo
-  step. Document sync follows the server's declared kind:
+  name), Ctrl+. code actions (quick fix/refactor/source for
+  the selection or caret line, diagnostics in range sent as
+  context, preferred action preselected, disabled actions
+  shown with their reason and refused; the picked action's
+  edit is validated like rename and lands in dirty tabs,
+  then its command runs via `workspace/executeCommand` when
+  the server offered it; code-action resolve is not
+  advertised, so edits/commands must come back inline),
+  semantic tokens (full-document, server legend remapped
+  onto the standard types/modifiers, non-standard types
+  dropped, painted over the lexical highlighting and
+  refreshed debounced 600 ms after edits stop; stale tokens
+  never paint over changed text), Shift+Alt+F format
+  selection/document as one undo step. Document sync
+  follows the server's declared kind:
   incremental servers (`textDocumentSync.change: 2`, static or
   dynamically registered) get single range edits computed by
   prefix/suffix diff, full-sync servers get the whole
   document, and sync-none servers get no change events. Only
   capabilities the server actually offers are used;
-  code actions/semantic tokens are not implemented and not
-  advertised.
+  code-action resolve and semantic-token range/delta
+  requests are not implemented and not advertised.
 
 - **Chrome i18n** (`src/strings.rs`): toolbar, find/replace
   card, command palette, path/go-to/rename cards,
@@ -365,7 +387,9 @@ write unrepresentable characters as `?` is refused, and
 `rename_file` renames within the file's own directory only.
 `format_document` is a conservative whitespace formatter.
 `replace_all_regex` (control + body grants, counts-only audit),
-`sort_lines`, `trim_trailing_whitespace` and `document_stats`
+`sort_lines`, `trim_trailing_whitespace`, `reverse_lines`,
+`remove_duplicate_lines`, `convert_indentation`,
+`adjust_number`, `transpose_chars` and `document_stats`
 (line/word counts + detected indentation, body grant) cover the
 palette commands agents may run; wrap/palette/theme settings
 remain user-only.
