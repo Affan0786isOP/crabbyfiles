@@ -14,7 +14,7 @@ use crate::analysis::{
 };
 use crate::calc::{Calculator, HistoryEntry};
 use crate::convert::{convert, convert_named, find_unit, parse_quantity, BitOp, WordSize};
-use crate::engine::{evaluate, AngleMode};
+use crate::engine::{evaluate, evaluate_with_x, AngleMode};
 use crate::graph::{find_roots, integrate};
 
 /// Shared suite types (crabby-agent-types), re-exported under the
@@ -47,6 +47,12 @@ pub struct Health {
     pub max_expression_depth: usize,
     pub can_control: bool,
     pub require_confirmation: bool,
+}
+
+/// Expression evaluation in `x` (radians) for agent verbs
+/// that optimise over an interval.
+fn evaluate_with_x_for_agent(expr: &str, x: f64) -> Option<f64> {
+    evaluate_with_x(expr, AngleMode::Rad, x).ok()
 }
 
 pub struct AgentApi {
@@ -1598,6 +1604,202 @@ impl AgentApi {
         result
     }
 
+    /// Exact factorial (Leap-12 arbitrary precision) as a
+    /// decimal string; refuses past the limb cap.
+    pub fn bigint_factorial(&mut self, n: u32, now: i64) -> Result<String, String> {
+        self.read_gate("bigint_factorial", now)?;
+        let result = crate::leap12::bigint_factorial(n)
+            .map(|v| v.to_decimal_string())
+            .ok_or_else(|| "factorial exceeds the arbitrary-precision cap".to_string());
+        self.log(
+            now,
+            "bigint_factorial",
+            format!("n {n}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Heat-equation diffusion (Leap-12 explicit FTCS) of a
+    /// comma-separated initial profile, ends held at their
+    /// initial values. Refuses the unstable step regime.
+    pub fn heat_diffusion(
+        &mut self,
+        initial: &str,
+        alpha: f64,
+        dx: f64,
+        dt: f64,
+        steps: usize,
+        now: i64,
+    ) -> Result<Vec<f64>, String> {
+        self.read_gate("heat_diffusion", now)?;
+        let result = (|| {
+            if initial.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut values = Vec::new();
+            for part in initial.split(',') {
+                values.push(
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "initial profile must be comma-separated".to_string())?,
+                );
+            }
+            let boundary = crate::leap12::Boundary::Dirichlet(
+                *values.first().ok_or("empty profile")?,
+                *values.last().ok_or("empty profile")?,
+            );
+            crate::leap12::heat_explicit(&values, alpha, dx, dt, steps, boundary)
+                .map(|sol| sol.values)
+                .ok_or_else(|| {
+                    "invalid profile or unstable step (need alpha*dt/dx^2 <= 1/2)".to_string()
+                })
+        })();
+        self.log(
+            now,
+            "heat_diffusion",
+            format!("profile text len {}, steps {steps}", initial.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// HMM log-likelihood (Leap-12). Spec format:
+    /// `initial | transition rows | emission rows | observations`
+    /// with rows separated by `;` and entries by `,`, e.g.
+    /// `0.6,0.4 | 0.7,0.3;0.4,0.6 | 0.9,0.1;0.2,0.8 | 0,1,1`.
+    pub fn hmm_log_likelihood(&mut self, spec: &str, now: i64) -> Result<f64, String> {
+        self.read_gate("hmm_log_likelihood", now)?;
+        let result = (|| {
+            if spec.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let sections: Vec<&str> = spec.split('|').collect();
+            if sections.len() != 4 {
+                return Err(
+                    "spec must be initial | transition | emission | observations".to_string(),
+                );
+            }
+            let parse_row = |text: &str| -> Result<Vec<f64>, String> {
+                text.split(',')
+                    .map(|part| {
+                        part.trim()
+                            .parse::<f64>()
+                            .map_err(|_| "probabilities must be comma-separated".to_string())
+                    })
+                    .collect()
+            };
+            let parse_matrix = |text: &str| -> Result<Vec<Vec<f64>>, String> {
+                text.split(';').map(&parse_row).collect()
+            };
+            let initial = parse_row(sections[0])?;
+            let transition = parse_matrix(sections[1])?;
+            let emission = parse_matrix(sections[2])?;
+            let mut observations = Vec::new();
+            for part in sections[3].split(',') {
+                observations.push(
+                    part.trim()
+                        .parse::<usize>()
+                        .map_err(|_| "observations must be symbol indices".to_string())?,
+                );
+            }
+            let model = crate::leap12::Hmm::new(initial, transition, emission)
+                .ok_or_else(|| "rows must be stochastic distributions".to_string())?;
+            model.log_likelihood(&observations).ok_or_else(|| {
+                "observation sequence has zero probability under the model".to_string()
+            })
+        })();
+        self.log(
+            now,
+            "hmm_log_likelihood",
+            format!("spec text len {}", spec.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Global minimisation (Leap-12 differential evolution,
+    /// seeded) of an expression in `x` over `[lo, hi]`,
+    /// radians. Returns `(x, value)`. Unlike `minimize`
+    /// (local Brent), this searches the whole interval.
+    pub fn global_minimize(
+        &mut self,
+        expr: &str,
+        lo: f64,
+        hi: f64,
+        seed: u64,
+        evaluations: usize,
+        now: i64,
+    ) -> Result<(f64, f64), String> {
+        self.read_gate("global_minimize", now)?;
+        if expr.len() > MAX_EXPRESSION_BYTES || recursion_depth(expr) > MAX_EXPRESSION_DEPTH {
+            self.log(
+                now,
+                "global_minimize",
+                "expression too large/deep".into(),
+                false,
+                "no state changed",
+            );
+            return Err("expression too large or too deeply nested".into());
+        }
+        let mut objective = |x: &[f64]| evaluate_with_x_for_agent(expr, x[0]).unwrap_or(f64::NAN);
+        let result =
+            crate::leap12::differential_evolution(&mut objective, &[(lo, hi)], seed, evaluations)
+                .map(|opt| (opt.x[0], opt.value))
+                .ok_or_else(|| {
+                    "global minimisation failed (bad interval, budget, or evaluation)".to_string()
+                });
+        self.log(
+            now,
+            "global_minimize",
+            format!("{expr} on [{lo}, {hi}], seed {seed}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// AR forecast (Leap-12): OLS autoregression of the
+    /// given order on comma-separated data, then a
+    /// recursive multi-step forecast.
+    pub fn ar_forecast(
+        &mut self,
+        data: &str,
+        order: usize,
+        horizon: usize,
+        now: i64,
+    ) -> Result<Vec<f64>, String> {
+        self.read_gate("ar_forecast", now)?;
+        let result = (|| {
+            if data.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut values = Vec::new();
+            for part in data.split(',') {
+                values.push(
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "data must be comma-separated".to_string())?,
+                );
+            }
+            let fit = crate::leap12::ar_ols_fit(&values, order, true)
+                .ok_or_else(|| "cannot fit AR model to this data/order".to_string())?;
+            crate::leap12::ar_forecast(&values, fit.intercept, &fit.coefficients, horizon)
+                .ok_or_else(|| "forecast diverged or horizon out of range".to_string())
+        })();
+        self.log(
+            now,
+            "ar_forecast",
+            format!("data text len {}, order {order}", data.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -2118,6 +2320,61 @@ impl AgentApi {
             ActionInfo::new(
                 "secded_encode",
                 "SECDED(8,4) encoding of a data nibble",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "bigint_factorial",
+                "Exact arbitrary-precision factorial as decimal text",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "heat_diffusion",
+                "Heat-equation diffusion of an initial profile (explicit FTCS)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "hmm_log_likelihood",
+                "Hidden Markov model log-likelihood of observations",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "global_minimize",
+                "Seeded differential-evolution global minimum of an expression",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "ar_forecast",
+                "OLS autoregression forecast of comma-separated data",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -2895,5 +3152,56 @@ mod tests {
         assert!(denied.routh_stable("1,1", 2).is_err());
         assert!(denied.zero_sum_value("1,0;0,1", 3).is_err());
         assert!(denied.secded_encode(1, 4).is_err());
+    }
+
+    #[test]
+    fn leap12_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert_eq!(
+            api.bigint_factorial(30, 1).unwrap(),
+            "265252859812191058636308480000000"
+        );
+        assert!(api.bigint_factorial(10_000, 2).is_err());
+        let diffused = api.heat_diffusion("0,1,0", 1.0, 1.0, 0.1, 10, 3).unwrap();
+        assert_eq!(diffused.len(), 3);
+        assert!(diffused[1] > 0.0 && diffused[1] < 1.0);
+        assert!(api.heat_diffusion("0,1,0", 1.0, 1.0, 1.0, 10, 4).is_err());
+        let ll = api
+            .hmm_log_likelihood("0.6,0.4 | 0.7,0.3;0.4,0.6 | 0.9,0.1;0.2,0.8 | 0,1,1", 5)
+            .unwrap();
+        assert!(ll < 0.0 && ll > -10.0);
+        assert!(api.hmm_log_likelihood("0.6,0.4 | 0,1", 6).is_err());
+        let (x, value) = api
+            .global_minimize("(x-2)^2 + 1", -5.0, 5.0, 7, 4_000, 7)
+            .unwrap();
+        assert!((x - 2.0).abs() < 0.01 && (value - 1.0).abs() < 0.01);
+        assert!(api.global_minimize("x", 5.0, -5.0, 7, 4_000, 8).is_err());
+        // AR(1)-ish data: forecast continues the decay pattern.
+        let forecast = api
+            .ar_forecast("8,4,2,1,0.5,0.25,0.125,0.0625,0.03125,0.015625", 1, 2, 9)
+            .unwrap();
+        assert_eq!(forecast.len(), 2);
+        assert!(forecast[0].abs() < 0.1);
+        assert!(api.ar_forecast("1,2", 1, 2, 10).is_err());
+        assert_eq!(api.audit().len(), 10);
+        let actions = api.actions();
+        for name in [
+            "bigint_factorial",
+            "heat_diffusion",
+            "hmm_log_likelihood",
+            "global_minimize",
+            "ar_forecast",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.bigint_factorial(5, 1).is_err());
+        assert!(denied.heat_diffusion("0,1,0", 1.0, 1.0, 0.1, 1, 2).is_err());
+        assert!(denied.hmm_log_likelihood("1 | 1 | 1 | 0", 3).is_err());
+        assert!(denied.global_minimize("x^2", -1.0, 1.0, 1, 100, 4).is_err());
+        assert!(denied.ar_forecast("1,2,3,4,5,6", 1, 1, 5).is_err());
     }
 }
