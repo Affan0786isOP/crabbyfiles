@@ -186,21 +186,29 @@ pub fn decode_uefi_memory_map(
         let ty = u32::from_le_bytes(d[0..4].try_into().unwrap());
         let phys = u64::from_le_bytes(d[8..16].try_into().unwrap());
         let pages = u64::from_le_bytes(d[24..32].try_into().unwrap());
-        (ty, phys, pages)
+        let attr = u64::from_le_bytes(d[32..40].try_into().unwrap());
+        (ty, phys, pages, attr)
     };
     for i in 0..count {
-        let (_, phys, pages) = read(i);
+        let (_, phys, pages, _) = read(i);
         match pages.checked_mul(PAGE_SIZE) {
             Some(len) if phys.checked_add(len).is_some() => {}
             _ => return Err(MemmapDecodeError::Overflow { start: phys }),
         }
     }
     for i in 0..count {
-        let (ty, phys, pages) = read(i);
+        let (ty, phys, pages, attr) = read(i);
         out[i] = MemoryRegion {
             start: phys,
             len: pages * PAGE_SIZE,
-            kind: MemoryKind::from_uefi_type(ty),
+            // EFI_MEMORY_RUNTIME (bit 63): firmware runtime code
+            // expects this preserved whatever the type says; a
+            // Conventional+runtime region is not usable RAM.
+            kind: if attr & (1u64 << 63) != 0 {
+                MemoryKind::ReservedRuntime
+            } else {
+                MemoryKind::from_uefi_type(ty)
+            },
         };
     }
     Ok(count)

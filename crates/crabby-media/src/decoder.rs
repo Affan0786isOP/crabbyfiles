@@ -253,8 +253,30 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         let bytes = read_whole_audio(&mut file, path)?;
         return Ok(Box::new(AiffDecoder::new(bytes)?));
     }
+    if crate::matroska::looks_like_ebml(head) {
+        // Matroska/WebM: play the audio track when its codec
+        // decodes (PCM/MPEG/AAC/FLAC/Vorbis); frames are the
+        // UI's job (crate::video). Otherwise name the codec.
+        let video = crate::video::open_video(path)?;
+        return match video.audio_decoder() {
+            Some(dec) => Ok(dec),
+            None => Err(DecodeError::Unsupported(match &video.info().audio {
+                Some(a) => format!(
+                    "{} {} video with {} audio (audio codec not decoded yet)",
+                    video.info().container,
+                    video.info().codec,
+                    a.codec
+                ),
+                None => format!(
+                    "{} {} video has no audio track",
+                    video.info().container,
+                    video.info().codec
+                ),
+            })),
+        };
+    }
     Err(DecodeError::Unsupported(format!(
-        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis, MPEG Layers I/II/III, AAC-LC ADTS and MP4/M4A AAC-LC/explicit HE-AAC SBR decode; Ogg Opus, HE-AAC v2 (PS) and other AAC profiles/layouts and inter-frame video are indexed only)",
+        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis, MPEG Layers I/II/III, AAC-LC ADTS, MP4/M4A AAC-LC/explicit HE-AAC SBR, ALAC, and Matroska PCM/MPEG/AAC/FLAC/Vorbis audio decode; Ogg Opus, HE-AAC v2 (PS) and other AAC profiles/layouts and inter-frame video are indexed only)",
         path.display()
     )))
 }
@@ -400,6 +422,16 @@ pub fn waveform_peaks(
     path: &Path,
     buckets: usize,
 ) -> DecodeResult<(Vec<(f32, f32)>, AudioFormat, Option<u64>)> {
+    let (peaks, format, total, _, _) = waveform_peaks_with_loudness(path, buckets)?;
+    Ok((peaks, format, total))
+}
+
+/// [`waveform_peaks`] plus whole-track (peak, RMS) measured
+/// in the same decode pass, for normalization gain.
+pub fn waveform_peaks_with_loudness(
+    path: &Path,
+    buckets: usize,
+) -> DecodeResult<(Vec<(f32, f32)>, AudioFormat, Option<u64>, f32, f32)> {
     let mut dec = open_decoder(path)?;
     let format = dec.format();
     let total = dec.total_frames();
@@ -412,6 +444,9 @@ pub fn waveform_peaks(
     let span = total.unwrap_or(format.sample_rate as u64 * 180).max(1);
     let mut buf: Vec<f32> = Vec::new();
     let mut frame_pos: u64 = 0;
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    let mut sample_count = 0u64;
     loop {
         buf.clear();
         let got = dec.read_frames(&mut buf, 8192)?;
@@ -436,9 +471,21 @@ pub fn waveform_peaks(
             p.0 = p.0.min(lo);
             p.1 = p.1.max(hi);
         }
+        for &s in &buf {
+            if s.is_finite() {
+                peak = peak.max(s.abs());
+                sum_sq += (s as f64) * (s as f64);
+                sample_count += 1;
+            }
+        }
         frame_pos += got as u64;
     }
-    Ok((peaks, format, total))
+    let rms = if sample_count > 0 {
+        (sum_sq / sample_count as f64).sqrt() as f32
+    } else {
+        0.0
+    };
+    Ok((peaks, format, total, peak, rms))
 }
 
 // ---------- WAV / PCM ----------

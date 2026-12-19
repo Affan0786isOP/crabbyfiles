@@ -106,10 +106,17 @@ pub struct DeviceDescriptor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingState {
+    /// Bound, with the driver's stage carried in the result so
+    /// a probe-only driver can never be counted as operating
+    /// hardware by a caller that only looks at the variant.
     Bound {
         driver: usize,
         score: u32,
+        stage: DriverStage,
     },
+    /// Two or more bindable drivers tie at the top score:
+    /// registration order must not silently pick the winner.
+    Ambiguous { score: u32 },
     /// A driver matched but policy denied its capabilities.
     Denied {
         driver: usize,
@@ -119,10 +126,7 @@ pub enum BindingState {
     Unmatched,
     /// Best match is design-only: it must never be reported as
     /// bound/working hardware support, whatever policy grants.
-    DesignOnly {
-        driver: usize,
-        score: u32,
-    },
+    DesignOnly { driver: usize, score: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +152,19 @@ pub struct Registry<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> {
 /// printable ASCII only, so a forged descriptor cannot inject
 /// fake log lines or make registration scan unbounded text.
 fn string_ok(s: &str) -> bool {
-    s.len() <= 64 && s.bytes().all(|b| (0x20..0x7F).contains(&b))
+    // Printable ASCII, bounded, and no leading/trailing space:
+    // "COM1 " and "   " are not identities, they are near-miss
+    // duplicates waiting to shadow the real name in logs.
+    s.len() <= 64
+        && s.bytes().all(|b| (0x20..0x7F).contains(&b))
+        && !s.starts_with(' ')
+        && !s.ends_with(' ')
+}
+
+/// A name that must identify something: non-empty after the
+/// string hygiene above.
+fn name_ok(s: &str) -> bool {
+    !s.is_empty() && string_ok(s)
 }
 
 impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, MAX_DEVICES> {
@@ -169,22 +185,17 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
                 !d.pci_rules.is_empty()
                     && d.pci_rules.len() <= 64
                     && d.named_id.is_empty()
-                    && d.pci_rules.iter().all(|r| {
-                        !(r.vendor == 0xFFFF
-                            && r.device == 0xFFFF
-                            && r.class == 0xFF
-                            && r.subclass == 0xFF
-                            && r.prog_if == 0xFF)
+                    && d.pci_rules.iter().enumerate().all(|(i, r)| {
+                        // Not the match-everything wildcard, not a
+                        // dead rule (vendor 0 is an absent device),
+                        // not device-only (device ids are not
+                        // unique across vendors), no duplicates.
+                        r.is_valid() && !d.pci_rules[..i].contains(r)
                     })
             }
-            Bus::Acpi | Bus::Platform => d.pci_rules.is_empty() && !d.named_id.is_empty(),
+            Bus::Acpi | Bus::Platform => d.pci_rules.is_empty() && name_ok(d.named_id),
         };
-        if d.name.is_empty()
-            || !string_ok(d.name)
-            || !string_ok(d.named_id)
-            || !d.requires.is_known()
-            || !bus_shape_ok
-        {
+        if !name_ok(d.name) || !string_ok(d.named_id) || !d.requires.is_known() || !bus_shape_ok {
             return Err(RegistryError::InvalidDescriptor);
         }
         if self
@@ -203,7 +214,7 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
                 .drivers
                 .iter()
                 .flatten()
-                .any(|existing| existing.bus == d.bus && existing.named_id == d.named_id)
+                .any(|existing| existing.named_id == d.named_id && !existing.named_id.is_empty())
         {
             return Err(RegistryError::InvalidDescriptor);
         }
@@ -224,20 +235,22 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
                     && matches!(d.pci_address, Some(a) if a.device < 32 && a.function < 8)
             }
             Bus::Acpi | Bus::Platform => {
-                d.pci_id.is_none() && d.pci_address.is_none() && !d.named_id.is_empty()
+                d.pci_id.is_none() && d.pci_address.is_none() && name_ok(d.named_id)
             }
         };
-        if !bus_shape_ok || !string_ok(d.named_id) || !string_ok(d.label) {
+        if !bus_shape_ok || !string_ok(d.named_id) || !name_ok(d.label) {
             return Err(RegistryError::InvalidDescriptor);
         }
         // One registration per physical device: a duplicate would
         // double-bind/double-probe the same hardware.
         if self.devices.iter().flatten().any(|existing| {
-            existing.bus == d.bus
-                && match d.bus {
-                    Bus::Pci => existing.pci_address == d.pci_address,
-                    Bus::Acpi | Bus::Platform => existing.named_id == d.named_id,
-                }
+            // Named devices are one physical device whatever bus
+            // label they arrived under (ACPI "COM1" and platform
+            // "COM1" must not double-register).
+            (!d.named_id.is_empty() && existing.named_id == d.named_id)
+                || (existing.bus == d.bus
+                    && d.bus == Bus::Pci
+                    && existing.pci_address == d.pci_address)
         }) {
             return Err(RegistryError::DuplicateDevice);
         }
@@ -289,8 +302,13 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
             Some(d) => d,
             None => return BindingState::Unmatched,
         };
+        // Unknown granted bits are not grantable (mirror of the
+        // requires-side check): policy inventing a bit must not
+        // satisfy a driver requiring that same invented bit.
+        let granted = Capabilities(granted.0 & 0b11_1111);
         let mut best: Option<(usize, u32)> = None;
         let mut best_bindable: Option<(usize, u32)> = None;
+        let mut bindable_tie = false;
         for (i, driver) in self.drivers.iter().enumerate() {
             let driver = match driver {
                 Some(d) => d,
@@ -303,16 +321,28 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
                 // A design-only or capability-denied best match
                 // must not shadow a lower-scoring driver that can
                 // actually bind under current policy.
-                if driver.stage != DriverStage::DesignOnly
-                    && granted.contains(driver.requires)
-                    && best_bindable.map_or(true, |(_, s)| score > s)
-                {
-                    best_bindable = Some((i, score));
+                if driver.stage != DriverStage::DesignOnly && granted.contains(driver.requires) {
+                    match best_bindable {
+                        None => best_bindable = Some((i, score)),
+                        Some((_, s)) if score > s => {
+                            best_bindable = Some((i, score));
+                            bindable_tie = false;
+                        }
+                        Some((_, s)) if score == s => bindable_tie = true,
+                        _ => {}
+                    }
                 }
             }
         }
         if let Some((i, score)) = best_bindable {
-            return BindingState::Bound { driver: i, score };
+            if bindable_tie {
+                return BindingState::Ambiguous { score };
+            }
+            return BindingState::Bound {
+                driver: i,
+                score,
+                stage: self.drivers[i].unwrap().stage,
+            };
         }
         match best {
             None => BindingState::Unmatched,
@@ -321,7 +351,11 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
                 if driver.stage == DriverStage::DesignOnly {
                     BindingState::DesignOnly { driver: i, score }
                 } else if granted.contains(driver.requires) {
-                    BindingState::Bound { driver: i, score }
+                    BindingState::Bound {
+                        driver: i,
+                        score,
+                        stage: driver.stage,
+                    }
                 } else {
                     BindingState::Denied {
                         driver: i,
@@ -430,13 +464,15 @@ pub mod builtin {
         stage: DriverStage::ProbeOnly,
     };
 
+    /// Prototype: the boot shell runs the PS/2 keyboard on
+    /// IRQ1 via the IOAPIC (set-1 decode in core `ps2`).
     pub const PS2_KEYBOARD: DriverDescriptor = DriverDescriptor {
         name: "ps2-keyboard",
         bus: Bus::Platform,
         pci_rules: &[],
         named_id: "PS2KBD",
         requires: Capabilities::PORT_IO.union(Capabilities::IRQ),
-        stage: DriverStage::DesignOnly,
+        stage: DriverStage::Prototype,
     };
 
     pub const ALL: &[DriverDescriptor] = &[
@@ -738,5 +774,157 @@ mod hostile_round4_tests {
             r.register_device(dev),
             Err(RegistryError::InvalidDescriptor)
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::pci::MatchRule;
+
+    fn pci_device(vendor: u16, device: u16) -> DeviceDescriptor {
+        DeviceDescriptor {
+            bus: Bus::Pci,
+            pci_id: Some(PciId {
+                vendor,
+                device,
+                class: 0x02,
+                subclass: 0,
+                prog_if: 0,
+                revision: 0,
+            }),
+            pci_address: Some(PciAddress::new(0, 0, 3, 0)),
+            named_id: "",
+            label: "0000:00:03.0",
+        }
+    }
+
+    #[test]
+    fn probe_only_bound_carries_stage_and_ties_are_ambiguous() {
+        let mut r: Registry<8, 8> = Registry::new();
+        for d in builtin::ALL {
+            r.register_driver(*d).unwrap();
+        }
+        // NVMe with full policy: Bound but stage ProbeOnly.
+        let dev = r
+            .register_device(DeviceDescriptor {
+                pci_id: Some(PciId {
+                    vendor: 0x1B36,
+                    device: 0x5845,
+                    class: 0x01,
+                    subclass: 0x08,
+                    prog_if: 0x02,
+                    revision: 0,
+                }),
+                ..pci_device(0x1B36, 0x5845)
+            })
+            .unwrap();
+        let all = Capabilities(0x3F);
+        match r.bind(dev, all) {
+            BindingState::Bound { stage, .. } => {
+                assert_eq!(stage, DriverStage::ProbeOnly)
+            }
+            other => panic!("expected probe-only Bound, got {other:?}"),
+        }
+        // Unknown granted bits grant nothing.
+        assert!(matches!(
+            r.bind(dev, Capabilities(1 << 20)),
+            BindingState::Denied { .. }
+        ));
+        // Two identical exact drivers tie: Ambiguous, not
+        // first-registered-wins.
+        let mut r: Registry<8, 8> = Registry::new();
+        static RULES: &[MatchRule] = &[MatchRule::exact(0x8086, 0x100E)];
+        for name in ["nic-a", "nic-b"] {
+            r.register_driver(DriverDescriptor {
+                name,
+                bus: Bus::Pci,
+                pci_rules: RULES,
+                named_id: "",
+                requires: Capabilities::MMIO,
+                stage: DriverStage::Prototype,
+            })
+            .unwrap();
+        }
+        let dev = r.register_device(pci_device(0x8086, 0x100E)).unwrap();
+        assert!(matches!(
+            r.bind(dev, Capabilities::MMIO),
+            BindingState::Ambiguous { .. }
+        ));
+    }
+
+    #[test]
+    fn descriptor_hygiene_and_cross_bus_duplicates() {
+        let mut r: Registry<8, 8> = Registry::new();
+        // Whitespace identities and empty labels are invalid.
+        assert!(r
+            .register_driver(DriverDescriptor {
+                name: "   ",
+                ..builtin::SERIAL_16550
+            })
+            .is_err());
+        assert!(r
+            .register_device(DeviceDescriptor {
+                bus: Bus::Platform,
+                pci_id: None,
+                pci_address: None,
+                named_id: "COM1 ",
+                label: "com1",
+            })
+            .is_err());
+        assert!(r
+            .register_device(DeviceDescriptor {
+                bus: Bus::Platform,
+                pci_id: None,
+                pci_address: None,
+                named_id: "COM1",
+                label: "",
+            })
+            .is_err());
+        // Same named device under ACPI and Platform: duplicate.
+        r.register_device(DeviceDescriptor {
+            bus: Bus::Acpi,
+            pci_id: None,
+            pci_address: None,
+            named_id: "PNP0501",
+            label: "acpi serial",
+        })
+        .unwrap();
+        assert_eq!(
+            r.register_device(DeviceDescriptor {
+                bus: Bus::Platform,
+                pci_id: None,
+                pci_address: None,
+                named_id: "PNP0501",
+                label: "platform serial",
+            }),
+            Err(RegistryError::DuplicateDevice)
+        );
+        // Device-only and duplicate rules are invalid descriptors.
+        static BAD: &[MatchRule] = &[MatchRule {
+            vendor: 0xFFFF,
+            device: 0x100E,
+            class: 0xFF,
+            subclass: 0xFF,
+            prog_if: 0xFF,
+        }];
+        static DUP: &[MatchRule] = &[
+            MatchRule::exact(0x8086, 0x100E),
+            MatchRule::exact(0x8086, 0x100E),
+        ];
+        for rules in [BAD, DUP] {
+            assert!(r
+                .register_driver(DriverDescriptor {
+                    name: "bad-nic",
+                    bus: Bus::Pci,
+                    pci_rules: rules,
+                    named_id: "",
+                    requires: Capabilities::MMIO,
+                    stage: DriverStage::Prototype,
+                })
+                .is_err());
+        }
+        // PS/2 keyboard is implemented in the shell: Prototype.
+        assert_eq!(builtin::PS2_KEYBOARD.stage, DriverStage::Prototype);
     }
 }

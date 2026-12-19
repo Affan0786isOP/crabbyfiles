@@ -53,6 +53,15 @@
           Square310x310Logo="Assets\Square310x310Logo.png" />
         <uap:SplashScreen Image="Assets\SplashScreen.png" />
       </uap:VisualElements>
+      <Extensions>
+        <!-- crabby-share:// nearby-sharing links, matching the
+             macOS core bundle's CFBundleURLTypes claim. No file
+             type associations: the MSIX is core-only and folder
+             handling is not an MSIX file-type claim. -->
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="crabby-share" />
+        </uap:Extension>
+      </Extensions>
     </Application>
   </Applications>
 
