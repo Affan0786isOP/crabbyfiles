@@ -62,6 +62,12 @@ const MAX_MESSAGES: usize = 16384;
 const MAX_OFFERS: usize = 64;
 const MAX_MIMES_PER_OFFER: usize = 64;
 const MAX_PENDING_FDS: usize = 16;
+/// Server-allocated Wayland object ids start here; an offer
+/// id below it is in the client-allocated range and would
+/// collide with this client's own objects (display/registry/
+/// manager/seat/device/source), so it is refused, never
+/// tracked or sent `receive`/`destroy` requests.
+const SERVER_ID_MIN: u32 = 0xff00_0000;
 
 // Object ids allocated by this client.
 const ID_DISPLAY: u32 = 1;
@@ -190,7 +196,13 @@ mod imp {
             if id == ID_DEVICE && opcode == DEV_DATA_OFFER {
                 let mut cur = Cursor::new(body);
                 let offer = cur.u32()?;
-                if offer == 0 || offers.contains_key(&offer) {
+                if offer < SERVER_ID_MIN {
+                    return Err(format!(
+                        "compositor sent offer id {offer} outside the \
+                         server-allocated range (>= {SERVER_ID_MIN:#x}); refusing"
+                    ));
+                }
+                if offers.contains_key(&offer) {
                     return Err(format!("compositor sent duplicate offer id {offer}"));
                 }
                 if offers.len() >= MAX_OFFERS {
@@ -202,6 +214,12 @@ mod imp {
             } else if id == ID_DEVICE && opcode == DEV_SELECTION {
                 let mut cur = Cursor::new(body);
                 let offer = cur.u32()?;
+                if offer != 0 && offer < SERVER_ID_MIN {
+                    return Err(format!(
+                        "compositor sent selection offer id {offer} outside the \
+                         server-allocated range (>= {SERVER_ID_MIN:#x}); refusing"
+                    ));
+                }
                 selection = Some((offer != 0).then_some(offer));
             } else if id == ID_DEVICE && opcode == DEV_FINISHED {
                 return Err("compositor finished the data device before selection".into());
@@ -311,13 +329,32 @@ mod imp {
             if id == ID_DISPLAY && opcode == 0 {
                 return Err(protocol_error(&body));
             }
+            if id == ID_DEVICE && matches!(opcode, DEV_DATA_OFFER | DEV_SELECTION) {
+                // Even though serve takes no action on device
+                // events, a client-range offer id is a protocol
+                // violation that could alias our own objects.
+                let mut cur = Cursor::new(&body);
+                let offer = cur.u32()?;
+                if offer != 0 && offer < SERVER_ID_MIN {
+                    return Err(format!(
+                        "compositor sent offer id {offer} outside the \
+                         server-allocated range (>= {SERVER_ID_MIN:#x}); refusing"
+                    ));
+                }
+            }
             if id == ID_SOURCE && opcode == SRC_SEND {
                 let mut cur = Cursor::new(&body);
                 let mime = cur.string().unwrap_or_default();
                 let fd = conn.take_fd()?;
                 if mimes.contains(&mime.as_str()) {
-                    write_all_fd(fd, data)?;
-                    stats.served += 1;
+                    // Bounded by the serve deadline: a requester
+                    // that never reads cannot hang the serve
+                    // window past `serve_for`.
+                    if write_all_fd_deadline(fd, data, deadline)? {
+                        stats.served += 1;
+                    } else {
+                        stats.refused += 1;
+                    }
                 } else {
                     // Refuse by closing unwritten.
                     drop(fd);
@@ -557,6 +594,7 @@ mod imp {
         fn recvmsg(fd: i32, msg: *mut Msghdr, flags: i32) -> isize;
         fn pipe2(fds: *mut i32, flags: i32) -> i32;
         fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
 
     #[repr(C)]
@@ -789,15 +827,79 @@ mod imp {
         Ok(data)
     }
 
-    fn write_all_fd(fd: OwnedFd, data: &[u8]) -> Result<(), String> {
+    /// Write `data` to the requester's pipe without ever
+    /// blocking past `deadline`: the fd is put in
+    /// `O_NONBLOCK` mode and each `WouldBlock` waits in
+    /// `poll(POLLOUT)` for at most the time left. Returns
+    /// `Ok(true)` when every byte was written (or the
+    /// requester went away — its choice, not a serve
+    /// failure), `Ok(false)` when the deadline expired with
+    /// bytes unwritten (the pipe is then closed, so the
+    /// requester sees a short read/EOF rather than hanging
+    /// us), and `Err` on a real write failure.
+    pub(crate) fn write_all_fd_deadline(
+        fd: OwnedFd,
+        data: &[u8],
+        deadline: Instant,
+    ) -> Result<bool, String> {
+        const F_GETFL: i32 = 3;
+        const F_SETFL: i32 = 4;
+        const O_NONBLOCK: i32 = 0o4000; // Linux/Android
+        const POLLOUT: i16 = 0x4;
+        use std::os::fd::AsFd;
         let mut file = std::fs::File::from(fd);
-        match file.write_all(data) {
-            Ok(()) => Ok(()),
-            // The requester went away mid-transfer; that is
-            // its choice, not a serve failure.
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-            Err(e) => Err(format!("writing the Wayland selection pipe: {e}")),
+        let raw = file.as_fd().as_raw_fd();
+        // SAFETY: raw is a live descriptor owned by `file`;
+        // F_GETFL/F_SETFL take no pointer argument.
+        let flags = unsafe { fcntl(raw, F_GETFL) };
+        if flags < 0 || unsafe { fcntl(raw, F_SETFL, flags | O_NONBLOCK) } < 0 {
+            return Err(format!(
+                "setting the Wayland selection pipe nonblocking: {}",
+                std::io::Error::last_os_error()
+            ));
         }
+        let mut written = 0usize;
+        while written < data.len() {
+            match file.write(&data[written..]) {
+                Ok(0) => return Err("writing the Wayland selection pipe: wrote nothing".into()),
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(false);
+                    }
+                    let mut pfd = PollFd {
+                        fd: raw,
+                        events: POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: pfd is a valid single pollfd.
+                    let rc = unsafe {
+                        poll(
+                            &mut pfd,
+                            1,
+                            remaining.as_millis().min(i32::MAX as u128) as i32,
+                        )
+                    };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(format!("polling the Wayland selection pipe: {err}"));
+                    }
+                    if rc == 0 {
+                        return Ok(false);
+                    }
+                    // POLLERR/POLLHUP surface on the next write
+                    // (BrokenPipe above); loop to observe them.
+                }
+                Err(e) => return Err(format!("writing the Wayland selection pipe: {e}")),
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn push_string(body: &mut Vec<u8>, s: &str) {
@@ -864,7 +966,7 @@ pub fn serve_wayland_clipboard_at(
 
 #[cfg(all(test, unix, any(target_os = "linux", target_os = "android")))]
 mod tests {
-    use super::imp::{push_string, send_with_fd, Cursor};
+    use super::imp::{push_string, send_with_fd, write_all_fd_deadline, Cursor};
     use super::*;
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -1005,6 +1107,24 @@ mod tests {
         mimes: &'static [&'static str],
         payload: &'static [u8],
     ) -> (PathBuf, std::thread::JoinHandle<Vec<String>>) {
+        read_fixture_ids(
+            offer_manager,
+            selection,
+            mimes,
+            payload,
+            SERVER_ID_MIN + 20,
+            None,
+        )
+    }
+
+    fn read_fixture_ids(
+        offer_manager: bool,
+        selection: bool,
+        mimes: &'static [&'static str],
+        payload: &'static [u8],
+        offer_id: u32,
+        selection_id: Option<u32>,
+    ) -> (PathBuf, std::thread::JoinHandle<Vec<String>>) {
         let dir = fixture_dir("read");
         let socket = dir.join("wayland-test");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -1034,17 +1154,23 @@ mod tests {
                 let (id, opcode, body) = read_client_msg(&mut stream, &mut buf, &mut fds);
                 log.push(format!("req {id}/{opcode} {}B", body.len()));
             }
-            let offer_id = 20u32;
             let mut out = msg(ID_DEVICE, 0, &offer_id.to_ne_bytes());
             for mime in mimes {
                 let mut body = Vec::new();
                 push_string(&mut body, mime);
                 out.extend(msg(offer_id, 0, &body));
             }
-            let sel = if selection { offer_id } else { 0 };
+            let sel = selection_id.unwrap_or(if selection { offer_id } else { 0 });
             out.extend(msg(ID_DEVICE, 1, &sel.to_ne_bytes()));
             out.extend(msg(ID_SYNC2, 0, &0u32.to_ne_bytes()));
             stream.write_all(&out).unwrap();
+            if offer_id < SERVER_ID_MIN
+                || selection_id.is_some_and(|id| id != 0 && id < SERVER_ID_MIN)
+            {
+                // The client refuses these ids and hangs up;
+                // nothing further to answer.
+                return log;
+            }
             if selection {
                 // offer.receive(mime, fd)
                 let (id, opcode, body) = read_client_msg(&mut stream, &mut buf, &mut fds);
@@ -1101,6 +1227,83 @@ mod tests {
         let _ = server.join();
         assert!(err.contains("no mime type"), "{err}");
         let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[test]
+    fn client_range_offer_and_selection_ids_are_refused() {
+        // Offer announced in the client-allocated range.
+        let (socket, server) = read_fixture_ids(true, true, &["text/plain"], b"xx", 20, None);
+        let err = read_wayland_clipboard_at(&socket, Duration::from_secs(5)).unwrap_err();
+        let _ = server.join();
+        assert!(err.contains("server-allocated range"), "{err}");
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+        // Valid offer, but the selection names a client-range
+        // id (our own manager object).
+        let (socket, server) = read_fixture_ids(
+            true,
+            true,
+            &["text/plain"],
+            b"xx",
+            SERVER_ID_MIN + 20,
+            Some(ID_MANAGER),
+        );
+        let err = read_wayland_clipboard_at(&socket, Duration::from_secs(5)).unwrap_err();
+        let _ = server.join();
+        assert!(err.contains("server-allocated range"), "{err}");
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[test]
+    fn serve_write_to_nonreading_requester_stops_at_deadline() {
+        // Pipe whose read end is held but never read: far
+        // more data than the pipe buffer holds must return
+        // (incomplete) at the deadline, not hang.
+        let mut pipe_fds = [0i32; 2];
+        extern "C" {
+            fn pipe2(fds: *mut i32, flags: i32) -> i32;
+        }
+        // SAFETY: pipe_fds is a valid out-param.
+        assert_eq!(unsafe { pipe2(pipe_fds.as_mut_ptr(), 0o2000000) }, 0);
+        // SAFETY: pipe2 just created both ends.
+        let (read_end, write_end) = unsafe {
+            (
+                OwnedFd::from_raw_fd(pipe_fds[0]),
+                OwnedFd::from_raw_fd(pipe_fds[1]),
+            )
+        };
+        let data = vec![b'a'; 1024 * 1024];
+        let start = Instant::now();
+        let complete =
+            write_all_fd_deadline(write_end, &data, start + Duration::from_millis(300)).unwrap();
+        assert!(!complete, "non-reading requester cannot complete");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "write hung past its deadline: {:?}",
+            start.elapsed()
+        );
+        drop(read_end);
+        // A reading requester still gets every byte.
+        let mut pipe_fds = [0i32; 2];
+        // SAFETY: pipe_fds is a valid out-param.
+        assert_eq!(unsafe { pipe2(pipe_fds.as_mut_ptr(), 0o2000000) }, 0);
+        // SAFETY: pipe2 just created both ends.
+        let (read_end, write_end) = unsafe {
+            (
+                OwnedFd::from_raw_fd(pipe_fds[0]),
+                OwnedFd::from_raw_fd(pipe_fds[1]),
+            )
+        };
+        let reader = std::thread::spawn(move || {
+            let mut file = std::fs::File::from(read_end);
+            let mut got = Vec::new();
+            file.read_to_end(&mut got).unwrap();
+            got
+        });
+        assert!(
+            write_all_fd_deadline(write_end, &data, Instant::now() + Duration::from_secs(10),)
+                .unwrap()
+        );
+        assert_eq!(reader.join().unwrap(), data);
     }
 
     #[test]

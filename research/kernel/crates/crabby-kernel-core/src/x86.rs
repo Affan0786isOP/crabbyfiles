@@ -40,6 +40,9 @@ pub const VEC_SYSCALL: u8 = 0x80;
 /// are mostly ignored for code/data, but we still encode the
 /// canonical flat values firmware and other kernels use.
 pub fn gdt_segment(base: u32, limit: u32, access: u8, flags: u8) -> u64 {
+    // Limit is 20 bits; a larger value truncated to a small limit
+    // instead of saturating at the encodable maximum.
+    let limit = limit.min(0xF_FFFF);
     let mut d: u64 = 0;
     d |= (limit as u64) & 0xFFFF;
     d |= ((base as u64) & 0x00FF_FFFF) << 16;
@@ -116,12 +119,19 @@ impl Tss {
         self.read_u64(Self::RSP0_OFFSET)
     }
     /// IST index is 1-based, matching the IDT gate encoding.
+    /// Out-of-range indices are ignored / read as 0 rather than
+    /// panicking on a slice index (index 0 underflowed usize).
     pub fn set_ist(&mut self, index: u8, value: u64) {
-        debug_assert!((1..=7).contains(&index));
-        self.write_u64(Self::IST1_OFFSET + (index as usize - 1) * 8, value);
+        if (1..=7).contains(&index) {
+            self.write_u64(Self::IST1_OFFSET + (index as usize - 1) * 8, value);
+        }
     }
     pub fn ist(&self, index: u8) -> u64 {
-        self.read_u64(Self::IST1_OFFSET + (index as usize - 1) * 8)
+        if (1..=7).contains(&index) {
+            self.read_u64(Self::IST1_OFFSET + (index as usize - 1) * 8)
+        } else {
+            0
+        }
     }
     pub fn iomap_base(&self) -> u16 {
         u16::from_le_bytes(
@@ -172,7 +182,9 @@ impl IdtGate {
         IdtGate {
             offset_low: handler as u16,
             selector,
-            ist: ist & 0x7,
+            // An out-of-range IST must not alias a real IST stack
+            // (9 & 7 == 1, the double-fault stack); 0 = normal stack.
+            ist: if ist <= 7 { ist } else { 0 },
             type_attr: 0x8E,
             offset_mid: (handler >> 16) as u16,
             offset_high: (handler >> 32) as u32,
@@ -217,7 +229,9 @@ pub struct DescriptorTablePointer {
 impl DescriptorTablePointer {
     pub fn new(base: u64, byte_len: usize) -> Self {
         DescriptorTablePointer {
-            limit: (byte_len - 1) as u16,
+            // byte_len 0 underflowed; >64 KiB truncated the limit
+            // to a small value. Saturate both ends instead.
+            limit: byte_len.saturating_sub(1).min(u16::MAX as usize) as u16,
             base,
         }
     }
@@ -378,5 +392,25 @@ mod tests {
         assert_eq!(&tss.bytes[4..12], &0xFFFF_8000_0001_1000u64.to_le_bytes());
         assert_eq!(&tss.bytes[36..44], &0xFFFF_8000_0002_0000u64.to_le_bytes());
         assert_eq!(&tss.bytes[44..52], &0xFFFF_8000_0003_0000u64.to_le_bytes());
+    }
+
+    #[test]
+    fn hostile_indices_and_lengths_do_not_panic_or_alias() {
+        let mut tss = Tss::new();
+        tss.set_ist(0, 0xDEAD);
+        tss.set_ist(8, 0xDEAD);
+        tss.set_ist(255, 0xDEAD);
+        assert_eq!(tss.ist(0), 0);
+        assert_eq!(tss.ist(8), 0);
+        assert_eq!(tss.ist(IST_DOUBLE_FAULT), 0);
+        let limit = DescriptorTablePointer::new(0x1000, 0).limit;
+        assert_eq!(limit, 0);
+        let limit = DescriptorTablePointer::new(0x1000, 0x1_0000).limit;
+        assert_eq!(limit, u16::MAX);
+        let limit = DescriptorTablePointer::new(0x1000, usize::MAX).limit;
+        assert_eq!(limit, u16::MAX);
+        // IST 9 must not alias IST 1 (double-fault stack).
+        assert_eq!(IdtGate::interrupt(0x1000, SEL_KERNEL_CODE, 9).ist, 0);
+        assert_eq!(IdtGate::interrupt(0x1000, SEL_KERNEL_CODE, 7).ist, 7);
     }
 }
