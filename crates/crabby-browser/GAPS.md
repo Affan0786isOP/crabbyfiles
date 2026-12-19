@@ -4,6 +4,31 @@ What this browser is not yet, stated plainly. README.md covers
 what is real today; this file is the owed list.
 
 ## Engine / JS limits
+- Programmatic scrolling landed (Chunk-2, 2026-12-18):
+  `window.scrollTo/scrollBy/scroll` (numeric + options),
+  live `scrollX/scrollY` synced with shell scrolling,
+  `element.scrollIntoView` (block start/center/end/nearest
+  over layout element offsets), and
+  `documentElement/body.scrollTop/scrollLeft` read/write,
+  clamped by the laid-out viewport overflow (a propagated
+  `hidden` axis refuses, as in browsers). Still owed: smooth
+  scroll animation (behavior accepted, applied instantly),
+  element scroll boxes (`el.scrollTop` on overflow elements
+  reports 0), scroll events, and the Light/Dark/Glass trio
+  for a scroll fixture.
+- Cookies: curated Public Suffix List subset
+  (`src/public_suffix.rs`, exact/wildcard/exception rules,
+  private suffixes like `github.io`, US state second-level)
+  drives same-site and `Domain=` rejection; CHIPS
+  partitioned cookies (`Partitioned; Secure`, top-level-site
+  key, persistence v2 with v1 read compat) store/send under
+  the third-party block only within their partition. Still
+  owed: full upstream PSL refresh (unlisted multi-label
+  registries fall back to last-two-labels), partitioned
+  `document.cookie` in cross-site iframes (no iframe model).
+- Image submit buttons submit click coordinates
+  (`name.x`/`name.y`, bare `x`/`y` unnamed, keyboard centre)
+  through forms + shell wiring.
 - Own HTML/CSS engine slice, not the full web platform:
   complex sites will not render like Chrome/Firefox. No
   transforms on main yet; flex/grid, `@media`/`@supports`/

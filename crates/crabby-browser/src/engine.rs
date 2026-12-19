@@ -8400,6 +8400,9 @@ pub enum ControlKind {
     Button {
         submit: bool,
         reset: bool,
+        /// `<input type=image>`: a submit button that reports
+        /// click coordinates (see forms::ControlKind::Image).
+        image: bool,
     },
     File {
         /// `accept` attribute, verbatim (picker filter).
@@ -9119,6 +9122,11 @@ pub struct Layout {
     /// zoomed y offset, first in document order wins. The shell
     /// scrolls here for `#fragment` navigation.
     pub anchors: Vec<(String, f32)>,
+    /// Border-box top (zoomed document px) by child-index DOM
+    /// path, for `scrollIntoView` on elements without an id.
+    /// Block boxes and inline-flow elements are recorded;
+    /// first layout of a path wins.
+    pub element_offsets: Vec<(Vec<usize>, f32)>,
 }
 
 impl Layout {
@@ -9178,6 +9186,14 @@ impl Layout {
     }
     /// Zoomed y offset for a `#fragment` target (the fragment
     /// may be percent-encoded), if the page has that anchor.
+    /// Zoomed y offset of the element at a child-index DOM
+    /// path (`scrollIntoView` target), if it was laid out.
+    pub fn element_y(&self, path: &[usize]) -> Option<f32> {
+        self.element_offsets
+            .iter()
+            .find(|(p, _)| p.as_slice() == path)
+            .map(|(_, y)| *y)
+    }
     pub fn anchor_y(&self, fragment: &str) -> Option<f32> {
         let decoded = String::from_utf8_lossy(&percent_decode_bytes(fragment)).into_owned();
         self.anchors
@@ -9349,6 +9365,9 @@ struct Ctx<'a> {
     viewport_h: f32,
     /// Fragment anchors (unzoomed y), first occurrence wins.
     anchors: Vec<(String, f32)>,
+    /// Element border-box tops by DOM path (unzoomed y).
+    element_offsets: Vec<(Vec<usize>, f32)>,
+    element_offsets_seen: std::collections::HashSet<Vec<usize>>,
     /// Used-overflow overrides by element pointer: the
     /// element whose overflow propagated to the viewport
     /// computes to `visible` itself, whatever the cascade
@@ -9737,6 +9756,8 @@ fn layout_document_inner(
         viewport_w: width,
         viewport_h: height_vp,
         anchors: Vec::new(),
+        element_offsets: Vec::new(),
+        element_offsets_seen: std::collections::HashSet::new(),
         overflow_override: HashMap::new(),
         anim,
         last_block_box: (0.0, 0.0),
@@ -9975,6 +9996,11 @@ fn layout_document_inner(
             .into_iter()
             .map(|(name, y)| (name, y * zoom))
             .collect(),
+        element_offsets: ctx
+            .element_offsets
+            .into_iter()
+            .map(|(path, y)| (path, y * zoom))
+            .collect(),
     }
 }
 
@@ -10002,6 +10028,18 @@ impl Ctx<'_> {
     /// Record a fragment target (`id`, or `<a name>`) at an
     /// unzoomed y. First in document order wins, as in browsers.
     fn record_anchor(&mut self, el: &Element, y: f32) {
+        // Every laid-out box also records its top by DOM path
+        // for scrollIntoView (first layout wins; relayouts of
+        // the same element keep the first, in-flow position).
+        if let Some(path) = self
+            .element_paths
+            .get(&(el as *const Element as usize))
+            .cloned()
+        {
+            if self.element_offsets_seen.insert(path.clone()) {
+                self.element_offsets.push((path, y.max(0.0)));
+            }
+        }
         let name = el.attr("id").filter(|id| !id.is_empty()).or_else(|| {
             if el.tag == "a" {
                 el.attr("name").filter(|n| !n.is_empty())
@@ -10467,6 +10505,7 @@ impl Ctx<'_> {
         // slice, so they escape the clip, as in CSS.
         let clip_start = self.marks();
         let anchors_start = self.anchors.len();
+        let offsets_start = self.element_offsets.len();
         // Positioned boxes are containing blocks for abspos
         // descendants (padding box); layout/paint containment
         // boxes are containing blocks for abspos *and* fixed
@@ -10662,6 +10701,9 @@ impl Ctx<'_> {
                 );
                 for (_, anchor_y) in &mut self.anchors[anchors_start..] {
                     *anchor_y = (*anchor_y - scroll_y / self.zoom).max(0.0);
+                }
+                for (_, offset_y) in &mut self.element_offsets[offsets_start..] {
+                    *offset_y = (*offset_y - scroll_y / self.zoom).max(0.0);
                 }
             }
             pending_scroll_box = Some(ScrollBox {
@@ -12651,6 +12693,7 @@ impl Ctx<'_> {
                     ControlKind::Button {
                         submit: input_type == "submit",
                         reset: input_type == "reset",
+                        image: false,
                     },
                     label.clone(),
                     el.attr("value").unwrap_or("").to_string(),
@@ -12752,6 +12795,7 @@ impl Ctx<'_> {
                             ControlKind::Button {
                                 submit: input_type == "submit" || input_type == "image",
                                 reset: input_type == "reset",
+                                image: input_type == "image",
                             },
                             label.clone(),
                             el.attr("value").unwrap_or("").to_string(),

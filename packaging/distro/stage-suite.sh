@@ -2,7 +2,10 @@
 # Stage the Crabby suite into a live-build includes.chroot tree:
 # install every catalog binary to usr/local/bin and generate its
 # .desktop entry in usr/share/applications, install the shared icon,
-# and mirror the skel mimeapps.list system-wide.
+# mirror the skel mimeapps.list system-wide, and write the suite
+# manifest (usr/share/crabby/suite-manifest: one exec|file line per
+# binary, desktop entry, helper, polkit policy and shipped wrapper)
+# that crabby-boot-smoke verifies in-guest.
 # Usage: stage-suite.sh <release-bin-dir> <includes.chroot-dir>
 # Used by build-iso.sh (real binaries) and validate-distro.sh
 # (stub binaries, dry-run staging test) so both stage identically.
@@ -52,8 +55,9 @@ for comp in "" usr usr/local usr/local/bin usr/share \
             usr/share/icons/hicolor/256x256 \
             usr/share/icons/hicolor/256x256/apps \
             usr/share/icons/hicolor/scalable \
-            usr/share/icons/hicolor/scalable/apps \
-            etc etc/skel etc/skel/.config etc/skel/.config/openbox; do
+            usr/share/icons/hicolor/scalable/apps usr/share/crabby \
+            etc etc/skel etc/skel/.config etc/skel/.config/openbox \
+            etc/xdg etc/xdg/openbox; do
   check_no_symlink "$INC${comp:+/$comp}"
 done
 # Bounded regular-file read: a fifo catalog would hang the
@@ -124,7 +128,11 @@ fi
 mkdir -p "$INC/usr/local/bin" "$INC/usr/share/applications" \
          "$INC/usr/share/icons/hicolor/256x256/apps" \
          "$INC/usr/share/icons/hicolor/scalable/apps" \
+         "$INC/usr/share/crabby" \
          "$INC/etc/skel/.config"
+# Suite manifest accumulates one line per staged payload file;
+# written at the end (never through a symlink) for boot-smoke.
+MANIFEST_LINES=""
 
 icon_asset_for() { # binary -> suite SVG basename (no ext), or empty
   # Same mapping as packaging/linux/install.sh: per-app icons live
@@ -155,6 +163,9 @@ while IFS="$(printf '\037')" read -r id bin name group cats comment \
   check_no_symlink "$INC/usr/share/applications/$bin.desktop"
   check_no_symlink "$INC/usr/share/icons/hicolor/scalable/apps/$bin.svg"
   install -m755 "$BIN_DIR/$bin" "$INC/usr/local/bin/$bin"
+  MANIFEST_LINES="$MANIFEST_LINES
+exec usr/local/bin/$bin
+file usr/share/applications/$bin.desktop"
   # Per-app icon when a suite SVG exists, installed under the
   # binary name the desktop entry uses; otherwise the shared icon.
   icon_asset="$(icon_asset_for "$bin")"
@@ -190,6 +201,20 @@ EOF
 check_no_symlink "$INC/usr/local/bin/crabby-installer-helper"
 install -m755 "$BIN_DIR/crabby-installer-helper" \
         "$INC/usr/local/bin/crabby-installer-helper"
+MANIFEST_LINES="$MANIFEST_LINES
+exec usr/local/bin/crabby-installer-helper"
+# Polkit policy + xsessions entry ship in the profile (not staged
+# here); list them when present so boot-smoke verifies them too.
+for payload in \
+  "file usr/share/polkit-1/actions/org.crabbyfiles.installer.policy" \
+  "file usr/share/xsessions/crabby.desktop" \
+  "file usr/share/applications/crabby-installer-live.desktop"; do
+  _rel=${payload#file }
+  if [ -f "$INC/$_rel" ] && [ ! -L "$INC/$_rel" ]; then
+    MANIFEST_LINES="$MANIFEST_LINES
+$payload"
+  fi
+done
 check_no_symlink "$INC/usr/share/icons/hicolor/256x256/apps/crabbyfiles.png"
 install -m644 "$ROOT/assets/icons/crabbyfiles-256.png" \
         "$INC/usr/share/icons/hicolor/256x256/apps/crabbyfiles.png"
@@ -200,15 +225,30 @@ check_no_symlink "$INC/etc/skel/.config/mimeapps.list"
 check_no_symlink "$INC/usr/share/applications/mimeapps.list"
 install -m644 "$INC/etc/skel/.config/mimeapps.list" \
         "$INC/usr/share/applications/mimeapps.list"
-# chmod follows symlinks, and a linked helper would ship in the
+# chmod follows symlinks, and a linked wrapper would ship in the
 # ISO pointing outside the tree: refuse, never chmod through.
-for helper in crabby-first-boot crabby-persistence-setup \
+# ALL shipped wrappers get exec bits here (profile copies do not
+# reliably preserve them), and each present wrapper joins the
+# suite manifest so boot-smoke verifies it in-guest.
+for helper in crabby-boot-smoke crabby-first-boot \
+              crabby-persistence-setup crabby-recovery-status \
+              crabby-snapshot-setup crabby-update \
               crabby-update-check; do
   check_no_symlink "$INC/usr/local/bin/$helper"
-  [ -f "$INC/usr/local/bin/$helper" ] && \
+  if [ -f "$INC/usr/local/bin/$helper" ]; then
     chmod 755 "$INC/usr/local/bin/$helper"
+    MANIFEST_LINES="$MANIFEST_LINES
+exec usr/local/bin/$helper"
+  fi
 done
-check_no_symlink "$INC/etc/skel/.config/openbox/autostart"
-[ -f "$INC/etc/skel/.config/openbox/autostart" ] && \
-  chmod 755 "$INC/etc/skel/.config/openbox/autostart"
+for autostart in etc/skel/.config/openbox/autostart \
+                 etc/xdg/openbox/autostart; do
+  check_no_symlink "$INC/$autostart"
+  [ -f "$INC/$autostart" ] && chmod 755 "$INC/$autostart"
+done
+# Write the manifest last, never through a symlink, mode 644.
+check_no_symlink "$INC/usr/share/crabby/suite-manifest"
+printf '%s\n' "# crabby suite manifest v1 (stage-suite.sh; verified by crabby-boot-smoke)$MANIFEST_LINES" \
+  > "$INC/usr/share/crabby/suite-manifest"
+chmod 644 "$INC/usr/share/crabby/suite-manifest"
 exit 0

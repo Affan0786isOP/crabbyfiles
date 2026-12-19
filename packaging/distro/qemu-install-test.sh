@@ -2,19 +2,20 @@
 # QEMU install-to-virtual-disk harness groundwork (Leap 6, gate 3
 # in docs/DISTRO_INSTALLER.md).
 #
-# Intended proof, once the guest side exists: boot the ISO with a
-# blank virtual disk attached, the installer executes the checked
-# plan against that disk only (crabby.installprobe=install +
-# crabby.installtoken=<token> on the kernel line, gated like
-# crabby.smoke=1), serial asserts CRABBY_INSTALL_OK; then boot the
-# installed disk alone and assert CRABBY_INSTALLED_BOOT_OK with the
-# first-boot wizard having run exactly once.
+# Marker contract (one contract, validator-pinned against
+# crabby-boot-smoke): the install boot (crabby.installprobe=
+# install + crabby.installtoken=<token>, gated like
+# crabby.smoke=1) asserts CRABBY_INSTALL_STARTED -- the guest
+# probe's execute_real precondition check -- then the installed
+# disk alone boots with crabby.installprobe=verify and asserts
+# CRABBY_INSTALLED_BOOT_OK. No CRABBY_INSTALL_OK is expected:
+# that marker is reserved for execute_real itself completing
+# an install, which does not exist yet.
 #
-# Honest state today: the guest install probe verify mode
-# (crabby-boot-smoke, PR #289) and the installer token marker
-# writer (--write-install-probe-token, PR #290) are landing as
-# separate slices; installer execute_real does NOT exist yet,
-# and a green ISO run is still owed
+# Honest state today: the guest probe modes (install
+# preconditions, verify, recovery) and the installer token
+# marker writer (--write-install-probe-token) exist; installer
+# execute_real does NOT, and a green ISO run is still owed
 # (TESTING_BACKLOG). So this harness:
 #   --dry-run   validates the plan fixture, builds the sparse
 #               virtual-disk image + plan manifest, prints both
@@ -28,16 +29,18 @@
 #               never a fake green. Proves the probe/token
 #               contract only; proves NOTHING about installing.
 #   <iso>       refuses clearly (exit 2) unless
-#               CRABBY_INSTALL_HARNESS_ACK=guest-probe-owed is set,
-#               because without the guest probe the run can only
-#               time out -- a timeout is not evidence. With the
-#               ack it really boots and asserts the markers, for
-#               the day the guest side lands.
+#               CRABBY_INSTALL_HARNESS_ACK=execute-real-owed is
+#               set, because without execute_real the verify
+#               boot can only fail -- a timeout/failure is not
+#               evidence. With the ack it really boots and
+#               asserts the markers, expected red until
+#               execute_real lands.
 # Missing qemu/xorriso/ISO is a clear FAIL, never a silent skip
 # that looks green.
 #
 # Usage:
 #   packaging/distro/qemu-install-test.sh --dry-run [work-dir] [plan]
+#   packaging/distro/qemu-install-test.sh --fixture-verify [work-dir] [plan]
 #   packaging/distro/qemu-install-test.sh --check-plan <plan>
 #   packaging/distro/qemu-install-test.sh <iso> [log-dir] [plan]
 # Env: QEMU_TIMEOUT_SECS (420/boot), QEMU_MEMORY_MB (2048),
@@ -114,16 +117,33 @@ check_disk_dest() { # dest
 # or the fixture root; refuse system/spelled paths and
 # symlinked components before mkdir creates anything through
 # a link.
-check_work_dir() { # work-dir
+check_work_dir() { # work-dir (refusals are usage-class rc2)
   case "$1" in
     /dev|/dev/*|/proc|/proc/*|/sys|/sys/*)
-      die "refusing system path for work dir: $1" ;;
+      echo "FAIL: refusing system path for work dir: $1" >&2; exit 2 ;;
     *//*|..|../*|*/..|*/../*)
-      die "refusing spelled path for work dir: $1" ;;
+      echo "FAIL: refusing spelled path for work dir: $1" >&2; exit 2 ;;
   esac
-  refuse_symlink_components "$1"
+  # Symlinked components refuse rc2 too (not die rc1): log/work
+  # dir spelling is caller input, same class as ISO injection.
+  _rest="$1"; _acc=""
+  case "$_rest" in /*) _acc="/"; _rest="${_rest#/}" ;; esac
+  while [ -n "$_rest" ]; do
+    case "$_rest" in
+      */*) _comp="${_rest%%/*}"; _rest="${_rest#*/}" ;;
+      *) _comp="$_rest"; _rest="" ;;
+    esac
+    case "$_comp" in ''|.) continue ;; esac
+    if [ "$_acc" = "/" ]; then _acc="/$_comp"
+    elif [ -n "$_acc" ]; then _acc="$_acc/$_comp"
+    else _acc="$_comp"; fi
+    if [ -L "$_acc" ]; then
+      echo "FAIL: refusing symlinked path component: $_acc (in $1)" >&2
+      exit 2
+    fi
+  done
   if [ -e "$1" ] && [ ! -d "$1" ]; then
-    die "work dir is not a directory: $1"
+    echo "FAIL: work dir is not a directory: $1" >&2; exit 2
   fi
 }
 
@@ -156,9 +176,9 @@ write_manifest() { # plan disk dest
     echo "layout=$(plan_value "$1" layout)"
     echo "encryption=$(plan_value "$1" encryption)"
     echo "token=$(plan_value "$1" token)"
-    echo "expect_install=CRABBY_INSTALL_OK"
+    echo "expect_install=CRABBY_INSTALL_STARTED"
     echo "expect_boot=CRABBY_INSTALLED_BOOT_OK"
-    echo "guest_probe=verify-mode-crabby-boot-smoke"
+    echo "guest_probe=install+verify-modes-crabby-boot-smoke"
     echo "token_marker=/var/lib/crabby/install-probe-token"
     echo "token_writer=crabby-installer --write-install-probe-token"
     echo "execute_real=owed-not-implemented"
@@ -190,7 +210,7 @@ case "${1:-}" in
     write_manifest "$PLAN" "$WORK/install-disk.img" "$WORK/install-manifest.txt"
     TOKEN=$(plan_value "$PLAN" token)
     echo "dry-run: no ISO booted, nothing installed; the boots would be:"
-    echo "  install: $(install_cmdline "$TOKEN")  [ISO cdrom + install-disk.img ide index=1, expect CRABBY_INSTALL_OK]"
+    echo "  install: $(install_cmdline "$TOKEN")  [ISO cdrom + install-disk.img ide index=1, expect CRABBY_INSTALL_STARTED]"
     echo "  verify:  $(boot_cmdline "$TOKEN" '<installed-root-uuid>')  [install-disk.img only, expect CRABBY_INSTALLED_BOOT_OK]"
     echo "qemu-install-test: DRY-RUN OK (plan + virtual disk plumbing only; execute_real + green ISO run still owed)"
     exit 0 ;;
@@ -203,7 +223,7 @@ case "${1:-}" in
     TOKEN=$(plan_value "$PLAN" token)
     SMOKE="$DISTRO/live-build/config/includes.chroot/usr/local/bin/crabby-boot-smoke"
     if ! grep -q 'crabby.installprobe' "$SMOKE" 2>/dev/null; then
-      echo "FAIL: guest install probe not in this tree yet (PR #289)" >&2
+      echo "FAIL: guest install probe not in this tree yet" >&2
       echo "fixture-verify cannot run; refusing to fake a green probe proof." >&2
       exit 2
     fi
@@ -215,18 +235,24 @@ case "${1:-}" in
         "$ROOT/var/lib/crabby/install-probe-token" \
         "$ROOT/usr/local/bin/crabbyfiles" \
         "$ROOT/usr/local/bin/crabby-shell" \
+        "$ROOT/usr/share/crabby/suite-manifest" \
         "$WORK/mounts" "$WORK/cmdline" "$WORK/serial"; do
       refuse_symlink_components "$_dest"
     done
-    mkdir -p "$ROOT/etc" "$ROOT/var/lib/crabby" "$ROOT/usr/local/bin"
+    mkdir -p "$ROOT/etc" "$ROOT/var/lib/crabby" "$ROOT/usr/local/bin" \
+      "$ROOT/usr/share/crabby"
     printf 'ID=crabby\n' > "$ROOT/etc/os-release"
     printf 'UUID=1111-2222 / ext4 defaults 0 1\n' > "$ROOT/etc/fstab"
     # Token marker: same path/content contract the installer
-    # writer (--write-install-probe-token, PR #290) produces.
+    # writer (--write-install-probe-token) produces.
     printf '%s\n' "$TOKEN" > "$ROOT/var/lib/crabby/install-probe-token"
     for b in crabbyfiles crabby-shell; do
       printf '#!/bin/sh\n' > "$ROOT/usr/local/bin/$b"; chmod +x "$ROOT/usr/local/bin/$b"
     done
+    # Suite manifest: verify mode checks the whole payload.
+    printf '%s\n' 'exec usr/local/bin/crabbyfiles' \
+      'exec usr/local/bin/crabby-shell' \
+      > "$ROOT/usr/share/crabby/suite-manifest"
     printf '/dev/vda2 / ext4 rw 0 0\n' > "$WORK/mounts"
     printf 'root=UUID=1111-2222 ro crabby.smoke=1 crabby.installprobe=verify crabby.installtoken=%s\n' "$TOKEN" > "$WORK/cmdline"
     OUT=$(CRABBY_SMOKE_CMDLINE_FILE="$WORK/cmdline" \
@@ -235,7 +261,7 @@ case "${1:-}" in
       CRABBY_SMOKE_SERIAL="$WORK/serial" \
       CRABBY_SMOKE_NO_POWEROFF=1 \
       sh "$SMOKE" 2>/dev/null) || OUT=""
-    [ "$OUT" = "CRABBY_INSTALL_OK" ] || die "fixture-verify: guest probe did not report CRABBY_INSTALL_OK (got: $OUT)"
+    [ "$OUT" = "CRABBY_INSTALLED_BOOT_OK" ] || die "fixture-verify: guest probe did not report CRABBY_INSTALLED_BOOT_OK (got: $OUT)"
     echo "qemu-install-test: FIXTURE-VERIFY OK (probe/token contract only; execute_real + green ISO run still owed)"
     exit 0 ;;
 esac
@@ -245,6 +271,35 @@ esac
 case "$1" in --*) usage_die "qemu-install-test.sh <iso> [log-dir] [plan]" ;; esac
 ISO="$1"
 LOG_DIR="${2:-}"; PLAN="${3:-$DEFAULT_PLAN}"
+
+# ISO path injection guard: a leading dash would be parsed as a
+# qemu option value shape and a comma/control char breaks the
+# -drive/-serial option grammar the path is interpolated near.
+# Refuse both (rc2) before any tool or boot work.
+check_iso_path() { # iso
+  case "$1" in
+    ''|-*|*,*)
+      echo "FAIL: unsafe ISO path (empty, leading dash or comma): $1" >&2
+      exit 2 ;;
+  esac
+  if printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    echo "FAIL: ISO path contains control characters: $1" >&2; exit 2
+  fi
+}
+
+check_iso_path "$ISO"
+# Log dir gets the work-dir treatment (mirror powerloss): logs
+# must land where spelled, never through a symlinked component.
+[ -z "$LOG_DIR" ] || check_work_dir "$LOG_DIR"
+# Root UUID is interpolated into the verify kernel command
+# line; charset-check it before it can smuggle extra params.
+case "${CRABBY_INSTALL_ROOT_UUID:-}" in
+  ''|*[!A-Za-z0-9-]*)
+    if [ -n "${CRABBY_INSTALL_ROOT_UUID:-}" ]; then
+      echo "FAIL: CRABBY_INSTALL_ROOT_UUID must match [A-Za-z0-9-]+: $CRABBY_INSTALL_ROOT_UUID" >&2
+      exit 2
+    fi ;;
+esac
 [ -f "$ISO" ] || die "ISO not found: $ISO"
 command -v qemu-system-x86_64 >/dev/null \
   || die "qemu-system-x86_64 not installed (install harness cannot run; not a pass)"
@@ -256,7 +311,7 @@ if [ "${CRABBY_INSTALL_HARNESS_ACK:-}" != "execute-real-owed" ]; then
   echo "The guest probe verify mode exists, but nothing installs" >&2
   echo "to the virtual disk yet, so this run could only time out." >&2
   echo "Set CRABBY_INSTALL_HARNESS_ACK=execute-real-owed to boot and" >&2
-  echo "assert CRABBY_INSTALL_OK anyway (expected red until gate 3" >&2
+  echo "assert CRABBY_INSTALL_STARTED anyway (expected red until gate 3" >&2
   echo "guest work lands). Refusing to fake a green install proof." >&2
   exit 2
 fi
@@ -303,7 +358,7 @@ boot_once() { # mode expect cmdline extra-qemu-args...
   echo "boot $mode: OK ($expect)"
 }
 
-boot_once install CRABBY_INSTALL_OK "$(install_cmdline "$TOKEN")" \
+boot_once install CRABBY_INSTALL_STARTED "$(install_cmdline "$TOKEN")" \
   -cdrom "$ISO" -boot d \
   -drive "file=$WORK/install-disk.img,format=raw,if=ide,index=1,media=disk"
 [ -n "${CRABBY_INSTALL_ROOT_UUID:-}" ] \

@@ -12,6 +12,7 @@
 //! KVM module is loaded and usable; only QEMU opening it would
 //! prove that. Nothing here starts QEMU or reserves anything.
 
+use crate::textfmt::esc_display;
 use crate::vm::{GuestOs, SeamlessVmSpec};
 use std::io::Read;
 use std::path::Path;
@@ -110,6 +111,14 @@ pub fn parse_meminfo(text: &str) -> Result<(Option<u64>, Option<u64>), String> {
             .parse()
             .map_err(|_| format!("{key} value in meminfo overflows u64: {value:?}"))?;
         *slot = Some(kib / 1024);
+    }
+    if let (Some(total_mib), Some(available_mib)) = (total, available) {
+        if available_mib > total_mib {
+            return Err(format!(
+                "MemAvailable ({available_mib} MiB) exceeds MemTotal \
+                 ({total_mib} MiB) in meminfo; refusing inconsistent probe data"
+            ));
+        }
     }
     Ok((total, available))
 }
@@ -253,6 +262,20 @@ pub fn assess_resources(spec: &SeamlessVmSpec, host: &HostResources) -> Resource
         Fit::Ok
     };
 
+    // A probe claiming more available than total is corrupt;
+    // say so instead of assessing fit against fantasy RAM.
+    let inconsistent_probe = matches!(
+        (host.mem_total_mib, host.mem_available_mib),
+        (Some(total), Some(available)) if available > total
+    );
+    if inconsistent_probe {
+        problems.push(format!(
+            "host available RAM ({} MiB) exceeds host total RAM ({} MiB); \
+             the resource probe is inconsistent and fit cannot be trusted",
+            host.mem_available_mib.unwrap_or(0),
+            host.mem_total_mib.unwrap_or(0)
+        ));
+    }
     let ram_mib = u64::from(spec.ram_mib);
     let min_ram = guest_min_ram_mib(spec.guest);
     let too_small = spec.ram_mib < min_ram;
@@ -273,7 +296,9 @@ pub fn assess_resources(spec: &SeamlessVmSpec, host: &HostResources) -> Resource
             host.mem_available_mib.unwrap_or(0)
         ));
     }
-    let ram_fit = if too_small {
+    let ram_fit = if inconsistent_probe {
+        Fit::Unknown
+    } else if too_small {
         Fit::TooSmall
     } else if exceeds_available {
         Fit::ExceedsAvailable
@@ -367,7 +392,11 @@ fn mib_or_unknown(value: Option<u64>) -> String {
 fn render_lines(spec: &SeamlessVmSpec, host: &HostResources, title: &str) -> Vec<String> {
     let assessment = assess_resources(spec, host);
     let mut lines = vec![
-        format!("{title}: {} ({} guest)", spec.name, spec.guest.label()),
+        format!(
+            "{title}: {} ({} guest)",
+            esc_display(&spec.name),
+            spec.guest.label()
+        ),
         format!(
             "vcpus: {} (host cpus: {})",
             spec.vcpus,
@@ -399,7 +428,7 @@ fn render_lines(spec: &SeamlessVmSpec, host: &HostResources, title: &str) -> Vec
             lines.push(format!("{heading}: none"));
         } else {
             lines.push(format!("{heading}:"));
-            lines.extend(items.iter().map(|item| format!("- {item}")));
+            lines.extend(items.iter().map(|item| format!("- {}", esc_display(item))));
         }
     }
     lines
@@ -880,6 +909,19 @@ mod tests {
     }
 
     #[test]
+    fn render_escapes_hostile_vm_name() {
+        let mut spec = spec();
+        spec.name = "vm\nverdict: fit\u{1b}[2K".into();
+        let rendered = render_resource_status(&spec, &host());
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert_eq!(
+            rendered.lines().filter(|l| *l == "verdict: fit").count(),
+            1,
+            "{rendered:?}"
+        );
+    }
+
+    #[test]
     fn render_status_unfit_and_unknowns_named() {
         let host = HostResources {
             cpus: 0,
@@ -896,5 +938,22 @@ mod tests {
         assert!(status.contains("acceleration: tcg"), "{status}");
         assert!(status.contains("problems:\n- "), "{status}");
         assert!(status.contains("warnings:\n- "), "{status}");
+    }
+
+    #[test]
+    fn memavailable_over_memtotal_refused() {
+        let err = parse_meminfo("MemTotal: 1048576 kB\nMemAvailable: 2097152 kB\n").unwrap_err();
+        assert!(err.contains("exceeds MemTotal"), "{err}");
+        // Equal is consistent.
+        assert_eq!(
+            parse_meminfo("MemTotal: 1048576 kB\nMemAvailable: 1048576 kB\n").unwrap(),
+            (Some(1024), Some(1024))
+        );
+        // A hand-built inconsistent probe is a problem, not fit.
+        let mut bad_host = host();
+        bad_host.mem_available_mib = Some(bad_host.mem_total_mib.unwrap() + 1);
+        let assessment = assess_resources(&spec(), &bad_host);
+        assert!(!assessment.is_fit());
+        assert_eq!(assessment.ram_fit, Fit::Unknown);
     }
 }

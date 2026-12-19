@@ -3715,6 +3715,7 @@ fn main() {
         Ok("tar") => app.spec.format = CreateFormat::Tar,
         Ok("tar.gz") => app.spec.format = CreateFormat::TarGz,
         Ok("tar.xz") => app.spec.format = CreateFormat::TarXz,
+        Ok("tar.bz2") => app.spec.format = CreateFormat::TarBz2,
         Ok("7z") => app.spec.format = CreateFormat::SevenZip,
         _ => {}
     }

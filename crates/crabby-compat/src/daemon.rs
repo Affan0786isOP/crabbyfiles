@@ -199,6 +199,38 @@ impl DaemonSupervisor {
                     parent,
                     "daemon socket parent directory",
                 )?;
+                // A group/world-writable socket parent lets
+                // another local user plant or replace the
+                // vhost-user socket QEMU will connect to;
+                // refuse before spawning anything. A sticky
+                // parent (/tmp, mode 1777) is exempt: others
+                // cannot delete or replace our socket there,
+                // and a pre-planted socket is refused by the
+                // existing-path check below. The derived
+                // virtiofs socket lives directly in temp_dir,
+                // so without this exemption execute would
+                // always refuse.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(parent)
+                        .map_err(|e| {
+                            format!(
+                                "cannot stat daemon socket parent {:?}: {e}",
+                                parent.display()
+                            )
+                        })?
+                        .permissions()
+                        .mode();
+                    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+                        return Err(format!(
+                            "daemon socket parent {:?} is group/world-writable \
+                             (mode {:o}); refusing to spawn virtiofsd there",
+                            parent.display(),
+                            mode & 0o7777
+                        ));
+                    }
+                }
             }
             if std::fs::symlink_metadata(&spec.socket_path).is_ok() {
                 return Err(format!(
@@ -227,32 +259,75 @@ impl DaemonSupervisor {
                 )
             })?;
             let deadline = Instant::now() + ready_timeout;
+            // Readiness is socket-present AND child-alive,
+            // checked on both sides of the socket check: a
+            // daemon that binds its socket and immediately
+            // exits must not be reported ready (QEMU would
+            // connect to a dead daemon's stale socket).
+            let mut readiness_error: Option<String> = None;
             loop {
-                if socket_ready(&spec.socket_path) {
-                    break;
-                }
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        return Err(format!(
-                            "virtiofsd for {:?} exited ({status}) before its socket appeared",
+                        readiness_error = Some(format!(
+                            "virtiofsd for {:?} exited ({status}) before readiness was proven",
                             spec.shared_dir.display()
                         ));
+                        break;
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        return Err(format!("cannot poll virtiofsd child: {e}"));
+                        readiness_error = Some(format!("cannot poll virtiofsd child: {e}"));
+                        break;
                     }
                 }
+                if socket_ready(&spec.socket_path) {
+                    // Settle: a daemon that binds then dies can
+                    // still look alive at the first poll after
+                    // the socket appears; give it a brief window
+                    // to exit, then re-prove alive + socket.
+                    std::thread::sleep(Duration::from_millis(50));
+                    if !socket_ready(&spec.socket_path) {
+                        readiness_error = Some(format!(
+                            "virtiofsd for {:?} socket vanished before readiness was proven",
+                            spec.shared_dir.display()
+                        ));
+                        break;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            readiness_error = Some(format!(
+                                "virtiofsd for {:?} exited ({status}) before readiness was proven",
+                                spec.shared_dir.display()
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            readiness_error = Some(format!("cannot poll virtiofsd child: {e}"));
+                        }
+                    }
+                    break;
+                }
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
+                    readiness_error = Some(format!(
                         "virtiofsd for {:?} did not create its socket within {:?}",
                         spec.shared_dir.display(),
                         ready_timeout
                     ));
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
+            }
+            if let Some(error) = readiness_error {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Remove a socket the failed daemon left
+                // behind so it cannot be mistaken for a live
+                // daemon's (parent was already proven plain
+                // and not group/world-writable above).
+                if socket_ready(&spec.socket_path) {
+                    let _ = std::fs::remove_file(&spec.socket_path);
+                }
+                return Err(error);
             }
             supervisor.children.push((child, spec.socket_path));
         }
@@ -307,6 +382,15 @@ mod tests {
         v
     }
 
+    /// Fixture dirs inherit the test process umask (0770 in
+    /// some environments); socket parents must be private
+    /// for spawn_all, so pin them to 0700.
+    #[cfg(unix)]
+    fn make_private(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn parse_accepts_plan_shape_and_refuses_hostile_argv() {
         let dir = fixture_dir("daemon-parse");
@@ -356,6 +440,7 @@ mod tests {
     #[test]
     fn supervisor_spawns_waits_and_cleans_up() {
         let dir = fixture_dir("daemon-sup");
+        make_private(&dir);
         let shared = dir.join("share");
         std::fs::create_dir_all(&shared).unwrap();
         let bin = fake_virtiofsd(&dir);
@@ -378,6 +463,7 @@ mod tests {
     #[test]
     fn supervisor_refusals_leave_nothing_running() {
         let dir = fixture_dir("daemon-refuse");
+        make_private(&dir);
         let shared = dir.join("share");
         std::fs::create_dir_all(&shared).unwrap();
         let bin = fake_virtiofsd(&dir);
@@ -424,9 +510,54 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn supervisor_refuses_writable_socket_parent_and_dead_daemon() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture_dir("daemon-writable");
+        make_private(&dir);
+        let shared = dir.join("share");
+        std::fs::create_dir_all(&shared).unwrap();
+        let bin = fake_virtiofsd(&dir);
+        // Group-writable socket parent: refuse before spawn.
+        let parent = dir.join("sockdir");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let socket = parent.join("v.sock");
+        let err = DaemonSupervisor::spawn_all(
+            &[argv(&socket, &shared, false)],
+            &bin,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("group/world-writable"), "{err}");
+        assert!(!socket.exists(), "nothing spawned into a writable parent");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Daemon that binds its socket and immediately exits
+        // is not ready, and its stale socket is removed.
+        let bin = dir.join("virtiofsd");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             for a in \"$@\"; do case \"$a\" in --socket-path=*) S=${a#--socket-path=};; esac; done\n\
+             exec python3 -c 'import os,socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); os._exit(3)' \"$S\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = DaemonSupervisor::spawn_all(
+            &[argv(&socket, &shared, false)],
+            &bin,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("exited"), "{err}");
+        assert!(!socket.exists(), "dead daemon's socket removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn supervisor_reports_early_exit_and_timeout() {
         use std::os::unix::fs::PermissionsExt;
         let dir = fixture_dir("daemon-fail");
+        make_private(&dir);
         let shared = dir.join("share");
         std::fs::create_dir_all(&shared).unwrap();
         let socket = dir.join("v.sock");

@@ -1284,7 +1284,7 @@ struct Args {
     now: Option<i64>,
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut a = Args {
         theme: None,
         render: None,
@@ -1300,67 +1300,201 @@ fn parse_args() -> Result<Args, String> {
         offset_min: None,
         now: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut count = 0usize;
+    let mut it = args.into_iter().peekable();
+    fn flag(inline: &Option<String>, name: &str) -> Result<(), String> {
+        match inline {
+            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            None => Ok(()),
+        }
+    }
+    fn dup(seen: bool, name: &str) -> Result<(), String> {
+        if seen {
+            Err(format!("{name} given more than once"))
+        } else {
+            Ok(())
+        }
+    }
     while let Some(arg) = it.next() {
+        count += 1;
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
-        let value =
-            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-                inline
-                    .clone()
-                    .or_else(|| it.next())
-                    .ok_or_else(|| format!("{name} needs a value"))
+        // `neg` allows a following negative number (offset/now).
+        let value = |it: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
+                     name: &str,
+                     neg: bool|
+         -> Result<String, String> {
+            let v = match &inline {
+                Some(v) => v.clone(),
+                None => match it.peek() {
+                    Some(n)
+                        if !n.starts_with('-')
+                            || n.as_str() == "-"
+                            || (neg
+                                && n.len() > 1
+                                && n[1..].chars().all(|c| c.is_ascii_digit())) =>
+                    {
+                        it.next().unwrap()
+                    }
+                    _ => return Err(format!("{name} needs a value")),
+                },
             };
+            if v.is_empty() {
+                return Err(format!("{name} needs a non-empty value"));
+            }
+            Ok(v)
+        };
         match key.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--demo" => a.demo = true,
-            "--edit" => a.edit = true,
+            "--help" | "-h" => {
+                flag(&inline, "--help")?;
+                dup(a.help, "--help")?;
+                a.help = true;
+            }
+            "--demo" => {
+                flag(&inline, "--demo")?;
+                dup(a.demo, "--demo")?;
+                a.demo = true;
+            }
+            "--edit" => {
+                flag(&inline, "--edit")?;
+                dup(a.edit, "--edit")?;
+                a.edit = true;
+            }
+            "--session-only" => {
+                flag(&inline, "--session-only")?;
+                dup(a.session_only, "--session-only")?;
+                a.session_only = true;
+            }
             "--theme" => {
-                let v = value(&mut it, "--theme")?;
+                dup(a.theme.is_some(), "--theme")?;
+                let v = value(&mut it, "--theme", false)?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
                         .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
                 );
             }
-            "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--render" => {
+                dup(a.render.is_some(), "--render")?;
+                a.render = Some(value(&mut it, "--render", false)?);
+            }
             "--view" => {
-                let v = value(&mut it, "--view")?;
+                dup(a.view.is_some(), "--view")?;
+                let v = value(&mut it, "--view", false)?;
                 match v.as_str() {
                     "board" | "add" | "configure" | "confirm" => a.view = Some(v),
                     _ => return Err(format!("unknown view {v:?}")),
                 }
             }
-            "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
-            "--session-only" => a.session_only = true,
+            "--store" => {
+                dup(a.store.is_some(), "--store")?;
+                a.store = Some(PathBuf::from(value(&mut it, "--store", false)?));
+            }
             "--notes-store" => {
-                a.notes_store = Some(PathBuf::from(value(&mut it, "--notes-store")?))
+                dup(a.notes_store.is_some(), "--notes-store")?;
+                a.notes_store = Some(PathBuf::from(value(&mut it, "--notes-store", false)?));
             }
             "--clock-store" => {
-                a.clock_store = Some(PathBuf::from(value(&mut it, "--clock-store")?))
+                dup(a.clock_store.is_some(), "--clock-store")?;
+                a.clock_store = Some(PathBuf::from(value(&mut it, "--clock-store", false)?));
             }
             "--calendar-ics" => {
-                a.calendar_ics = Some(PathBuf::from(value(&mut it, "--calendar-ics")?))
+                dup(a.calendar_ics.is_some(), "--calendar-ics")?;
+                a.calendar_ics = Some(PathBuf::from(value(&mut it, "--calendar-ics", false)?));
             }
             "--offset-min" => {
-                let v = value(&mut it, "--offset-min")?;
-                a.offset_min = Some(
-                    v.parse()
-                        .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?,
-                );
+                dup(a.offset_min.is_some(), "--offset-min")?;
+                let v = value(&mut it, "--offset-min", true)?;
+                let n: i32 = v
+                    .parse()
+                    .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
+                if !(-840..=840).contains(&n) {
+                    return Err(format!("--offset-min out of range -840..=840, got {n}"));
+                }
+                a.offset_min = Some(n);
             }
             "--now" => {
-                let v = value(&mut it, "--now")?;
-                a.now = Some(
-                    v.parse()
-                        .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?,
-                );
+                dup(a.now.is_some(), "--now")?;
+                let v = value(&mut it, "--now", true)?;
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
+                if !(0..=253_402_300_799).contains(&n) {
+                    return Err(format!("--now out of range 0..=253402300799, got {n}"));
+                }
+                a.now = Some(n);
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
+    if a.help && count > 1 {
+        return Err("--help cannot be combined with other arguments".into());
+    }
     Ok(a)
+}
+
+fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
+fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
 }
 
 const HELP: &str = "\
@@ -1418,7 +1552,14 @@ elsewhere. Times use a fixed UTC offset (no DST database).
 
 fn main() {
     platform::enable_dpi_awareness();
-    let args = match parse_args() {
+    let argv = match utf8_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-widgets: {e}");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(argv) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-widgets: {e}");
@@ -1437,10 +1578,11 @@ fn main() {
                 .and_then(|v| chrome::theme_from_str(&v))
         })
         .unwrap_or(ThemeKind::Light);
-    let render = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_WIDGETS_RENDER").ok());
+    let render = args.render.clone().or_else(|| {
+        std::env::var("CRABBY_WIDGETS_RENDER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
     let demo = args.demo || render.is_some();
     let (offset_min, offset_source) = match args.offset_min {
         Some(n) => (n, OffsetSource::Explicit),
@@ -1532,12 +1674,10 @@ fn main() {
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        if let Some(parent) = PathBuf::from(&path).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        if let Err(e) = write_render_png(&path, &png) {
+            eprintln!("crabby-widgets: {e}");
+            std::process::exit(2);
         }
-        std::fs::write(&path, png).expect("write screenshot png");
         println!("rendered {path} ({w}x{h})");
         return;
     }
@@ -1713,5 +1853,50 @@ mod tests {
         assert_eq!(app.board.widgets.len(), before);
         assert_eq!(app.calendar_month_offset, 0);
         assert!(app.dialog == Dialog::None);
+    }
+
+    #[test]
+    fn strict_args_ranges_utf8_render_guard() {
+        let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert!(p(&["--offset-min", "-300", "--now", "0"]).is_ok());
+        assert!(p(&["--offset-min=840"]).is_ok());
+        for bad in [
+            vec!["--demo", "--demo"],
+            vec!["--edit=x"],
+            vec!["--session-only=1"],
+            vec!["--store", "a", "--store", "b"],
+            vec!["--render", "--demo"],
+            vec!["--render="],
+            vec!["--offset-min", "841"],
+            vec!["--offset-min", "-841"],
+            vec!["--now", "-1"],
+            vec!["--now", "253402300800"],
+            vec!["--help", "--demo"],
+            vec!["--bogus"],
+        ] {
+            assert!(p(&bad).is_err(), "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert!(utf8_args([std::ffi::OsString::from_vec(vec![0xff])].into_iter()).is_err());
+            let base =
+                std::env::temp_dir().join(format!("crabby-widgets-render-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("real")).unwrap();
+            std::fs::write(base.join("real/victim.png"), b"keep").unwrap();
+            std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
+                .unwrap();
+            std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"x").is_err());
+            assert!(
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"x").is_err()
+            );
+            assert_eq!(
+                std::fs::read(base.join("real/victim.png")).unwrap(),
+                b"keep"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

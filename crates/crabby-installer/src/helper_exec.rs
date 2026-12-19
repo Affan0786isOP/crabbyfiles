@@ -22,11 +22,17 @@
 //! are materialised empty with their sealed mode unless a
 //! config job writes real content over them — the manifest
 //! seals hashes, not bytes), LUKS is refused (no cryptsetup in
-//! this build), and the user account is locked (`!` in shadow)
-//! because secrets never travel in the request protocol.
+//! this build; the crypttab/conf-hook bundle files are wired
+//! into the fstab job but a LUKS manifest still refuses
+//! before anything is written), and the user account is
+//! locked with `configgen::PASSWORD_PENDING_MARKER` in shadow:
+//! the user password is transported to the helper at execute
+//! dispatch, but no backend hashes it yet and this executor
+//! never receives it, so the password is honestly NOT set.
 //! Real `--execute` against a disk stays refused until gates
 //! 3 (QEMU) and 5 (hardware) pass.
 
+use crate::configgen::{LUKS_MAPPER_NAME, PASSWORD_PENDING_MARKER};
 use crate::helper::{
     event_line, refuse_symlinked_dir_components, valid_fs, valid_hostname, valid_keyboard,
     valid_locale, valid_mount, valid_role, valid_timezone, valid_username, ParsedManifest,
@@ -100,16 +106,17 @@ fn guid_text(bytes: &[u8; 16]) -> String {
 
 fn type_guid(partition: &ParsedPartition) -> [u8; 16] {
     // Well-known GPT type GUIDs, in on-disk byte order.
-    let text =
-        if partition.role == "esp" || partition.fs == "vfat" && partition.mount == "/boot/efi" {
-            "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" // EFI system
-        } else if partition.fs == "swap" || partition.role == "swap" {
-            "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f" // Linux swap
-        } else if partition.mount == "/home" || partition.role == "home" {
-            "933ac7e1-2eb4-4f13-b844-0e14e2aef915" // Linux home
-        } else {
-            "0fc63daf-8483-4772-8e79-3d69d8477de4" // Linux filesystem
-        };
+    let text = if partition.role == "bios_grub" || partition.mount == "bios_grub" {
+        "21686148-6449-6e6f-744e-656564454649" // BIOS boot (EF02)
+    } else if partition.role == "esp" || partition.fs == "vfat" && partition.mount == "/boot/efi" {
+        "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" // EFI system
+    } else if partition.fs == "swap" || partition.role == "swap" {
+        "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f" // Linux swap
+    } else if partition.mount == "/home" || partition.role == "home" {
+        "933ac7e1-2eb4-4f13-b844-0e14e2aef915" // Linux home
+    } else {
+        "0fc63daf-8483-4772-8e79-3d69d8477de4" // Linux filesystem
+    };
     let hex: String = text.chars().filter(|c| *c != '-').collect();
     let mut raw = [0u8; 16];
     for i in 0..16 {
@@ -685,16 +692,27 @@ fn generated_paths(manifest: &ParsedManifest) -> (Vec<String>, Vec<String>) {
         "etc/crabby/user-groups.conf",
         "etc/crabby/displaymanager.conf",
         "etc/crabby/persistence.conf",
+        "etc/crabby/install-secrets.conf",
+        "etc/crypttab",
+        "etc/cryptsetup-initramfs/conf-hook",
         "boot/grub/grub.cfg",
         "var/lib/crabby/install-manifest.txt",
     ]
     .iter()
     .map(|f| f.to_string())
     .collect();
-    let mut dirs: Vec<String> = ["etc", "usr/bin", "var/lib/crabby", "home", "boot/grub"]
-        .iter()
-        .map(|d| d.to_string())
-        .collect();
+    let mut dirs: Vec<String> = [
+        "etc",
+        "etc/crabby",
+        "etc/cryptsetup-initramfs",
+        "usr/bin",
+        "var/lib/crabby",
+        "home",
+        "boot/grub",
+    ]
+    .iter()
+    .map(|d| d.to_string())
+    .collect();
     dirs.push(format!("home/{}", manifest.username));
     for partition in &manifest.partitions {
         if let Some(mount) = partition.mount.strip_prefix('/') {
@@ -704,6 +722,84 @@ fn generated_paths(manifest: &ParsedManifest) -> (Vec<String>, Vec<String>) {
         }
     }
     (files, dirs)
+}
+
+/// Sealed mode for a bundle file the executor writes real
+/// content into, else the generator's 0644.
+fn sealed_file_mode(manifest: &ParsedManifest, path: &str) -> u32 {
+    manifest
+        .files
+        .iter()
+        .find(|f| f.path == path)
+        .map(|f| parse_mode(&f.mode))
+        .unwrap_or(0o644)
+}
+
+/// `etc/crabby/install-secrets.conf` content, mirroring
+/// `configgen::user_files`: presence rules only, never
+/// secret values.
+fn install_secrets_conf(manifest: &ParsedManifest) -> String {
+    format!(
+        "# Generated plan text (dry run); presence rules only, never secret values\n\
+         user_password=required-at-execute-fd\n\
+         luks_passphrase={}\n\
+         password_hashing=pending-backend-crypt-decision\n\
+         shadow_marker={PASSWORD_PENDING_MARKER}\n",
+        if manifest.encrypt_root {
+            "required-at-execute-fd"
+        } else {
+            "forbidden-unencrypted-plan"
+        }
+    )
+}
+
+/// Partition number from a device node (`/dev/nvme0n1p2` ->
+/// 2), for the configgen placeholder UUID below.
+fn device_partition_number(device: &str) -> u32 {
+    let base = device.rsplit('/').next().unwrap_or(device);
+    let digits: String = base
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse().unwrap_or(0)
+}
+
+/// `etc/crypttab` content for an encrypting plan, mirroring
+/// `configgen::crypttab` (Debian form, placeholder container
+/// UUID the real backend replaces after `cryptsetup
+/// luksFormat`; no key file, passphrase at boot). `None`
+/// unencrypted. Wired into the fstab job, but unreachable in
+/// a successful sandbox run today: LUKS execution refuses in
+/// preflight before anything is written.
+fn crypttab_conf(manifest: &ParsedManifest) -> Option<String> {
+    if !manifest.encrypt_root {
+        return None;
+    }
+    let root = manifest.partitions.iter().find(|p| p.mount == "/")?;
+    Some(format!(
+        "# /etc/crypttab - generated plan text (dry run); placeholder container UUID\n\
+         {LUKS_MAPPER_NAME} UUID=00000000-0000-4000-8000-{:012} none luks\n",
+        device_partition_number(&root.device)
+    ))
+}
+
+/// `etc/cryptsetup-initramfs/conf-hook` content, mirroring
+/// `configgen::cryptsetup_initramfs_conf_hook`. `None`
+/// unencrypted; same LUKS-refusal reachability as crypttab.
+fn cryptsetup_conf_hook(manifest: &ParsedManifest) -> Option<String> {
+    if !manifest.encrypt_root {
+        return None;
+    }
+    Some(
+        "# /etc/cryptsetup-initramfs/conf-hook - generated plan text (dry run)\n\
+         # Force cryptsetup + the crypttab entry into the initramfs.\n\
+         CRYPTSETUP=y\n"
+            .into(),
+    )
 }
 
 /// Defense-in-depth manifest preflight, run before anything
@@ -778,6 +874,110 @@ fn preflight_manifest(manifest: &ParsedManifest, refusals: &mut Vec<Refusal>) {
             refusals.push(refusal(
                 "partition-duplicate-mount",
                 format!("mount {:?} appears twice in the layout", partition.mount),
+            ));
+        }
+        // Format rules, mirroring helper.rs/model.rs: root
+        // and swap are always formatted (mkswap for swap),
+        // a new /home is formatted but a manual existing
+        // /home is formatted only when the user chose it
+        // (either value is a valid plan here), a new ESP is
+        // formatted but an existing ESP never is, and
+        // bios_grub (EF02, no filesystem) never is.
+        let existing = partition.start_mib.is_none();
+        let required_format: Option<bool> = match partition.mount.as_str() {
+            "bios_grub" => Some(false),
+            "/" | "swap" => Some(true),
+            "/home" if !existing => Some(true),
+            "/boot/efi" => Some(!existing),
+            _ => None,
+        };
+        if let Some(required) = required_format {
+            if partition.format != required {
+                refusals.push(refusal(
+                    "partition-format",
+                    format!(
+                        "partition {} ({}) format={} but the plan rules require \
+                         format={required}; refusing",
+                        index + 1,
+                        partition.mount,
+                        partition.format
+                    ),
+                ));
+            }
+        }
+        if partition.mount == "bios_grub" && partition.fs != "none" {
+            refusals.push(refusal(
+                "partition-format",
+                format!(
+                    "bios_grub partition {} filesystem {:?} is not none; \
+                     EF02 carries no filesystem",
+                    index + 1,
+                    partition.fs
+                ),
+            ));
+        }
+        if existing {
+            // Existing partitions: erase mode creates every
+            // partition so it never names one; formatting an
+            // existing partition is only the manual root /
+            // home (user's choice) / swap, or the alongside
+            // new swap. ESP/bios_grub never (above).
+            if manifest.mode == "erase-disk" {
+                refusals.push(refusal(
+                    "partition-geometry",
+                    format!(
+                        "erase-disk partition {} ({}) claims to be existing; \
+                         erase mode creates every partition",
+                        index + 1,
+                        partition.mount
+                    ),
+                ));
+            }
+            let format_allowed = (manifest.mode == "manual"
+                && matches!(partition.mount.as_str(), "/" | "/home" | "swap"))
+                || (manifest.mode == "alongside" && partition.mount == "swap");
+            if partition.format && !format_allowed {
+                refusals.push(refusal(
+                    "partition-existing-format",
+                    format!(
+                        "existing partition {} (mount {:?}) may not be formatted \
+                         in {:?} mode",
+                        index + 1,
+                        partition.mount,
+                        manifest.mode
+                    ),
+                ));
+            }
+        }
+    }
+    // LUKS boot files and the two-secret protocol file are
+    // part of the sealed bundle: present iff they apply
+    // (mirrors helper.rs), so the executor never materialises
+    // a tree missing its crypttab/conf-hook/install-secrets.
+    for (path, needed, what) in [
+        ("etc/crypttab", manifest.encrypt_root, "LUKS crypttab"),
+        (
+            "etc/cryptsetup-initramfs/conf-hook",
+            manifest.encrypt_root,
+            "cryptsetup-initramfs conf-hook",
+        ),
+        (
+            "etc/crabby/install-secrets.conf",
+            true,
+            "two-secret protocol file",
+        ),
+    ] {
+        let present = manifest.files.iter().any(|f| f.path == path);
+        if needed && !present {
+            refusals.push(refusal(
+                "plan-inconsistent",
+                format!("plan is missing {path} ({what})"),
+            ));
+        }
+        if !needed && present {
+            refusals.push(refusal(
+                "plan-inconsistent",
+                format!("unencrypted plan carries {path} ({what})"),
             ));
         }
     }
@@ -1544,9 +1744,11 @@ fn execute_sandbox_inner(
                         for layout in &layouts {
                             let mount = &layout.partition.mount;
                             // Only allowlisted mounts get a
-                            // directory; swap (and root, the
-                            // target root itself) get none.
-                            if mount == "swap" || mount == "/" {
+                            // directory; swap, bios_grub (EF02:
+                            // no filesystem, never mounted) and
+                            // root (the target root itself) get
+                            // none.
+                            if mount == "swap" || mount == "bios_grub" || mount == "/" {
                                 continue;
                             }
                             if !valid_mount(mount) {
@@ -1628,7 +1830,16 @@ fn execute_sandbox_inner(
                         );
                         for layout in &layouts {
                             let p = &layout.partition;
-                            if p.mount.is_empty() {
+                            if p.mount.is_empty() || p.mount == "bios_grub" {
+                                // EF02: no filesystem, never
+                                // mounted, never in fstab.
+                                continue;
+                            }
+                            if p.mount == "swap" {
+                                fstab.push_str(&format!(
+                                    "PARTUUID={} none swap sw 0 0\n",
+                                    layout.partuuid
+                                ));
                                 continue;
                             }
                             let pass = if p.mount == "/" { 1 } else { 2 };
@@ -1638,6 +1849,29 @@ fn execute_sandbox_inner(
                             ));
                         }
                         write_target_file(target_root, "etc/fstab", &fstab, 0o644, written)?;
+                        // LUKS bundle files from the sealed
+                        // plan, at their sealed modes. A LUKS
+                        // manifest refuses in preflight today,
+                        // so this is the wired-but-unreached
+                        // backend path, not a fake unlock.
+                        if let Some(content) = crypttab_conf(manifest) {
+                            write_target_file(
+                                target_root,
+                                "etc/crypttab",
+                                &content,
+                                sealed_file_mode(manifest, "etc/crypttab"),
+                                written,
+                            )?;
+                        }
+                        if let Some(content) = cryptsetup_conf_hook(manifest) {
+                            write_target_file(
+                                target_root,
+                                "etc/cryptsetup-initramfs/conf-hook",
+                                &content,
+                                sealed_file_mode(manifest, "etc/cryptsetup-initramfs/conf-hook"),
+                                written,
+                            )?;
+                        }
                     }
                     "locale" => {
                         write_target_file(
@@ -1691,13 +1925,28 @@ fn execute_sandbox_inner(
                             0o644,
                             written,
                         )?;
-                        // Locked: no secret ever travels in the
-                        // request; first boot sets the password.
+                        // Locked with the explicit
+                        // password-pending marker (root keeps
+                        // plain `!`): the user password is
+                        // transported to the helper at execute
+                        // but no backend hashes it yet and this
+                        // executor never receives it, so the
+                        // account must not look password-set.
                         write_target_file(
                             target_root,
                             "etc/shadow",
-                            &format!("root:!:19000:0:99999:7:::\n{user}:!:19000:0:99999:7:::\n"),
+                            &format!(
+                                "root:!:19000:0:99999:7:::\n\
+                                 {user}:{PASSWORD_PENDING_MARKER}:19000:0:99999:7:::\n"
+                            ),
                             0o640,
+                            written,
+                        )?;
+                        write_target_file(
+                            target_root,
+                            "etc/crabby/install-secrets.conf",
+                            &install_secrets_conf(manifest),
+                            sealed_file_mode(manifest, "etc/crabby/install-secrets.conf"),
                             written,
                         )?;
                         write_target_file(
@@ -2023,7 +2272,36 @@ mod tests {
             format!("{MACHINE_ID}\n")
         );
         let shadow = std::fs::read_to_string(root.join("etc/shadow")).unwrap();
-        assert!(shadow.contains(":!:"));
+        assert!(shadow.contains("root:!:19000:"), "{shadow}");
+        assert!(
+            shadow.contains(&format!(
+                "{}:{PASSWORD_PENDING_MARKER}:19000:",
+                manifest.username
+            )),
+            "{shadow}"
+        );
+        assert!(
+            !shadow.contains(&format!("{}:!:", manifest.username)),
+            "user shadow must carry the pending marker, not plain !: {shadow}"
+        );
+        // Two-secret bundle file materialised with content;
+        // plain plan has no crypttab/conf-hook.
+        let secrets_conf =
+            std::fs::read_to_string(root.join("etc/crabby/install-secrets.conf")).unwrap();
+        assert!(
+            secrets_conf.contains("user_password=required-at-execute-fd"),
+            "{secrets_conf}"
+        );
+        assert!(
+            secrets_conf.contains("luks_passphrase=forbidden-unencrypted-plan"),
+            "{secrets_conf}"
+        );
+        assert!(
+            secrets_conf.contains(&format!("shadow_marker={PASSWORD_PENDING_MARKER}")),
+            "{secrets_conf}"
+        );
+        assert!(!root.join("etc/crypttab").exists());
+        assert!(!root.join("etc/cryptsetup-initramfs/conf-hook").exists());
         assert!(root.join("boot/grub/grub.cfg").exists());
         assert!(outcome
             .events
@@ -2560,7 +2838,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn journaled_execution_records_completed_journal() {
         use crate::install_journal::{JobPhase, JournalPhase};
         let manifest = parsed();
@@ -2961,6 +3238,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
     fn tree_failure_leaves_image_untouched_and_states_partial_tree() {
         // A file entry with an over-long component fails
         // mid-unpackfs, after earlier tree writes. The GPT
@@ -2989,6 +3267,256 @@ mod tests {
             "GPT must be untouched on tree failure"
         );
         assert!(root.exists(), "partial tree remains for inspection");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn partition(
+        device: &str,
+        mount: &str,
+        fs: &str,
+        role: &str,
+        format: bool,
+        start_mib: Option<u64>,
+        size_mib: u64,
+    ) -> ParsedPartition {
+        ParsedPartition {
+            device: device.into(),
+            mount: mount.into(),
+            start_mib,
+            size_mib,
+            fs: fs.into(),
+            role: role.into(),
+            format,
+        }
+    }
+
+    #[test]
+    fn bios_grub_gets_ef02_type_guid() {
+        let bios = partition(
+            "/dev/sda1",
+            "bios_grub",
+            "none",
+            "bios_grub",
+            false,
+            Some(1),
+            2,
+        );
+        assert_eq!(
+            guid_text(&type_guid(&bios)),
+            "21686148-6449-6e6f-744e-656564454649"
+        );
+        // Neighbours keep their well-known GUIDs.
+        let esp = partition(
+            "/dev/sda1",
+            "/boot/efi",
+            "fat32",
+            "esp",
+            true,
+            Some(1),
+            1024,
+        );
+        assert_eq!(
+            guid_text(&type_guid(&esp)),
+            "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+        );
+        let home = partition("/dev/sda3", "/home", "ext4", "home", false, None, 10240);
+        assert_eq!(
+            guid_text(&type_guid(&home)),
+            "933ac7e1-2eb4-4f13-b844-0e14e2aef915"
+        );
+        let swap = partition("/dev/sda4", "swap", "swap", "swap", true, None, 4096);
+        assert_eq!(
+            guid_text(&type_guid(&swap)),
+            "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f"
+        );
+    }
+
+    #[test]
+    fn luks_bundle_contents_and_presence_rules() {
+        let mut manifest = parsed();
+        // Plain: no crypttab/conf-hook content.
+        assert!(crypttab_conf(&manifest).is_none());
+        assert!(cryptsetup_conf_hook(&manifest).is_none());
+        // Encrypting: bundle contents mirror configgen, with
+        // the placeholder container UUID of the root device.
+        manifest.encrypt_root = true;
+        let root_device = manifest
+            .partitions
+            .iter()
+            .find(|p| p.mount == "/")
+            .unwrap()
+            .device
+            .clone();
+        let crypttab = crypttab_conf(&manifest).unwrap();
+        assert!(
+            crypttab.contains(&format!(
+                "{LUKS_MAPPER_NAME} UUID=00000000-0000-4000-8000-{:012} none luks",
+                device_partition_number(&root_device)
+            )),
+            "{crypttab}"
+        );
+        assert!(cryptsetup_conf_hook(&manifest)
+            .unwrap()
+            .contains("CRYPTSETUP=y"));
+        assert!(install_secrets_conf(&manifest).contains("luks_passphrase=required-at-execute-fd"));
+        // Presence: encrypting manifest missing the sealed
+        // crypttab/conf-hook refuses preflight (in addition
+        // to the honest LUKS execution refusal); plain
+        // manifest carrying them refuses too.
+        let mut refusals = Vec::new();
+        preflight_manifest(&manifest, &mut refusals);
+        assert!(
+            refusals
+                .iter()
+                .any(|r| r.code == "plan-inconsistent" && r.message.contains("etc/crypttab")),
+            "{refusals:?}"
+        );
+        assert!(
+            refusals.iter().any(|r| r.code == "plan-inconsistent"
+                && r.message.contains("etc/cryptsetup-initramfs/conf-hook")),
+            "{refusals:?}"
+        );
+        let mut plain = parsed();
+        plain.files.push(file_entry("etc/crypttab", "0644"));
+        let mut refusals = Vec::new();
+        preflight_manifest(&plain, &mut refusals);
+        assert!(
+            refusals
+                .iter()
+                .any(|r| r.code == "plan-inconsistent" && r.message.contains("etc/crypttab")),
+            "{refusals:?}"
+        );
+        // Missing install-secrets.conf refuses in any plan.
+        let mut plain = parsed();
+        plain
+            .files
+            .retain(|f| f.path != "etc/crabby/install-secrets.conf");
+        let mut refusals = Vec::new();
+        preflight_manifest(&plain, &mut refusals);
+        assert!(
+            refusals.iter().any(
+                |r| r.code == "plan-inconsistent" && r.message.contains("install-secrets.conf")
+            ),
+            "{refusals:?}"
+        );
+    }
+
+    #[test]
+    fn manual_home_swap_bios_format_rules() {
+        // A manual plan: existing ESP (never formatted),
+        // root (formatted), home (kept: format=false),
+        // swap (mkswap). Executes in the sandbox; fstab
+        // carries /home and the swap none line.
+        let mut manifest = parsed();
+        manifest.mode = "manual".into();
+        manifest.partitions = vec![
+            partition(
+                "/dev/nvme0n1p1",
+                "/boot/efi",
+                "fat32",
+                "esp",
+                false,
+                None,
+                1024,
+            ),
+            partition(
+                "/dev/nvme0n1p2",
+                "/",
+                "ext4",
+                "root",
+                true,
+                None,
+                200 * 1024,
+            ),
+            partition(
+                "/dev/nvme0n1p3",
+                "/home",
+                "xfs",
+                "home",
+                false,
+                None,
+                100 * 1024,
+            ),
+            partition("/dev/nvme0n1p4", "swap", "swap", "swap", true, None, 4096),
+        ];
+        let (dir, _image, root, result) = attempt(&manifest, "manual-home-kept");
+        result.unwrap();
+        let fstab = std::fs::read_to_string(root.join("etc/fstab")).unwrap();
+        assert!(fstab.contains(" /home xfs "), "{fstab}");
+        assert!(fstab.contains(" none swap sw 0 0"), "{fstab}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Home format=true is the user's other valid choice.
+        let mut formatted = manifest.clone();
+        formatted.partitions[2].format = true;
+        formatted.partitions[2].fs = "ext4".into();
+        let mut refusals = Vec::new();
+        preflight_manifest(&formatted, &mut refusals);
+        assert!(refusals.is_empty(), "{refusals:?}");
+        // Violations refuse preflight: ESP/bios_grub
+        // formatted, root/swap unformatted, bios_grub with a
+        // filesystem, existing partition in erase mode.
+        let cases: [(fn(&mut ParsedManifest), &str); 6] = [
+            (|m| m.partitions[0].format = true, "partition-format"),
+            (|m| m.partitions[1].format = false, "partition-format"),
+            (|m| m.partitions[3].format = false, "partition-format"),
+            (
+                |m| {
+                    m.partitions[0] = partition(
+                        "/dev/nvme0n1p1",
+                        "bios_grub",
+                        "none",
+                        "bios_grub",
+                        true,
+                        None,
+                        2,
+                    );
+                },
+                "partition-format",
+            ),
+            (
+                |m| {
+                    m.partitions[0] = partition(
+                        "/dev/nvme0n1p1",
+                        "bios_grub",
+                        "ext4",
+                        "bios_grub",
+                        false,
+                        None,
+                        2,
+                    );
+                },
+                "partition-format",
+            ),
+            (|m| m.mode = "erase-disk".into(), "partition-geometry"),
+        ];
+        for (index, (mutate, code)) in cases.into_iter().enumerate() {
+            let mut m = manifest.clone();
+            mutate(&mut m);
+            let mut refusals = Vec::new();
+            preflight_manifest(&m, &mut refusals);
+            assert!(
+                refusals.iter().any(|r| r.code == code),
+                "case {index}: {refusals:?}"
+            );
+        }
+        // BIOS manual plan: bios_grub existing, unformatted,
+        // no mount dir and no fstab line for it.
+        let mut bios = manifest.clone();
+        bios.bootloader = "GRUB (BIOS/GPT)".into();
+        bios.partitions[0] = partition(
+            "/dev/nvme0n1p1",
+            "bios_grub",
+            "none",
+            "bios_grub",
+            false,
+            None,
+            2,
+        );
+        let (dir, _image, root, result) = attempt(&bios, "manual-bios");
+        result.unwrap();
+        assert!(!root.join("bios_grub").exists());
+        let fstab = std::fs::read_to_string(root.join("etc/fstab")).unwrap();
+        assert!(!fstab.contains("bios_grub"), "{fstab}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

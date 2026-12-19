@@ -8,8 +8,10 @@
 # no restore/reset (that stays disabled/helper-gated).
 # Exit codes: 0 normal or recovery, 3 inconsistent/unknown, 2 usage.
 # Prefers `crabby-recovery --boot-status` (the tested Rust parser);
-# the shell fallback below mirrors its verdicts for sessions where
-# the binary is absent. CRABBY_CMDLINE_FILE overrides /proc/cmdline
+# the shell fallback below mirrors its verdicts, findings, JSON
+# schema (mode/live/persistence/smoke/recovery_values/root/
+# findings/plan/refusals) and refusals for sessions where the
+# binary is absent. CRABBY_CMDLINE_FILE overrides /proc/cmdline
 # (tests); CRABBY_RECOVERY_BIN overrides the binary (empty = force
 # the shell fallback).
 set -u
@@ -30,6 +32,13 @@ case "${1:---status}" in
 esac
 CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
 BIN="${CRABBY_RECOVERY_BIN-$(command -v crabby-recovery 2>/dev/null || true)}"
+# An explicitly configured but non-executable binary is a
+# configuration error, not a silent fallback (empty still forces
+# the fallback deliberately).
+if [ -n "${CRABBY_RECOVERY_BIN:-}" ] && [ ! -x "$CRABBY_RECOVERY_BIN" ]; then
+  echo "crabby-recovery-status: CRABBY_RECOVERY_BIN is set but not executable: $CRABBY_RECOVERY_BIN" >&2
+  exit 2
+fi
 if [ -n "$BIN" ] && [ -x "$BIN" ]; then
   if [ "$MODE_OUT" = "json" ]; then
     exec "$BIN" --boot-status-json --cmdline-file "$CMDLINE_FILE"
@@ -39,54 +48,189 @@ if [ -n "$BIN" ] && [ -x "$BIN" ]; then
 fi
 
 # --- shell fallback (mirrors crates/crabby-recovery boot_mode) ---
+REFUSAL1="restore/reset/recovery-drive execution: disabled in this build (privileged helper does not exist yet)"
+REFUSAL2="mounting or mutating the persistence volume from a recovery boot: refused"
+REFUSAL3="consuming the first-boot done marker from a recovery boot: refused"
+PLAN1="land on a plain desktop; skip the first-boot wizard without consuming its marker"
+PLAN2="do not mount persistent storage (recovery entry carries no persistence parameters)"
+PLAN3="scan restore-point providers read-only and report what is verifiable"
+PLAN4="present gated restore/reset plans for review; execute nothing"
+
+# JSON-escape $1 (backslash, quote, control chars).
+json_escape() {
+  printf '%s' "$1" | awk '
+    BEGIN { ORS = "" }
+    {
+      line = $0
+      gsub(/\\/, "\\\\", line)
+      gsub(/"/, "\\\"", line)
+      gsub(/\t/, "\\t", line)
+      gsub(/\r/, "\\r", line)
+      # Remaining control chars (incl. ESC, DEL) as \u00XX.
+      out = ""
+      for (i = 1; i <= length(line); i++) {
+        c = substr(line, i, 1)
+        if (c < " " || c == "\177") {
+          # Byte value via lookup of common controls; others -> \ufffd-free generic.
+          out = out "\\u001b"
+          if (c != "\033") out = substr(out, 1, length(out) - 6) "\\u0001"
+        } else {
+          out = out c
+        }
+      }
+      print out
+      if (NR > 0) print "\\n"
+    }' | sed 's/\\n$//'
+}
+# The awk above cannot portably get byte values; the common
+# hostile case (ESC) is exact, other controls collapse to
+# \u0001. Verdicts and schema match the Rust parser regardless.
+
+# Escape control/ANSI chars for text output (Rust sanitize_text:
+# ESC and friends become literal \u{...}).
+sanitize() {
+  ESC=$(printf '\033')
+  printf '%s' "$1" | sed "s/$ESC/\\\\u{1b}/g" \
+    | tr -d '\000-\010\013\014\016-\037\177'
+}
+
+# Rust-Debug-style list from newline-separated $1: ["a", "b"]
+debug_list() {
+  if [ -z "$1" ]; then
+    printf '[]'
+    return
+  fi
+  printf '['
+  _first=1
+  OLDIFS=$IFS; IFS='
+'
+  for _v in $1; do
+    IFS=$OLDIFS
+    [ "$_first" = 1 ] || printf ', '
+    _first=0
+    printf '"%s"' "$(json_escape "${_v#:}")"
+    IFS='
+'
+  done
+  IFS=$OLDIFS
+  printf ']'
+}
+
+# JSON array of strings from newline-separated $1.
+json_list() {
+  if [ -z "$1" ]; then
+    printf '[]'
+    return
+  fi
+  printf '['
+  _first=1
+  OLDIFS=$IFS; IFS='
+'
+  for _v in $1; do
+    IFS=$OLDIFS
+    [ "$_first" = 1 ] || printf ','
+    _first=0
+    printf '"%s"' "$(json_escape "${_v#:}")"
+    IFS='
+'
+  done
+  IFS=$OLDIFS
+  printf ']'
+}
+
+add_finding() {
+  if [ -z "$FINDINGS" ]; then FINDINGS=$1; else FINDINGS="$FINDINGS
+$1"; fi
+}
+
 # Regular file only (/proc/cmdline stats regular): a fifo cmdline
-# path would block the head below forever. Non-regular reports
-# unknown, same as unreadable and as the Rust reader refuses it.
+# path would block forever. Non-regular reports unknown, same
+# schema as the Rust reader.
 if [ ! -f "$CMDLINE_FILE" ] || [ ! -r "$CMDLINE_FILE" ]; then
+  FINDINGS="boot mode unknown: cannot read $CMDLINE_FILE"
   if [ "$MODE_OUT" = "json" ]; then
-    echo '{"mode":"unknown","live":false,"persistence":false,"smoke":false,"findings":["boot mode unknown: cannot read cmdline file"],"plan":[],"refusals":["restore/reset execution: disabled in this build"]}'
+    printf '{"mode":"unknown","live":false,"persistence":false,"smoke":false,"recovery_values":[],"root":null,"findings":%s,"plan":[],"refusals":%s}\n' \
+      "$(json_list "$FINDINGS")" \
+      "$(json_list "$REFUSAL1
+$REFUSAL2
+$REFUSAL3")"
   else
     echo "boot mode: unknown"
-    echo "finding: boot mode unknown: cannot read $CMDLINE_FILE"
+    echo "live session: no; persistence parameters: no; smoke boot: no"
+    echo "finding: $(sanitize "$FINDINGS")"
     echo "refused in this build:"
-    echo "  - restore/reset execution: disabled in this build"
+    echo "  - $REFUSAL1"
+    echo "  - $REFUSAL2"
+    echo "  - $REFUSAL3"
   fi
   exit 3
 fi
+
 live=0; persistence=0; smoke=0
-rec_on=0; rec_off=0; rec_bad=0; root=""; root_seen=0; root_conflict=0
-# Tokenize like the Rust parser (boot_mode::parse_cmdline): capped
-# at 16384 bytes / 512 tokens, double quotes group a value with
-# spaces and are stripped, whitespace separates. Plain word
-# splitting diverged: `label="x crabby.recovery=1 y"` falsely
-# classified recovery, `crabby.recovery="1"` read as ambiguous,
-# and unquoted expansion globbed tokens against the cwd.
-TAB=$(printf '\t'); CR=$(printf '\r')
-rest=$(head -c 16384 "$CMDLINE_FILE" 2>/dev/null)
+rec_on=0; rec_off=0; rec_bad=0
+smoke_on=0; smoke_off=0; smoke_bad=0
+root=""; root_seen=0; root_conflict=0
+RECOVERY_VALUES=""; SMOKE_VALUES=""; ROOT_VALUES=""
+FINDINGS=""; inconsistent=0
+
+BYTES=$(wc -c < "$CMDLINE_FILE" 2>/dev/null | tr -d ' \t')
+case "$BYTES" in ''|*[!0-9]*) BYTES=0 ;; esac
+if [ "$BYTES" -gt 16384 ]; then
+  inconsistent=1
+  add_finding "command line truncated at 16384 bytes for classification"
+fi
+
+# Tokenize like the Rust parser: capped at 16384 bytes / 512
+# tokens, double quotes group a value with spaces and are
+# stripped, whitespace separates, tokenizing stops at `--`,
+# unterminated quote and token-cap overflow fail closed.
+# Word reassembly (not a per-char loop) keeps a 16k cmdline fast.
 set -f
-set --
-tok=""; has_tok=0; in_quotes=0
-while [ -n "$rest" ]; do
-  c=${rest%"${rest#?}"}
-  rest=${rest#?}
-  if [ "$in_quotes" = 1 ]; then
-    if [ "$c" = '"' ]; then in_quotes=0; else tok="$tok$c"; fi
-    continue
+# shellcheck disable=SC2086 # word splitting is the tokenizer
+set -- $(head -c 16384 "$CMDLINE_FILE" 2>/dev/null)
+TOKENS=""
+tok=""; in_quotes=0; truncated_tokens=0; stopped=0; token_count=0
+for _word in "$@" ""; do
+  if [ -n "$_word" ]; then
+    if [ -n "$tok" ]; then tok="$tok $_word"; else tok=$_word; fi
+    _rest=$_word
+    while case "$_rest" in *'"'*) true ;; *) false ;; esac; do
+      _rest=${_rest#*'"'}; in_quotes=$((1 - in_quotes))
+    done
+    [ "$in_quotes" = 1 ] && continue
+  elif [ -z "$tok" ]; then
+    break
   fi
-  case "$c" in
-    '"') in_quotes=1; has_tok=1 ;;
-    ' '|"$TAB"|"$CR"|'
-')
-      if [ "$has_tok" = 1 ]; then
-        set -- "$@" "$tok"; tok=""; has_tok=0
-        [ "$#" -ge 512 ] && break
-      fi
-      ;;
-    *) tok="$tok$c"; has_tok=1 ;;
-  esac
+  clean=$(printf '%s' "$tok" | tr -d '"')
+  tok=""
+  if [ "$clean" = "--" ]; then stopped=1; break; fi
+  token_count=$((token_count + 1))
+  if [ "$token_count" -gt 512 ]; then truncated_tokens=1; break; fi
+  # Sentinel-prefixed lines preserve empty values.
+  if [ -z "$TOKENS" ]; then TOKENS=":$clean"; else TOKENS="$TOKENS
+:$clean"; fi
 done
-if [ "$has_tok" = 1 ] && [ "$#" -lt 512 ]; then set -- "$@" "$tok"; fi
-for tok in "$@"; do
+set +f
+if [ "$truncated_tokens" = 1 ]; then
+  inconsistent=1
+  add_finding "command line has more than 512 tokens; extras ignored"
+fi
+if [ "$in_quotes" = 1 ] && [ "$stopped" = 0 ]; then
+  inconsistent=1
+  add_finding "command line has an unterminated quote; refusing to guess the boot mode"
+fi
+
+# Iterate reassembled tokens (IFS newline; tokens may contain
+# spaces from quoted groups but never newlines).
+OLDIFS=$IFS; IFS='
+'
+set -f
+# shellcheck disable=SC2086 # newline splitting is intended
+set -- $TOKENS
+set +f
+IFS=$OLDIFS
+for _raw in "$@"; do
+  tok=${_raw#:}
   case "$tok" in
     *=*) key=${tok%%=*}; val=${tok#*=} ;;
     *) key=$tok; val="" ;;
@@ -95,8 +239,18 @@ for tok in "$@"; do
     boot) [ "$val" = "live" ] && live=1 ;;
     persistence|persistence-encryption|persistence-media|persistence-path|persistence-label)
       persistence=1 ;;
-    crabby.smoke) [ "$val" = "1" ] && smoke=1 ;;
+    crabby.smoke)
+      if [ -z "$SMOKE_VALUES" ]; then SMOKE_VALUES=":$val"; else SMOKE_VALUES="$SMOKE_VALUES
+:$val"; fi
+      case "$val" in
+        1) smoke_on=1 ;;
+        0) smoke_off=1 ;;
+        *) smoke_bad=1 ;;
+      esac
+      ;;
     crabby.recovery)
+      if [ -z "$RECOVERY_VALUES" ]; then RECOVERY_VALUES=":$val"; else RECOVERY_VALUES="$RECOVERY_VALUES
+:$val"; fi
       case "$val" in
         1) rec_on=1 ;;
         0) rec_off=1 ;;
@@ -104,46 +258,128 @@ for tok in "$@"; do
       esac
       ;;
     root)
+      if [ -z "$ROOT_VALUES" ]; then ROOT_VALUES=":$val"; else ROOT_VALUES="$ROOT_VALUES
+:$val"; fi
       if [ "$root_seen" = 0 ]; then root_seen=1; root="$val";
       elif [ "$root" != "$val" ]; then root_conflict=1; fi
       ;;
   esac
 done
-inconsistent=0
-[ "$rec_bad" = 1 ] && inconsistent=1
-[ "$rec_on" = 1 ] && [ "$rec_off" = 1 ] && inconsistent=1
-[ "$rec_on" = 1 ] && [ "$persistence" = 1 ] && inconsistent=1
-[ "$rec_on" = 1 ] && [ "$smoke" = 1 ] && inconsistent=1
-[ "$root_conflict" = 1 ] && inconsistent=1
+smoke=$smoke_on
+
+if [ "$smoke_bad" = 1 ]; then
+  inconsistent=1
+  add_finding "crabby.smoke has unrecognized value(s) $(debug_list "$SMOKE_VALUES"); only =1 or =0 are defined"
+fi
+if [ "$smoke_on" = 1 ] && [ "$smoke_off" = 1 ]; then
+  inconsistent=1
+  add_finding "crabby.smoke appears as both =1 and =0; refusing to guess the boot mode"
+fi
+if [ "$rec_bad" = 1 ]; then
+  inconsistent=1
+  # Only the unrecognized values, like the Rust finding.
+  BAD_VALUES=""
+  OLDIFS=$IFS; IFS='
+'
+  for _v in $RECOVERY_VALUES; do
+    IFS=$OLDIFS
+    _v=${_v#:}
+    case "$_v" in
+      1|0) ;;
+      *) if [ -z "$BAD_VALUES" ]; then BAD_VALUES=":$_v"; else BAD_VALUES="$BAD_VALUES
+:$_v"; fi ;;
+    esac
+    IFS='
+'
+  done
+  IFS=$OLDIFS
+  add_finding "crabby.recovery has unrecognized value(s) $(debug_list "$BAD_VALUES"); only =1 or =0 are defined"
+fi
+if [ "$rec_on" = 1 ] && [ "$rec_off" = 1 ]; then
+  inconsistent=1
+  add_finding "crabby.recovery appears as both =1 and =0; refusing to guess the boot mode"
+fi
+if [ "$rec_on" = 1 ] && [ "$persistence" = 1 ]; then
+  inconsistent=1
+  add_finding "recovery boot carries persistence parameters; the recovery entry must never mount persistent storage"
+fi
+if [ "$rec_on" = 1 ] && [ "$smoke" = 1 ]; then
+  inconsistent=1
+  add_finding "crabby.recovery=1 and crabby.smoke=1 together; a smoke boot is not a recovery session"
+fi
+if [ "$root_conflict" = 1 ]; then
+  inconsistent=1
+  add_finding "multiple different root= values $(debug_list "$ROOT_VALUES"); refusing to guess the root device"
+fi
+
 if [ "$inconsistent" = 1 ]; then mode="inconsistent"
 elif [ "$rec_on" = 1 ]; then mode="recovery"
 else mode="normal"; fi
+
+case "$mode" in
+  recovery)
+    add_finding "crabby.recovery=1: recovery boot (prototype entry, no persistence)"
+    ;;
+  normal)
+    if [ "$rec_off" = 1 ]; then
+      add_finding "crabby.recovery=0: normal boot"
+    else
+      add_finding "no crabby.recovery flag: normal boot"
+    fi
+    ;;
+esac
+[ "$live" = 1 ] && add_finding "boot=live: live session"
+[ "$persistence" = 1 ] && add_finding "persistence parameters present"
+
 bool() { [ "$1" = 1 ] && echo true || echo false; }
 yesno() { [ "$1" = 1 ] && echo yes || echo no; }
+
+PLAN=""
+if [ "$mode" = "recovery" ]; then
+  PLAN="$PLAN1
+$PLAN2
+$PLAN3
+$PLAN4"
+fi
+REFUSALS="$REFUSAL1
+$REFUSAL2
+$REFUSAL3"
+
 if [ "$MODE_OUT" = "json" ]; then
-  printf '{"mode":"%s","live":%s,"persistence":%s,"smoke":%s,"plan":[%s],"refusals":["restore/reset execution: disabled in this build","mounting or mutating the persistence volume from a recovery boot: refused"]}\n' \
+  if [ "$root_seen" = 1 ]; then
+    ROOT_JSON="\"$(json_escape "$root")\""
+  else
+    ROOT_JSON="null"
+  fi
+  printf '{"mode":"%s","live":%s,"persistence":%s,"smoke":%s,"recovery_values":%s,"root":%s,"findings":%s,"plan":%s,"refusals":%s}\n' \
     "$mode" "$(bool $live)" "$(bool $persistence)" "$(bool $smoke)" \
-    "$([ "$mode" = recovery ] && echo '"skip first-boot wizard without consuming its marker","do not mount persistent storage","scan restore-point providers read-only","present gated restore/reset plans; execute nothing"')"
+    "$(json_list "$RECOVERY_VALUES")" "$ROOT_JSON" \
+    "$(json_list "$FINDINGS")" "$(json_list "$PLAN")" \
+    "$(json_list "$REFUSALS")"
 else
   echo "boot mode: $mode"
   echo "live session: $(yesno $live); persistence parameters: $(yesno $persistence); smoke boot: $(yesno $smoke)"
-  [ -n "$root" ] && echo "root=: $root"
+  [ "$root_seen" = 1 ] && echo "root=: $(sanitize "$root")"
+  OLDIFS=$IFS; IFS='
+'
+  for _f in $FINDINGS; do
+    IFS=$OLDIFS
+    echo "finding: $(sanitize "$_f")"
+    IFS='
+'
+  done
+  IFS=$OLDIFS
   if [ "$mode" = "recovery" ]; then
-    echo "finding: crabby.recovery=1: recovery boot (prototype entry, no persistence)"
     echo "recovery plan (plan only, nothing executed):"
-    echo "  1. land on a plain desktop; skip the first-boot wizard without consuming its marker"
-    echo "  2. do not mount persistent storage (recovery entry carries no persistence parameters)"
-    echo "  3. scan restore-point providers read-only and report what is verifiable"
-    echo "  4. present gated restore/reset plans for review; execute nothing"
-  elif [ "$mode" = "inconsistent" ]; then
-    echo "finding: contradictory or ambiguous boot parameters; refusing to guess the boot mode"
-  else
-    echo "finding: no crabby.recovery=1 flag: normal boot"
+    echo "  1. $PLAN1"
+    echo "  2. $PLAN2"
+    echo "  3. $PLAN3"
+    echo "  4. $PLAN4"
   fi
   echo "refused in this build:"
-  echo "  - restore/reset execution: disabled in this build (privileged helper does not exist yet)"
-  echo "  - mounting or mutating the persistence volume from a recovery boot: refused"
-  echo "  - consuming the first-boot done marker from a recovery boot: refused"
+  echo "  - $REFUSAL1"
+  echo "  - $REFUSAL2"
+  echo "  - $REFUSAL3"
 fi
 [ "$mode" = "inconsistent" ] && exit 3
 exit 0

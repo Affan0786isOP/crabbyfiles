@@ -106,6 +106,85 @@ with no EWMH WM (Xvfb) the snapshot honestly reports
 invents windows. This is the channel the distro's Openbox
 session answers.
 
+Foreground-app producer (`foreground` module,
+`crabby-wm --publish-foreground-app FILE [--watch-secs N]
+[--display :0]`): on X11 publishes the EWMH active window's
+`WM_CLASS` class; on Wayland (`WAYLAND_DISPLAY` set or
+`XDG_SESSION_TYPE=wayland`, unless `--display` pins X11)
+publishes the activated toplevel's `app_id` via
+`zwlr_foreign_toplevel_manager_v1` (`foreground_wayland`
+module, pure-std; compositors without that protocol, e.g.
+GNOME/KDE, publish `none` and exit 1 one-shot). Never the
+window title, which arbitrary content
+can spoof — to the shell's foreground-app seam
+(`crabby-foreground-app 1` format; see
+`crates/crabby-shell/src/foreground_app.rs`, whose identity
+rules this module duplicates because the shell depends on
+this crate, not the reverse). Unsupported snapshot, no
+active window, an active id outside the client list, a
+minimized active window, or an invalid class (empty,
+over 96 bytes, control characters, reserved `none`) all
+publish the explicit `none`; a snapshot error still
+publishes `none` first (fail closed for the family gate)
+and exits 1. The write is guarded atomic 0600 — symlinked
+parent/target and `..` components refused — and the parent
+directory must already exist; nothing is created silently.
+`--watch-secs` (5..=120) re-checks on that cadence on X11
+(event-driven on Wayland, reconnecting after errors) and
+republishes on identity change or at a 60s stamp age,
+inside the seam's refresh-at-least-every-120s /
+readers-fail-closed-past-600s contract; a snapshot error
+publishes `none` and keeps watching, a publish error
+exits 1. Auto-start is packaged but opt-in, mirroring
+`crabby-session-services.service`:
+`packaging/linux/systemd/crabby-foreground-app.service` is a
+systemd user unit (`WantedBy=graphical-session.target`,
+`Restart=on-failure`, tight sandbox) running
+`crabby-wm --publish-foreground-app
+%h/.config/crabby/applets/foreground-app.txt --watch-secs 15`
+— the exact seam the session-services loop reads by default,
+with an `ExecStartPre` creating the applets directory the
+producer requires. Packaging/installing enables nothing: an
+operator copies the unit to `~/.config/systemd/user/` and runs
+`systemctl --user daemon-reload && systemctl --user enable
+--now crabby-foreground-app.service`, an explicit choice
+because publishing an identity turns the family gate from
+unchecked-unknown into a per-app verdict. `DISPLAY` is
+inherited from the user manager environment (a drop-in may
+append `--display :0`; a `CRABBY_SETTINGS_FILE` tree needs a
+drop-in seam path), and `PrivateTmp` is deliberately unset so
+the X11 socket in `/tmp/.X11-unix` stays reachable.
+Supervision surface (`foreground_producer` module, strict
+rc2 args): `crabby-shell foreground-producer [--plan]
+[--file PATH] [--watch-secs N] [--display NAME]
+[--unit-file PATH]` is the dry-run default — it prints the
+exact planned argv, seam parent/target state (symlinked or
+non-regular state blocks), whether a given unit file's
+`ExecStart` still matches the plan, and the enable step,
+while writing/enabling/starting nothing and claiming no
+systemd state; `crabby-shell foreground-producer --status
+[--file PATH] [--max-age-secs N]` prints one metadata-only
+line (freshness verdict, app present/none — never the
+identity — writer pid, stamp age) and exits 0 only when
+live: a stamp within the judged age (default 240s, capped at
+the readers' 600s) whose writer pid exists under `/proc`.
+File presence alone, a fresh stamp with a gone writer, a
+stale stamp, and a clock-skewed stamp all exit 1. Honest
+limits: `WM_CLASS`/`app_id` are app-asserted, so the identity is only
+as trustworthy as the session/account boundary; the Wayland
+path is proven against fixture streams/socket servers only,
+not a live compositor; `live` proves only that a
+process with the writer pid exists (pid reuse and pid
+namespaces weaken it, as with the session-services status
+seam); and no live X/systemd session run is claimed. Unit
+tests cover the identity/snapshot/render/refresh matrices,
+guarded publish (including symlink refusal with the victim
+intact), strict CLI parsing, the plan/unit-match/status
+judgements against fixture seams and proc roots, and the
+packaged unit's pins (including that the Linux installer
+does not install or enable it); no live-X behaviour is
+claimed from them.
+
 Update (branch `feat/shell-wm-control-ewmh-layer-notify-portal`, see
 `docs/SHELL_WM_CONTROL.md`): gated X11/EWMH control writes and a
 Wayland layer-shell codec subset landed there; the text below

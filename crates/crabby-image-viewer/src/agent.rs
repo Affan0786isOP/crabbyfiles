@@ -46,7 +46,8 @@ use crate::edit::EditStack;
 use crate::exif::{format_name, parse_exif_fields, Fields};
 use crate::gallery::{scan_gallery, Gallery};
 use crate::metadata::{
-    iptc_metadata, strip_metadata, xmp_metadata, IptcMetadata, StripReport, XmpMetadata,
+    embed_xmp, iptc_metadata, strip_metadata, xmp_metadata, EmbedReport, IptcMetadata, StripReport,
+    XmpMetadata,
 };
 use crate::safeio;
 use crate::tools::{
@@ -195,6 +196,14 @@ pub struct MetadataReport {
 pub struct StripOutcome {
     pub path: std::path::PathBuf,
     pub report: StripReport,
+}
+
+/// Result of `write_metadata_copy`: the new file written with
+/// the XMP packet embedded (original untouched).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmbedOutcome {
+    pub path: std::path::PathBuf,
+    pub report: EmbedReport,
 }
 
 /// Aggregate analysis report: palette/sharpness/hashes, never
@@ -895,6 +904,80 @@ impl AgentApi {
         })
     }
 
+    /// Write a copy of one gallery photo with the given XMP
+    /// metadata embedded (title/description/creator/keywords/
+    /// rating/label), replacing any existing XMP packet while
+    /// preserving image data, EXIF and ICC. Always-confirm;
+    /// new file only into `crabby-export/` (original
+    /// untouched); JPEG/PNG/WebP(VP8X) only. Audit records
+    /// field counts, never the values themselves.
+    pub fn write_metadata_copy(
+        &mut self,
+        index: Option<usize>,
+        metadata: &XmpMetadata,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<EmbedOutcome, String> {
+        self.always_confirm_gate("write_metadata_copy", confirmed, now)?;
+        let index = index.unwrap_or(self.gallery.index);
+        let Some(path) = self.gallery.paths.get(index).cloned() else {
+            self.log(
+                now,
+                "write_metadata_copy",
+                format!("no image {index}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no image with index {index}"));
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let data = safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file")
+            .map_err(|e| format!("cannot read {name}: {e}"))?;
+        let (embedded, report) = match embed_xmp(&data, metadata) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.log(
+                    now,
+                    "write_metadata_copy",
+                    format!("refused {name:?}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        let dir = self.export_dir()?;
+        let stem = path
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image".into());
+        let ext = path
+            .extension()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "img".into());
+        let desired = dir.join(format!("{stem}-tagged.{ext}"));
+        let written = crate::edit::write_export_new(&desired, &embedded)
+            .map_err(|e| format!("write tagged copy: {e}"))?;
+        let field_count = metadata.fields().len();
+        self.log(
+            now,
+            "write_metadata_copy",
+            format!(
+                "tagged copy of {name:?} written ({field_count} field(s), replaced_existing={}, {} -> {} bytes)",
+                report.replaced_existing, report.bytes_before, report.bytes_after
+            ),
+            true,
+            "delete the tagged copy to undo; original untouched",
+        );
+        Ok(EmbedOutcome {
+            path: written,
+            report,
+        })
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1074,6 +1157,17 @@ impl AgentApi {
             info(
                 "strip_metadata_copy",
                 "Write a metadata-stripped copy (EXIF/XMP/IPTC removed) of one photo to crabby-export; new file only, original untouched",
+                p.can_control,
+                true,
+                if p.can_control {
+                    "allowed with explicit confirmation on every call".into()
+                } else {
+                    control_reason.clone()
+                },
+            ),
+            info(
+                "write_metadata_copy",
+                "Write a copy of one photo with XMP title/description/keywords/rating embedded to crabby-export; new file only, original untouched",
                 p.can_control,
                 true,
                 if p.can_control {
@@ -1973,6 +2067,46 @@ mod tests {
         assert!(!find("edit_image").allowed && find("edit_image").requires_confirmation);
         assert!(!find("copy_to_clipboard").allowed);
         assert!(!find("read_pixels").allowed);
+        assert!(!find("write_metadata_copy").allowed);
+        assert!(find("write_metadata_copy").requires_confirmation);
+    }
+
+    #[test]
+    fn write_metadata_copy_embeds_xmp_new_file_only() {
+        let dir = std::env::temp_dir().join(format!("crabby-viewer-tagged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("shot.jpg");
+        let original = crate::jpeg_encode::encode_jpeg(&crate::synthetic_photo(1, 16, 12), 90);
+        std::fs::write(&photo, &original).unwrap();
+        let perms = AgentPermissions {
+            can_control: true,
+            require_confirmation: false,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(Gallery::new(vec![photo.clone()], 0), perms);
+        let meta = XmpMetadata {
+            title: Some("Harbour".into()),
+            keywords: vec!["boats".into()],
+            rating: Some(4),
+            ..Default::default()
+        };
+        // Always-confirm: unconfirmed call refuses, writes nothing.
+        assert!(api.write_metadata_copy(None, &meta, false, 100).is_err());
+        let outcome = api.write_metadata_copy(None, &meta, true, 101).unwrap();
+        assert_eq!(outcome.report.format, "JPEG");
+        assert!(!outcome.report.replaced_existing);
+        let written = std::fs::read(&outcome.path).unwrap();
+        let read = crate::metadata::xmp_metadata(&written);
+        assert_eq!(read.title.as_deref(), Some("Harbour"));
+        assert_eq!(read.rating, Some(4));
+        // Original untouched; audit carries counts, not values.
+        assert_eq!(std::fs::read(&photo).unwrap(), original);
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("Harbour") && !e.detail.contains("boats")));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

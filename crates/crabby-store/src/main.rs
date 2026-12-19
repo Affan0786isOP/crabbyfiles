@@ -209,6 +209,10 @@ struct App {
     plan_demo: bool,
     /// Last library integrity audit (Library view panel), if run.
     library_audit: Option<LibraryAudit>,
+    /// Portability panel (Library view): last export/import
+    /// note, and whether an import preview is armed for apply.
+    portability_note: Option<String>,
+    import_armed: bool,
     /// Reclaim is two-step: first click arms, second executes.
     reclaim_armed: bool,
     /// Explicit `--view audit` demo fixture: in-memory audit
@@ -475,6 +479,8 @@ impl App {
             rollback_demo: false,
             plan_demo: false,
             library_audit: None,
+            portability_note: None,
+            import_armed: false,
             reclaim_armed: false,
             audit_demo: false,
             policy_demo: false,
@@ -1093,7 +1099,26 @@ impl App {
                     self.hits
                         .push_semantic(btn, "reclaim-library", HitMeta::button(label));
                 }
+                for (id, btn) in &lay.portability_btns {
+                    let label = match *id {
+                        "portability-export" => "Export store state bundle".to_string(),
+                        "portability-import" => "Preview state bundle import".to_string(),
+                        _ if self.import_armed => "Apply previewed import".to_string(),
+                        _ => "Apply import (preview first)".to_string(),
+                    };
+                    self.hits.push_semantic(*btn, *id, HitMeta::button(label));
+                }
                 if self.view == View::Library {
+                    if let Some(note) = &self.portability_note {
+                        let panel = portability_panel_rect(self, cx, cw);
+                        self.hits.push_semantic(
+                            Rect::new(panel.origin.x, panel.origin.y, panel.size.width, 40.0),
+                            "portability-note",
+                            HitMeta::button(format!("State portability: {note}"))
+                                .role(ui::Role::Label)
+                                .disabled(true),
+                        );
+                    }
                     if let Some(audit) = &self.library_audit {
                         self.hits.push_semantic(
                             Rect::new(cx, top_h() + 58.0, cw, audit_panel_h(self) - 14.0),
@@ -1262,6 +1287,9 @@ impl App {
             "policy-clear" => self.clear_policy(),
             "verify-library" => self.verify_library(),
             "reclaim-library" => self.reclaim_library_gui(),
+            "portability-export" => self.export_state_gui(),
+            "portability-import" => self.preview_import_gui(),
+            "portability-apply" => self.apply_import_gui(),
             "rollback-confirm" => self.toggle_rollback_consent(false),
             "rollback-data" => self.toggle_rollback_consent(true),
             "rollback-execute" => {
@@ -2422,6 +2450,114 @@ impl App {
         self.status = format!("Library reclaim: {}", report.summary());
     }
 
+    fn bundle_path(&self) -> PathBuf {
+        self.home.join("store-state-bundle.txt")
+    }
+
+    /// Portability export (Library panel): write the state
+    /// bundle next to the store home, never overwriting an
+    /// earlier bundle. Device id is not exported (portability.rs).
+    fn export_state_gui(&mut self) {
+        if self.state_blocked {
+            self.status = "Store state file is malformed; refusing to export it".into();
+            return;
+        }
+        let mut out = self.bundle_path();
+        let mut n = 1;
+        while out.exists() {
+            out = self.home.join(format!("store-state-bundle-{n}.txt"));
+            n += 1;
+        }
+        let result = std::fs::create_dir_all(&self.home)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                std::fs::write(&out, export_state(&self.state, now_unix()))
+                    .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(()) => {
+                let note = format!(
+                    "Exported store state to {} ({} installed, channel {}; device id not exported)",
+                    out.display(),
+                    self.state.installed.len(),
+                    self.channel.name()
+                );
+                self.portability_note = Some(note.clone());
+                self.status = note;
+            }
+            Err(e) => self.status = format!("State export failed: {e}"),
+        }
+    }
+
+    /// Portability import preview: read the bundle at the
+    /// well-known path and preview the merge-newer import.
+    /// Nothing persists until Apply import is pressed.
+    fn preview_import_gui(&mut self) {
+        let path = self.bundle_path();
+        let result = std::fs::read_to_string(&path)
+            .map_err(|e| format!("reading {}: {e} (place a bundle there, or Export state first)", path.display()))
+            .and_then(|text| parse_bundle(&text));
+        match result {
+            Ok(bundle) => {
+                let preview = preview_import(&self.state, &bundle, ImportPolicy::MergeNewer);
+                self.import_armed = !preview.is_noop();
+                let note = format!(
+                    "Import preview (merge-newer): {}{}",
+                    preview.summary(),
+                    if self.import_armed {
+                        " - press Apply import to persist"
+                    } else {
+                        " - nothing to change"
+                    }
+                );
+                self.portability_note = Some(note.clone());
+                self.status = note;
+            }
+            Err(e) => {
+                self.import_armed = false;
+                self.status = format!("Import preview failed: {e}");
+            }
+        }
+    }
+
+    /// Apply the previewed import: re-reads and re-previews
+    /// fresh, then persists through save_state. Refuses when
+    /// no preview is armed or the state file is malformed.
+    fn apply_import_gui(&mut self) {
+        if !self.import_armed {
+            self.status = "Preview an import first; nothing was applied".into();
+            return;
+        }
+        if self.state_blocked {
+            self.status = "Store state file is malformed; refusing to overwrite it".into();
+            return;
+        }
+        self.import_armed = false;
+        let path = self.bundle_path();
+        let result = std::fs::read_to_string(&path)
+            .map_err(|e| format!("reading {}: {e}", path.display()))
+            .and_then(|text| parse_bundle(&text))
+            .and_then(|bundle| {
+                let merged = apply_import(&self.state, &bundle, ImportPolicy::MergeNewer);
+                save_state(&self.home, &merged).map(|_| merged)
+            });
+        match result {
+            Ok(merged) => {
+                self.channel = merged.channel;
+                self.state = merged;
+                self.persisted = true;
+                let note = format!(
+                    "Import applied and saved ({} installed, channel {})",
+                    self.state.installed.len(),
+                    self.channel.name()
+                );
+                self.portability_note = Some(note.clone());
+                self.status = note;
+            }
+            Err(e) => self.status = format!("Import apply failed: {e}"),
+        }
+    }
+
     /// Explicit demo fixture (`--view audit`, for screenshot QA):
     /// in-memory audit findings covering current-verified,
     /// superseded-reclaimable, unusable-stage, and missing-current.
@@ -3175,6 +3311,7 @@ struct Layout {
     channel_btn: Option<Rect>,
     verify_btn: Option<Rect>,
     reclaim_btn: Option<Rect>,
+    portability_btns: Vec<(&'static str, Rect)>,
 }
 
 /// Height of the Library audit panel when an audit has run
@@ -3185,6 +3322,20 @@ fn audit_panel_h(app: &App) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Portability panel height in the Library view (export /
+/// import preview / apply), below the audit panel.
+fn portability_panel_h(app: &App) -> f32 {
+    if app.view == View::Library {
+        104.0
+    } else {
+        0.0
+    }
+}
+
+fn portability_panel_rect(app: &App, cx: f32, cw: f32) -> Rect {
+    Rect::new(cx, top_h() + 58.0 + audit_panel_h(app), cw, portability_panel_h(app) - 14.0)
 }
 
 fn layout(app: &App, w: f32, h: f32) -> Layout {
@@ -3218,6 +3369,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut channel_btn = None;
     let mut verify_btn = None;
     let mut reclaim_btn = None;
+    let mut portability_btns: Vec<(&'static str, Rect)> = Vec::new();
     let mut scroll_up = None;
     let mut scroll_down = None;
     let mut scroll_range = (0usize, 0usize, 0usize);
@@ -3263,8 +3415,18 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         if app.view == View::Library {
             verify_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
             reclaim_btn = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
+            let panel = portability_panel_rect(app, cx, cw);
+            for (i, id) in ["portability-export", "portability-import", "portability-apply"]
+                .into_iter()
+                .enumerate()
+            {
+                portability_btns.push((
+                    id,
+                    Rect::new(panel.origin.x + 16.0 + i as f32 * 164.0, panel.origin.y + 46.0, 152.0, 32.0),
+                ));
+            }
         }
-        let top = top_h() + 14.0 + 44.0 + audit_panel_h(app);
+        let top = top_h() + 14.0 + 44.0 + audit_panel_h(app) + portability_panel_h(app);
         let visible = app.visible();
         let total = visible.len();
         let rows_fit = (((h - status_h() - top + 12.0) / 78.0).floor() as usize).max(1);
@@ -3299,6 +3461,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         channel_btn,
         verify_btn,
         reclaim_btn,
+        portability_btns,
     }
 }
 
@@ -3997,6 +4160,27 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
         draw_button(p, text, app, btn, &label, app.reclaim_armed);
     }
     if app.view == View::Library {
+        let panel = portability_panel_rect(app, cx, cw);
+        p.rounded_rect(panel, 12.0, theme.dialog_card());
+        p.border(panel, 12.0, 1.0, theme.border);
+        text.draw(p, "STATE PORTABILITY", cx + 16.0, panel.origin.y + 20.0, 10.5, theme.text_faint);
+        let note = app.portability_note.clone().unwrap_or_else(|| {
+            format!(
+                "Bundle file: {} (export writes it, import previews it; device id never exported)",
+                app.bundle_path().display()
+            )
+        });
+        for (i, line) in text.wrap(&note, 12.5, cw - 32.0, 1).iter().enumerate() {
+            text.draw(p, line, cx + 16.0, panel.origin.y + 38.0 + i as f32 * 16.0, 12.5, theme.text);
+        }
+        for (id, btn) in &lay.portability_btns {
+            let (label, primary) = match *id {
+                "portability-export" => ("Export state", false),
+                "portability-import" => ("Import preview", false),
+                _ => ("Apply import", app.import_armed),
+            };
+            draw_button(p, text, app, *btn, label, primary);
+        }
         if let Some(audit) = &app.library_audit {
             let panel = Rect::new(cx, top_h() + 58.0, cw, audit_panel_h(app) - 14.0);
             p.rounded_rect(panel, 12.0, theme.dialog_card());
@@ -7840,6 +8024,49 @@ mod gui_wiring_tests {
         // status, never a deletion.
         app.activate("reclaim-library");
         assert!(!app.reclaim_armed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_portability_export_preview_apply_gui() {
+        let (mut app, dir) = a11y_app("portability");
+        app.view = View::Library;
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        for id in ["portability-export", "portability-import", "portability-apply"] {
+            assert!(ids.contains(&id), "{id} in {ids:?}");
+        }
+        // Apply without a preview refuses.
+        app.activate("portability-apply");
+        assert!(app.status.contains("Preview an import first"), "{}", app.status);
+        // Export writes the bundle; a second export never overwrites.
+        app.activate("portability-export");
+        assert!(app.bundle_path().exists(), "{}", app.status);
+        app.activate("portability-export");
+        assert!(dir.join("store-state-bundle-1.txt").exists(), "{}", app.status);
+        // Preview of our own bundle is a no-op and does not arm apply.
+        app.activate("portability-import");
+        assert!(!app.import_armed, "{}", app.status);
+        assert!(app.status.contains("nothing to change"), "{}", app.status);
+        // A bundle naming an installed app previews, arms, applies.
+        let mut other = app.state.clone();
+        other.installed.insert(
+            "com.crabbyfiles.files".into(),
+            Version::parse("9.9.9").unwrap(),
+        );
+        std::fs::write(app.bundle_path(), export_state(&other, now_unix())).unwrap();
+        app.activate("portability-import");
+        assert!(app.import_armed, "{}", app.status);
+        app.activate("portability-apply");
+        assert!(!app.import_armed);
+        assert_eq!(
+            app.state.installed.get("com.crabbyfiles.files").map(|v| v.raw.as_str()),
+            Some("9.9.9"),
+            "{}",
+            app.status
+        );
+        let saved = load_state(&dir).unwrap().expect("state saved");
+        assert!(saved.installed.contains_key("com.crabbyfiles.files"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
