@@ -1702,6 +1702,28 @@ app, the testing still owed before the app can be called done.
       Bedtime, fixed-offset control stays allowed.
       Fixture evidence only; live real-tzdata proof stays
       in the applet-backends live-session item below
+- [x] Session-services status seam round 11 (2026-12-18,
+      glint): counts-only `session_services_status` seam
+      published by the loop on start/each tick/finish when
+      `--status-file PATH` is given (state, tick/action/
+      family/audit/status-error counts, next wake, dry-run
+      and family-child flags, epoch stamps; no names, paths,
+      or command text), publishing errors counted in
+      `status_errors` (loop summary + done line) and never
+      fatal; CLI reader `--status --status-file PATH` prints
+      one summary line (conflicts with every loop flag except
+      `--status-file`, `--status-file` conflicts with
+      `--touch-activity`, repeated/empty/value-less rc2,
+      load/parse failure exit 1); packaged unit publishes
+      `%t/crabby-session/status.txt` under its
+      `RuntimeDirectory` (still `--dry-run` by default) with
+      test-packaging pins + mutation fixtures (dropping
+      `--status-file`/`RuntimeDirectory` or desyncing the
+      seam path caught). crabby-shell 1010 lib + 35 bin tests pass offline.
+      Fixture/model evidence only — a live UI consumer and
+      live-session proof (real systemd user session
+      publishing and being read back) stay owed in the
+      live-session item below
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade

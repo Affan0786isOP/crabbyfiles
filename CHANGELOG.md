@@ -7,6 +7,24 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Session-services status seam (2026-12-18)
+- **Counts-only loop status, publishable and readable**:
+  `crabby-shell session-services --status-file PATH` now
+  publishes a counts-only status seam (state
+  starting/running/finished, tick/executed/refusal/failure/
+  family-block/family-gate/audit/status-error counts, next
+  wake, dry-run and family-child flags, epoch stamps; no
+  names, paths, or command text) on start, each tick, and
+  finish. Publishing errors are counted (`status-errors=` on
+  the done line) and never fatal. New reader mode
+  `session-services --status --status-file PATH` prints one
+  summary line (strict rc2 args: conflicts with every loop
+  flag except `--status-file`; load/parse failure exits 1).
+  The packaged systemd user unit publishes to
+  `%t/crabby-session/status.txt` under its runtime directory,
+  still defaulting to `--dry-run`. Fixture/model evidence
+  only; a live UI consumer and live-session proof are owed.
+
 ### Sandbox resume execution (2026-12-18)
 - **Interrupted journaled sandbox runs can resume**: new
   `execute_sandbox_resume` and helper
