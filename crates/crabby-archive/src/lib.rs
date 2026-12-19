@@ -2219,7 +2219,6 @@ impl CreateFormat {
             CreateFormat::Tar => "tar",
             CreateFormat::TarGz => "tar.gz",
             CreateFormat::TarXz => "tar.xz",
-        CreateFormat::TarBz2 => "tar.bz2",
             CreateFormat::TarBz2 => "tar.bz2",
             CreateFormat::SevenZip => "7z",
         }
@@ -3025,6 +3024,7 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
         CreateFormat::Tar => "tar",
         CreateFormat::TarGz => "tar.gz",
         CreateFormat::TarXz => "tar.xz",
+        CreateFormat::TarBz2 => "tar.bz2",
         CreateFormat::SevenZip => "7z",
     };
     let level = match prefs.spec.level {
@@ -4844,7 +4844,10 @@ mod tests {
                 CreateFormat::Zip => {
                     assert_eq!(mtime_of(&dir.join("unknown.txt")), 315_532_800)
                 }
-                CreateFormat::Tar | CreateFormat::TarGz | CreateFormat::TarXz => {
+                CreateFormat::Tar
+                | CreateFormat::TarGz
+                | CreateFormat::TarXz
+                | CreateFormat::TarBz2 => {
                     assert_eq!(mtime_of(&dir.join("unknown.txt")), 0)
                 }
                 CreateFormat::SevenZip => {
