@@ -27,6 +27,28 @@ version (currently 0.2.0, pre-release; packaging prep on
   fixture evidence only, real-hardware/QEMU recovery proof
   still owed.
 
+### Managed guest status seam consumer (2026-12-18)
+- **`vm guest status` can read the serve status seam**:
+  `crabby-compat vm guest <registry> <name> status
+  --status-file PATH` composes the existing no-connect
+  socket probe with strict parsing of the guest-agent
+  serve counts-only status snapshot (`read_serve_status`;
+  strict rc2 args validated before the registry is read —
+  `--status-file PATH` at most once, unknown/repeated/
+  value-less flags refused; without the flag the status
+  report is unchanged, and `plan` advertises the flag).
+  The socket verdict prints first, then the state/stopped
+  tokens and session/message/window-control counts with
+  the last-reported, not-proof-of-life note; a corrupt or
+  missing seam is refused (exit 1) with the socket verdict
+  still printed. Disagreeing pairs are flagged, not
+  reconciled (`listening`/`serving` with an absent socket
+  is inconsistent/stale; `ended`/`failed` with a present
+  socket may be a stale socket), and exit 0 requires the
+  socket present, the seam parsing, and a
+  `listening`/`serving` state — anything else exits 1.
+  Fixture/socket evidence only; a live QEMU guest and a
+  shell/UI consumer are still owed.
 ### Session input-device activity (2026-12-18)
 - **Opt-in, metadata-only input activity for
   `crabby-shell session-services`**: new
