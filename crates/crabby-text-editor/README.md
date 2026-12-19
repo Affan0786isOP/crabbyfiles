@@ -258,6 +258,30 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   language names stay untranslated; native-speaker review
   is still owed. `CRABBY_EDIT_RENDER_STATE=locale-fr` renders
   the French demo scene for screenshot QA.
+- **Modal keymaps, macros, grammar (Leap-9)**
+  (`src/keymap.rs`, `src/macros.rs`, `src/grammar.rs`):
+  pure-logic models, not yet GUI modes. The keymap planner
+  translates Vim sequences (counts, registers, operators
+  with motions/text objects, visual, insert, search and
+  `:` commands) and Emacs chords (`C-x` prefix, kill/yank,
+  `M-x`) into neutral action plans, reporting incomplete
+  sequences and unsupported keys honestly; binding tables
+  parse from text and are analysed for duplicates and
+  prefix shadowing. The macro layer is a recorder state
+  machine with coalescing and caps, a `crabby-macro 1`
+  text library format, all-or-nothing playback expansion
+  (nested invokes, cycle/depth/step guards), a pure
+  apply-to-buffer simulator, an Emacs kill ring with
+  yank-pop, Vim registers (uppercase appends, read-only
+  registers refuse) and dot-repeat. The grammar checker
+  is a high-precision heuristic table (article agreement,
+  `could of`, pronoun/verb agreement, homophones in clear
+  contexts, missing apostrophes, passive voice and
+  wordiness as style) with positioned findings and
+  suggestions; fenced/inline code is skipped. Agent verbs:
+  `keymap_plan` and `macro_plan` (caller-supplied,
+  `can_read`) and `grammar_check_tab` (body grant), all
+  audited with counts only.
 - **File-size cap**: open, session-restore and external-change
   reload read through a 32 MiB capped reader; a larger file
   is refused whole with an honest status, never truncated

@@ -46,8 +46,11 @@ use crate::emmet::{expand as expand_emmet, Expansion};
 use crate::encoding_audit::{audit_text, TextEncodingAudit};
 use crate::folding::{compute_folds, fold_report, FoldReport};
 use crate::fuzzy::fuzzy_rank;
+use crate::grammar::{check_grammar, GrammarOptions, GrammarReport};
 use crate::guides::{indent_guides, whitespace_marks, LineGuides, WhitespaceMark, WhitespaceMode};
+use crate::keymap::{plan_keymap, KeymapPlan};
 use crate::largefile::{index_stats, IndexStats, LargeFilePolicy};
+use crate::macros::{expand_macro, MacroLibrary, PlaybackPlan};
 use crate::patch::{apply_patch, parse_patch, ApplyOptions};
 use crate::prose::{lint_style, StyleOptions, StyleReport};
 use crate::quickfix::{parse_output as parse_quickfix_output, ParseReport as QuickfixParseReport};
@@ -856,6 +859,27 @@ impl AgentApi {
             info(
                 "encoding_audit_tab",
                 "Line-ending census and decode-damage audit for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "keymap_plan",
+                "Translate a Vim/Emacs/default key sequence into a neutral action plan (caller-supplied; audited counts only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "macro_plan",
+                "Expand a caller-supplied macro library entry into a flat playback plan (audited counts only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "grammar_check_tab",
+                "Grammar-heuristic check of a tab with positioned findings (body grant; audited counts only)",
                 p.can_read_body,
                 false,
                 body_reason.clone(),
@@ -2469,6 +2493,119 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Translate a Vim/Emacs/default key sequence into a
+    /// neutral action plan (Leap-9). Caller-supplied input,
+    /// so `can_read` only; the sequence itself is never
+    /// audited, only sizes and action counts.
+    pub fn keymap_plan(
+        &mut self,
+        profile: &str,
+        sequence: &str,
+        now: i64,
+    ) -> Result<KeymapPlan, String> {
+        self.read_gate()?;
+        match plan_keymap(profile, sequence) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "keymap_plan",
+                    format!(
+                        "planned {}-byte {} sequence: {} actions, complete={}, {} unsupported",
+                        sequence.len(),
+                        plan.profile.name(),
+                        plan.actions.len(),
+                        plan.complete,
+                        plan.unsupported_count()
+                    ),
+                    true,
+                    "no state changed",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "keymap_plan",
+                    format!("refused {}-byte key sequence: invalid", sequence.len()),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Expand a caller-supplied macro library (`crabby-macro
+    /// 1` text) entry into a flat playback plan (Leap-9).
+    /// `can_read` only; the definition and entry name are
+    /// never audited, only sizes and step counts. Planning
+    /// only — nothing is played back into a tab.
+    pub fn macro_plan(
+        &mut self,
+        definition: &str,
+        entry: &str,
+        repeat: usize,
+        now: i64,
+    ) -> Result<PlaybackPlan, String> {
+        self.read_gate()?;
+        let result = MacroLibrary::from_text(definition)
+            .and_then(|library| expand_macro(&library, entry, repeat));
+        match result {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "macro_plan",
+                    format!(
+                        "expanded {}-byte macro library: {} steps, repeat {}",
+                        definition.len(),
+                        plan.steps.len(),
+                        plan.repeat
+                    ),
+                    true,
+                    "no state changed",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "macro_plan",
+                    format!(
+                        "refused {}-byte macro library: invalid or unexpandable",
+                        definition.len()
+                    ),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Grammar-heuristic check of a tab (Leap-9). Needs the
+    /// body grant (findings carry positions and messages
+    /// quoting the offending words); audit carries counts
+    /// only, never the text.
+    pub fn grammar_check_tab(&mut self, tab: usize, now: i64) -> Result<GrammarReport, String> {
+        self.body_gate("grammar_check_tab", tab, now)?;
+        self.doc_or_err("grammar_check_tab", tab, now)?;
+        let report = check_grammar(&self.editor.tabs[tab].text, &GrammarOptions::default());
+        self.log(
+            now,
+            "grammar_check_tab",
+            format!(
+                "grammar-checked tab {tab}: {} findings ({} errors) over {} words{}",
+                report.findings.len(),
+                report.errors(),
+                report.words_checked,
+                if report.truncated { " (truncated)" } else { "" }
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -3518,5 +3655,67 @@ mod leap8_agent_tests {
         assert!(folds.total_folds >= 1);
         assert_eq!(folds.collapsed, 0);
         assert!(api.fold_report_tab(99, now).is_err());
+    }
+}
+
+#[cfg(test)]
+mod leap9_agent_tests {
+    use super::*;
+
+    fn editor_with(text: &str) -> Editor {
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/notes.txt"), text.to_string());
+        e
+    }
+
+    #[test]
+    fn leap9_verbs_gated_and_audited_without_text() {
+        let now = 1_700_000_900;
+        // Default grant: caller-supplied verbs work, the
+        // body verb refuses.
+        let mut api = AgentApi::new(
+            editor_with("they was hiding a secretword\n"),
+            AgentPermissions::default(),
+        );
+        let plan = api.keymap_plan("vim", "3dw", now).unwrap();
+        assert_eq!(plan.actions.len(), 1);
+        assert!(plan.complete);
+        let plan = api.keymap_plan("emacs", "C-x C-s", now).unwrap();
+        assert_eq!(plan.actions.len(), 1);
+        assert!(api.keymap_plan("bogus", "x", now).is_err());
+        let definition = "crabby-macro 1\nmacro a\ninsert secretword\nend\n";
+        let plan = api.macro_plan(definition, "a", 2, now).unwrap();
+        assert_eq!(plan.steps.len(), 2);
+        assert!(api.macro_plan(definition, "missing", 1, now).is_err());
+        assert!(api.grammar_check_tab(0, now).is_err());
+
+        // No-read grant refuses even caller-supplied verbs.
+        let mut api = AgentApi::new(
+            editor_with("text\n"),
+            AgentPermissions {
+                can_read: false,
+                ..Default::default()
+            },
+        );
+        assert!(api.keymap_plan("vim", "w", now).is_err());
+        assert!(api.macro_plan(definition, "a", 1, now).is_err());
+
+        // Body grant: grammar findings, audit counts only.
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("they was hiding a secretword\n"), perms);
+        let report = api.grammar_check_tab(0, now).unwrap();
+        assert_eq!(report.errors(), 1);
+        assert!(api.grammar_check_tab(99, now).is_err());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretword")));
+
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in ["keymap_plan", "macro_plan", "grammar_check_tab"] {
+            assert!(names.contains(&name), "{name}");
+        }
+        // 46 catalog entries before Leap-9, +3 = 49.
+        assert_eq!(names.len(), 49);
     }
 }

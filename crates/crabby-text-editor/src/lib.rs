@@ -32,10 +32,13 @@ pub mod encoding;
 pub mod encoding_audit;
 pub mod folding;
 pub mod fuzzy;
+pub mod grammar;
 pub mod grapheme;
 pub mod guides;
+pub mod keymap;
 pub mod largefile;
 pub mod lsp;
+pub mod macros;
 pub mod marks;
 pub mod multicursor;
 pub mod outline;
@@ -136,6 +139,20 @@ pub use table::{
 pub use unicode_audit::{
     are_confusable, audit_unicode, skeleton as confusable_skeleton, strip_dangerous, Finding,
     FindingKind, Severity, UnicodeAudit,
+};
+
+pub use grammar::{
+    check_grammar, GrammarFinding, GrammarOptions, GrammarReport, GrammarRule, GrammarSeverity,
+};
+pub use keymap::{
+    analyze_bindings, default_bindings, parse_bindings, parse_sequence, parse_stroke, plan_emacs,
+    plan_keymap, plan_vim, Binding, BindingReport, InsertAt, Key, KeySequence, KeyStroke,
+    KeymapPlan, KeymapProfile, Motion, Operator, PlannedAction, Target, VimMode,
+};
+pub use macros::{
+    apply_events, expand_macro, valid_macro_name, ApplyOutcome as MacroApplyOutcome, KillDirection,
+    KillRing, LastChange, Macro, MacroEvent, MacroLibrary, MacroMove, MacroRecorder, PlaybackPlan,
+    Registers,
 };
 
 pub use autopair::{
