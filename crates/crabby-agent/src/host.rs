@@ -63,7 +63,7 @@
 
 use crate::bus::{
     grant_pattern_matches, introspection_json, opt_bool, opt_u64, sanitize_grants,
-    ActionDescriptor, AuditOutcome, BusError, CallOptions, Registry,
+    validate_against_schema, ActionDescriptor, AuditOutcome, BusError, CallOptions, Registry,
 };
 
 /// Re-exported: the canonical list lives in [`crate::bus`]
@@ -1016,6 +1016,12 @@ impl Host {
         // of any of them plans instead of reading.
         if is_meta_read(action_id) && !dry_run {
             if action_id == "bus.actions" {
+                // Schema parity with the registry path: meta
+                // reads served here refuse undeclared arguments
+                // instead of silently ignoring them.
+                if let Some(desc) = &descriptor {
+                    validate_against_schema(desc, &arguments).map_err(HostError::Bus)?;
+                }
                 if let Some(reason) = self.registry.audit_sink_error() {
                     let err = HostError::Bus(BusError::Failed {
                         reason: format!(
@@ -1043,6 +1049,9 @@ impl Host {
                 )])));
             }
             if action_id == "bus.session" {
+                if let Some(desc) = &descriptor {
+                    validate_against_schema(desc, &arguments).map_err(HostError::Bus)?;
+                }
                 // Fail closed like bus.actions: no unaudited
                 // introspection (bus.audit read is the exception).
                 if let Some(reason) = self.registry.audit_sink_error() {
@@ -1054,8 +1063,8 @@ impl Host {
                 }
                 // Wrong-typed optional args fail closed, never
                 // default (registry path parity).
-                let include_actions = opt_bool(&arguments, "include_actions", true)
-                    .map_err(HostError::Bus)?;
+                let include_actions =
+                    opt_bool(&arguments, "include_actions", true).map_err(HostError::Bus)?;
                 let result = self.session_introspection(session, include_actions, now_unix)?;
                 self.registry.record_host_event(
                     &actor,
@@ -1076,6 +1085,9 @@ impl Host {
                 });
                 self.audit_denial(&actor, action_id, &err, now_unix);
                 return Err(err);
+            }
+            if let Some(desc) = &descriptor {
+                validate_against_schema(desc, &arguments).map_err(HostError::Bus)?;
             }
             let see_all =
                 grants.iter().any(|g| g == "*") && self.registry.grants().iter().any(|g| g == "*");
