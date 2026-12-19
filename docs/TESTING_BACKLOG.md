@@ -2522,6 +2522,106 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell host next2-depth legs inotify/D-Bus-signals/Wayland-xdg/WASM-interp/IPP-localhost/session-lockseat/a11y-events/kiosk-gate (2026-12-19, chief/shell-next32)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels 35,
+      agent:: 16, core:: 36, settings_applet_backends 9,
+      host_exec 12, host_deep 6, host_next:: 8,
+      host_next2 9) 131 passed (122 base + 9 new
+      shell_next32 tests: inotify synthetic parse/
+      overflow + real scoped-corpus kernel events +
+      fallback diff + state 0600; D-Bus match-rule
+      allowlist/hostile refusals, subscription model,
+      PropertiesChanged/NameOwnerChanged fixtures,
+      truncation prefixes, honest unavailable; Wayland
+      configure/ack machine + refusals, fractional
+      scale, clipboard offer caps; WASM interpreter
+      add=42, capability grant/deny, fuel trap vs
+      result=200, memory-cap/unreachable traps,
+      third-party not-first-party, audit 0600; IPP
+      localhost fake-server roundtrip HTTP 200/10
+      attrs, group counts, transition models; inhibitor
+      fd dup/close/delay expiry, idle stages, seat
+      attach/detach, lock machine; AT-SPI coalescing
+      8->5, text lengths model, action plan; kiosk
+      registry gate decisions, IME commit/cancel,
+      exit-gesture timing; agent assess5 plan-only with
+      every execute-shaped op refused); shell bin 36
+      passed; crabby-agent shell_apps 11 + catalog_pin 1
+      passed (catalog pin measured 855 = 853 + 2 from
+      the pin test failure output, then updated).
+      CLI smoke in an isolated HOME/scoped state dir
+      only: indexer inotify (13 real kernel events,
+      overflow rescan model, polling fallback diff) +
+      inotify-counts, dbus signals (5 modelled, 5/5
+      hostile refused, fixtures parsed, 254 prefixes,
+      live unavailable: no session bus on this VM),
+      wayland xdg (output/seat/ping-pong, configure/ack,
+      fractional scale, clipboard offer, live
+      unavailable), wasm interp (add 42, gate/fuel/trap
+      outcomes), ipp localhost (127.0.0.1 ephemeral fake
+      server, HTTP 200, 10 attrs, groups/transitions),
+      session lockseat (fd/idle/seat/lock models),
+      a11y events (coalescing/text/action models),
+      kiosk gate (registry decisions, IME commit,
+      exit gesture), assess wasm-interp-plan and
+      indexer-watch-plan ok, assess ipp-print/power-off/
+      unlock/wasm-run exit 1, wasm execute/session
+      unlock/kiosk exit exit 2 usage; state/audit/
+      registry/journal files 0600. What was really
+      executed: everything above inside isolated test
+      HOME / explicitly scoped state dirs, the real
+      inotify syscall subset on the scoped corpus, and
+      the 127.0.0.1 ephemeral fake IPP server; what is
+      modelled/fixture: see CORE_SUITE_GAPS
+      shell-next32 table (no session bus/compositor/
+      CUPS/AT-SPI service on this VM, no third-party
+      code, no power/print/compositor/session/kiosk
+      execution). 24 screenshots (hostnext2 inotify/
+      dbus-signals/wayland-xdg/wasm-interp/ipp-localhost/
+      session-lockseat/a11y-events/kiosk-gate x
+      Light/Dark/Glass, real executor results incl.
+      honest unavailable from isolated HOMEs via
+      CRABBY_HOSTEXEC_CARD) read visually (8+ full-size
+      + all 24 on a contact sheet; opaque Glass, no
+      overlap/tofu; rows shortened and affected trios
+      re-rendered after first reads showed ellipsis
+      truncation); gallery header == refs == disk ==
+      2484 (2469 ### headings, 15 pre-existing grouped
+      entries untouched, refs/disk sets identical, no
+      duplicate refs; settings TOC 378 -> 402).
+      Pre-existing warnings/failures documented, not
+      chased: dead-code warnings in settings.rs/
+      settings_control_applets.rs/shell_surfaces.rs/
+      host_exec.rs, one unreachable-pattern warning in
+      main.rs, calendar unused-import warnings, and the
+      pre-existing crabby-agent calculator
+      expected-value typo failure (not in the scoped
+      filter). Re-runs disclosed: host_next2 lib tests
+      after first compile (2 failures fixed: IPP attr
+      count, WASM LEB body size), filtered lib suite,
+      bin suite, catalog pin measured then updated,
+      CLI smoke once, renders in three rounds as above.
+- [ ] Real-host proof: live D-Bus AddMatch signal
+      subscription/delivery (PropertiesChanged,
+      NameOwnerChanged, PrepareForSleep) against a real
+      session bus/login1/a11y bus; Wayland configure/ack,
+      fractional scale and clipboard transfer against a
+      live compositor; IPP against a real CUPS with
+      printers/jobs; recursive inotify watch over a real
+      home directory at scale incl. watch-limit handling;
+      extension runtime executing third-party code under
+      sandbox enforcement with cryptographic signature
+      verification; real logind inhibitor fds, seat
+      attach and display-manager lock/unlock; AT-SPI
+      events/text/actions with a real screen reader;
+      kiosk assigned-access lockdown, live IME engine and
+      physical exit gesture; GUI pointer/keyboard
+      interaction with the new card buttons;
+      native-speaker i18n review; high-DPI;
+      Windows/macOS/Linux real-host runs. No live
+      enforcement beyond the scoped/fixture/loopback
+      execution is claimed until then.
 ## Shell host next-depth legs watch/D-Bus-props/Wayland/WASM/IPP-hardening/inhibitors/a11y-tree (2026-12-19, chief/shell-next31)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_panels 35,

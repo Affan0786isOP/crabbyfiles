@@ -2093,6 +2093,54 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell host next2-depth legs, chief/shell-next32)
+
+Audit of base cd2f2719 (shell-next31 next-depth legs
+landed; remaining depth was a real inotify watch leg,
+D-Bus signal subscription execution, Wayland xdg
+configure/ack depth, a WASM interpreter subset, IPP
+localhost framing execution, logind lock/seat depth,
+AT-SPI event/text/action depth and kiosk/IME gate
+depth): all eight next2-depth candidates built in the
+new `host_next2` module, no substitution, no new
+dependency (own-code inotify syscall subset and wire
+subsets keep the pure-Rust audited-dep policy), existing
+panels not rebuilt. Executed vs modelled/fixture per leg:
+
+| Leg | Executed for real | Modelled / fixture / owed |
+|---|---|---|
+| inotify watch | own-code inotify_init1/inotify_add_watch (nonblocking, cloexec) over the scoped demo corpus: real create/modify/rename/delete mutations produced 13 kernel events in CLI smoke, parsed (16-byte headers, name lengths only) and batched by kind; synthetic queue-overflow event parsed with rescan-required; polling snapshot-diff fallback executed; state 0600, names counted never stored | recursive inotify watch over a real home directory at scale, watch-limit (max_user_watches) handling, background daemon/indexer integration; non-Linux hosts report honest unavailable + fallback |
+| D-Bus signals | match-rule validation for a 5-signal allowlist (PropertiesChanged, NameOwnerChanged, PrepareForSleep/Shutdown, SessionNew; eavesdrop, method-call, unknown interface, arg-filter and missing-type rules refused in tests), subscription model (duplicate/cap/unknown-unsubscribe refusals, delivery matching), PropertiesChanged sa{sv}as fixture encode/parse (2 changed, 1 invalidated, string values length-only), NameOwnerChanged sss fixture parse + appeared/changed-owner/vanished model (unique names never surfaced), 254 truncation prefixes no-panic; live socket stat-only (this VM: unavailable, honestly) | live AddMatch subscription and signal delivery against a real session bus/login1/a11y bus; any mutating call (no encoder exists) |
+| Wayland xdg | wl_output geometry/mode/scale/done + wl_seat capabilities/name + xdg_wm_base ping/pong event-sequence model over encoded fixtures, xdg_surface configure/ack state machine (strictly increasing serials, stale/duplicate/unknown ack refused, deferred 0x0 size), fractional-scale numerator/120 model (2560x1440 at 180/120 -> 1707x960 logical, out-of-range refused), clipboard-offer model (mime allowlist, offered-check, 16 MiB announced-size cap; contents never stored); live display stat-only (this VM: unavailable) | live compositor configure/ack, fractional-scale and clipboard transfer; binding globals, moving/focusing/launching windows |
+| Extension WASM interp | fuel-metered interpreter subset executed for first-party generated modules only (checksum allowlist): i32.const/locals/add/sub/mul/div_s/eqz/drop, gated capability calls (panel_log granted, announce capability-denied trap), memory.grow past the 2-page cap traps, unreachable traps, 50-fuel out-of-fuel vs 100000-fuel result=200, third-party-shaped module refused not-first-party before any opcode, audit log 0600 in scoped state | executing third-party code under a real WASM runtime with cryptographic signature verification and sandbox enforcement (FNV-1a checksum is structure evidence only, no crypto claim) |
+| IPP localhost | job/printer state-transition models (legal paths plus stopped->processing and terminal-state-exit refusals), attribute-group parser depth (per-group attribute/value counts incl. additional values), real HTTP IPP framing executed against a scoped fake server bound to 127.0.0.1:0 (ephemeral, loopback asserted on bind and peer, 2s timeouts, size caps, server-side request-line/content-type/content-length/op validation, HTTP 200, 10 response attributes parsed client-side) | live IPP against a real CUPS with printers/jobs, supplies levels, print/cancel execution (does not exist; read-only Get-Printer-Attributes only) |
+| Session lock/seat | inhibitor fd model (allowlisted what/mode, dup refcounts, close releases only after the last fd, delay locks expire after the 5s model window, non-allowlisted refused), idle-action model (active/warning/action/inhibited stages), seat-attach fixture model (2 seats, attach/detach counts, unknown seat/class refused, device paths never kept), session lock state machine (lock/unlock paths incl. failed-unlock return, illegal transitions refused); scoped state 0600 | real logind inhibitor fds, live seat attach, display-manager lock/unlock and guest switching, any power/session action execution (does not exist; no credential handling) |
+| AT-SPI events | focus/state-change/selection/announcement event fixture model with burst coalescing (8 events, 5 kept, 3 coalesced in a 250ms window), text-interface model (character count/caret/selection ranges/word-range over lengths only, overflow refused, contents never stored), action-interface plan (known action planned, unknown refused; DoAction never runs) | live AT-SPI bus events/tree/text with a screen reader, performing actions, input injection (does not exist) |
+| Kiosk/IME gate | launch-gate execution over the scoped registry file (assigned/allowed allow, blocked/unknown deny with reasons, registry 0600), IME candidate commit model (composition/candidate lengths only, commit/cancel clear all state, oversize refused, typed content never retained), exit-gesture timing model (corner sequence + hold/window guards, too-fast/wrong-order/expired refused) | real assigned-access lockdown enforcement, live IME engine composition, physical exit gesture, launching apps from the gate (does not exist) |
+
+Safety: scoped dirs only (absolute, no parent
+components, symlinks refused), fixed allowlists,
+caps/timeouts, network limited to the 127.0.0.1
+ephemeral fake IPP server, counts-only journal/agent
+forms, no credential/unlock/power/print/
+extension-execute verb or CLI op exists (asserted in
+tests). Card buttons run the legs (Inotify watch /
+D-Bus signals / Wayland xdg / WASM interp / IPP
+localhost / Lock + seats / A11y events / Kiosk gate;
+chrome i18n en/es/fr/de/ar). Agent verbs
+`hostlegs5_state` (sensitive, counts/journal tails) and
+`hostlegs5_assess` (host-confirmation-only, plan/assess
+only). Catalog 853 to 855 measured from the pin test.
+Remaining shell backlog: real-host proof of every leg
+in TESTING_BACKLOG (live session-bus signal
+subscription, compositor configure/ack/scale/clipboard,
+CUPS/IPP, logind inhibitor fds/seats/display-manager
+lock, AT-SPI events/text/actions with a screen reader,
+kiosk lockdown + IME engine, extension runtime with
+cryptographic verification, recursive inotify watch at
+real-home scale). No live enforcement beyond the
+scoped/fixture/loopback execution above is claimed.
+
 ## Closed 2026-12-19 (Shell host next-depth legs, chief/shell-next31)
 
 Audit of base 603b09fb (shell-next30 depth legs landed;

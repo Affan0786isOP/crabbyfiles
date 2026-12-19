@@ -1276,6 +1276,11 @@ impl AgentApi {
         v.last_mut().unwrap().name = "hostlegs4_state";
         v.push(control("Assess a shell-next31 host next-depth plan (indexer-watch-plan|dbus-props-plan|wayland-proto-plan|wasm-deep-plan|ipp-hardened-plan|session-inhibit-plan|a11y-tree-plan; confirmation-gated, host-confirmation-only; plan/assess only — cannot watch/query indexes, call bus methods, bind compositor globals, run extensions, print, take inhibitor locks, switch sessions or inject input)"));
         v.last_mut().unwrap().name = "hostlegs4_assess";
+        // Shell-next32 next2-depth legs: same assess-only seam.
+        v.push(read("Host next2-depth executor state: journal tails for indexer-inotify/D-Bus-signals/Wayland-xdg/WASM-interp/IPP-localhost/session-lockseat/accessibility-events/kiosk-gate legs (sensitive read; counts and module names only, contents, paths, names and serials never returned)"));
+        v.last_mut().unwrap().name = "hostlegs5_state";
+        v.push(control("Assess a shell-next32 host next2-depth plan (indexer-inotify-plan|dbus-signals-plan|wayland-xdg-plan|wasm-interp-plan|ipp-localhost-plan|session-lockseat-plan|a11y-events-plan|kiosk-gate-plan; confirmation-gated, host-confirmation-only; plan/assess only — cannot watch/query indexes, subscribe to signals, ack configures, read the clipboard, execute extension code, print, take inhibitor locks, lock/unlock sessions, perform accessibility actions, launch kiosk apps or inject input)"));
+        v.last_mut().unwrap().name = "hostlegs5_assess";
         v
     }
 
@@ -4910,6 +4915,47 @@ impl AgentApi {
         Ok(rows)
     }
 
+    pub fn hostlegs5_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Host next2-depth executor state")?;
+        let dir = crate::settings_applet_backends::default_roots().state_dir;
+        let mut rows = vec![
+            "hostlegs5:8 next2-depth leg(s) execute host-side (inotify watch, D-Bus signals, Wayland xdg, WASM interpreter subset, IPP localhost fake server, session lock/seat, accessibility events, kiosk/IME gate); agent seam is assess-only, counts only".to_string(),
+        ];
+        for leg in [
+            "indexer-inotify",
+            "dbus-signals",
+            "wayland-xdg",
+            "wasm-interp",
+            "ipp-localhost",
+            "session-lockseat",
+            "a11y-events",
+            "kiosk-gate",
+        ] {
+            match crate::host_exec::journal_tail(&dir, leg) {
+                Some(entry) => rows.push(format!("executor:{leg}:last run executed: {entry}")),
+                None => rows.push(format!("executor:{leg}:no run recorded yet")),
+            }
+        }
+        rows.extend(crate::host_next2::inotify_watch_counts(&dir));
+        rows.push("privacy:counts and module names only; contents, paths, printer/session/bus names, clipboard contents and serials never cross the agent seam".into());
+        Ok(rows)
+    }
+    pub fn hostlegs5_assess(
+        &mut self,
+        op: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("hostlegs5_assess", confirmed, now)?;
+        let rows = crate::host_next2::agent_assess5(op).ok_or_else(|| {
+            format!(
+                "hostlegs5 assess refused: {op:?} is not an assess op (indexer-inotify-plan|dbus-signals-plan|wayland-xdg-plan|wasm-interp-plan|ipp-localhost-plan|session-lockseat-plan|a11y-events-plan|kiosk-gate-plan); execution verbs do not exist for agents"
+            )
+        })??;
+        self.log(now, "hostlegs5_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no index watch/query, signal subscription, compositor ack, clipboard read, extension execution, print, inhibitor lock, session lock/unlock, accessibility action, kiosk launch or input injection ran");
+        Ok(rows)
+    }
+
     /// Shared panel op parsing for GUI/CLI/agent (one
     /// grammar). No capture, paste, insert, share-send,
     /// credential, PIN or unlock op exists.
@@ -7576,6 +7622,8 @@ mod tests {
             "hostlegs3_assess",
             "hostlegs4_state",
             "hostlegs4_assess",
+            "hostlegs5_state",
+            "hostlegs5_assess",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }

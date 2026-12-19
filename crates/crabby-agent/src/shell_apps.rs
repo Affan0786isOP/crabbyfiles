@@ -222,7 +222,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "consistency_state"
                 | "perfbudget_state"
                 | "guestsession_state"
-                | "hostexec_state" | "hostlegs2_state" | "hostlegs3_state" | "hostlegs4_state"
+                | "hostexec_state" | "hostlegs2_state" | "hostlegs3_state" | "hostlegs4_state" | "hostlegs5_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -308,7 +308,7 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                         | "staterepair_apply"
                         | "consistency_apply"
                         | "perfbudget_apply"
-                        | "guestsession_apply" | "hostexec_assess" | "hostlegs2_assess" | "hostlegs3_assess" | "hostlegs4_assess"
+                        | "guestsession_apply" | "hostexec_assess" | "hostlegs2_assess" | "hostlegs3_assess" | "hostlegs4_assess" | "hostlegs5_assess"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1667,9 +1667,12 @@ impl SemanticApp for ShellApp {
                     | "hostexec_state"
                     | "hostlegs2_state"
                     | "hostlegs3_state"
-                    | "hostlegs4_state" => (false, schema(&[])),
+                    | "hostlegs4_state"
+                    | "hostlegs5_state" => (false, schema(&[])),
                     "hostexec_assess" | "hostlegs2_assess" | "hostlegs3_assess"
-                    | "hostlegs4_assess" => (true, schema(&[("op", "string", true)])),
+                    | "hostlegs4_assess" | "hostlegs5_assess" => {
+                        (true, schema(&[("op", "string", true)]))
+                    }
                     "sound_apply"
                     | "power_apply"
                     | "focus_apply"
@@ -4719,6 +4722,23 @@ impl SemanticApp for ShellApp {
                     "rows",
                     Json::Arr(rows.into_iter().map(Json::s).collect()),
                 )]), "assess only: indexer-watch/D-Bus-props/Wayland-proto/WASM-deep/IPP-hardened/session-inhibit/accessibility-tree execution is host-confirmed only; nothing ran")
+            }
+            "hostlegs5_state" => {
+                let rows = self.api.hostlegs5_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs5_assess" => {
+                let rows = self
+                    .api
+                    .hostlegs5_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: indexer-inotify/D-Bus-signals/Wayland-xdg/WASM-interp/IPP-localhost/session-lockseat/accessibility-events/kiosk-gate execution is host-confirmed only; nothing ran")
             }
             other => Err(unknown("shell", other)),
         }

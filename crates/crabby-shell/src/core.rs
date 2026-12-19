@@ -1489,6 +1489,14 @@ pub const CHROME_KEYS: &[&str] = &[
     "hardened_ipp",
     "inhibit_session",
     "tree_a11y",
+    "inotify_index",
+    "signals_dbus",
+    "xdg_wayland",
+    "wasm_interp",
+    "localhost_ipp",
+    "lockseat_session",
+    "events_a11y",
+    "gate_kiosk",
     "add_tile",
     "remove_tile",
     "reset",
@@ -1643,6 +1651,14 @@ const EN: &[(&str, &str)] = &[
     ("hardened_ipp", "IPP hardened"),
     ("inhibit_session", "Inhibitors"),
     ("tree_a11y", "A11y tree"),
+    ("inotify_index", "Inotify watch"),
+    ("signals_dbus", "D-Bus signals"),
+    ("xdg_wayland", "Wayland xdg"),
+    ("wasm_interp", "WASM interp"),
+    ("localhost_ipp", "IPP localhost"),
+    ("lockseat_session", "Lock + seats"),
+    ("events_a11y", "A11y events"),
+    ("gate_kiosk", "Kiosk gate"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1811,6 +1827,14 @@ const FR: &[(&str, &str)] = &[
     ("hardened_ipp", "IPP durci"),
     ("inhibit_session", "Inhibiteurs"),
     ("tree_a11y", "Arbre accès"),
+    ("inotify_index", "Veille inotify"),
+    ("signals_dbus", "Signaux D-Bus"),
+    ("xdg_wayland", "Wayland xdg"),
+    ("wasm_interp", "Interp WASM"),
+    ("localhost_ipp", "IPP local"),
+    ("lockseat_session", "Verrou + sièges"),
+    ("events_a11y", "Évén. accès"),
+    ("gate_kiosk", "Porte kiosque"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -1976,6 +2000,14 @@ const ES: &[(&str, &str)] = &[
     ("hardened_ipp", "IPP reforzado"),
     ("inhibit_session", "Inhibidores"),
     ("tree_a11y", "Árbol acceso"),
+    ("inotify_index", "Vigía inotify"),
+    ("signals_dbus", "Señales D-Bus"),
+    ("xdg_wayland", "Wayland xdg"),
+    ("wasm_interp", "Interp WASM"),
+    ("localhost_ipp", "IPP local"),
+    ("lockseat_session", "Bloqueo + asientos"),
+    ("events_a11y", "Eventos acceso"),
+    ("gate_kiosk", "Puerta quiosco"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -2142,6 +2174,14 @@ const DE: &[(&str, &str)] = &[
     ("hardened_ipp", "IPP gehärtet"),
     ("inhibit_session", "Inhibitoren"),
     ("tree_a11y", "A11y-Baum"),
+    ("inotify_index", "Inotify-Wache"),
+    ("signals_dbus", "D-Bus-Signale"),
+    ("xdg_wayland", "Wayland xdg"),
+    ("wasm_interp", "WASM-Interp"),
+    ("localhost_ipp", "IPP lokal"),
+    ("lockseat_session", "Sperre + Sitze"),
+    ("events_a11y", "A11y-Ereignisse"),
+    ("gate_kiosk", "Kiosk-Gate"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -2282,6 +2322,14 @@ const AR: &[(&str, &str)] = &[
     ("hardened_ipp", "IPP محصّن"),
     ("inhibit_session", "المثبطات"),
     ("tree_a11y", "شجرة الوصول"),
+    ("inotify_index", "مراقبة inotify"),
+    ("signals_dbus", "إشارات D-Bus"),
+    ("xdg_wayland", "Wayland xdg"),
+    ("wasm_interp", "مفسر WASM"),
+    ("localhost_ipp", "IPP محلي"),
+    ("lockseat_session", "قفل ومقاعد"),
+    ("events_a11y", "أحداث الوصول"),
+    ("gate_kiosk", "بوابة الكشك"),
 ];
 
 // ---------- shell accessibility tree ----------

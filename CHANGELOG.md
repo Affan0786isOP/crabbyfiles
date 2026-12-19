@@ -7,6 +7,63 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell host next2-depth legs: inotify/D-Bus signals/Wayland xdg/WASM interp/IPP localhost/lock-seat/a11y events/kiosk gate (2026-12-19)
+- **Fourth depth layer** over the shell-next28/29/30/31
+  host legs (new `host_next2` module, all eight next2-depth
+  candidates built, no substitution, no new dependency):
+  inotify watch (own-code inotify_init1/add_watch syscall
+  subset via the C library std already links, scoped demo
+  corpus, real create/modify/rename/delete kernel events
+  parsed and batched by kind, queue-overflow rescan model,
+  polling-diff fallback executed; names counted, never
+  stored); D-Bus signals (match-rule validation with a
+  fixed allowlist, eavesdrop/arg-filter/method-call rules
+  refused, subscription model with duplicate/cap refusals,
+  PropertiesChanged sa{sv}as and NameOwnerChanged sss
+  fixture parse plus owner-change model, truncation
+  hardening; live bus socket stat-only, unavailable on
+  this VM); Wayland xdg depth (wl_output/wl_seat/
+  xdg_wm_base event sequence model, xdg_surface
+  configure/ack state machine with stale/duplicate ack
+  refusals, fractional-scale numerator/120 model,
+  clipboard-offer model with mime allowlist and byte cap,
+  contents never stored; fixture-executed); extension
+  runtime depth 3 (fuel-metered WASM interpreter subset:
+  i32 arithmetic/locals, gated capability calls,
+  memory.grow cap, unreachable/divide traps, audit log
+  0600; first-party generated test modules only by
+  checksum allowlist, third-party code never executes,
+  FNV-1a checksum with no cryptographic claim); IPP/CUPS
+  depth (job/printer state-transition models,
+  attribute-group parser depth, real HTTP IPP
+  Get-Printer-Attributes framing executed against a
+  scoped fake server on 127.0.0.1 with an ephemeral port,
+  loopback asserted both sides; no real CUPS contacted,
+  nothing prints/cancels); logind/session depth
+  (inhibitor fd model with close-releases/dup-refcount/
+  delay-timeout, idle-action model, seat-attach fixture
+  model, session lock state machine; no power/session/
+  lock execution); AT-SPI depth (focus/state-change event
+  coalescing model, text-interface lengths/ranges model
+  with contents never stored, action-interface plan only);
+  kiosk/IME depth (launch-gate execution over a scoped
+  app registry with allow/deny reasons, IME candidate
+  commit model with composition lengths only and no typed
+  content retained, exit-gesture timing model). Card
+  buttons run the legs (Inotify watch / D-Bus signals /
+  Wayland xdg / WASM interp / IPP localhost / Lock +
+  seats / A11y events / Kiosk gate, chrome i18n
+  en/es/fr/de/ar); CLI `surfaces hostexec indexer
+  inotify|inotify-counts`, `dbus signals`, `wayland xdg`,
+  `wasm interp`, `ipp localhost`, `session lockseat`,
+  `a11y events`, `kiosk gate`, `assess <next2-plan>`. Two
+  agent verbs `hostlegs5_state` (sensitive, counts/journal
+  tails only) and `hostlegs5_assess`
+  (host-confirmation-only, plan/assess only; catalog 853
+  to 855, measured from the pin test). No live enforcement
+  beyond the scoped/fixture/loopback execution above is
+  claimed.
+
 ### Shell host next-depth legs: watch/D-Bus props/Wayland/WASM/IPP hardening/inhibitors/a11y tree (2026-12-19)
 - **Third depth layer** over the shell-next28/29/30 host
   legs (new `host_next` module, all seven next-depth
