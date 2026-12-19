@@ -2224,7 +2224,10 @@ pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
         None => 0,
         Some(z) => {
             let z = *z;
-            if (z.starts_with('+') || z.starts_with('-')) && z.len() == 5 {
+            if (z.starts_with('+') || z.starts_with('-'))
+                && z.len() == 5
+                && z[1..].bytes().all(|b| b.is_ascii_digit())
+            {
                 let sign = if z.starts_with('-') { -1 } else { 1 };
                 let zh: i64 = z[1..3].parse().ok()?;
                 let zm: i64 = z[3..5].parse().ok()?;
@@ -3017,7 +3020,11 @@ fn percent_decode_bytes(value: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&value[i + 1..i + 3], 16) {
+            // get(): "%a\u{e9}" would split a multibyte char.
+            if let Some(v) = value
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
                 out.push(v as char);
                 i += 3;
                 continue;
