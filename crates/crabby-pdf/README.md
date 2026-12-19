@@ -142,7 +142,18 @@ rotated in-file).
   (Ctrl+Z / Ctrl+Y) covers highlight/note add, edit and delete.
 - Containment: opening is size-capped (256 MiB, regular-file
   bounded read; FIFO/device paths refused) so a planted
-  multi-GB file cannot OOM or hang the app before parsing;
+  multi-GB file cannot OOM or hang the app before parsing —
+  the same bounded read guards merge/split inputs (GUI and
+  `--merge`/`--split` CLI, whose outputs are atomic
+  no-clobber writes, preflighted so a split never lands
+  partially); CLI arguments are strict (unknown flags,
+  missing/invalid values and extra files are usage errors,
+  `--` opens a dash-named file); trailer entries
+  (`/Encrypt`/`/Root`/`/Size`/`/Info`/`/ID`) and the
+  incremental `/Prev` target are read from the actual xref
+  chain, never from same-named tokens in page content, and
+  `/Encrypt null` means unencrypted while a hex-escaped
+  `/Encry#70t` still counts as encrypted;
   sidecar/recent reads and JSON nesting are capped;
   bake/export temp files are `create_new` under unpredictable
   names, and attachment save-out is no-clobber by construction
@@ -198,7 +209,13 @@ rotated in-file).
   objects aggregate, extracted text 128 MiB aggregate,
   xref entries 4M per chain, search hits/rects 10,000
   (truncation signalled), scanned pages 100,000 (honest
-  `scan.error`), annotations 10,000 items / 1,000 rects /
+  `scan.error`, as are page-tree cycles/missing nodes/depth
+  past 32), ToUnicode codespaces 1,024, sidecar JSON 2M
+  values with strict grammar (duplicate keys, raw control
+  characters and lone surrogates refused), XFDF values past
+  the caps skipped rather than truncated-and-applied,
+  signature verification past 64 signatures reported
+  unverified rather than dropped, annotations 10,000 items / 1,000 rects /
   16,384 text chars each with finite geometry, form fields
   10,000 (depth 32, cycles refused), signatures verified
   64 per document, agent audit 4,096 entries (drops counted

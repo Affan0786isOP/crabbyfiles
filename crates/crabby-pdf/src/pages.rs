@@ -44,7 +44,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::annotations::AnnotationStore;
-use crate::bake::{dict_ref, parse_objects, parse_ref, trailer_carry_forward, trailer_value};
+use crate::bake::{
+    dict_ref, parse_objects, parse_ref, prev_xref, trailer_carry_forward, trailer_value,
+};
 use crate::scan::scan;
 
 /// Hard cap on plan entries (a hostile plan must not make the
@@ -622,16 +624,8 @@ pub fn organize_pages(data: &[u8], plan: &PagePlan) -> Result<OrganizeOutcome> {
             return err("signed PDF: reorganizing would invalidate the signature; refusing");
         }
     }
-    let text = String::from_utf8_lossy(data);
-    let prev_xref: u64 = text
-        .rfind("startxref")
-        .and_then(|at| {
-            text[at + "startxref".len()..]
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-        })
-        .ok_or_else(|| PageError("no startxref found".into()))?;
+    let prev_xref: u64 =
+        prev_xref(data).ok_or_else(|| PageError("no usable startxref found".into()))?;
     let root = trailer_value(data, "Root")
         .and_then(|v| parse_ref(&v))
         .ok_or_else(|| PageError("no /Root in trailer".into()))?;

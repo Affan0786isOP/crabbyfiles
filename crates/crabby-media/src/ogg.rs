@@ -182,6 +182,13 @@ impl LogicalStream {
     }
 }
 
+/// Logical-stream cap: chained/multiplexed files carry a
+/// handful; a distinct-serial page flood must not grow the
+/// stream table (or its linear serial scan) without bound.
+/// Pages for streams past the cap are dropped and counted
+/// in `bad_pages`.
+const MAX_OGG_STREAMS: usize = 1024;
+
 struct ParsedOgg {
     streams: Vec<LogicalStream>,
     bad_pages: usize,
@@ -250,10 +257,15 @@ fn parse_pages(data: &[u8]) -> ParsedOgg {
         // Find or start the logical stream for this serial. A BOS
         // after EOS (chained stream, possibly reusing the serial)
         // starts a fresh entry.
-        let idx = match streams.iter().rposition(|s| s.serial == serial && !s.eos) {
-            Some(i) if !bos => i,
-            Some(i) if streams[i].pages == 0 => i,
+        let existing = streams.iter().rposition(|s| s.serial == serial && !s.eos);
+        let idx = match existing {
+            Some(i) if !bos || streams[i].pages == 0 => i,
             _ => {
+                if streams.len() >= MAX_OGG_STREAMS {
+                    bad_pages += 1;
+                    pos += page_len;
+                    continue;
+                }
                 streams.push(LogicalStream::new(serial));
                 streams.len() - 1
             }

@@ -8,6 +8,16 @@
 use std::path::{Path, PathBuf};
 
 pub const MAX_LYRIC_LINES: usize = 2000;
+/// Per-line stamp cap: a line repeating one chorus stamp a
+/// few times is real; thousands of stamps on one line is a
+/// flood that must not allocate unboundedly.
+const MAX_STAMPS_PER_LINE: usize = 64;
+const MAX_LYRIC_TEXT_CHARS: usize = 4096;
+const MAX_LYRIC_META_CHARS: usize = 512;
+
+fn cap_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LyricLine {
@@ -65,11 +75,13 @@ pub fn parse_lrc(text: &str) -> Lyrics {
             let Some(end) = rest.find(']') else { break };
             let tag = &rest[1..end];
             if let Some(t) = parse_timestamp(tag) {
-                stamps.push(t);
+                if stamps.len() < MAX_STAMPS_PER_LINE {
+                    stamps.push(t);
+                }
             } else if let Some((k, v)) = tag.split_once(':') {
                 match k.trim().to_ascii_lowercase().as_str() {
-                    "ti" => out.title = Some(v.trim().to_string()),
-                    "ar" => out.artist = Some(v.trim().to_string()),
+                    "ti" => out.title = Some(cap_chars(v.trim(), MAX_LYRIC_META_CHARS)),
+                    "ar" => out.artist = Some(cap_chars(v.trim(), MAX_LYRIC_META_CHARS)),
                     "offset" => offset_ms = v.trim().parse().unwrap_or(0).clamp(-60_000, 60_000),
                     _ => {}
                 }
@@ -83,7 +95,7 @@ pub fn parse_lrc(text: &str) -> Lyrics {
             if out.lines.len() < MAX_LYRIC_LINES {
                 out.lines.push(LyricLine {
                     at_secs: None,
-                    text: rest.to_string(),
+                    text: cap_chars(rest, MAX_LYRIC_TEXT_CHARS),
                 });
             }
         } else {
@@ -91,7 +103,7 @@ pub fn parse_lrc(text: &str) -> Lyrics {
                 if out.lines.len() < MAX_LYRIC_LINES {
                     out.lines.push(LyricLine {
                         at_secs: Some(t),
-                        text: rest.to_string(),
+                        text: cap_chars(rest, MAX_LYRIC_TEXT_CHARS),
                     });
                 }
             }

@@ -249,7 +249,7 @@ fn scan_inner(
 
     if let Some(pages_ref) = dict_ref(&catalog.dict, "Pages") {
         let mut visited = HashSet::new();
-        let mut truncated = false;
+        let mut page_warnings: Vec<String> = Vec::new();
         collect_pages(
             pages_ref,
             objects,
@@ -257,14 +257,10 @@ fn scan_inner(
             &mut out.page_objects,
             0,
             MAX_SCANNED_PAGES,
-            &mut truncated,
+            &mut page_warnings,
         );
-        if truncated {
-            let msg = format!(
-                "page tree exceeds the {MAX_SCANNED_PAGES}-page scan cap; \
-                 only the first {} pages were scanned",
-                out.page_objects.len()
-            );
+        if !page_warnings.is_empty() {
+            let msg = page_warnings.join("; ");
             out.error = Some(match out.error.take() {
                 Some(prev) => format!("{prev}; {msg}"),
                 None => msg,
@@ -479,25 +475,24 @@ fn embedded_files_with_budgets(
                 file.error = Some("embedded-file object has no stream".into());
                 return file;
             };
-            match decode_stream_strict(&stream_obj.dict, raw) {
-                Ok(data) if data.len() > max_per_file => {
-                    file.error = Some(format!(
-                        "embedded file is {} bytes, over the {max_per_file}-byte cap",
-                        data.len()
-                    ))
-                }
-                Ok(data) if retained_total.saturating_add(data.len()) > max_total => {
-                    file.error = Some(format!(
-                        "embedded file is {} bytes but only {} of the \
-                         {max_total}-byte aggregate embedded-file budget remains; \
-                         not retained",
-                        data.len(),
-                        max_total.saturating_sub(retained_total)
-                    ))
-                }
+            // Decode under the tighter of the per-file cap and
+            // the remaining aggregate budget: decoding every
+            // file to the full per-file cap first would let 256
+            // planted streams each expand to 64 MiB of CPU work
+            // long after the retained budget was spent.
+            let decode_cap = max_per_file.min(max_total.saturating_sub(retained_total));
+            match decode_stream_strict_capped(&stream_obj.dict, raw, decode_cap) {
                 Ok(data) => {
                     retained_total += data.len();
                     file.data = data;
+                }
+                Err(e) if e.contains("exceeds the") => {
+                    file.error = Some(format!(
+                        "embedded file exceeds the {max_per_file}-byte cap (per-file) \
+                         or the remaining {} bytes of the {max_total}-byte \
+                         aggregate embedded-file budget; not retained",
+                        max_total.saturating_sub(retained_total)
+                    ))
                 }
                 Err(e) => file.error = Some(e),
             }
@@ -688,29 +683,75 @@ fn collect_pages(
     pages: &mut Vec<u32>,
     depth: usize,
     cap: usize,
-    truncated: &mut bool,
+    warnings: &mut Vec<String>,
 ) {
+    // Every early exit is reported: a silently dropped subtree
+    // would leave `Scan::complete` claiming a whole document
+    // was scanned when pages are missing.
+    let warn = |warnings: &mut Vec<String>, msg: String| {
+        if warnings.len() < 8 && !warnings.contains(&msg) {
+            warnings.push(msg);
+        }
+    };
     if pages.len() >= cap {
-        *truncated = true;
+        warn(
+            warnings,
+            format!(
+                "page tree exceeds the {cap}-page scan cap; \
+                 only the first {} pages were scanned",
+                pages.len()
+            ),
+        );
         return;
     }
-    if depth > 32 || !visited.insert(node) {
+    if depth > 32 {
+        warn(
+            warnings,
+            format!("page tree nested deeper than 32 levels at object {node}; subtree not scanned"),
+        );
+        return;
+    }
+    if !visited.insert(node) {
+        warn(
+            warnings,
+            format!(
+                "page tree revisits object {node} (cycle or shared node); second visit not scanned"
+            ),
+        );
         return;
     }
     let Some(obj) = objects.get(&node) else {
+        warn(
+            warnings,
+            format!("page tree node {node} is missing; its pages were not scanned"),
+        );
         return;
     };
     let kids = dict_ref_list(&obj.dict, "Kids");
     if kids.is_empty() {
+        if has_type(&obj.dict, "Pages") {
+            warn(
+                warnings,
+                format!("page tree node {node} is /Type /Pages with no readable /Kids; not counted as a page"),
+            );
+            return;
+        }
         pages.push(node);
         return;
     }
     for kid in kids {
         if pages.len() >= cap {
-            *truncated = true;
+            warn(
+                warnings,
+                format!(
+                    "page tree exceeds the {cap}-page scan cap; \
+                     only the first {} pages were scanned",
+                    pages.len()
+                ),
+            );
             return;
         }
-        collect_pages(kid, objects, visited, pages, depth + 1, cap, truncated);
+        collect_pages(kid, objects, visited, pages, depth + 1, cap, warnings);
     }
 }
 
@@ -945,6 +986,77 @@ pub(crate) struct ObjectSet {
     pub error: Option<String>,
 }
 
+/// Trailer / xref-stream dictionaries from the actual xref
+/// chain (newest first), with the broken-xref recovery as
+/// fallback. Writers must read `/Root`, `/Size`, `/Encrypt`,
+/// `/Info` and `/ID` from here, never by searching the whole
+/// file: the same tokens inside a content stream, metadata
+/// string or embedded file are document content, and treating
+/// them as trailer entries both refuses unencrypted files
+/// that merely mention `/Encrypt` and lets planted content
+/// forge the root/size an incremental update chains to.
+pub(crate) fn trailer_dicts(data: &[u8]) -> Vec<String> {
+    // Xref chain only (no object expansion): entries are
+    // collected just to know a chain parsed, then dropped.
+    let mut entries: BTreeMap<u32, XrefEntry> = BTreeMap::new();
+    let mut trailers: Vec<String> = Vec::new();
+    let mut visited_offsets: HashSet<usize> = HashSet::new();
+    for offset in startxref_candidates(data) {
+        let mut visited = HashSet::new();
+        let _ = read_xref_chain(data, offset, &mut entries, &mut trailers, &mut visited);
+        if !entries.is_empty() || !trailers.is_empty() {
+            visited_offsets = visited;
+            break;
+        }
+    }
+    if let Some(lin) = crate::linearized::validate_linearized(data) {
+        for section in [lin.first_xref_offset, lin.main_section_offset]
+            .into_iter()
+            .flatten()
+        {
+            if !visited_offsets.contains(&section) {
+                let _ = read_xref_chain(
+                    data,
+                    section,
+                    &mut entries,
+                    &mut trailers,
+                    &mut visited_offsets,
+                );
+            }
+        }
+    }
+    if trailers.is_empty() {
+        trailers = recover_trailers(data);
+    }
+    trailers
+}
+
+/// Newest `startxref` offset that actually points at an xref
+/// table or xref stream, for an incremental update's `/Prev`.
+/// A stray `startxref` token inside page content (after the
+/// real trailer) must not become the chain target: the update
+/// would point `/Prev` into a content stream and corrupt the
+/// file while reporting success.
+pub(crate) fn prev_xref_offset(data: &[u8]) -> Option<u64> {
+    for offset in startxref_candidates(data) {
+        let mut pos = offset;
+        while pos < data.len() && data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if data[pos..].starts_with(b"xref") {
+            return Some(offset as u64);
+        }
+        if let Some((_, obj)) = parse_indirect_at(data, pos) {
+            if obj.stream.is_some()
+                && (has_type(&obj.dict, "XRef") || find_key(&obj.dict, "/W").is_some())
+            {
+                return Some(offset as u64);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn object_set(data: &[u8]) -> ObjectSet {
     let parsed = parse_document(data);
     ObjectSet {
@@ -1057,7 +1169,14 @@ fn parse_document(data: &[u8]) -> Parsed {
 
     // Encrypted: object strings/streams are ciphertext. Report
     // it instead of exposing garbage as an empty document.
-    if trailers.iter().any(|t| find_key(t, "/Encrypt").is_some()) {
+    // `/Encrypt null` is how some producers spell "not
+    // encrypted", and the key may be hex-escaped (`/Encry#70t`
+    // is the same name), so detection goes through the shared
+    // trailer-value reader rather than a raw token search.
+    if trailers
+        .iter()
+        .any(|t| crate::bake::trailer_dict_value(t, "Encrypt").is_some())
+    {
         return Parsed {
             objects: HashMap::new(),
             trailers,
@@ -1116,6 +1235,26 @@ fn parse_document(data: &[u8]) -> Parsed {
     // /Root and /Info still resolve.
     if trailers.is_empty() {
         trailers = recover_trailers(data);
+        // A broken-xref encrypted file only reveals /Encrypt in
+        // the recovered trailer; without this second check its
+        // ciphertext strings/streams were exposed as a plain
+        // (garbage) document with no error.
+        if trailers
+            .iter()
+            .any(|t| crate::bake::trailer_dict_value(t, "Encrypt").is_some())
+        {
+            return Parsed {
+                objects: HashMap::new(),
+                trailers,
+                compressed_objects: 0,
+                error: Some(
+                    "encrypted PDF: outline, search and form fields need the \
+                     decrypted rewrite from crate::decrypt (Document decrypts on open)"
+                        .into(),
+                ),
+                linearization,
+            };
+        }
     }
 
     // Expand object streams. Every /ObjStm object we can see is
@@ -1476,10 +1615,21 @@ fn read_xref_table(
         let (tok, next) = next_token(data, pos).ok_or("xref table truncated")?;
         pos = next;
         if tok == "trailer" {
-            let text = latin1(&data[pos..]);
-            let dict_at = text.find("<<").ok_or("xref trailer dictionary missing")?;
+            // Bounded window: latin1-ifying the rest of the
+            // file (up to 256 MiB, more after UTF-8 expansion)
+            // for one trailer dict is a memory amplifier, and
+            // searching unboundedly for `<<` would adopt some
+            // later object's dictionary as the trailer when
+            // this one is missing.
+            const MAX_TRAILER_BYTES: usize = 1024 * 1024;
+            let window = &data[pos..data.len().min(pos + MAX_TRAILER_BYTES)];
+            let text = latin1(window);
+            let dict_at = text
+                .find("<<")
+                .filter(|&at| text[..at].trim().is_empty())
+                .ok_or("xref trailer dictionary missing")?;
             let (dict, _) = extract_balanced_dict(&text[dict_at..])
-                .ok_or("xref trailer dictionary unterminated")?;
+                .ok_or("xref trailer dictionary unterminated or over the 1 MiB cap")?;
             return Ok(dict.to_string());
         }
         let first: u32 = tok
@@ -1594,10 +1744,27 @@ fn read_xref_stream(
             let kind = field(e, w[0], 1);
             let f2 = field(&e[w[0]..], w[1], 0);
             let f3 = field(&e[w[0] + w[1]..], w[2], 0);
+            // Field widths may be up to 8 bytes: casting a
+            // type-2 stream/index (or a type-1 offset on a
+            // 32-bit target) straight to u32/usize would wrap
+            // a hostile value onto a different object instead
+            // of refusing the entry.
             let entry = match kind {
                 0 => XrefEntry::Free,
-                1 => XrefEntry::Normal(f2 as usize),
-                2 => XrefEntry::Compressed(f2 as u32, f3 as u32),
+                1 => XrefEntry::Normal(usize::try_from(f2).map_err(|_| {
+                    format!("xref stream offset for object {} is too large", first + i)
+                })?),
+                2 => XrefEntry::Compressed(
+                    u32::try_from(f2).map_err(|_| {
+                        format!(
+                            "xref stream object-stream number for object {} is too large",
+                            first + i
+                        )
+                    })?,
+                    u32::try_from(f3).map_err(|_| {
+                        format!("xref stream index for object {} is too large", first + i)
+                    })?,
+                ),
                 other => {
                     return Err(format!(
                         "xref stream entry for object {} has unknown type {other}",
@@ -1664,6 +1831,16 @@ fn parse_object_stream(dict: &str, decoded: &[u8]) -> Result<Vec<(u32, Vec<u8>)>
         }
         pairs.push((num, off));
     }
+    {
+        let mut seen = HashSet::new();
+        for (num, _) in &pairs {
+            if !seen.insert(*num) {
+                return Err(format!(
+                    "object stream header lists object {num} twice; refusing to guess which body wins"
+                ));
+            }
+        }
+    }
     let mut out = Vec::with_capacity(count);
     for (i, (num, off)) in pairs.iter().enumerate() {
         let start = first + off;
@@ -1683,13 +1860,19 @@ fn parse_object_stream(dict: &str, decoded: &[u8]) -> Result<Vec<(u32, Vec<u8>)>
 /// fallback): every `trailer << ... >>`, newest (last in file)
 /// first.
 fn recover_trailers(data: &[u8]) -> Vec<String> {
-    let text = latin1(data);
+    // Byte-wise search with a bounded window per candidate:
+    // latin1-ifying the whole file first doubles a 256 MiB
+    // input, and an unbounded `<<` search after every planted
+    // `trailer` token is quadratic.
+    const MAX_TRAILER_BYTES: usize = 1024 * 1024;
     let mut out = Vec::new();
     let mut from = 0;
-    while let Some(rel) = text[from..].find("trailer") {
+    while let Some(rel) = find_bytes(&data[from..], b"trailer") {
         let start = from + rel + "trailer".len();
-        if let Some(dict_at) = text[start..].find("<<") {
-            if let Some((dict, _)) = extract_balanced_dict(&text[start + dict_at..]) {
+        let window = &data[start..data.len().min(start + MAX_TRAILER_BYTES)];
+        let text = latin1(window);
+        if let Some(dict_at) = text.find("<<").filter(|&at| text[..at].trim().is_empty()) {
+            if let Some((dict, _)) = extract_balanced_dict(&text[dict_at..]) {
                 out.push(dict.to_string());
             }
         }
@@ -1703,7 +1886,6 @@ fn recover_trailers(data: &[u8]) -> Vec<String> {
     out.reverse();
     out
 }
-
 /// Whitespace-delimited token at/after `pos` (PDF comments
 /// skipped). Returns the token and the offset just past it.
 fn next_token(data: &[u8], mut pos: usize) -> Option<(String, usize)> {
@@ -5535,7 +5717,7 @@ mod tests {
             );
         }
         let mut pages = Vec::new();
-        let mut truncated = false;
+        let mut truncated: Vec<String> = Vec::new();
         collect_pages(
             1,
             &objects,
@@ -5546,10 +5728,10 @@ mod tests {
             &mut truncated,
         );
         assert_eq!(pages, vec![2, 3, 4]);
-        assert!(truncated);
+        assert!(!truncated.is_empty());
         // Exactly at the cap: no truncation.
         let mut pages = Vec::new();
-        let mut truncated = false;
+        let mut truncated: Vec<String> = Vec::new();
         collect_pages(
             1,
             &objects,
@@ -5560,7 +5742,7 @@ mod tests {
             &mut truncated,
         );
         assert_eq!(pages.len(), 5);
-        assert!(!truncated);
+        assert!(truncated.is_empty());
         assert_eq!(MAX_SCANNED_PAGES, 100_000);
         assert_eq!(MAX_EMBEDDED_TOTAL_BYTES, 128 * 1024 * 1024);
     }
@@ -5601,5 +5783,70 @@ mod tests {
             data.extend_from_slice(format!("{i} 0 obj\n<<>>\n").as_bytes());
         }
         assert!(parse_objects_plain(&data).is_empty());
+    }
+
+    #[test]
+    fn broken_xref_encrypted_trailer_is_an_honest_error() {
+        // No usable xref chain: /Encrypt only appears in the
+        // recovered trailer. Ciphertext must not be exposed as
+        // a plain garbage document.
+        let pdf = b"%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n\
+            trailer\n<< /Size 3 /Root 1 0 R /Encrypt 9 0 R >>\n%%EOF\n";
+        let s = scan(pdf);
+        assert!(!s.complete);
+        assert!(
+            s.error.as_deref().is_some_and(|e| e.contains("encrypted")),
+            "{:?}",
+            s.error
+        );
+        // Hex-escaped key is the same name.
+        let pdf2 = String::from_utf8_lossy(pdf).replace("/Encrypt", "/Encry#70t");
+        let s2 = scan(pdf2.as_bytes());
+        assert!(
+            s2.error.as_deref().is_some_and(|e| e.contains("encrypted")),
+            "{:?}",
+            s2.error
+        );
+        // /Encrypt null means not encrypted.
+        let pdf3 = String::from_utf8_lossy(pdf).replace("/Encrypt 9 0 R", "/Encrypt null");
+        let s3 = scan(pdf3.as_bytes());
+        assert!(
+            !s3.error.as_deref().unwrap_or("").contains("encrypted"),
+            "{:?}",
+            s3.error
+        );
+    }
+
+    #[test]
+    fn page_tree_cycle_and_missing_node_are_not_silent() {
+        // Pages root lists itself and a missing node beside a
+        // real page: the scan must not claim completeness.
+        let pdf = make_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 2 0 R 99 0 R] /Count 3 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+        ]);
+        let s = scan(&pdf);
+        assert_eq!(s.page_objects, vec![3]);
+        assert!(!s.complete, "{:?}", s.error);
+        let error = s.error.unwrap_or_default();
+        assert!(error.contains("revisits"), "{error}");
+        assert!(error.contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn content_tokens_are_not_trailer_entries() {
+        // /Encrypt, /Root, /Size and startxref inside page
+        // content (after the real trailer, as appended junk)
+        // must not be read as trailer entries.
+        let mut pdf = sample_pdf();
+        pdf.extend_from_slice(b"\n% /Encrypt 9 0 R /Root 99 0 R /Size 99999\nstartxref\n0\n");
+        assert!(crate::bake::trailer_value(&pdf, "Encrypt").is_none());
+        assert_ne!(
+            crate::bake::trailer_value(&pdf, "Root").and_then(|v| crate::bake::parse_ref(&v)),
+            Some(99)
+        );
+        assert!(prev_xref_offset(&pdf).is_some_and(|at| at > 0));
     }
 }

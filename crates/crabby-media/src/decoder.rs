@@ -403,7 +403,9 @@ pub fn waveform_peaks(
     let mut dec = open_decoder(path)?;
     let format = dec.format();
     let total = dec.total_frames();
-    let buckets = buckets.max(1);
+    // Caller-supplied bucket count is an allocation size;
+    // cap it (display columns never need more).
+    let buckets = buckets.clamp(1, 100_000);
     let mut peaks = vec![(0.0f32, 0.0f32); buckets];
     // Unknown length: bucket by a provisional 3-minute span, then
     // the caller just draws what filled. Known length: exact map.
@@ -457,6 +459,42 @@ impl WavEncoding {
     fn is_adpcm(self) -> bool {
         matches!(self, WavEncoding::ImaAdpcm | WavEncoding::MsAdpcm)
     }
+}
+
+/// Fail-closed format-field validation shared by WAV/AIFF:
+/// forged channel/rate/bit-depth fields must not decode as
+/// silence, misaligned samples, or giant frame strides.
+/// `bits` is the container width the sample conversion
+/// actually reads.
+fn validate_format_fields(
+    channels: u16,
+    sample_rate: u32,
+    bits: u16,
+    encoding: WavEncoding,
+    what: &str,
+) -> DecodeResult<()> {
+    if channels > 64 {
+        return Err(DecodeError::Invalid(format!(
+            "{what} claims {channels} channels (cap 64)"
+        )));
+    }
+    if !(1_000..=768_000).contains(&sample_rate) {
+        return Err(DecodeError::Invalid(format!(
+            "{what} claims sample rate {sample_rate} Hz (outside 1000..=768000)"
+        )));
+    }
+    let ok = match encoding {
+        WavEncoding::Int => matches!(bits, 8 | 16 | 24 | 32),
+        WavEncoding::Float => matches!(bits, 32 | 64),
+        WavEncoding::MuLaw | WavEncoding::ALaw => bits == 8,
+        WavEncoding::ImaAdpcm | WavEncoding::MsAdpcm => bits == 4,
+    };
+    if !ok {
+        return Err(DecodeError::Invalid(format!(
+            "{what} bits_per_sample {bits} does not match its encoding"
+        )));
+    }
+    Ok(())
 }
 
 /// Streaming RIFF/RF64/RIFX WAV decoder over any Read+Seek.
@@ -542,15 +580,22 @@ impl<R: Read + Seek> WavDecoder<R> {
                     let channels = u16e(&buf[2..4]);
                     let sample_rate = u32e(&buf[4..8]);
                     let block_align = u16e(&buf[12..14]);
-                    let mut bits = u16e(&buf[14..16]);
+                    let bits = u16e(&buf[14..16]);
                     if audio_format == 0xFFFE {
                         // WAVE_FORMAT_EXTENSIBLE: SubFormat GUID at 24,
                         // first two bytes are the real format tag; valid
                         // bits at offset 18.
                         if buf.len() >= 40 {
+                            // `bits` stays the container width
+                            // (the stride conversion reads);
+                            // valid bits only describe how
+                            // many of them carry signal and
+                            // must not exceed the container.
                             let valid_bits = u16e(&buf[18..20]);
-                            if valid_bits > 0 {
-                                bits = valid_bits;
+                            if valid_bits > bits {
+                                return Err(DecodeError::Invalid(
+                                    "WAV extensible valid bits exceed container bits".into(),
+                                ));
                             }
                             audio_format = u16::from_le_bytes([buf[24], buf[25]]);
                         }
@@ -594,6 +639,7 @@ impl<R: Read + Seek> WavDecoder<R> {
                             "WAV fmt has zero channels/rate".into(),
                         ));
                     }
+                    validate_format_fields(channels, sample_rate, bits, encoding, "WAV")?;
                     fmt = Some((
                         encoding,
                         AudioFormat {
@@ -933,7 +979,11 @@ impl<R: Read + Seek + Send> Decoder for WavDecoder<R> {
             return Ok(produced);
         }
         let remaining = self.total().saturating_sub(self.position);
-        let want = (max_frames as u64).min(remaining) as usize;
+        // Cap one call's scratch: a forged data length plus
+        // a huge max_frames must not overflow or allocate
+        // proportional to the lie. Returning fewer frames
+        // than asked is within the Decoder contract.
+        let want = (max_frames as u64).min(remaining).min(1 << 18) as usize;
         if want == 0 {
             return Ok(0);
         }
@@ -1077,6 +1127,7 @@ impl AiffDecoder {
                 "AIFF COMM has zero channels/rate".into(),
             ));
         }
+        validate_format_fields(channels, rate, bits, encoding, "AIFF")?;
         let bytes_per_frame = match encoding {
             WavEncoding::MuLaw | WavEncoding::ALaw => channels as usize,
             _ => channels as usize * ((bits as usize + 7) / 8).max(1),
