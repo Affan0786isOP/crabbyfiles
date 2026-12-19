@@ -47,6 +47,8 @@ pub const MAX_TOKENS: usize = 16;
 pub const MAX_HISTORY: usize = 32;
 pub const MAX_INSTALLED_APPS: usize = 2_048;
 pub const MAX_RECENTS: usize = 512;
+/// Ranked settings hits materialized as overlay rows.
+pub const MAX_SETTING_HITS: usize = 512;
 /// Per-group caps in the All view; a filtered tab shows more.
 pub const GROUP_CAP_ALL: usize = 6;
 pub const GROUP_CAP_FILTERED: usize = 24;
@@ -441,15 +443,29 @@ pub fn search(
     }
 
     if filter.accepts(ResultKind::Setting) && !corpus.settings_rows.is_empty() {
-        for hit in crate::settings_registry::search(query, &corpus.settings_rows) {
+        // Hits arrive ranked; cap how many become overlay
+        // rows (a caller corpus at the registry scan bound
+        // must not materialize thousands of highlighted
+        // rows per keystroke — the group cap displays at
+        // most GROUP_CAP_FILTERED, and `total` then counts
+        // this capped set, an honest bound). Labels are
+        // caller-supplied display text, cleaned like every
+        // other title; an unusable label drops the row.
+        for hit in crate::settings_registry::search(query, &corpus.settings_rows)
+            .into_iter()
+            .take(MAX_SETTING_HITS)
+        {
+            let Some(title) = clean(&hit.row.label, 256) else {
+                continue;
+            };
             let link = crate::settings_registry::deep_link(hit.category, &hit.row.id);
             push(SearchResult {
                 kind: ResultKind::Setting,
                 id: link.clone(),
-                title: hit.row.label.clone(),
+                highlights: highlight_ranges(&title, query),
+                title,
                 subtitle: format!("Settings · {}", hit.category.label()),
                 score: hit.score,
-                highlights: highlight_ranges(&hit.row.label, query),
                 intent: Intent::OpenSetting { link },
             });
         }
@@ -1486,5 +1502,35 @@ mod tests {
         assert_eq!(parsed.entries().len(), MAX_HISTORY);
         // File order is most-recent-first: the head survives.
         assert_eq!(parsed.entries()[0], "query0");
+    }
+
+    #[test]
+    fn settings_hits_capped_and_labels_cleaned() {
+        // Caller-supplied settings rows: hits materialized
+        // as overlay rows are capped, and a label carrying
+        // control characters never reaches the display.
+        let (cat, proto) = builtin_settings_rows().into_iter().next().unwrap();
+        let mut c = SearchCorpus::default();
+        c.include_suite_apps = false;
+        c.include_actions = false;
+        c.settings_rows = (0..(MAX_SETTING_HITS + 200))
+            .map(|i| {
+                let mut row = proto.clone();
+                row.id = format!("ext.test.row{i}");
+                row.label = format!("Brightness {i}");
+                row.desc = String::new();
+                (cat, row)
+            })
+            .collect();
+        let groups = search(&c, "brightness", SearchFilter::Only(ResultKind::Setting), 0);
+        assert_eq!(groups[0].total, MAX_SETTING_HITS);
+        // A control-char label drops its row entirely.
+        let mut evil = proto;
+        evil.id = "ext.test.evil".into();
+        evil.label = "Brightness\u{1b}[31m".into();
+        evil.desc = String::new();
+        c.settings_rows = vec![(cat, evil)];
+        let groups = search(&c, "brightness", SearchFilter::Only(ResultKind::Setting), 0);
+        assert!(groups.is_empty(), "evil label must not render: {groups:?}");
     }
 }

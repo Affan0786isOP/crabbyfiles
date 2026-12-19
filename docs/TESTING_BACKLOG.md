@@ -2413,3 +2413,23 @@ PNGs on both trees (no screenshot diff).
 - [ ] Full `cargo test -p crabby-shell` suite at end gate
       (targeted journal/search/registry subsets run
       offline this cycle; see commit message for results)
+
+## Integrator union owed: lane 5 vs main 28abbb9c (2026-12-19 05:11 EST cycle)
+- [ ] Push-last union next cycle (branch ahead 7 incl. this note /
+      behind 134, base b1c42fc2): union CHANGELOG.md
+      and this file (changed both sides), resolve
+      settings_registry.rs overlap by hand — main-side
+      search/host-row changes plus this lane's bounded
+      scan, deterministic tie-break and journal peek
+      status must all survive; search_overlay_model.rs
+      and settings_change_history.rs are branch-only
+- [ ] On the union tree: catalog pin/docs 691 -> 761
+      in one move, packaging/check-release-facts.py
+      green, targeted crabby-shell journal/search/
+      registry subsets re-run, then full suite at the
+      end gate (CI stays disabled_manually)
+- [ ] Light/Dark/Glass captures owed for Leap-14 and
+      Glint depth-superset surfaces landed on main
+      without renders (gallery still 2,163 both trees);
+      #695 Clock was still pending at claim time, so
+      its surfaces join this list when it lands

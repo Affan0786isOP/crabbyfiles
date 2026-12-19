@@ -7,6 +7,43 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrator recount: main 28abbb9c vs this branch (2026-12-19 05:11 EST cycle, chief lane 5)
+- **Main moved again while this lane built offline**:
+  `origin/main` fetched this cycle is `28abbb9c` (Glint
+  depth-superset + Remy Leap-14 merges #693/#694/#696;
+  #695 Clock still pending at claim time). This branch
+  (`chief/0011-lane5`, base `b1c42fc2`) is ahead 7 (incl. this note) /
+  behind 134 commits and is deliberately not rebased,
+  pushed or PR'd this cycle; push-last integrator
+  landing is next cycle while other chief lanes finish
+  offline.
+- **Shared-file counts, re-measured both trees**:
+  catalog pin **761** typed actions on `origin/main`,
+  **691** on this branch (this lane added no verbs;
+  pin/docs move to 761 only at union with the verb
+  code); gallery **2,163** PNGs under `screenshots/`
+  on both trees (Leap-14 surfaces landed without new
+  renders, Light/Dark/Glass captures owed);
+  `CHANGELOG.md` 3,956 lines on main vs 4,043 here
+  (before this note), `docs/TESTING_BACKLOG.md`
+  2,357 vs 2,415 — both
+  shared files changed on both sides since base, so
+  union (not overwrite) at landing.
+  `packaging/check-release-facts.py` green on this
+  tree: catalog 691, suite 40 rows, 2163 screenshots,
+  51 crates.
+- **Known union overlap**: `settings_registry.rs`
+  changed on both sides since base, including the
+  `search` function (main-side ranking/host rows vs
+  this lane's bounded scan + deterministic tie-break
+  + journal peek status); `search_overlay_model.rs`
+  and `settings_change_history.rs` changed only here.
+  Owed union evidence is listed in
+  `docs/TESTING_BACKLOG.md`.
+- CI remains all `disabled_manually`; nothing here
+  re-enables or triggers it, and no outreach, email,
+  spending, signing or store step is implied.
+
 ### Integrator fold-in note: main 4417231e vs this branch (2026-12-19, chief lane 5)
 - **Main moved while this lane was offline**: `origin/main`
   is now `4417231e` (integrator landing `6155e7c6` of chief
@@ -65,7 +102,10 @@ version (currently 0.2.0, pre-release; packaging prep on
   at 16,384 rows with per-field folding capped at 512
   chars (tail matches past the cap are an honest limit),
   and ranking tie-breaks are fully deterministic
-  (score/label/category/id). No new agent verbs; catalog
+  (score/label/category/id). Ranked settings hits
+  materialized as Search overlay rows cap at 512 with
+  labels cleaned like every other title (a control-char
+  label drops its row). No new agent verbs; catalog
   unchanged on this branch (691; 761 on main, see the
   fold-in note above).
 
