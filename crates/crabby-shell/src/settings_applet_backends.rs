@@ -34,10 +34,12 @@ use std::path::{Path, PathBuf};
 
 use crate::settings;
 use crate::{
-    settings_charmap, settings_color, settings_config_editor, settings_env,
-    settings_explorer_options, settings_family, settings_fonts, settings_optimize,
-    settings_phone_modem, settings_policy, settings_power_plans, settings_remote,
-    settings_scheduler, settings_speech, settings_storage_spaces, settings_troubleshoot,
+    settings_accounts, settings_charmap, settings_color, settings_config_editor, settings_devices,
+    settings_display, settings_env, settings_explorer_options, settings_family, settings_fonts,
+    settings_gaming, settings_notifications, settings_optimize, settings_personalization,
+    settings_phone_modem, settings_policy, settings_power, settings_power_plans, settings_remote,
+    settings_scheduler, settings_sound, settings_speech, settings_storage_spaces,
+    settings_system_update, settings_troubleshoot,
 };
 
 /// Applet modules with a backend state file. `graphics_diag`
@@ -734,11 +736,11 @@ pub fn clear_module_keys(
 /// Applet modules whose round-2 host executor is wired to
 /// confirmed writes and clear/reset resync. The other applet
 /// modules have no host executor (state/consumer files only,
-/// reported as such); the round-2 executors for non-applet
-/// pages (accounts, devices, display, gaming, notifications,
-/// personalization, power, sound, system_update) are not
-/// applet-backend modules and remain unconsumed — wiring them
-/// needs per-page model reconstruction from overrides, owed.
+/// reported as such). The round-2 executors for the nine
+/// non-applet pages are dispatched by
+/// [`non_applet_host_outcome`] below, which reconstructs each
+/// page model from its persisted overrides (plus core-owned
+/// values where the core page owns the same preference).
 pub const APPLET_HOST_EXECUTOR_MODULES: &[&str] = &["advanced", "explorer_options", "speech"];
 
 /// Run a module's round-2 host executor against its current
@@ -809,6 +811,904 @@ pub fn applet_host_outcome(
         }
         _ => return None,
     })
+}
+
+// ------------------------------------------------------------ non-applet round-2 host executors
+//
+// The nine non-applet pages below each already have a round-2
+// host executor in their model module (`apply_*_host_with`:
+// gsettings/reg/defaults/xrandr/bluetoothctl/wpctl/powercfg
+// legs, refused legs named where no stock writer exists).
+// What was owed is the reconstruction half: these pages have
+// no applet backend state file, so the model is rebuilt from
+// the persisted `ext.<module>.<native>` overrides in the
+// shared config, exactly like the round-1 host surfaces in
+// `settings_registry::host_apply_outcome` (input,
+// accessibility, ...). This dispatch is the non-applet twin
+// of [`applet_host_outcome`]; the registry call sites
+// (confirmed write, clear/reset, apply button, batch engine)
+// treat both the same.
+//
+// Reconstruction rules, per page:
+// * Text-form pages (display, notifications): overrides are
+//   overlaid onto the model's serialized defaults and parsed
+//   through the model's own strict parser; a parser refusal
+//   is a corrupt-state refusal, never defaults.
+// * Pages with a native `rows()` + `apply()` (gaming, power,
+//   system_update): stored overrides are replayed through
+//   `apply` (toggle flip only when the stored value differs,
+//   choice by option index/cycle delta, percent stepper in
+//   5% steps), so every writable row is validated, not just
+//   the fields the executor reads.
+// * Pages without a row `apply()` (accounts, devices,
+//   personalization, sound): executor-consumed fields are
+//   mapped explicitly from their native row ids.
+// * Core-owned preferences: where the ext row *is* the core
+//   row (dispatched writes land in core keys, e.g.
+//   `bluetooth.enabled`, `sound.system_sounds`,
+//   `update.channel`), the core value wins. Where the core
+//   page owns the same preference under a different row id
+//   (e.g. core `accounts.require_password_on_wake` vs ext
+//   `accounts.signin.require_on_wake`), an explicit ext
+//   override wins and the core value only fills the gap when
+//   no ext override exists — applying a page must not
+//   silently revert a preference the user set on that page,
+//   nor assert a model default over a core value they set.
+// * Fail closed: a known writable row whose stored value
+//   does not parse (toggle not on/off, choice not an option,
+//   stepper not a percent, locked row turned on, non-string
+//   or control-carrying override leaf, override set over
+//   the bound) refuses the whole page outcome and runs no
+//   host commands. Unknown override keys (info/button rows,
+//   `host.*` apply buttons, dynamic device rows, keys from a
+//   newer build) are ignored, matching the row overlay.
+// * Honest limits: fields with no writable row and no core
+//   key keep their model defaults, and the executor asserts
+//   those defaults as part of applying the whole page (the
+//   same semantics as the round-1 host surfaces; the
+//   confirmation dialog says the whole page applies).
+//   Concretely: display monitor topology/orientation is not
+//   persisted in overrides (default model has no monitors),
+//   so orientation/arrangement legs are absent and
+//   fractional scaling asserts the model default; accounts
+//   email/family, notifications per-app entries beyond
+//   stored `app.*` overrides, power wake timers/app
+//   policies, sound per-app volumes and system-update
+//   remote allowed-users are likewise not reconstructable
+//   from overrides and stay at their empty/default model
+//   values, so their executor legs are absent or refused
+//   by name rather than faked.
+
+/// Non-applet pages whose round-2 host executor is wired
+/// through [`non_applet_host_outcome`].
+pub const NON_APPLET_HOST_EXECUTOR_MODULES: &[&str] = &[
+    "accounts",
+    "devices",
+    "display",
+    "gaming",
+    "notifications",
+    "personalization",
+    "power",
+    "sound",
+    "system_update",
+];
+
+pub fn has_non_applet_host_executor(module: &str) -> bool {
+    NON_APPLET_HOST_EXECUTOR_MODULES.contains(&module)
+}
+
+/// Run a non-applet page's round-2 host executor against the
+/// model reconstructed from the persisted config. `None` for
+/// modules without one (applet modules use
+/// [`applet_host_outcome`]). Corrupt overrides yield a
+/// refused outcome naming the key; no host command runs.
+pub fn non_applet_host_outcome(
+    module: &str,
+    cfg: &foundation::Config,
+    runner: &dyn crate::settings_backends::CommandRunner,
+    os: crate::settings_personalization::OsKind,
+) -> Option<crate::settings_backends::HostOutcome> {
+    if !has_non_applet_host_executor(module) {
+        return None;
+    }
+    let overrides = match StoredOverrides::collect(cfg, module) {
+        Ok(o) => o,
+        Err(reason) => return Some(refused_outcome(module, &reason)),
+    };
+    let built = match module {
+        "accounts" => build_accounts(cfg, &overrides)
+            .map(|s| settings_accounts::apply_accounts_host_with(runner, os, &s)),
+        "devices" => build_devices(cfg, &overrides)
+            .map(|s| settings_devices::apply_devices_host_with(runner, os, &s)),
+        "display" => build_display(cfg, &overrides)
+            .map(|s| settings_display::apply_display_extras_host_with(runner, os, &s)),
+        "gaming" => build_gaming(cfg, &overrides)
+            .map(|s| settings_gaming::apply_gaming_host_with(runner, os, &s)),
+        "notifications" => build_notifications(&overrides)
+            .map(|s| settings_notifications::apply_notifications_host_with(runner, os, &s)),
+        "personalization" => build_personalization(cfg, &overrides).map(|s| {
+            settings_personalization::apply_personalization_extras_host_with(runner, os, &s)
+        }),
+        "power" => build_power(cfg, &overrides)
+            .map(|s| settings_power::apply_power_host_with(runner, os, &s)),
+        "sound" => build_sound(cfg, &overrides)
+            .map(|s| settings_sound::apply_sound_host_with(runner, os, &s)),
+        "system_update" => build_system_update(cfg, &overrides)
+            .map(|s| settings_system_update::apply_system_update_host_with(runner, os, &s)),
+        _ => return None,
+    };
+    Some(match built {
+        Ok(outcome) => outcome,
+        Err(reason) => refused_outcome(module, &reason),
+    })
+}
+
+fn refused_outcome(module: &str, reason: &str) -> crate::settings_backends::HostOutcome {
+    let mut a = crate::settings_backends::HostApply::new();
+    a.leg_refused("host executor", reason);
+    a.finish(&format!("{module} host"))
+}
+
+fn corrupt(module: &str, key: &str, value: &str, what: &str) -> String {
+    format!(
+        "{module} override {key}={value:?} is not {what}; \
+         refusing to apply the page to the host"
+    )
+}
+
+/// Persisted `ext.<module>.*` overrides as (native id, stored
+/// value), bounded and shape-checked. Overrides are stored
+/// as strings by the registry write path; anything else in
+/// the tree is hand-edited corruption and fails closed.
+struct StoredOverrides(Vec<(String, String)>);
+
+impl StoredOverrides {
+    fn collect(cfg: &foundation::Config, module: &str) -> Result<Self, String> {
+        const MAX_OVERRIDES: usize = 512;
+        const MAX_VALUE_BYTES: usize = 1024;
+        fn walk(
+            module: &str,
+            table: &std::collections::BTreeMap<String, foundation::ConfigValue>,
+            prefix: &str,
+            depth: usize,
+            out: &mut Vec<(String, String)>,
+        ) -> Result<(), String> {
+            if depth > 8 {
+                return Err(format!(
+                    "{module} overrides nest too deeply at {prefix}; refusing"
+                ));
+            }
+            for (k, v) in table {
+                if k.is_empty() || k.len() > 128 || k.chars().any(|c| c.is_control()) {
+                    return Err(format!(
+                        "{module} override key {prefix}{k:?} is malformed; refusing"
+                    ));
+                }
+                let native = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                match v {
+                    foundation::ConfigValue::String(s) => {
+                        if out.len() >= MAX_OVERRIDES {
+                            return Err(format!(
+                                "{module} has over {MAX_OVERRIDES} overrides; refusing"
+                            ));
+                        }
+                        if s.len() > MAX_VALUE_BYTES || s.chars().any(|c| c.is_control()) {
+                            return Err(corrupt(
+                                module,
+                                &native,
+                                s,
+                                "a bounded control-free stored value",
+                            ));
+                        }
+                        out.push((native, s.clone()));
+                    }
+                    foundation::ConfigValue::Table(t) => {
+                        walk(module, t, &native, depth + 1, out)?;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{module} override {native} is not a stored string; \
+                             refusing to apply the page to the host"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        if let Some(table) = cfg
+            .get(&format!("ext.{module}"))
+            .and_then(foundation::ConfigValue::as_table)
+        {
+            walk(module, table, "", 0, &mut out)?;
+        } else if cfg.get(&format!("ext.{module}")).is_some() {
+            return Err(format!(
+                "{module} overrides are not a table; refusing to apply the page to the host"
+            ));
+        }
+        Ok(Self(out))
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn bool(&self, module: &str, key: &str) -> Result<Option<bool>, String> {
+        match self.get(key) {
+            None => Ok(None),
+            Some("on" | "true") => Ok(Some(true)),
+            Some("off" | "false") => Ok(Some(false)),
+            Some(v) => Err(corrupt(module, key, v, "an on/off toggle value")),
+        }
+    }
+
+    fn set_bool(&self, module: &str, key: &str, slot: &mut bool) -> Result<(), String> {
+        if let Some(v) = self.bool(module, key)? {
+            *slot = v;
+        }
+        Ok(())
+    }
+
+    /// Percent-stepper stored value (`"NN%"`, 0..=100).
+    fn pct(&self, module: &str, key: &str) -> Result<Option<u8>, String> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(v) => v
+                .strip_suffix('%')
+                .and_then(|n| n.parse::<i64>().ok())
+                .filter(|n| (0..=100).contains(n))
+                .map(|n| Some(n as u8))
+                .ok_or_else(|| corrupt(module, key, v, "a percent stepper value")),
+        }
+    }
+}
+
+/// Core-owned boolean, when the core key is actually present
+/// (a present-but-wrong-typed core value reads as absent,
+/// matching `settings::Settings::from_config`).
+fn core_bool(cfg: &foundation::Config, key: &str) -> Option<bool> {
+    cfg.get_bool(key)
+}
+
+// ------------------------------------------------------------ replay (rows + apply pages)
+
+enum ReplayKind {
+    Toggle {
+        on: bool,
+        locked: bool,
+    },
+    Choice {
+        options: Vec<String>,
+        selected: usize,
+    },
+    Stepper {
+        label: String,
+    },
+    Other,
+}
+
+enum ReplayAction {
+    Toggle,
+    Choice { from: usize, to: usize },
+    Step(i32),
+}
+
+/// Replay stored overrides through a page's native `apply`,
+/// in row order, validating every writable row's stored
+/// value. Info/button/link rows and unknown keys are
+/// ignored (button presses store `"requested"`); a locked
+/// toggle stored on, or any unparseable writable value, is
+/// corrupt and refuses the page.
+fn replay_overrides(
+    module: &str,
+    rows: Vec<(String, ReplayKind)>,
+    overrides: &StoredOverrides,
+    mut apply: impl FnMut(&str, ReplayAction),
+) -> Result<(), String> {
+    let mut seen: Vec<String> = Vec::new();
+    for (id, kind) in rows {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id.clone());
+        let Some(value) = overrides.get(&id) else {
+            continue;
+        };
+        match kind {
+            ReplayKind::Toggle { on, locked } => {
+                let want = match value {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    v => return Err(corrupt(module, &id, v, "an on/off toggle value")),
+                };
+                if locked && want != on {
+                    return Err(corrupt(
+                        module,
+                        &id,
+                        value,
+                        "a value the locked row can hold",
+                    ));
+                }
+                if want != on {
+                    apply(&id, ReplayAction::Toggle);
+                }
+            }
+            ReplayKind::Choice { options, selected } => {
+                let Some(to) = options.iter().position(|o| o == value) else {
+                    return Err(corrupt(module, &id, value, "one of the row's options"));
+                };
+                if to != selected {
+                    apply(&id, ReplayAction::Choice { from: selected, to });
+                }
+            }
+            ReplayKind::Stepper { label } => {
+                let parse_pct = |s: &str| {
+                    s.strip_suffix('%')
+                        .and_then(|n| n.trim().parse::<i64>().ok())
+                        .filter(|n| (0..=100).contains(n))
+                };
+                let (Some(cur), Some(want)) = (parse_pct(&label), parse_pct(value)) else {
+                    return Err(corrupt(
+                        module,
+                        &id,
+                        value,
+                        "a percent stepper value for a percent row",
+                    ));
+                };
+                if want != cur {
+                    // Registry steppers move in 5% steps from
+                    // the row label; a stored value off that
+                    // grid was not written by the registry.
+                    if (want - cur) % 5 != 0 {
+                        return Err(corrupt(
+                            module,
+                            &id,
+                            value,
+                            "a 5%-step value from the row default",
+                        ));
+                    }
+                    apply(&id, ReplayAction::Step(((want - cur) / 5) as i32));
+                }
+            }
+            ReplayKind::Other => {}
+        }
+    }
+    Ok(())
+}
+
+/// Overlay overrides onto a text-form model's serialized
+/// defaults. Only keys present in the default text are
+/// overlaid (plus `extra_prefixes` dynamic records such as
+/// display `monitor.*` / notifications `app.*`, appended so
+/// the model's strict parser validates them); toggle
+/// on/off spellings translate to the text form's
+/// true/false. Unknown keys are ignored.
+fn text_overlay_known(
+    default_text: &str,
+    overrides: &StoredOverrides,
+    extra_prefixes: &[&str],
+) -> String {
+    let mut lines: Vec<String> = default_text.lines().map(str::to_string).collect();
+    for (key, value) in &overrides.0 {
+        let pos = lines
+            .iter()
+            .position(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()));
+        match pos {
+            Some(i) => {
+                let existing = lines[i].clone();
+                let translated = translate_override(key, value, Some(&existing));
+                lines[i] = format!("{key}={translated}");
+            }
+            None if extra_prefixes.iter().any(|p| key.starts_with(p)) => {
+                lines.push(format!("{key}={value}"));
+            }
+            None => {}
+        }
+    }
+    lines.join("\n")
+}
+
+// ------------------------------------------------------------ per-page builders
+
+fn build_accounts(
+    cfg: &foundation::Config,
+    o: &StoredOverrides,
+) -> Result<settings_accounts::AccountsSettings, String> {
+    let m = "accounts";
+    let mut s = settings_accounts::AccountsSettings::default();
+    o.set_bool(
+        m,
+        "accounts.signin.require_on_wake",
+        &mut s.sign_in.require_signin_on_wake,
+    )?;
+    o.set_bool(m, "accounts.signin.auto_login", &mut s.sign_in.auto_login)?;
+    o.set_bool(m, "accounts.sync.theme", &mut s.sync.sync_theme)?;
+    o.set_bool(m, "accounts.sync.wallpaper", &mut s.sync.sync_wallpaper)?;
+    // Locked rows: sync has no service and Crabby holds no
+    // credentials, so a stored "on" is corruption, not a
+    // preference the executor should report as a refused leg
+    // the user supposedly chose.
+    for key in ["accounts.sync.enabled", "accounts.sync.passwords"] {
+        if o.bool(m, key)? == Some(true) {
+            return Err(corrupt(m, key, "on", "a value the locked row can hold"));
+        }
+    }
+    // Validate (but do not reconstruct) the agent toggles:
+    // the executor does not consume them, and agent access
+    // is gated by its own page/policy, not this outcome.
+    o.bool(m, "accounts.agent.enabled")?;
+    o.bool(m, "accounts.agent.audit")?;
+    if o.get("accounts.signin.require_on_wake").is_none() {
+        if let Some(v) = core_bool(cfg, "accounts.require_password_on_wake") {
+            s.sign_in.require_signin_on_wake = v;
+        }
+    }
+    if o.get("accounts.signin.auto_login").is_none() {
+        if let Some(v) = core_bool(cfg, "accounts.auto_login") {
+            s.sign_in.auto_login = v;
+        }
+    }
+    Ok(s)
+}
+
+fn build_devices(
+    cfg: &foundation::Config,
+    o: &StoredOverrides,
+) -> Result<settings_devices::DevicesConfig, String> {
+    let m = "devices";
+    let mut s = settings_devices::DevicesConfig::default();
+    o.set_bool(m, "bluetooth.enabled", &mut s.bluetooth_enabled)?;
+    o.set_bool(m, "bluetooth.discoverable", &mut s.bluetooth_discoverable)?;
+    o.set_bool(m, "autoplay.enabled", &mut s.autoplay_enabled)?;
+    o.set_bool(
+        m,
+        "cameras.privacy_indicator",
+        &mut s.camera_privacy_indicator,
+    )?;
+    o.set_bool(
+        m,
+        "printers.let_system_manage",
+        &mut s.let_system_manage_printer,
+    )?;
+    o.set_bool(m, "usb.notifications", &mut s.show_usb_notifications)?;
+    o.set_bool(m, "pens.pressure", &mut s.pen_pressure_enabled)?;
+    o.set_bool(m, "pens.left_handed", &mut s.pen_left_handed)?;
+    for media in settings_devices::AutoplayMedia::ALL {
+        let key = format!("autoplay.{}", media.id());
+        if let Some(v) = o.get(&key) {
+            let action = settings_devices::AutoplayAction::ALL
+                .iter()
+                .copied()
+                .find(|a| a.label() == v)
+                .ok_or_else(|| corrupt(m, &key, v, "one of the row's options"))?;
+            s.set_autoplay(media, action);
+        }
+    }
+    // Default-printer choice options are detected device
+    // names, not CUPS queue ids; without a live snapshot the
+    // stored name is the best identifier available and the
+    // executor validates it as a host token (a name that is
+    // not a queue fails/refuses by name, never silently).
+    match o.get("defaults.printer") {
+        Some("First available") | None => {
+            if let Some(id) = cfg
+                .get_string("printers.default")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                s.default_printer_id = Some(id.to_string());
+            }
+        }
+        Some(name) => s.default_printer_id = Some(name.to_string()),
+    }
+    // bluetooth.enabled/discoverable rows are dispatched to
+    // the core Bluetooth backend: core values win.
+    if let Some(v) = core_bool(cfg, "bluetooth.enabled") {
+        s.bluetooth_enabled = v;
+    }
+    if let Some(v) = core_bool(cfg, "bluetooth.discoverable") {
+        s.bluetooth_discoverable = v;
+    }
+    Ok(s)
+}
+
+fn build_display(
+    cfg: &foundation::Config,
+    o: &StoredOverrides,
+) -> Result<settings_display::DisplaySettings, String> {
+    let text = text_overlay_known(
+        &settings_display::DisplaySettings::default().to_config_string(),
+        o,
+        &["monitor."],
+    );
+    let mut s = settings_display::DisplaySettings::from_config_str(&text)
+        .map_err(|e| format!("display overrides are corrupt ({e}); refusing"))?;
+    if o.get("sleep_after_minutes").is_none() {
+        if let Some(min) = cfg.get_int("power.screen_off_min") {
+            if (0..=1440).contains(&min) {
+                s.sleep_after_minutes = min as u16;
+            }
+        }
+    }
+    if o.get("lock_on_sleep").is_none() {
+        if let Some(v) = core_bool(cfg, "accounts.require_password_on_wake") {
+            s.lock_on_sleep = v;
+        }
+    }
+    // night_light.enabled is dispatched to the core row.
+    if let Some(v) = core_bool(cfg, "display.night_light") {
+        s.night_light.enabled = v;
+    }
+    Ok(s)
+}
+
+fn build_gaming(
+    cfg: &foundation::Config,
+    o: &StoredOverrides,
+) -> Result<settings_gaming::GamingSettings, String> {
+    let mut s = settings_gaming::GamingSettings::default();
+    let rows = settings_gaming::Section::ALL
+        .iter()
+        .flat_map(|sec| settings_gaming::rows(*sec, &s))
+        .map(|r| {
+            let kind = match r.kind {
+                settings_gaming::RowKind::Toggle { on } => ReplayKind::Toggle { on, locked: false },
+                settings_gaming::RowKind::Choice { options, selected } => {
+                    ReplayKind::Choice { options, selected }
+                }
+                settings_gaming::RowKind::Stepper { label, .. } => ReplayKind::Stepper { label },
+                settings_gaming::RowKind::Info(_) => ReplayKind::Other,
+            };
+            (r.id.to_string(), kind)
+        })
+        .collect();
+    replay_overrides("gaming", rows, o, |id, action| {
+        let native = match action {
+            ReplayAction::Toggle => settings_gaming::Action::Toggle,
+            ReplayAction::Choice { to, .. } => settings_gaming::Action::Choice(to),
+            ReplayAction::Step(d) => settings_gaming::Action::Step(d),
+        };
+        settings_gaming::apply(&mut s, id, native);
+    })?;
+    if o.get("gaming.game_mode.enabled").is_none() {
+        if let Some(v) = core_bool(cfg, "gaming.game_mode") {
+            s.game_mode.enabled = v;
+        }
+    }
+    if o.get("gaming.captures.enabled").is_none() {
+        if let Some(v) = core_bool(cfg, "gaming.capture") {
+            s.captures.enabled = v;
+        }
+    }
+    if o.get("gaming.overlay.enabled").is_none() {
+        if let Some(v) = core_bool(cfg, "gaming.fps_overlay") {
+            s.overlay.enabled = v;
+        }
+    }
+    Ok(s)
+}
+
+fn build_notifications(
+    o: &StoredOverrides,
+) -> Result<settings_notifications::NotificationsSettings, String> {
+    let text = text_overlay_known(
+        &settings_notifications::NotificationsSettings::default().to_config_text(),
+        o,
+        &["app.", "focus.", "schedule."],
+    );
+    settings_notifications::NotificationsSettings::from_config_text(&text).map_err(|errors| {
+        let detail = errors
+            .iter()
+            .take(4)
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("notifications overrides are corrupt ({detail}); refusing")
+    })
+}
+
+fn build_personalization(
+    cfg: &foundation::Config,
+    o: &StoredOverrides,
+) -> Result<settings_personalization::PersonalizationSettings, String> {
+    let m = "personalization";
+    let mut s = settings_personalization::PersonalizationSettings::default();
+    o.set_bool(
+        m,
+        "personalization.effects.transparency",
+        &mut s.effects.transparency,
+    )?;
+    o.set_bool(
+        m,
+        "personalization.effects.animations",
+        &mut s.effects.animations,
+    )?;
+    o.set_bool(
+        m,
+        "personalization.effects.reduce_motion",
+        &mut s.effects.reduce_motion,
+    )?;
+    o.set_bool(
+        m,
+        "personalization.taskbar.auto_hide",
+        &mut s.taskbar.auto_hide,
+    )?;
+    o.set_bool(
+        m,
+        "personalization.lock_screen.show_notifications",
+        &mut s.lock_screen.show_notifications,
+    )?;
+    if let Some(v) = o.get("personalization.taskbar.alignment") {
+        s.taskbar.alignment = settings_personalization::TaskbarAlignment::parse(v)
+            .ok_or_else(|| corrupt(m, "personalization.taskbar.alignment", v, "Left or Center"))?;
+    }
+    if let Some(v) = o.get("personalization.taskbar.position") {
+        s.taskbar.position =
+            settings_personalization::TaskbarPosition::parse(v).ok_or_else(|| {
+                corrupt(
+                    m,
+                    "personalization.taskbar.position",
+                    v,
+                    "one of the row's options",
+                )
+            })?;
+    }
+    if let Some(v) = o.get("personalization.color_filter.kind") {
+        s.color_filter.kind =
+            settings_personalization::ColorFilterKind::parse(v).ok_or_else(|| {
+                corrupt(
+                    m,
+                    "personalization.color_filter.kind",
+                    v,
+                    "one of the row's options",
+                )
+            })?;
+    }
+    // effects.reduce_motion is dispatched to the core
+    // accessibility row; taskbar clock is core-owned.
+    if let Some(v) = core_bool(cfg, "accessibility.reduce_motion") {
+        s.effects.reduce_motion = v;
+    }
+    if let Some(v) = core_bool(cfg, "personalization.taskbar_clock") {
+        s.taskbar.show_clock = v;
+    }
+    Ok(s)
+}
+
+fn build_power(
+    cfg: &foundation::Config,
+    o: &StoredOverrides,
+) -> Result<settings_power::PowerSettings, String> {
+    let mut s = settings_power::PowerSettings::default();
+    let snap = settings_power::PowerSnapshot::unavailable("host-executor reconstruction");
+    let rows = settings_power::Section::ALL
+        .iter()
+        .flat_map(|sec| settings_power::rows(*sec, &s, &snap))
+        .map(|r| {
+            let kind = match r.kind {
+                settings_power::RowKind::Toggle { on } => ReplayKind::Toggle { on, locked: false },
+                settings_power::RowKind::Choice { options, selected } => {
+                    ReplayKind::Choice { options, selected }
+                }
+                settings_power::RowKind::Stepper { label, .. } => ReplayKind::Stepper { label },
+                settings_power::RowKind::Info(_) | settings_power::RowKind::SessionAction(_) => {
+                    ReplayKind::Other
+                }
+            };
+            (r.id.to_string(), kind)
+        })
+        .collect();
+    replay_overrides("power", rows, o, |id, action| {
+        let native = match action {
+            ReplayAction::Toggle => settings_power::RowAction::Toggle,
+            ReplayAction::Choice { from, to } => settings_power::RowAction::Cycle {
+                dir: to as i32 - from as i32,
+            },
+            ReplayAction::Step(d) => settings_power::RowAction::Step { dir: d },
+        };
+        settings_power::apply(&mut s, id, native);
+    })?;
+    // Critical percents step by 1 in the model but by 5% in
+    // the registry stepper, so replay alone lands short of
+    // the stored percent the executor writes to GNOME; set
+    // the stored value directly (already range-checked).
+    if let Some(v) = o.pct("power", "power.critical.low")? {
+        s.critical.low_pct = v;
+    }
+    if let Some(v) = o.pct("power", "power.critical.critical")? {
+        s.critical.critical_pct = v;
+    }
+    // Core timeouts are session-wide single values; they
+    // fill both sources (0 = never). Timeout rows on this
+    // page are info-only, so there is no ext value to win.
+    if let Some(min) = cfg.get_int("power.screen_off_min") {
+        if (0..=1440).contains(&min) {
+            let v = (min > 0).then_some(min as u32);
+            s.timeouts.on_ac.screen_off_min = v;
+            s.timeouts.on_battery.screen_off_min = v;
+        }
+    }
+    if let Some(min) = cfg.get_int("power.sleep_min") {
+        if (0..=1440).contains(&min) {
+            let v = (min > 0).then_some(min as u32);
+            s.timeouts.on_ac.sleep_min = v;
+            s.timeouts.on_battery.sleep_min = v;
+        }
+    }
+    if o.get("power.buttons.lid_ac").is_none() && o.get("power.buttons.lid_battery").is_none() {
+        if let Some(action) = cfg
+            .get_string("power.lid_action")
+            .and_then(settings_power::ButtonAction::from_name)
+        {
+            s.buttons.lid_close_ac = action;
+            s.buttons.lid_close_battery = action;
+        }
+    }
+    if o.get("power.timeouts.require_sign_in_on_wake").is_none() {
+        if let Some(v) = core_bool(cfg, "accounts.require_password_on_wake") {
+            s.timeouts.require_sign_in_on_wake = v;
+        }
+    }
+    Ok(s)
+}
+
+fn build_sound(
+    cfg: &foundation::Config,
+    o: &StoredOverrides,
+) -> Result<settings_sound::SoundSettings, String> {
+    let m = "sound";
+    let mut s = settings_sound::SoundSettings::default();
+    o.set_bool(m, "sound.system_sounds", &mut s.system_sounds.enabled)?;
+    o.set_bool(m, "sound.visual_alerts", &mut s.system_sounds.visual_alerts)?;
+    o.set_bool(m, "sound.mono_audio", &mut s.system_sounds.mono_audio)?;
+    o.set_bool(
+        m,
+        "sound.mic_enabled",
+        &mut s.mic_privacy.microphone_enabled,
+    )?;
+    if let Some(v) = o.get("sound.mic_access_mode") {
+        s.mic_privacy.access_mode = settings_sound::MicAccessMode::ALL
+            .iter()
+            .copied()
+            .find(|mode| mode.label() == v)
+            .ok_or_else(|| corrupt(m, "sound.mic_access_mode", v, "one of the row's options"))?;
+    }
+    if let Some(v) = o.pct(m, "sound.system_sounds_volume")? {
+        s.system_sounds.volume = settings_sound::Volume::new(u16::from(v));
+    }
+    // sound.system_sounds is dispatched to the core row.
+    if let Some(v) = core_bool(cfg, "sound.system_sounds") {
+        s.system_sounds.enabled = v;
+    }
+    if o.get("sound.mic_enabled").is_none() {
+        if let Some(v) = core_bool(cfg, "privacy.microphone") {
+            s.mic_privacy.microphone_enabled = v;
+        }
+    }
+    Ok(s)
+}
+
+fn build_system_update(
+    cfg: &foundation::Config,
+    o: &StoredOverrides,
+) -> Result<settings_system_update::SystemUpdateSettings, String> {
+    let m = "system_update";
+    let mut s = settings_system_update::SystemUpdateSettings::default();
+    let specs = settings_system_update::DeviceSpecs::default();
+    let rows = settings_system_update::Section::ALL
+        .iter()
+        .flat_map(|sec| settings_system_update::rows(*sec, &s, &specs))
+        .map(|r| {
+            let kind = match r.kind {
+                settings_system_update::RowKind::Toggle { on, locked } => {
+                    ReplayKind::Toggle { on, locked }
+                }
+                settings_system_update::RowKind::Choice { options, selected } => {
+                    ReplayKind::Choice { options, selected }
+                }
+                settings_system_update::RowKind::Info(_)
+                | settings_system_update::RowKind::Action { .. }
+                | settings_system_update::RowKind::Link { .. } => ReplayKind::Other,
+            };
+            (r.id.to_string(), kind)
+        })
+        .collect();
+    replay_overrides(m, rows, o, |id, action| {
+        // Choice rows advance one option per apply; cycle
+        // the delta. Guards inside apply (remote needs
+        // allowed users, download needs check) can block a
+        // stored state — executor fields are set explicitly
+        // below so a stored preference is never silently
+        // dropped from the outcome.
+        let cycles = match action {
+            ReplayAction::Toggle => {
+                settings_system_update::apply(
+                    &mut s,
+                    id,
+                    settings_system_update::Action::Toggle,
+                    0,
+                );
+                0
+            }
+            ReplayAction::Choice { from, to } => {
+                let n = to as i32 - from as i32;
+                if n < 0 {
+                    // Wrap forward; option count is unknown
+                    // here, so cycle until the row would
+                    // show the target is not decidable —
+                    // explicit field sets below cover the
+                    // executor-consumed choices.
+                    0
+                } else {
+                    n
+                }
+            }
+            ReplayAction::Step(_) => 0,
+        };
+        for _ in 0..cycles {
+            settings_system_update::apply(
+                &mut s,
+                id,
+                settings_system_update::Action::CycleChoice,
+                0,
+            );
+        }
+    })?;
+    o.set_bool(m, "update.auto_check", &mut s.update.auto_check)?;
+    o.set_bool(m, "update.auto_download", &mut s.update.auto_download)?;
+    o.set_bool(m, "update.allow_on_metered", &mut s.update.allow_on_metered)?;
+    o.set_bool(m, "remote.enabled", &mut s.remote.enabled)?;
+    o.set_bool(
+        m,
+        "clipboard.history_enabled",
+        &mut s.clipboard.history_enabled,
+    )?;
+    if let Some(v) = o.get("update.channel") {
+        s.update.channel = settings_system_update::UpdateChannel::ALL
+            .iter()
+            .copied()
+            .find(|c| c.label() == v)
+            .ok_or_else(|| corrupt(m, "update.channel", v, "one of the row's options"))?;
+    }
+    if let Some(v) = o.get("update.restart_policy") {
+        s.update.restart_policy = settings_system_update::RestartPolicy::ALL
+            .iter()
+            .copied()
+            .find(|p| p.label() == v)
+            .ok_or_else(|| corrupt(m, "update.restart_policy", v, "one of the row's options"))?;
+    }
+    if let Some(v) = o.get("clipboard.sync") {
+        s.clipboard.sync = settings_system_update::ClipboardSync::ALL
+            .iter()
+            .copied()
+            .find(|c| c.label() == v)
+            .ok_or_else(|| corrupt(m, "clipboard.sync", v, "one of the row's options"))?;
+    }
+    // update.channel is dispatched to the core row (core
+    // spelling is the channel key); update.auto fills the
+    // auto-check gap.
+    if let Some(channel) = cfg
+        .get_string("update.channel")
+        .and_then(settings_system_update::UpdateChannel::from_key)
+    {
+        s.update.channel = channel;
+    }
+    if o.get("update.auto_check").is_none() {
+        if let Some(v) = core_bool(cfg, "update.auto") {
+            s.update.auto_check = v;
+            if !v {
+                s.update.auto_download = false;
+            }
+        }
+    }
+    Ok(s)
 }
 
 /// Translate a stored override value into model-text form:
@@ -1844,5 +2744,317 @@ mod integrity_tests {
         let out = applet_host_outcome(&r, "speech", &mock, OsKind::Linux).expect("outcome");
         assert!(mock.calls().is_empty());
         assert!(out.message.contains("corrupt"), "{}", out.message);
+    }
+
+    #[test]
+    fn non_applet_host_dispatch_all_nine_and_none_otherwise() {
+        use crate::settings_backends::{HostStatus, MockRunner};
+        use crate::settings_personalization::OsKind;
+        let cfg = foundation::Config::new();
+        for module in NON_APPLET_HOST_EXECUTOR_MODULES {
+            let mock = MockRunner::new();
+            let out = non_applet_host_outcome(module, &cfg, &mock, OsKind::Linux)
+                .unwrap_or_else(|| panic!("{module} must have a host executor"));
+            // Every page produces a real outcome on Linux
+            // with defaults; none is a faked None or empty.
+            // (Gaming with game mode off honestly attempts
+            // nothing: every leg is refused by name.)
+            assert!(out.total_legs > 0, "{module}: {}", out.message);
+            if *module != "gaming" {
+                assert!(!out.attempted.is_empty(), "{module}: {}", out.message);
+                assert_ne!(out.status, HostStatus::Refused, "{module}: {}", out.message);
+            }
+            // Other OS: still an outcome (refused legs named),
+            // never None for a wired module.
+            let out = non_applet_host_outcome(module, &cfg, &MockRunner::new(), OsKind::Other)
+                .expect("executor");
+            assert_eq!(out.status, HostStatus::Refused, "{module}: {}", out.message);
+        }
+        // Applet modules and unknown modules: None here.
+        for module in ["advanced", "speech", "charmap", "network", "nope"] {
+            assert!(
+                non_applet_host_outcome(module, &cfg, &MockRunner::new(), OsKind::Linux).is_none(),
+                "{module}"
+            );
+        }
+    }
+
+    fn cfg_with(pairs: &[(&str, &str)]) -> foundation::Config {
+        let mut cfg = foundation::Config::new();
+        for (k, v) in pairs {
+            cfg.set(k, foundation::ConfigValue::String((*v).to_string()));
+        }
+        cfg
+    }
+
+    fn attempted_contains(out: &crate::settings_backends::HostOutcome, needle: &str) -> bool {
+        out.attempted
+            .iter()
+            .any(|argv| argv.join(" ").contains(needle))
+    }
+
+    #[test]
+    fn non_applet_reconstruction_from_overrides_and_core() {
+        use crate::settings_backends::MockRunner;
+        use crate::settings_personalization::OsKind;
+        let run = |module: &str, cfg: &foundation::Config| {
+            non_applet_host_outcome(module, cfg, &MockRunner::new(), OsKind::Linux)
+                .expect("executor")
+        };
+        // Accounts: ext toggle off reaches GNOME lock; core
+        // fills the gap only when no ext override exists.
+        let cfg = cfg_with(&[("ext.accounts.accounts.signin.require_on_wake", "off")]);
+        assert!(attempted_contains(
+            &run("accounts", &cfg),
+            "org.gnome.desktop.screensaver lock-enabled false"
+        ));
+        let mut cfg = cfg_with(&[("ext.accounts.accounts.signin.require_on_wake", "on")]);
+        cfg.set(
+            "accounts.require_password_on_wake",
+            foundation::ConfigValue::Bool(false),
+        );
+        assert!(attempted_contains(
+            &run("accounts", &cfg),
+            "lock-enabled true"
+        ));
+        let mut cfg = foundation::Config::new();
+        cfg.set(
+            "accounts.require_password_on_wake",
+            foundation::ConfigValue::Bool(false),
+        );
+        assert!(attempted_contains(
+            &run("accounts", &cfg),
+            "lock-enabled false"
+        ));
+        // Devices: core Bluetooth off wins over ext on, and
+        // discoverable-on then refuses by name instead of
+        // running bluetoothctl discoverable.
+        let mut cfg = cfg_with(&[
+            ("ext.devices.bluetooth.enabled", "on"),
+            ("ext.devices.bluetooth.discoverable", "on"),
+            ("ext.devices.autoplay.removable_drive", "Open folder"),
+        ]);
+        cfg.set("bluetooth.enabled", foundation::ConfigValue::Bool(false));
+        let out = run("devices", &cfg);
+        assert!(
+            attempted_contains(&out, "bluetoothctl power off"),
+            "{}",
+            out.message
+        );
+        assert!(
+            !attempted_contains(&out, "discoverable on"),
+            "{}",
+            out.message
+        );
+        assert!(out.message.contains("discoverable"), "{}", out.message);
+        assert!(
+            attempted_contains(&out, "automount-open true"),
+            "{}",
+            out.message
+        );
+        // Display: ext lock off + core screen-off gap-fill.
+        let mut cfg = cfg_with(&[("ext.display.lock_on_sleep", "off")]);
+        cfg.set("power.screen_off_min", foundation::ConfigValue::Integer(5));
+        let out = run("display", &cfg);
+        assert!(
+            attempted_contains(&out, "idle-delay uint32 300"),
+            "{}",
+            out.message
+        );
+        assert!(
+            attempted_contains(&out, "lock-enabled false"),
+            "{}",
+            out.message
+        );
+        // Gaming: replayed toggles drive the side-effect legs.
+        let cfg = cfg_with(&[
+            ("ext.gaming.gaming.game_mode.enabled", "on"),
+            ("ext.gaming.gaming.game_mode.suspend_notifications", "on"),
+            ("ext.gaming.gaming.captures.enabled", "off"),
+        ]);
+        let out = run("gaming", &cfg);
+        assert!(
+            attempted_contains(&out, "show-banners false"),
+            "{}",
+            out.message
+        );
+        // Notifications: text-form overlay through the strict
+        // parser; global off silences banners/sounds/lock.
+        let cfg = cfg_with(&[("ext.notifications.global.enabled", "off")]);
+        let out = run("notifications", &cfg);
+        assert!(
+            attempted_contains(&out, "show-banners false"),
+            "{}",
+            out.message
+        );
+        assert!(
+            attempted_contains(&out, "event-sounds false"),
+            "{}",
+            out.message
+        );
+        // Personalization: ext animations off; core
+        // reduce-motion (dispatched row) wins over ext off.
+        let mut cfg = cfg_with(&[
+            (
+                "ext.personalization.personalization.effects.animations",
+                "off",
+            ),
+            (
+                "ext.personalization.personalization.effects.reduce_motion",
+                "off",
+            ),
+        ]);
+        cfg.set(
+            "accessibility.reduce_motion",
+            foundation::ConfigValue::Bool(true),
+        );
+        let out = run("personalization", &cfg);
+        assert!(
+            attempted_contains(&out, "enable-animations false"),
+            "{}",
+            out.message
+        );
+        // Power: choice replay (power button -> Lock) and
+        // critical percent set from the stored stepper value.
+        let cfg = cfg_with(&[
+            ("ext.power.power.buttons.power", "Lock"),
+            ("ext.power.power.critical.critical", "10%"),
+            ("ext.power.power.saver.override", "Always on"),
+        ]);
+        let out = run("power", &cfg);
+        assert!(
+            attempted_contains(&out, "button-power blank"),
+            "{}",
+            out.message
+        );
+        assert!(
+            attempted_contains(&out, "percentage-critical 10"),
+            "{}",
+            out.message
+        );
+        assert!(
+            attempted_contains(&out, "powerprofilesctl set power-saver"),
+            "{}",
+            out.message
+        );
+        // Sound: mic off mutes the default source; visual
+        // alerts on reaches the visual-bell leg.
+        let cfg = cfg_with(&[
+            ("ext.sound.sound.mic_enabled", "off"),
+            ("ext.sound.sound.visual_alerts", "on"),
+        ]);
+        let out = run("sound", &cfg);
+        assert!(
+            attempted_contains(&out, "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 1"),
+            "{}",
+            out.message
+        );
+        assert!(
+            attempted_contains(&out, "visual-bell true"),
+            "{}",
+            out.message
+        );
+        // System update: ext download off; core channel wins
+        // and its refused leg is named.
+        let mut cfg = cfg_with(&[("ext.system_update.update.auto_download", "off")]);
+        cfg.set(
+            "update.channel",
+            foundation::ConfigValue::String("beta".into()),
+        );
+        let out = run("system_update", &cfg);
+        assert!(
+            attempted_contains(&out, "download-updates false"),
+            "{}",
+            out.message
+        );
+        assert!(out.message.contains("channel"), "{}", out.message);
+    }
+
+    #[test]
+    fn non_applet_corrupt_overrides_refuse_without_running() {
+        use crate::settings_backends::{HostStatus, MockRunner};
+        use crate::settings_personalization::OsKind;
+        let cases: &[(&str, &[(&str, &str)])] = &[
+            // Toggle value the registry could never store.
+            (
+                "gaming",
+                &[("ext.gaming.gaming.game_mode.enabled", "banana")],
+            ),
+            // Choice value that is not an option.
+            ("power", &[("ext.power.power.buttons.power", "Explode")]),
+            // Stepper off the 5% grid.
+            ("power", &[("ext.power.power.critical.low", "13%")]),
+            // Locked accounts sync row stored on.
+            ("accounts", &[("ext.accounts.accounts.sync.enabled", "on")]),
+            // Text-form strict parser refusal.
+            (
+                "notifications",
+                &[("ext.notifications.global.enabled", "yes")],
+            ),
+            ("display", &[("ext.display.lock_on_sleep", "banana")]),
+            // Explicit-map choice/toggle corruption.
+            (
+                "devices",
+                &[("ext.devices.autoplay.phone", "Launch missiles")],
+            ),
+            (
+                "personalization",
+                &[(
+                    "ext.personalization.personalization.taskbar.alignment",
+                    "Diagonal",
+                )],
+            ),
+            ("sound", &[("ext.sound.sound.mic_access_mode", "Everyone")]),
+            (
+                "system_update",
+                &[("ext.system_update.update.channel", "Nightly")],
+            ),
+        ];
+        for (module, pairs) in cases {
+            let cfg = cfg_with(pairs);
+            let mock = MockRunner::new();
+            let out =
+                non_applet_host_outcome(module, &cfg, &mock, OsKind::Linux).expect("executor");
+            assert_eq!(out.status, HostStatus::Refused, "{module}: {}", out.message);
+            assert!(
+                mock.calls().is_empty(),
+                "{module} ran commands on corrupt state"
+            );
+            assert!(out.attempted.is_empty(), "{module}: {}", out.message);
+        }
+        // Non-string override leaf (hand-edited config).
+        let mut cfg = foundation::Config::new();
+        cfg.set(
+            "ext.gaming.gaming.game_mode.enabled",
+            foundation::ConfigValue::Bool(true),
+        );
+        let mock = MockRunner::new();
+        let out = non_applet_host_outcome("gaming", &cfg, &mock, OsKind::Linux).expect("executor");
+        assert_eq!(out.status, HostStatus::Refused, "{}", out.message);
+        assert!(mock.calls().is_empty());
+        // Control character in a stored value.
+        let cfg = cfg_with(&[("ext.sound.sound.mic_enabled", "off\non")]);
+        let mock = MockRunner::new();
+        let out = non_applet_host_outcome("sound", &cfg, &mock, OsKind::Linux).expect("executor");
+        assert_eq!(out.status, HostStatus::Refused, "{}", out.message);
+        assert!(mock.calls().is_empty());
+        // Unknown/info/button overrides are ignored, not
+        // corruption: the page still applies.
+        let cfg = cfg_with(&[
+            ("ext.gaming.host.apply", "requested"),
+            ("ext.gaming.gaming.overlay.hotkey", "F9"),
+            ("ext.gaming.future.row", "whatever"),
+        ]);
+        let out = non_applet_host_outcome("gaming", &cfg, &MockRunner::new(), OsKind::Linux)
+            .expect("executor");
+        // Gaming defaults refuse every leg by name (game
+        // mode off); what matters is this is not the
+        // corrupt-override refusal.
+        assert!(
+            !out.message.contains("refusing to apply"),
+            "{}",
+            out.message
+        );
+        assert!(out.total_legs > 1, "{}", out.message);
     }
 }

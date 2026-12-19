@@ -51,7 +51,15 @@
 //! Speech/Explorer Options/Advanced(env) additionally run
 //! their round-2 host executors on confirmed write and
 //! clear/reset resync (see
-//! `settings_applet_backends::applet_host_outcome`).
+//! `settings_applet_backends::applet_host_outcome`). The
+//! nine non-applet pages with round-2 host executors
+//! (accounts, devices, display, gaming, notifications,
+//! personalization, power, sound, system_update) have no
+//! backend state file to sync here; their models are
+//! reconstructed from persisted overrides and dispatched by
+//! `settings_applet_backends::non_applet_host_outcome`,
+//! with corrupt overrides refusing the page before any host
+//! command runs.
 
 use std::path::{Path, PathBuf};
 
