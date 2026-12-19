@@ -267,9 +267,9 @@ pub use planning::{
     CatchUpPolicy, DueAssessment, DueState, GfsDecision, GfsPolicy,
 };
 pub use service::{
-    install_stop_signals, local_schedule_label, new_stop_flag, next_after_local, plan_service,
-    stop_signal_received, GapPolicy, OverlapPolicy, ServiceFile, ServiceKind, ServicePlan,
-    TimeZone,
+    assess_job_local, install_stop_signals, local_schedule_label, new_stop_flag, next_after_local,
+    plan_service, stop_signal_received, GapPolicy, OverlapPolicy, ServiceFile, ServiceKind,
+    ServicePlan, TimeZone,
 };
 pub use shared_store::{
     execute_shared_store_gc, execute_shared_store_migration, inventory_from_manifests,
@@ -5502,6 +5502,10 @@ pub struct Args {
     /// local-time run of e.g. `daily 02:00` in `us:-05:00`.
     pub tz_next: Option<String>,
     pub tz: Option<String>,
+    /// `--tz-due <jobs-file> --tz <zone>`: print each job's
+    /// due assessment with its schedule read as local
+    /// wall-clock in the stated zone (Leap-32). Runs nothing.
+    pub tz_due: Option<String>,
     /// `--skip-missed`: overdue jobs wait for next occurrence.
     pub skip_missed: bool,
     /// `--jobs <path>`: jobs file for the GUI / `--once`
@@ -6113,7 +6117,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 }
             }
             "--shared-retire" => a.shared_retire = true,
-            "--service-plan" | "--service-exe" | "--service-jobs" | "--tz-next" | "--tz" => {
+            "--service-plan" | "--service-exe" | "--service-jobs" | "--tz-next" | "--tz"
+            | "--tz-due" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6123,6 +6128,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--service-exe" => a.service_exe = Some(v),
                     "--service-jobs" => a.service_jobs = Some(v),
                     "--tz-next" => a.tz_next = Some(v),
+                    "--tz-due" => a.tz_due = Some(v),
                     _ => a.tz = Some(v),
                 }
             }
@@ -6239,8 +6245,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if let Some(kind) = &a.service_plan {
         crate::service::ServiceKind::parse(kind)?;
     }
-    if a.tz_next.is_some() != a.tz.is_some() {
-        return invalid("--tz-next <schedule> and --tz <zone> go together");
+    if a.tz_next.is_some() && a.tz_due.is_some() {
+        return invalid("--tz-next and --tz-due cannot be combined");
+    }
+    if (a.tz_next.is_some() || a.tz_due.is_some()) != a.tz.is_some() {
+        return invalid("--tz-next <schedule> / --tz-due <jobs-file> and --tz <zone> go together");
     }
     if let Some(zone) = &a.tz {
         crate::service::TimeZone::parse(zone)?;
@@ -6348,6 +6357,12 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    <1-31> HH:MM) read as local wall-clock in a
                    zone (utc, +05:30, us:-05:00, eu:+01:00),
                    with US/EU DST gap/overlap handling
+  --tz-due <jobs-file> --tz <zone>
+                   Print each job's due assessment (state,
+                   missed count, next run) with its schedule
+                   read as local wall-clock in the stated
+                   zone, from real history. Runs nothing;
+                   the daemon tick itself stays UTC
   --jobs <path>    Jobs file for the window / --once
                    (default: $CRABBY_BACKUP_JOBS or
                    ~/.config/crabby/backup-jobs.txt)

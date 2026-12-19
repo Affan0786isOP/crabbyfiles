@@ -279,6 +279,8 @@ pub const KEYS: &[&str] = &[
     "service.interval",
     "service.exe_line",
     "service.jobs_line",
+    "service.zone",
+    "service.due_line",
     "a11y.service_dialog",
     "status.service_open",
 ];
@@ -647,6 +649,8 @@ const EN: &[(&str, &str)] = &[
     ("service.interval", "Tick every {secs}s"),
     ("service.exe_line", "Program: {path}"),
     ("service.jobs_line", "Jobs file: {path}"),
+    ("service.zone", "Zone: {zone}"),
+    ("service.due_line", "Local due in {zone}: {summary} (assessment only; daemon tick stays UTC)"),
     ("a11y.service_dialog", "OS service plan dialog"),
     ("status.service_open", "Service plan open. Plan only; nothing written or installed. Esc closes."),
 ];
@@ -930,6 +934,8 @@ const ES: &[(&str, &str)] = &[
     ("service.interval", "Ciclo cada {secs}s"),
     ("service.exe_line", "Programa: {path}"),
     ("service.jobs_line", "Archivo de trabajos: {path}"),
+    ("service.zone", "Zona: {zone}"),
+    ("service.due_line", "Vencimiento local en {zone}: {summary} (solo evaluación; el ciclo sigue en UTC)"),
     ("a11y.service_dialog", "Diálogo del plan de servicio"),
     ("status.service_open", "Plan de servicio abierto. Solo un plan; nada escrito ni instalado. Esc cierra."),
 ];
@@ -1213,6 +1219,8 @@ const DE: &[(&str, &str)] = &[
     ("service.interval", "Takt alle {secs}s"),
     ("service.exe_line", "Programm: {path}"),
     ("service.jobs_line", "Jobdatei: {path}"),
+    ("service.zone", "Zone: {zone}"),
+    ("service.due_line", "Lokale Fälligkeit in {zone}: {summary} (nur Bewertung; Takt bleibt UTC)"),
     ("a11y.service_dialog", "Dialog zum OS-Dienstplan"),
     ("status.service_open", "Dienstplan offen. Nur ein Plan; nichts geschrieben oder installiert. Esc schließt."),
 ];
@@ -1496,6 +1504,8 @@ const FR: &[(&str, &str)] = &[
     ("service.interval", "Cycle toutes les {secs}s"),
     ("service.exe_line", "Programme : {path}"),
     ("service.jobs_line", "Fichier de tâches : {path}"),
+    ("service.zone", "Zone : {zone}"),
+    ("service.due_line", "Échéance locale en {zone} : {summary} (évaluation seule ; le cycle reste en UTC)"),
     ("a11y.service_dialog", "Dialogue du plan de service"),
     ("status.service_open", "Plan de service ouvert. Plan uniquement ; rien d'écrit ni d'installé. Échap ferme."),
 ];

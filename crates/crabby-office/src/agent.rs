@@ -14,7 +14,7 @@
 use crate::compare::{compare_documents, plan_merge, MergePolicy};
 use crate::history::{decode_entries, plan_history, recovery_candidate, HistoryPolicy};
 use crate::lint::{lint_all, LintPolicy};
-use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers};
+use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
 use crate::sheet::{recalc_workbook, CellAddr, CfRule, DvRule, Sheet};
 use crate::slides::{Deck, Layout};
 use crate::writer::{Document, Paragraph};
@@ -215,6 +215,21 @@ pub enum OfficeAction {
         sheet: usize,
         range: String,
     },
+    /// Leap-32 pivot materialise (write): build the pivot
+    /// over `range` on `sheet` and write its values into an
+    /// empty rectangle at `anchor` on `target_sheet` (the
+    /// agent models are a fixed sheet slice, so no new tab
+    /// is created here; the GUI builder still opens a fresh
+    /// Pivot tab). A non-empty target refuses whole, the
+    /// source sheet is never modified, and the result is
+    /// materialised values, not a live pivotTable part.
+    SheetPivotMaterialise {
+        sheet: usize,
+        range: String,
+        spec: String,
+        target_sheet: usize,
+        anchor: String,
+    },
 }
 
 impl OfficeAction {
@@ -235,6 +250,7 @@ impl OfficeAction {
                 | Self::SheetCfClear { .. }
                 | Self::SheetDvApply { .. }
                 | Self::SheetDvClear { .. }
+                | Self::SheetPivotMaterialise { .. }
         )
     }
 
@@ -272,6 +288,7 @@ impl OfficeAction {
             Self::SheetDvList { .. } => "sheets.dv_list",
             Self::SheetDvApply { .. } => "sheets.dv_apply",
             Self::SheetDvClear { .. } => "sheets.dv_clear",
+            Self::SheetPivotMaterialise { .. } => "sheets.pivot_materialise",
         }
     }
 }
@@ -337,6 +354,42 @@ fn parse_agent_range(text: &str, allow_whole: bool) -> Result<(CellAddr, CellAdd
 pub struct OfficeAgent {
     capability: Capability,
     audit: Vec<String>,
+}
+
+/// Shared pivot build for the read and materialise verbs:
+/// same range/spec spellings and refusals on both surfaces.
+fn build_agent_pivot(
+    sheets: &[Sheet],
+    sheet: usize,
+    range: &str,
+    spec: &str,
+) -> Result<crate::pivot::PivotTable, String> {
+    bounded(spec)?;
+    bounded(range)?;
+    let sh = sheets
+        .get(sheet)
+        .ok_or_else(|| format!("no sheet {sheet}"))?;
+    let (lo_text, hi_text) = range
+        .split_once(':')
+        .ok_or_else(|| format!("pivot range {range:?} needs A1:D6 form"))?;
+    let lo = CellAddr::parse(lo_text.trim())
+        .ok_or_else(|| format!("bad pivot range start {lo_text:?}"))?;
+    let hi = CellAddr::parse(hi_text.trim())
+        .ok_or_else(|| format!("bad pivot range end {hi_text:?}"))?;
+    if hi.row <= lo.row || hi.col < lo.col {
+        return Err("pivot range needs a header row plus data rows".into());
+    }
+    // Bound the rectangle so a hostile range cannot make the
+    // builder scan an unbounded grid.
+    let cells = u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1);
+    if cells > 1_000_000 {
+        return Err(format!(
+            "pivot range covers {cells} cells, over the 1000000-cell agent limit"
+        ));
+    }
+    let headers = sheet_headers(sh, lo.row, lo.col, hi.col);
+    let parsed = parse_pivot_spec(&headers, spec)?;
+    pivot_from_sheet(sh, lo.row, lo.col, hi.col, hi.row, &parsed).map_err(|e| e.to_string())
 }
 
 impl OfficeAgent {
@@ -576,32 +629,57 @@ impl OfficeAgent {
                 Ok(format!("merge plan only (manual): {}", plan.summary()))
             }
             OfficeAction::SheetPivot { sheet, range, spec } => {
-                bounded(spec)?;
-                bounded(range)?;
-                let sh = models
-                    .sheets
-                    .get(*sheet)
-                    .ok_or_else(|| format!("no sheet {sheet}"))?;
-                let (lo_text, hi_text) = range
-                    .split_once(':')
-                    .ok_or_else(|| format!("pivot range {range:?} needs A1:D6 form"))?;
-                let lo = CellAddr::parse(lo_text.trim())
-                    .ok_or_else(|| format!("bad pivot range start {lo_text:?}"))?;
-                let hi = CellAddr::parse(hi_text.trim())
-                    .ok_or_else(|| format!("bad pivot range end {hi_text:?}"))?;
-                if hi.row <= lo.row || hi.col < lo.col {
-                    return Err("pivot range needs a header row plus data rows".into());
-                }
-                let headers = sheet_headers(sh, lo.row, lo.col, hi.col);
-                let parsed = parse_pivot_spec(&headers, spec)?;
-                let table = pivot_from_sheet(sh, lo.row, lo.col, hi.col, hi.row, &parsed)
-                    .map_err(|e| e.to_string())?;
+                let table = build_agent_pivot(models.sheets, *sheet, range, spec)?;
                 let mut csv = table.to_csv();
                 if csv.chars().count() > 4_000 {
                     csv = csv.chars().take(4_000).collect();
                     csv.push_str("... (truncated)");
                 }
                 Ok(format!("pivot read-only: {}\n{csv}", table.summary()))
+            }
+            OfficeAction::SheetPivotMaterialise {
+                sheet,
+                range,
+                spec,
+                target_sheet,
+                anchor,
+            } => {
+                bounded(anchor)?;
+                let anchor_addr = CellAddr::parse(anchor.trim())
+                    .ok_or_else(|| format!("bad pivot anchor {anchor:?}"))?;
+                if *target_sheet >= models.sheets.len() {
+                    return Err(format!("no sheet {target_sheet}"));
+                }
+                let table = build_agent_pivot(models.sheets, *sheet, range, spec)?;
+                let (rows, cols) = table.dimensions();
+                // Refuse a target rectangle overlapping the
+                // source rectangle on the same sheet: writing
+                // values over source cells would corrupt the
+                // data the pivot was built from.
+                if target_sheet == sheet {
+                    if let Some((lo, hi)) = range.split_once(':').and_then(|(a, b)| {
+                        Some((CellAddr::parse(a.trim())?, CellAddr::parse(b.trim())?))
+                    }) {
+                        let overlaps = anchor_addr.col <= hi.col
+                            && anchor_addr.col + (cols as u32).saturating_sub(1) >= lo.col
+                            && anchor_addr.row <= hi.row
+                            && anchor_addr.row + (rows as u32).saturating_sub(1) >= lo.row;
+                        if overlaps {
+                            return Err(
+                                "pivot target overlaps the source range; nothing written".into()
+                            );
+                        }
+                    }
+                }
+                let target_name = models.sheets[*target_sheet].name.clone();
+                let (written_rows, written_cols) =
+                    write_pivot_to_sheet(&table, &mut models.sheets[*target_sheet], anchor_addr)?;
+                recalc_workbook(models.sheets);
+                Ok(format!(
+                    "pivot materialised on {target_name}!{} ({written_rows} rows x {written_cols} cols): {}; values are materialised, rebuild after source edits (not a live pivotTable)",
+                    anchor_addr.name(),
+                    table.summary()
+                ))
             }
             OfficeAction::LintPlan => {
                 let report = lint_all(
@@ -1475,5 +1553,85 @@ mod tests {
                 },
             )
             .is_err());
+    }
+
+    #[test]
+    fn leap32_pivot_materialise_writes_values_and_refuses_overlap() {
+        let mut doc = Document::default();
+        let mut deck = Deck::default();
+        let mut sheets = vec![Sheet::new("Data"), Sheet::new("Pivot")];
+        for (addr, input) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("A2", "East"),
+            ("B2", "100"),
+            ("A3", "West"),
+            ("B3", "40"),
+            ("A4", "East"),
+            ("B4", "50"),
+        ] {
+            sheets[0].set(CellAddr::parse(addr).unwrap(), input);
+        }
+        let mut agent = OfficeAgent::new();
+        let action = |target_sheet: usize, anchor: &str| OfficeAction::SheetPivotMaterialise {
+            sheet: 0,
+            range: "A1:B4".into(),
+            spec: "rows:Region values:sum:Sales".into(),
+            target_sheet,
+            anchor: anchor.into(),
+        };
+        // Read-only session refuses; nothing written.
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                action(1, "A1")
+            )
+            .is_err());
+        assert!(sheets[1].cells.is_empty());
+        agent.set_capability(Capability::ReadWrite);
+        // Overlap with the source rectangle refuses whole.
+        let err = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                action(0, "B2"),
+            )
+            .unwrap_err();
+        assert!(err.contains("overlaps"), "{err}");
+        // Materialise onto the empty sheet: values, not formulas.
+        let ok = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                action(1, "A1"),
+            )
+            .unwrap();
+        assert!(ok.contains("materialised on Pivot!A1"), "{ok}");
+        assert_eq!(sheets[1].display(CellAddr::parse("A1").unwrap()), "Region");
+        let displays: Vec<String> = (1..=4)
+            .map(|r| sheets[1].display(CellAddr::new(1, r)))
+            .collect();
+        assert!(displays.iter().any(|d| d == "150"), "{displays:?}");
+        assert!(displays.iter().any(|d| d == "190"), "{displays:?}");
+        // Second write over the now non-empty target refuses.
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                action(1, "A1")
+            )
+            .is_err());
+        // Bad target sheet / anchor refuse honestly.
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                action(9, "A1")
+            )
+            .is_err());
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                action(1, "nope")
+            )
+            .is_err());
+        // Source unchanged.
+        assert_eq!(sheets[0].display(CellAddr::parse("B2").unwrap()), "100");
     }
 }

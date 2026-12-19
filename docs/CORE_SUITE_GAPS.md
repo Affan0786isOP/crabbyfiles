@@ -8,6 +8,58 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-32, chief/bos-next17)
+
+- Store: batch install/uninstall GUI dialog (Updates +
+  Library Batch button; mode toggle, pick list, whole-batch
+  plan lines, two-step Plan -> Confirm bound to mode +
+  picks + plan summary, pick/mode change voids the plan;
+  install executes the journaled on-disk batch from
+  Downloads artifacts verified size/SHA-256 against the
+  signed entry, uninstall executes the journaled on-disk
+  batch, demo/preview/malformed-state refuse) and bus
+  registration for the six facade batch verbs
+  `store.install_batch`, `store.uninstall_batch`,
+  `store.install_batch_on_disk`,
+  `store.uninstall_batch_on_disk`,
+  `store.recover_install_batch_on_disk`,
+  `store.recover_uninstalls_on_disk` (destructive,
+  confirmation-gated, approver plan names apps/artifacts;
+  artifacts are app_id=/absolute/path references re-verified
+  against the signed manifest; on-disk verbs refuse until
+  a host configures a store home via
+  `StoreApp::with_store_home`). Batch GUI/bus gap closed.
+- Backup: local-time due assessment
+  (`assess_job_local`, exact mirror of the UTC assessment
+  over stated-zone local occurrences incl. DST gap shift;
+  CLI `--tz-due <jobs-file> --tz <zone>`, agent/bus
+  `backup.local_due` sensitive read, service dialog zone
+  cycling with local due lines en/es/de/fr) and bus
+  registration for `backup.run_orchestrated_tick`
+  (destructive, confirmation-gated, approver plan names
+  due jobs/waves/fingerprint, optional
+  expected_fingerprint binding refuses a changed plan) —
+  the last facade verb without a bus row. Daemon tick
+  itself still assesses on the UTC template.
+- Office: pivot materialise agent/bus verb
+  `office.sheets_pivot_materialise` (write,
+  confirmation-gated; same range/spec spellings as the
+  read verb, values into an empty target rectangle,
+  non-empty or source-overlapping target refuses whole,
+  1M-cell range cap; materialised values, not a live
+  pivotTable part).
+- Store: wishlist / collections (local-only wished apps
+  grouped by collection, strict atomic 0600 persistence
+  with symlink/corrupt refusal, Detail > Wishlist dialog
+  with collection cycling + toggle rows en/es/fr/de,
+  CLI `--wishlist` / `--wishlist-toggle`, bus
+  `store.wishlist_list` sensitive read +
+  `store.wishlist_toggle` confirmation-gated; wishing
+  downloads/installs/transmits nothing, no account or
+  sharing backend). Catalog 767 -> 778 measured.
+  Still open: production server/signing, real-host proof,
+  XLSX/ODS pivotTable parts, daemon local-zone tick.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-31, chief/bos-next16)
 
 - Office: CF/DV rules manager modal (Data > Rules; every

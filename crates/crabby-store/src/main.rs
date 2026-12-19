@@ -216,6 +216,27 @@ struct App {
     /// Library detail dialog (Leap-31): full bounded audit
     /// findings with the two-step reclaim inside the modal.
     library_dialog: bool,
+    /// Batch install/uninstall dialog (Leap-32): pick apps,
+    /// review the whole-batch plan, two-step confirm.
+    /// Install executes the journaled on-disk batch from
+    /// verified Downloads artifacts; uninstall executes the
+    /// journaled on-disk batch. Demo/preview refuses.
+    batch_dialog: bool,
+    batch_uninstall: bool,
+    batch_selected: HashSet<String>,
+    batch_note: String,
+    /// (mode, sorted selected, plan summary) armed by Plan;
+    /// any pick/mode change voids it.
+    batch_pending: Option<(bool, Vec<String>, String)>,
+    batch_demo: bool,
+    /// Wishlist / collections dialog (Leap-32): local-only
+    /// wished apps grouped by collection, persisted in the
+    /// store home; wishing installs/transmits nothing.
+    wishlist_dialog: bool,
+    wishlist: Wishlist,
+    wishlist_blocked: Option<String>,
+    wishlist_collection: String,
+    wishlist_demo: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -451,6 +472,10 @@ impl App {
             ),
         };
         let channel = state.channel.clone();
+        let (wishlist, wishlist_blocked) = match load_wishlist(&home) {
+            Ok(w) => (w.unwrap_or_default(), None),
+            Err(e) => (Wishlist::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -499,6 +524,17 @@ impl App {
             artifact_dialog: false,
             updates_dialog: false,
             library_dialog: false,
+            batch_dialog: false,
+            batch_uninstall: true,
+            batch_selected: HashSet::new(),
+            batch_note: String::new(),
+            batch_pending: None,
+            batch_demo: false,
+            wishlist_dialog: false,
+            wishlist,
+            wishlist_blocked,
+            wishlist_collection: DEFAULT_COLLECTION.to_string(),
+            wishlist_demo: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -972,6 +1008,112 @@ impl App {
             );
             return;
         }
+        if self.wishlist_dialog {
+            let d = batch_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "wishlist-dialog",
+                HitMeta::button(self.t("wishlist_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 64.0),
+                "wishlist-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("wishlist_title"),
+                    self.wishlist_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            for (i, (id, label)) in self.wishlist_candidates().iter().take(8).enumerate() {
+                let rect = batch_row_rect(d, i);
+                let wished = self.wishlist.contains(id);
+                self.hits.push_semantic(
+                    rect,
+                    format!("wishlist-toggle:{id}"),
+                    HitMeta::button(format!("{} {label}", if wished { "[x]" } else { "[ ]" }))
+                        .selected(wished),
+                );
+            }
+            let rects = batch_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "wishlist-collection",
+                HitMeta::button(
+                    self.t("wishlist_collection")
+                        .replace("{name}", &self.wishlist_collection),
+                ),
+            );
+            self.hits.push_semantic(
+                rects[3],
+                "wishlist-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.batch_dialog {
+            let d = batch_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "batch-dialog",
+                HitMeta::button(self.t("batch_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 64.0),
+                "batch-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("batch_title"),
+                    self.batch_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            for (i, (id, label)) in self.batch_candidates().iter().take(8).enumerate() {
+                let rect = batch_row_rect(d, i);
+                self.hits.push_semantic(
+                    rect,
+                    format!("batch-pick:{id}"),
+                    HitMeta::button(format!(
+                        "{} {label}",
+                        if self.batch_selected.contains(id) {
+                            "[x]"
+                        } else {
+                            "[ ]"
+                        }
+                    ))
+                    .selected(self.batch_selected.contains(id)),
+                );
+            }
+            let rects = batch_button_rects(d);
+            let labels = [
+                if self.batch_uninstall {
+                    self.t("batch_mode_uninstall")
+                } else {
+                    self.t("batch_mode_install")
+                },
+                self.t("batch_plan"),
+                self.t("batch_confirm"),
+                self.t("host_close"),
+            ];
+            for (i, rect) in rects.iter().enumerate() {
+                let id = ["batch-mode", "batch-plan", "batch-confirm", "batch-close"][i];
+                let meta = HitMeta::button(labels[i].to_string())
+                    .disabled(i == 2 && self.batch_pending.is_none());
+                let meta = if id == "batch-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(*rect, id, meta);
+            }
+            return;
+        }
         if self.host_dialog {
             let d = host_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1238,6 +1380,14 @@ impl App {
                             );
                         }
                     }
+                    if let Some(btn) = lay.detail_wishlist {
+                        self.hits.push_semantic(
+                            btn,
+                            "wishlist-open",
+                            HitMeta::button(format!("{} {}", self.t("wishlist_open"), entry.name))
+                                .access_key('w'),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -1318,6 +1468,13 @@ impl App {
                         btn,
                         "library-open",
                         HitMeta::button(self.t("library_detail_open")).access_key('a'),
+                    );
+                }
+                if let Some(btn) = lay.batch_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "batch-open",
+                        HitMeta::button(self.t("batch_open")).access_key('b'),
                     );
                 }
                 if let Some(btn) = lay.verify_btn {
@@ -1540,6 +1697,44 @@ impl App {
             "policy-skip" => self.skip_selected_offer(),
             "policy-hold" => self.toggle_hold(),
             "policy-clear" => self.clear_policy(),
+            "wishlist-open" => self.open_wishlist_dialog(),
+            "wishlist-close" => {
+                self.wishlist_dialog = false;
+                self.pending_focus = Some("wishlist-open".into());
+            }
+            "wishlist-collection" => {
+                let collections = ["Later", "Work", "Personal"];
+                let i = collections
+                    .iter()
+                    .position(|c| *c == self.wishlist_collection)
+                    .unwrap_or(0);
+                self.wishlist_collection = collections[(i + 1) % collections.len()].to_string();
+            }
+            _ if id.starts_with("wishlist-toggle:") => {
+                let app_id = id["wishlist-toggle:".len()..].to_string();
+                self.wishlist_toggle_gui(&app_id);
+            }
+            "batch-open" => self.open_batch_dialog(),
+            "batch-close" => {
+                self.batch_dialog = false;
+                self.batch_pending = None;
+                self.pending_focus = Some("batch-open".into());
+            }
+            "batch-mode" => {
+                self.batch_uninstall = !self.batch_uninstall;
+                self.batch_selected.clear();
+                self.batch_pending = None;
+                self.batch_note = String::new();
+            }
+            "batch-plan" => self.batch_plan_action(),
+            "batch-confirm" => self.batch_confirm_action(),
+            _ if id.starts_with("batch-pick:") => {
+                let app_id = id["batch-pick:".len()..].to_string();
+                if !self.batch_selected.remove(&app_id) {
+                    self.batch_selected.insert(app_id);
+                }
+                self.batch_pending = None;
+            }
             "library-open" => self.open_library_dialog(),
             "library-close" => {
                 self.library_dialog = false;
@@ -1617,6 +1812,10 @@ impl App {
             Key::Escape => {
                 if self.artifact_dialog {
                     self.activate("artifact-close");
+                } else if self.wishlist_dialog {
+                    self.activate("wishlist-close");
+                } else if self.batch_dialog {
+                    self.activate("batch-close");
                 } else if self.library_dialog {
                     self.activate("library-close");
                 } else if self.updates_dialog {
@@ -1670,6 +1869,8 @@ impl App {
                     && !self.host_dialog
                     && !self.updates_dialog
                     && !self.library_dialog
+                    && !self.batch_dialog
+                    && !self.wishlist_dialog
                     && !self.artifact_dialog =>
             {
                 if self.a11y.focus("search") {
@@ -1688,6 +1889,8 @@ impl App {
                     && !self.host_dialog
                     && !self.updates_dialog
                     && !self.library_dialog
+                    && !self.batch_dialog
+                    && !self.wishlist_dialog
                     && !self.artifact_dialog
                     && self.view != View::Detail =>
             {
@@ -2375,6 +2578,489 @@ impl App {
         self.status = self.t("library_detail_status").to_string();
         self.pending_focus = Some("library-reclaim".into());
     }
+    fn open_wishlist_dialog(&mut self) {
+        self.wishlist_dialog = true;
+        self.status = self.t("wishlist_status").to_string();
+        self.pending_focus = Some("wishlist-collection".into());
+    }
+
+    fn wishlist_candidates(&self) -> Vec<(String, String)> {
+        self.catalog
+            .apps
+            .iter()
+            .map(|e| {
+                let suffix = match self.wishlist.entries.get(&e.id) {
+                    Some(c) => format!(" ({c})"),
+                    None => String::new(),
+                };
+                (e.id.clone(), format!("{}{suffix}", e.name))
+            })
+            .collect()
+    }
+
+    fn wishlist_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("wishlist_note").to_string()];
+        if let Some(blocked) = &self.wishlist_blocked {
+            lines.push(format!(
+                "Wishlist file refused ({blocked}); toggles will not overwrite it."
+            ));
+        }
+        if self.wishlist.entries.is_empty() {
+            lines.push(self.t("wishlist_empty").to_string());
+        } else {
+            for (collection, apps) in self.wishlist.collections() {
+                lines.push(format!("{collection}: {}", apps.join(", ")));
+            }
+        }
+        lines
+    }
+
+    fn wishlist_toggle_gui(&mut self, app_id: &str) {
+        if self.wishlist_demo {
+            self.status =
+                "Demo wishlist preview (in-memory only): toggles are disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.wishlist_blocked {
+            self.status = format!("Wishlist file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let collection = self.wishlist_collection.clone();
+        match self.wishlist.toggle(app_id, &collection) {
+            Ok(wished) => match save_wishlist(&self.home.clone(), &self.wishlist) {
+                Ok(_) => {
+                    self.status = format!(
+                        "{app_id} {} {collection} (local only; {})",
+                        if wished { "wished in" } else { "removed from" },
+                        self.wishlist.summary()
+                    );
+                }
+                Err(e) => {
+                    // Roll back the in-memory toggle: disk is truth.
+                    let _ = self.wishlist.toggle(app_id, &collection);
+                    self.status = format!("Could not save wishlist: {e}");
+                }
+            },
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn seed_wishlist_demo(&mut self) {
+        self.persisted = false;
+        self.wishlist_demo = true;
+        self.wishlist = Wishlist::default();
+        let _ = self.wishlist.toggle("com.crabbyfiles.notes", "Later");
+        let _ = self.wishlist.toggle("com.crabbyfiles.mail", "Work");
+        let _ = self.wishlist.toggle("com.crabbyfiles.office", "Work");
+        self.view = View::Detail;
+        self.open_wishlist_dialog();
+        self.status =
+            "Demo wishlist preview (in-memory only): toggles are disabled and nothing persists"
+                .into();
+    }
+
+    fn open_batch_dialog(&mut self) {
+        self.batch_dialog = true;
+        self.batch_pending = None;
+        self.status = self.t("batch_status").to_string();
+        self.pending_focus = Some("batch-mode".into());
+    }
+
+    /// Pickable apps for the current batch mode:
+    /// uninstall = installed set; install = catalog apps
+    /// the verified manifest offers newer (or, with no
+    /// manifest, not-installed installable apps, whose plan
+    /// honestly blocks until a manifest is loaded).
+    fn batch_candidates(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        if self.batch_uninstall {
+            let mut installed: Vec<(String, Version)> = self
+                .state
+                .installed
+                .iter()
+                .map(|(id, v)| (id.clone(), v.clone()))
+                .collect();
+            if installed.is_empty() {
+                installed = self
+                    .store
+                    .installed()
+                    .into_iter()
+                    .map(|(id, v)| (id.clone(), v.clone()))
+                    .collect();
+            }
+            installed.sort();
+            for (id, version) in installed {
+                let name = self
+                    .catalog
+                    .get(&id)
+                    .map(|e| e.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                out.push((id, format!("{name} v{version}")));
+            }
+        } else {
+            for entry in &self.catalog.apps {
+                let installed = self.state.installed.get(&entry.id);
+                let offered = self
+                    .remote_manifest
+                    .as_ref()
+                    .and_then(|m| m.entry(&entry.id));
+                let pickable = match (installed, offered) {
+                    (None, Some(_)) => true,
+                    (Some(have), Some(offer)) => offer.version > *have,
+                    (None, None) => entry.installable() && self.remote_manifest.is_none(),
+                    _ => false,
+                };
+                if pickable {
+                    out.push((
+                        entry.id.clone(),
+                        match offered {
+                            Some(offer) => format!("{} v{}", entry.name, offer.version),
+                            None => entry.name.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    fn batch_selected_sorted(&self) -> Vec<String> {
+        let mut selected: Vec<String> = self.batch_selected.iter().cloned().collect();
+        selected.sort();
+        selected
+    }
+
+    /// Whole-batch plan lines + summary. Pure: changes
+    /// nothing. The summary is what Plan arms and Confirm
+    /// re-checks, so a changed set/plan cannot ride an old
+    /// approval.
+    fn batch_plan_lines(&self) -> (Vec<String>, String, bool) {
+        let selected = self.batch_selected_sorted();
+        if selected.is_empty() {
+            return (
+                vec!["Pick at least one app first.".into()],
+                "empty selection".into(),
+                false,
+            );
+        }
+        let installed: Vec<(String, Version)> = self
+            .state
+            .installed
+            .iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
+        if self.batch_uninstall {
+            let (relations, ranged) = match &self.remote_manifest {
+                Some(manifest) => (
+                    relations_from_manifest(manifest),
+                    ranged_relations_from_manifest(manifest),
+                ),
+                None => (Vec::new(), Vec::new()),
+            };
+            let plan = plan_uninstall(
+                &selected,
+                &installed,
+                &relations,
+                &ranged,
+                &UninstallPolicy::default(),
+            );
+            let mut lines = vec![plan.summary()];
+            lines.extend(
+                plan.ordered
+                    .iter()
+                    .map(|o| format!("remove {} v{}", o.app_id, o.version)),
+            );
+            lines.extend(plan.blockers.iter().map(|b| format!("blocked: {b}")));
+            lines.extend(plan.warnings.iter().map(|w| format!("warning: {w}")));
+            if self.remote_manifest.is_none() {
+                lines.push(
+                    "No signature-verified manifest loaded: signed relations unknown, so dependent checks cover the installed set only."
+                        .into(),
+                );
+            }
+            let summary = plan.summary();
+            (lines, summary, plan.can_proceed())
+        } else {
+            let Some(manifest) = &self.remote_manifest else {
+                return (
+                    vec![
+                        "blocked: no signature-verified manifest loaded; check for updates first. A local catalog alone never installs."
+                            .into(),
+                    ],
+                    "no verified manifest".into(),
+                    false,
+                );
+            };
+            let full = resolve_install_full(
+                &selected,
+                &relations_from_manifest(manifest),
+                &ranged_relations_from_manifest(manifest),
+                &manifest.entries,
+                &installed,
+                &OptionalPolicy::default(),
+            );
+            let mut lines = vec![full.summary()];
+            lines.extend(
+                full.plan
+                    .ordered
+                    .iter()
+                    .map(|a| format!("{:?} {} v{}", a.action, a.app_id, a.version)),
+            );
+            lines.extend(full.plan.blockers.iter().map(|b| format!("blocked: {b}")));
+            lines.push(
+                "Confirm needs a matching artifact file in Downloads for every app to install (size + SHA-256 vs the signed entry); artifacts are never executed."
+                    .into(),
+            );
+            let summary = full.summary();
+            (lines, summary, full.can_proceed())
+        }
+    }
+
+    fn batch_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("batch_note").to_string()];
+        if self.batch_candidates().is_empty() {
+            lines.push(self.t("batch_none").to_string());
+        }
+        let (plan_lines, _, _) = self.batch_plan_lines();
+        lines.extend(plan_lines.into_iter().take(6));
+        if !self.batch_note.is_empty() {
+            lines.push(self.batch_note.clone());
+        }
+        lines
+    }
+
+    fn batch_set_note(&mut self, note: String) {
+        self.status = note.clone();
+        self.batch_note = note;
+    }
+
+    fn batch_plan_action(&mut self) {
+        let (_, summary, can_proceed) = self.batch_plan_lines();
+        if can_proceed {
+            self.batch_pending = Some((
+                self.batch_uninstall,
+                self.batch_selected_sorted(),
+                summary.clone(),
+            ));
+            self.batch_set_note(format!(
+                "plan ready: {summary}. Press Confirm batch to execute exactly this set; changing picks or mode voids the plan."
+            ));
+        } else {
+            self.batch_pending = None;
+            self.batch_set_note(format!("batch blocked: {summary}. Nothing changed."));
+        }
+    }
+
+    /// Find a Downloads file matching the signed entry
+    /// exactly (regular non-symlink, size, SHA-256).
+    fn batch_find_artifact(&self, entry: &ManifestEntry) -> Option<PathBuf> {
+        let downloads = Self::artifact_downloads_dir()?;
+        let entries = std::fs::read_dir(&downloads).ok()?;
+        for item in entries.flatten().take(512) {
+            let path = item.path();
+            let Ok(md) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if md.file_type().is_symlink() || !md.is_file() || md.len() != entry.size_bytes {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
+                if verify_artifact(&bytes, entry) {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
+    fn batch_resync_from_disk(&mut self) {
+        if let Ok(Some(state)) = load_state(&self.home) {
+            self.state = state;
+            self.persisted = true;
+        }
+        let mut store = Store::new();
+        for (id, version) in &self.state.installed {
+            store.set_installed(id, version.clone());
+        }
+        self.store = store;
+        self.library_audit = None;
+        self.reclaim_armed = false;
+    }
+
+    fn batch_confirm_action(&mut self) {
+        let Some((uninstall, selected, summary)) = self.batch_pending.clone() else {
+            self.batch_set_note(
+                "plan the batch first; confirm executes only a reviewed plan.".into(),
+            );
+            return;
+        };
+        // Re-plan at confirm: mode, picks and plan summary
+        // must be exactly what was armed.
+        let (_, fresh_summary, can_proceed) = self.batch_plan_lines();
+        if uninstall != self.batch_uninstall
+            || selected != self.batch_selected_sorted()
+            || summary != fresh_summary
+            || !can_proceed
+        {
+            self.batch_pending = None;
+            self.batch_set_note(
+                "batch changed since planning; plan again. Nothing changed.".into(),
+            );
+            return;
+        }
+        self.batch_pending = None;
+        if self.batch_demo || self.audit_demo || self.plan_demo || self.rollback_demo {
+            self.batch_set_note(
+                "batch preview only: nothing was installed, removed or persisted.".into(),
+            );
+            return;
+        }
+        if self.state_blocked {
+            self.batch_set_note(
+                "store state file is malformed; refusing batch execution until it is fixed.".into(),
+            );
+            return;
+        }
+        if uninstall {
+            if !self.persisted {
+                self.batch_set_note(
+                    "batch uninstall refused: no persisted store state (preview installed set); nothing removed."
+                        .into(),
+                );
+                return;
+            }
+            let (relations, ranged) = match &self.remote_manifest {
+                Some(manifest) => (
+                    relations_from_manifest(manifest),
+                    ranged_relations_from_manifest(manifest),
+                ),
+                None => (Vec::new(), Vec::new()),
+            };
+            match execute_uninstall_batch(
+                &self.home,
+                &selected,
+                &relations,
+                &ranged,
+                &UninstallPolicy::default(),
+                now_unix(),
+            ) {
+                Ok(report) => {
+                    self.batch_resync_from_disk();
+                    self.batch_selected.clear();
+                    self.batch_set_note(format!(
+                        "batch uninstall done: {}. Reinstall from a verified manifest to undo.",
+                        report.summary()
+                    ));
+                }
+                Err(e) => self.batch_set_note(format!("batch uninstall refused: {e}")),
+            }
+        } else {
+            let Some(manifest) = self.remote_manifest.clone() else {
+                self.batch_set_note(
+                    "batch install refused: no signature-verified manifest loaded.".into(),
+                );
+                return;
+            };
+            // Every needed app needs a verifying Downloads
+            // artifact before the journaled executor runs.
+            let installed: Vec<(String, Version)> = self
+                .state
+                .installed
+                .iter()
+                .map(|(id, v)| (id.clone(), v.clone()))
+                .collect();
+            let full = resolve_install_full(
+                &selected,
+                &relations_from_manifest(&manifest),
+                &ranged_relations_from_manifest(&manifest),
+                &manifest.entries,
+                &installed,
+                &OptionalPolicy::default(),
+            );
+            let mut artifacts: Vec<(String, PathBuf)> = Vec::new();
+            for app in full
+                .plan
+                .ordered
+                .iter()
+                .filter(|a| a.action != ResolveAction::AlreadySatisfied)
+            {
+                let Some(entry) = manifest.entry(&app.app_id) else {
+                    self.batch_set_note(format!(
+                        "batch install refused: no signed entry for {}.",
+                        app.app_id
+                    ));
+                    return;
+                };
+                match self.batch_find_artifact(entry) {
+                    Some(path) => artifacts.push((app.app_id.clone(), path)),
+                    None => {
+                        self.batch_set_note(format!(
+                            "batch install refused: no Downloads artifact matches {} v{} ({} byte(s), SHA-256 vs signed entry); nothing installed.",
+                            app.app_id, entry.version, entry.size_bytes
+                        ));
+                        return;
+                    }
+                }
+            }
+            match execute_install_batch(
+                &self.home,
+                &selected,
+                &manifest,
+                &relations_from_manifest(&manifest),
+                &ranged_relations_from_manifest(&manifest),
+                &OptionalPolicy::default(),
+                &artifacts,
+                now_unix(),
+            ) {
+                Ok(report) => {
+                    self.batch_resync_from_disk();
+                    self.batch_selected.clear();
+                    self.batch_set_note(format!(
+                        "batch install done: {}. Artifacts were verified and staged, never executed.",
+                        report.summary()
+                    ));
+                }
+                Err(e) => self.batch_set_note(format!("batch install refused: {e}")),
+            }
+        }
+    }
+
+    /// Explicit `--view batch` demo fixture: in-memory
+    /// installed set with two picks and an armed plan for
+    /// screenshot QA; confirm refuses, nothing deletes.
+    fn seed_batch_demo(&mut self) {
+        let v = |s: &str| Version::parse(s).unwrap();
+        self.persisted = false;
+        self.state_blocked = false;
+        self.batch_demo = true;
+        self.state
+            .installed
+            .insert("com.crabbyfiles.files".into(), v("0.1.4"));
+        self.state
+            .installed
+            .insert("com.crabbyfiles.mail".into(), v("2.0.0"));
+        self.state
+            .installed
+            .insert("com.crabbyfiles.notes".into(), v("1.2.0"));
+        for (id, version) in self.state.installed.clone() {
+            self.store.set_installed(&id, version);
+        }
+        self.view = View::Library;
+        self.batch_uninstall = true;
+        self.batch_selected = [
+            "com.crabbyfiles.files".to_string(),
+            "com.crabbyfiles.mail".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        self.open_batch_dialog();
+        self.batch_plan_action();
+        self.status =
+            "Demo batch preview (in-memory only): confirm is disabled in preview and nothing is removed"
+                .into();
+    }
+
     fn open_host_dialog(&mut self) {
         self.host_probe = Some(probe_real_host_conditions());
         self.host_dialog = true;
@@ -3975,11 +4661,13 @@ struct Layout {
     detail_action: Option<Rect>,
     detail_uninstall: Option<Rect>,
     detail_artifact: Option<Rect>,
+    detail_wishlist: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
     host_btn: Option<Rect>,
     audit_btn: Option<Rect>,
+    batch_btn: Option<Rect>,
     verify_btn: Option<Rect>,
     reclaim_btn: Option<Rect>,
 }
@@ -4022,11 +4710,13 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_action = None;
     let mut detail_uninstall = None;
     let mut detail_artifact = None;
+    let mut detail_wishlist = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
     let mut host_btn = None;
     let mut audit_btn = None;
+    let mut batch_btn = None;
     let mut verify_btn = None;
     let mut reclaim_btn = None;
     let mut scroll_up = None;
@@ -4039,6 +4729,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_action = Some(Rect::new(cx + 128.0, top_h() + 158.0, 168.0, 38.0));
         detail_uninstall = Some(Rect::new(cx + 308.0, top_h() + 158.0, 128.0, 38.0));
         detail_artifact = Some(Rect::new(cx + 448.0, top_h() + 158.0, 176.0, 38.0));
+        detail_wishlist = Some(Rect::new(cx + 640.0, top_h() + 158.0, 150.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -4073,9 +4764,11 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
             channel_btn = Some(Rect::new(cx + cw - 332.0, top_h() + 12.0, 170.0, 34.0));
             host_btn = Some(Rect::new(cx + cw - 474.0, top_h() + 12.0, 130.0, 34.0));
             updates_btn = Some(Rect::new(cx + cw - 606.0, top_h() + 12.0, 120.0, 34.0));
+            batch_btn = Some(Rect::new(cx + cw - 738.0, top_h() + 12.0, 120.0, 34.0));
         }
         if app.view == View::Library {
             audit_btn = Some(Rect::new(cx + cw - 522.0, top_h() + 12.0, 150.0, 34.0));
+            batch_btn = Some(Rect::new(cx + cw - 684.0, top_h() + 12.0, 150.0, 34.0));
             verify_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
             reclaim_btn = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
         }
@@ -4111,11 +4804,13 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_action,
         detail_uninstall,
         detail_artifact,
+        detail_wishlist,
         check_updates,
         updates_btn,
         channel_btn,
         host_btn,
         audit_btn,
+        batch_btn,
         verify_btn,
         reclaim_btn,
     }
@@ -4386,6 +5081,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.artifact_dialog {
         draw_artifact_dialog(app, text, &mut p, w, h);
+    }
+    if app.batch_dialog {
+        draw_batch_dialog(app, text, &mut p, w, h);
+    }
+    if app.wishlist_dialog {
+        draw_wishlist_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -4704,6 +5405,218 @@ fn draw_library_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     };
     draw_button(p, text, app, reclaim, &reclaim_label, app.reclaim_armed);
     draw_button(p, text, app, close, app.t("host_close"), false);
+}
+
+fn batch_dialog_rect(_app: &App, w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(760.0);
+    let dh = 580.0f32.min(h - 60.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn batch_row_rect(d: Rect, i: usize) -> Rect {
+    Rect::new(
+        d.x() + 24.0,
+        d.y() + 150.0 + i as f32 * 34.0,
+        d.width() - 48.0,
+        30.0,
+    )
+}
+fn batch_button_rects(d: Rect) -> [Rect; 4] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 190.0, 36.0),
+        Rect::new(d.x() + 226.0, y, 140.0, 36.0),
+        Rect::new(d.x() + 378.0, y, 160.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
+fn draw_wishlist_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = batch_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t("wishlist_title"),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 72.0;
+    for wrapped in text.wrap(app.t("wishlist_note"), 12.5, d.width() - 48.0, 3) {
+        text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text_muted);
+        ly += 19.0;
+    }
+    let candidates = app.wishlist_candidates();
+    for (i, (id, label)) in candidates.iter().take(8).enumerate() {
+        let rect = batch_row_rect(d, i);
+        let wished = app.wishlist.contains(id);
+        draw_button(
+            p,
+            text,
+            app,
+            rect,
+            &format!("{} {label}", if wished { "[x]" } else { "[ ]" }),
+            wished,
+        );
+    }
+    if candidates.len() > 8 {
+        text.draw(
+            p,
+            &format!("... and {} more (first 8 shown)", candidates.len() - 8),
+            d.x() + 24.0,
+            d.y() + 150.0 + 8.0 * 34.0 + 16.0,
+            12.0,
+            theme.text_muted,
+        );
+    }
+    let mut ly = d.y() + 466.0;
+    for line in app.wishlist_lines().iter().skip(1).take(4) {
+        if ly > d.bottom() - 70.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 12.0, d.width() - 48.0, 2) {
+            if ly > d.bottom() - 70.0 {
+                break;
+            }
+            text.draw(p, &wrapped, d.x() + 24.0, ly, 12.0, theme.text);
+            ly += 17.0;
+        }
+    }
+    let rects = batch_button_rects(d);
+    draw_button(
+        p,
+        text,
+        app,
+        rects[0],
+        &app.t("wishlist_collection")
+            .replace("{name}", &app.wishlist_collection),
+        false,
+    );
+    draw_button(p, text, app, rects[3], app.t("host_close"), false);
+}
+
+fn draw_batch_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = batch_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t("batch_title"),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 72.0;
+    for wrapped in text.wrap(app.t("batch_note"), 12.5, d.width() - 48.0, 3) {
+        text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text_muted);
+        ly += 19.0;
+    }
+    let candidates = app.batch_candidates();
+    if candidates.is_empty() {
+        text.draw(
+            p,
+            app.t("batch_none"),
+            d.x() + 24.0,
+            d.y() + 170.0,
+            13.0,
+            theme.text,
+        );
+    }
+    for (i, (id, label)) in candidates.iter().take(8).enumerate() {
+        let rect = batch_row_rect(d, i);
+        let picked = app.batch_selected.contains(id);
+        draw_button(
+            p,
+            text,
+            app,
+            rect,
+            &format!("{} {label}", if picked { "[x]" } else { "[ ]" }),
+            picked,
+        );
+    }
+    if candidates.len() > 8 {
+        text.draw(
+            p,
+            &format!("... and {} more (first 8 shown)", candidates.len() - 8),
+            d.x() + 24.0,
+            d.y() + 150.0 + 8.0 * 34.0 + 16.0,
+            12.0,
+            theme.text_muted,
+        );
+    }
+    let mut ly = d.y() + 466.0;
+    for line in app.batch_lines().iter().skip(1).take(4) {
+        if ly > d.bottom() - 70.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 12.0, d.width() - 48.0, 2) {
+            if ly > d.bottom() - 70.0 {
+                break;
+            }
+            text.draw(p, &wrapped, d.x() + 24.0, ly, 12.0, theme.text);
+            ly += 17.0;
+        }
+    }
+    let rects = batch_button_rects(d);
+    let labels = [
+        if app.batch_uninstall {
+            app.t("batch_mode_uninstall")
+        } else {
+            app.t("batch_mode_install")
+        },
+        app.t("batch_plan"),
+        app.t("batch_confirm"),
+        app.t("host_close"),
+    ];
+    for (i, rect) in rects.iter().enumerate() {
+        draw_button(
+            p,
+            text,
+            app,
+            *rect,
+            labels[i],
+            i == 2 && app.batch_pending.is_some(),
+        );
+    }
 }
 
 fn host_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
@@ -5202,6 +6115,9 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
     if let Some(btn) = lay.audit_btn {
         draw_button(p, text, app, btn, app.t("library_detail_open"), false);
     }
+    if let Some(btn) = lay.batch_btn {
+        draw_button(p, text, app, btn, app.t("batch_open"), false);
+    }
     if let Some(btn) = lay.verify_btn {
         draw_button(p, text, app, btn, app.t("verify_library"), true);
     }
@@ -5489,6 +6405,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_artifact {
         draw_button(p, text, app, btn, app.t("artifact_open"), false);
     }
+    if let Some(btn) = lay.detail_wishlist {
+        draw_button(p, text, app, btn, app.t("wishlist_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -5711,12 +6630,17 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
   crabby-store --import-state <file> [--policy replace|merge-newer|policy-only]
                [--apply] [--home <dir>]  (preview unless --apply)
+  crabby-store --wishlist [--home <dir>]
+               (Leap-32 local wishlist grouped by collection;
+               read-only, transmits nothing)
+  crabby-store --wishlist-toggle <app-id> [--collection <name>]
+               [--home <dir>]  (wish/unwish locally)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -7046,6 +7970,33 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--wishlist") || has("--wishlist-toggle") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut wishlist = load_wishlist(&home)?.unwrap_or_default();
+            if let Some(app_id) = arg_value(args, "--wishlist-toggle") {
+                if builtin_catalog().get(app_id).is_none() {
+                    return Err(format!("{app_id:?} is not in the catalog"));
+                }
+                let collection = arg_value(args, "--collection").unwrap_or(DEFAULT_COLLECTION);
+                let wished = wishlist.toggle(app_id, collection)?;
+                save_wishlist(&home, &wishlist)?;
+                println!(
+                    "{app_id} {} {collection} (local only)",
+                    if wished { "wished in" } else { "removed from" }
+                );
+            }
+            if wishlist.entries.is_empty() {
+                println!("wishlist: empty (local only; nothing transmitted)");
+            } else {
+                for (collection, apps) in wishlist.collections() {
+                    println!("{collection}: {}", apps.join(", "));
+                }
+                println!("wishlist: {} (local only)", wishlist.summary());
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -7599,6 +8550,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--install-batch-execute",
         "--recover-install-batch",
         "--history",
+        "--wishlist",
+        "--wishlist-toggle",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -7676,6 +8629,8 @@ fn main() {
                     Some("artifact") => View::Detail,
                     Some("updates-plan") => View::Updates,
                     Some("library-detail") => View::Library,
+                    Some("batch") => View::Library,
+                    Some("wishlist") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -7829,6 +8784,16 @@ fn main() {
         app.seed_audit_demo();
         app.open_library_dialog();
         app.reclaim_armed = true;
+    }
+    if args.iter().any(|a| a == "wishlist") {
+        // Labeled demo fixture with the wishlist dialog up;
+        // toggles refuse, nothing persists.
+        app.seed_wishlist_demo();
+    }
+    if args.iter().any(|a| a == "batch") {
+        // Labeled demo fixture with the batch dialog up and
+        // a plan armed; confirm refuses, nothing deletes.
+        app.seed_batch_demo();
     }
     if args.iter().any(|a| a == "rollback") {
         // Labeled demo fixture only; execution refuses and
@@ -9506,6 +10471,76 @@ mod gui_wiring_tests {
         app.activate("library-close");
         assert!(!app.library_dialog);
         assert!(!app.reclaim_armed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[test]
+    fn leap32_wishlist_dialog_demo_refusal_and_persistence() {
+        let (mut app, dir) = a11y_app("leap32-wishlist");
+        app.seed_wishlist_demo();
+        assert!(app.wishlist_dialog);
+        assert_eq!(app.wishlist.entries.len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"wishlist-dialog"), "{ids:?}");
+        assert!(ids.contains(&"wishlist-collection"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        // Demo toggle refuses and persists nothing.
+        app.activate("wishlist-toggle:com.crabbyfiles.notes");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!wishlist_path(&dir).exists());
+        // Collection cycling is pure UI state.
+        app.activate("wishlist-collection");
+        assert_eq!(app.wishlist_collection, "Work");
+        app.activate("wishlist-close");
+        assert!(!app.wishlist_dialog);
+        // Real toggle persists to the store home and reloads.
+        app.wishlist_demo = false;
+        app.wishlist = Wishlist::default();
+        app.wishlist_toggle_gui("com.crabbyfiles.notes");
+        assert!(app.status.contains("wished in Work"), "{}", app.status);
+        let loaded = load_wishlist(&dir).unwrap().unwrap();
+        assert_eq!(
+            loaded
+                .entries
+                .get("com.crabbyfiles.notes")
+                .map(String::as_str),
+            Some("Work")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap32_batch_dialog_plan_confirm_demo_refusal() {
+        let (mut app, dir) = a11y_app("leap32-batch");
+        app.seed_batch_demo();
+        assert!(app.batch_dialog);
+        assert!(app.batch_pending.is_some(), "{}", app.batch_note);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"batch-dialog"), "{ids:?}");
+        assert!(ids.contains(&"batch-confirm"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        // Changing a pick voids the armed plan.
+        app.activate("batch-pick:com.crabbyfiles.notes");
+        assert!(app.batch_pending.is_none());
+        app.activate("batch-plan");
+        assert!(app.batch_pending.is_some(), "{}", app.batch_note);
+        // Demo confirm refuses and removes nothing.
+        app.activate("batch-confirm");
+        assert!(
+            app.batch_note.contains("preview only"),
+            "{}",
+            app.batch_note
+        );
+        assert_eq!(app.state.installed.len(), 3);
+        // Mode toggle clears picks and plan.
+        app.activate("batch-mode");
+        assert!(!app.batch_uninstall);
+        assert!(app.batch_selected.is_empty());
+        app.activate("batch-close");
+        assert!(!app.batch_dialog);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

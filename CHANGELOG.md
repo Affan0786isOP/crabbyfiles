@@ -7,6 +7,36 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-32 (2026-12-19)
+- **Store batch install/uninstall GUI + bus**: Batch dialog
+  (Updates/Library) with mode toggle, pick list, whole-batch
+  plan and two-step Plan -> Confirm bound to mode + picks +
+  plan summary; install executes the journaled on-disk batch
+  from Downloads artifacts verified size/SHA-256 against the
+  signed entry, uninstall executes the journaled on-disk
+  batch, demo/preview/malformed state refuse. Six facade
+  batch verbs registered on the bus (destructive,
+  confirmation-gated, approver plan names apps/artifacts).
+- **Store wishlist / collections**: local-only wished apps
+  grouped by collection (strict atomic 0600 persistence,
+  symlink/corrupt refused), Detail > Wishlist dialog
+  en/es/fr/de, CLI `--wishlist` / `--wishlist-toggle`, bus
+  `store.wishlist_list` + `store.wishlist_toggle`. Wishing
+  downloads, installs and transmits nothing; no account or
+  sharing backend.
+- **Backup local-time due + orchestrated tick bus**:
+  `assess_job_local` stated-zone due assessment incl. DST
+  gap shift (CLI `--tz-due`, bus `backup.local_due`, service
+  dialog zone cycling en/es/fr/de) and bus registration for
+  `backup.run_orchestrated_tick` with optional fingerprint
+  binding. Daemon tick still assesses on the UTC template.
+- **Office pivot materialise verb**:
+  `office.sheets_pivot_materialise` writes pivot values into
+  an empty target rectangle (non-empty/overlapping target
+  refuses whole, 1M-cell cap); materialised values, not a
+  live pivotTable part. Agent catalog 767 -> 778 measured;
+  gallery 2199 -> 2211.
+
 ### Explorer network + archive-open worker jobs (2026-12-18)
 - **Network locations no longer block the window**: connect,
   browse, download (single + recursive), paste-upload, delete,

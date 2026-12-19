@@ -4505,11 +4505,25 @@ impl SemanticApp for OfficeApp {
             desc_sensitive(
                 "office",
                 "sheets_pivot",
-                "Pivot builder read over a sheet rectangle from a spec (rows:Region values:sum:Sales): summary + bounded CSV; materialising stays a host/GUI action, mutates nothing (sensitive: document content, explicit grant)",
+                "Pivot builder read over a sheet rectangle from a spec (rows:Region values:sum:Sales): summary + bounded CSV; mutates nothing; sheets_pivot_materialise writes values (sensitive: document content, explicit grant)",
                 schema(&[
                     ("sheet", "integer", true),
                     ("range", "string", true),
                     ("spec", "string", true),
+                ]),
+            ),
+            desc(
+                "office",
+                "sheets_pivot_materialise",
+                "Materialise a pivot over a sheet rectangle into an empty target rectangle (target_sheet + anchor; non-empty or source-overlapping target refuses whole; values, not a live pivotTable; in-process state, not bus-undoable)",
+                true,
+                true,
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("range", "string", true),
+                    ("spec", "string", true),
+                    ("target_sheet", "integer", true),
+                    ("anchor", "string", true),
                 ]),
             ),
             desc(
@@ -4683,6 +4697,13 @@ impl SemanticApp for OfficeApp {
                 sheet: idx("sheet")?,
                 range: arg_str(args, "range")?.to_string(),
                 spec: arg_str(args, "spec")?.to_string(),
+            },
+            "sheets_pivot_materialise" => A::SheetPivotMaterialise {
+                sheet: idx("sheet")?,
+                range: arg_str(args, "range")?.to_string(),
+                spec: arg_str(args, "spec")?.to_string(),
+                target_sheet: idx("target_sheet")?,
+                anchor: arg_str(args, "anchor")?.to_string(),
             },
             "slides_replace_all" => A::SlidesReplaceAll {
                 needle: arg_str(args, "needle")?.to_string(),
@@ -5611,11 +5632,26 @@ mod catalog_pin_tests {
             "backup.local_next_runs",
             "store.library_audit",
             "store.reclaim_library",
+            // Leap-32 BOS (767 measured on chief/bos-next16
+            // base 4b77e9c1 + 11 = 778): office pivot
+            // materialise x1, backup local-due/tick x2,
+            // store batch x6 + wishlist x2.
+            "office.sheets_pivot_materialise",
+            "backup.local_due",
+            "backup.run_orchestrated_tick",
+            "store.install_batch",
+            "store.uninstall_batch",
+            "store.install_batch_on_disk",
+            "store.uninstall_batch_on_disk",
+            "store.recover_install_batch_on_disk",
+            "store.recover_uninstalls_on_disk",
+            "store.wishlist_list",
+            "store.wishlist_toggle",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 767; // Leap-31: 755 measured on chief/bos-next15 base dadfb984 + 12 BOS verbs (office x6, backup x4, store x2); Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 778; // Leap-32: 767 measured on chief/bos-next16 base 4b77e9c1 + 11 BOS verbs (office x1, backup x2, store batch x6 + wishlist x2); Leap-31: 755 measured on chief/bos-next15 base dadfb984 + 12 BOS verbs (office x6, backup x4, store x2); Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
 }

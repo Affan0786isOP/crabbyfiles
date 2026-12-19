@@ -455,6 +455,76 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Wishlist / collections (Leap-32): local-only wished
+    /// apps grouped by collection, persisted in the store
+    /// home. Read is sensitive (names user picks); toggle is
+    /// control + confirmation. Wishing downloads, installs
+    /// and transmits nothing; no account/sharing backend.
+    pub fn wishlist_list(&mut self, now: i64) -> Result<Vec<(String, Vec<String>)>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "wishlist_list",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("wishlist_list", now)?;
+        let wishlist = crate::wishlist::load_wishlist(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "wishlist_list",
+            wishlist.summary(),
+            true,
+            "read-only; nothing transmitted",
+        );
+        Ok(wishlist.collections())
+    }
+
+    pub fn wishlist_toggle(
+        &mut self,
+        app_id: &str,
+        collection: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(bool, String), String> {
+        self.gate("wishlist_toggle", confirmed, now)?;
+        if self.catalog.get(app_id).is_none() {
+            let detail = format!("refused: {app_id:?} is not in the catalog");
+            self.log(
+                now,
+                "wishlist_toggle",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(detail);
+        }
+        let (home, _) = self.library_state("wishlist_toggle", now)?;
+        let mut wishlist = crate::wishlist::load_wishlist(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let wished = wishlist.toggle(app_id, collection)?;
+        crate::wishlist::save_wishlist(&home, &wishlist)
+            .map_err(|e| format!("could not save wishlist: {e}"))?;
+        let summary = wishlist.summary();
+        self.log(
+            now,
+            "wishlist_toggle",
+            format!(
+                "{app_id} {} collection {collection:?}; {summary}",
+                if wished { "wished in" } else { "removed from" }
+            ),
+            true,
+            "toggle again to undo; nothing downloaded or installed",
+        );
+        Ok((wished, summary))
+    }
+
     /// Re-read persisted installed state into the in-memory
     /// state machine after an on-disk verb: disk is the truth
     /// once the journaled executor has run. Transient states
@@ -1920,6 +1990,24 @@ impl AgentApi {
             mk(
                 "reclaim_library",
                 "Remove superseded/orphan/redundant/unusable artifacts only (re-audited; current install, unknown files and symlinks kept; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "wishlist_list",
+                "Local wishlist grouped by collection; read-only, transmits nothing (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "wishlist_toggle",
+                "Wish/unwish a catalog app in a named collection, persisted locally; downloads and installs nothing (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

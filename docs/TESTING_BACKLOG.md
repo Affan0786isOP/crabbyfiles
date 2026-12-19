@@ -2340,6 +2340,46 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-32 batch/wishlist/local-due/pivot (2026-12-19, chief/bos-next17)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 270 lib + 20 bin passed;
+      crabby-office 230 lib + 3 bin passed; crabby-store
+      199 lib + 32 bin passed; crabby-agent catalog pin
+      778 measured (767 base + 11 Leap-32 verbs).
+      Light/Dark/Glass renders visually read: store-batch,
+      store-wishlist, backup-service-local-due,
+      office-pivot-materialise trios (wishlist/batch line
+      overlap and zone-button truncation fixed and
+      recaptured); gallery recount exact: header == refs
+      == disk == 2211 (Backup 72, Office 81, Store 60;
+      TOC lines for those three sections updated).
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      11 Leap-32 BOS verbs are present on both sides
+- [ ] Store batch GUI/bus + wishlist: production signed
+      manifest/server and signing, real Downloads artifacts
+      and installed set on Windows/macOS, batch under
+      concurrent install/journal recovery on real
+      filesystems; live-host bus grant/confirmation for the
+      six batch verbs + wishlist_toggle; real pointer/
+      screen reader/high-DPI, native-speaker review of
+      es/fr/de strings
+- [ ] Backup local due + orchestrated tick bus: stated-zone
+      daemon tick (still UTC template), real jobs file and
+      backup targets/restores on Windows/macOS/Linux,
+      DST transitions on real hosts; live-host bus grant
+      for backup.local_due / run_orchestrated_tick; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Office pivot materialise: XLSX/ODS pivotTable parts,
+      real Excel/LibreOffice interop of materialised
+      values, live-host bus grant/confirmation; real
+      pointer/screen reader/high-DPI
+
 ## Backup + Office + Store Leap-31 rules/service/library (2026-12-19, chief/bos-next16)
 - [x] Offline evidence (2026-12-19, cargo --offline -j1,
       debuginfo=0): crabby-backup 269 lib + 20 bin passed;

@@ -374,7 +374,8 @@ external dependencies, no telemetry):
   source edits), a Data-ribbon Pivot prompt in the window
   (Light/Dark/Glass), and a read-only agent verb
   `sheets.pivot` returning summary + CSV. Still owed:
-  XLSX/ODS pivotTable parts and an agent materialise verb;
+  XLSX/ODS pivotTable parts (agent materialise verb
+  landed Leap-32, below);
   calculated fields are a
   single value field (no extra calculated columns beside a
   plain aggregate, no calculated items), and date grouping
@@ -651,6 +652,20 @@ external dependencies, no telemetry):
   specs refuse on the agent surface (no clock there; an
   explicit `@YYYY-MM-DD` anchor is required), and DV apply
   counts existing invalid cells without fixing them.
+
+- **Leap-32 pivot materialise agent/bus verb**:
+  `office.sheets_pivot_materialise` (write,
+  confirmation-gated, audited) builds the pivot with the
+  same range/spec spellings as the `sheets.pivot` read
+  verb and writes its values into an empty target
+  rectangle (`target_sheet` + `anchor`; the agent models
+  are a fixed sheet slice, so no new tab is created on
+  this surface — the GUI builder still opens a fresh
+  Pivot tab). A non-empty or source-overlapping target
+  refuses whole, the source sheet is never modified, the
+  range is capped at 1M cells, and the result is
+  materialised values, not a live pivotTable part
+  (XLSX/ODS pivotTable parts remain owed).
 
 What does **not** exist — no compatibility is claimed:
 

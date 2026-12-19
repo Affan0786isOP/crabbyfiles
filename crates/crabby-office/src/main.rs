@@ -724,6 +724,39 @@ fn main() {
         app.begin_rules();
         app.delete_selected_rule();
     }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("pivot-materialise") {
+        // Screenshot QA (Leap-32): pivot materialised into a
+        // fresh Pivot sheet tab from a Region/Quarter/Sales
+        // table; values only, source sheet unchanged.
+        app.mode = AppMode::Sheets;
+        app.ribbon_tab = 4;
+        let at = crabby_office::sheet::CellAddr::new;
+        for (col, row, value) in [
+            (0, 20, "Region"),
+            (1, 20, "Quarter"),
+            (2, 20, "Sales"),
+            (0, 21, "East"),
+            (1, 21, "Q1"),
+            (2, 21, "100"),
+            (0, 22, "West"),
+            (1, 22, "Q1"),
+            (2, 22, "40"),
+            (0, 23, "East"),
+            (1, 23, "Q2"),
+            (2, 23, "50"),
+            (0, 24, "West"),
+            (1, 24, "Q2"),
+            (2, 24, "60"),
+        ] {
+            app.sheet.set(at(col, row), value);
+        }
+        app.pivot_prompt = Some((
+            at(0, 20),
+            at(2, 24),
+            "rows:Region cols:Quarter values:sum:Sales".into(),
+        ));
+        app.confirm_pivot();
+    }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");
         app.activate("act:new");

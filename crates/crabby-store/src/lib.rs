@@ -116,6 +116,11 @@ pub use entitlement::{
     MAX_AUDIT_ENTRIES, MAX_CHANNEL_OFFERS, MAX_ENTITLEMENT_BATCH,
 };
 pub mod library;
+pub mod wishlist;
+pub use wishlist::{
+    load_wishlist, save_wishlist, valid_collection, wishlist_path, Wishlist, DEFAULT_COLLECTION,
+    MAX_WISHLIST_ENTRIES, WISHLIST_FILE,
+};
 pub mod offline_bundle;
 pub use offline_bundle::{
     plan_offline_bundle, plan_offline_bundle_ranged, verify_bundle_contents, BundleBlocker,

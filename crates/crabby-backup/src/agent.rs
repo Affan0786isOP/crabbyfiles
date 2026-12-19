@@ -868,6 +868,50 @@ impl AgentApi {
         Ok(out)
     }
 
+    /// Local-time due assessment per job in a stated zone
+    /// (Leap-32): the UTC daemon assessment mirrored over
+    /// local wall-clock occurrences, from real history last
+    /// successes. Read-only; runs nothing, and the daemon
+    /// tick itself still assesses on the UTC template.
+    pub fn local_due(
+        &mut self,
+        zone: &str,
+        grace_secs: u64,
+        now: i64,
+    ) -> Result<Vec<crate::DueAssessment>, String> {
+        self.read_gate("local_due", now)?;
+        let zone = crate::service::TimeZone::parse(zone).map_err(|e| e.to_string())?;
+        let now_u = now.max(0) as u64;
+        let out: Vec<crate::DueAssessment> = self
+            .jobs
+            .iter()
+            .take(MAX_AGENT_LIST)
+            .map(|job| {
+                let history = load_history(&job.job_dir());
+                let last = last_success_from_history(&history, &job.id);
+                crate::service::assess_job_local(job, last, zone, now_u, grace_secs)
+            })
+            .collect();
+        self.log(
+            now,
+            "local_due",
+            format!(
+                "{} job(s) in {} ({} due/overdue/never-run)",
+                out.len(),
+                zone.label(),
+                out.iter()
+                    .filter(|a| matches!(
+                        a.state,
+                        crate::DueState::Due | crate::DueState::Overdue | crate::DueState::NeverRun
+                    ))
+                    .count()
+            ),
+            true,
+            "assessment only; nothing ran",
+        );
+        Ok(out)
+    }
+
     /// Manifest-deep diff of two snapshots of one job (Verify is
     /// the re-hash check). Read-only; audited.
     pub fn compare(
@@ -2567,6 +2611,13 @@ impl AgentApi {
             mk(
                 "local_next_runs",
                 "Next local-time run per job in a stated zone (fixed offset or US/EU DST rules); jobs file stays UTC",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "local_due",
+                "Due assessment per job with schedules read as local wall-clock in a stated zone (missed count, next run; assessment only, daemon tick stays UTC)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),

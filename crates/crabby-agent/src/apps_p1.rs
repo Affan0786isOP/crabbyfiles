@@ -420,7 +420,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // fingerprint, service-plan paths/steps and
                 // local schedule rows are job/path metadata.
                 | "verify_signatures" | "rotation_plan" | "service_plan"
-                | "local_next_runs"
+                | "local_next_runs" | "local_due"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -430,6 +430,8 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-31: library findings name installed
                 // app ids/versions and on-disk state.
                 | "library_audit"
+                // Leap-32: wishlist names user-picked apps.
+                | "wishlist_list"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10298,6 +10300,22 @@ impl SemanticApp for BackupApp {
                     ],
                 ),
                 verb("local_next_runs", false, &[("zone", "string", true)]),
+                // Leap-32: local due assessment (sensitive
+                // read) + the orchestrated tick itself, the
+                // last facade verb without a bus row.
+                verb(
+                    "local_due",
+                    false,
+                    &[("zone", "string", true), ("grace_secs", "integer", false)],
+                ),
+                destructive(
+                    "run_orchestrated_tick",
+                    &[
+                        ("max_parallel", "integer", false),
+                        ("run_dependents", "boolean", false),
+                        ("expected_fingerprint", "string", false),
+                    ],
+                ),
                 verb(
                     "orchestration_plan",
                     false,
@@ -10611,6 +10629,40 @@ impl SemanticApp for BackupApp {
                 ),
                 None => "Shared-store GC: no pending plan (execute will refuse)".to_string(),
             },
+            "run_orchestrated_tick" => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
+                policy.now_unix = now.max(0) as u64;
+                if let Some(n) = opt_u64(args, "max_parallel") {
+                    policy.max_parallel = (n as usize).clamp(1, 64);
+                }
+                if opt_bool(args, "run_dependents", false) {
+                    policy.failure_policy =
+                        crabby_backup::orchestration::FailurePolicy::RunDependents;
+                }
+                match self.api.orchestration_plan(&policy, now) {
+                    Ok(plan) => format!(
+                        "Run one orchestrated backup tick: {} due job(s) in {} wave(s) [{}], {} deferred, fingerprint {}; snapshots are additive, retention/GC never run{}",
+                        plan.planned_count(),
+                        plan.waves.len(),
+                        plan.waves
+                            .iter()
+                            .flat_map(|w| w.jobs.iter().map(|j| j.job_id.clone()))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        plan.deferred.len(),
+                        plan.fingerprint(),
+                        match opt_str(args, "expected_fingerprint") {
+                            Some(fp) => format!("; bound to expected fingerprint {fp}"),
+                            None => String::new(),
+                        }
+                    ),
+                    Err(e) => format!("Run one orchestrated backup tick (will refuse: {e})"),
+                }
+            }
             other => format!("backup.{other}"),
         })
     }
@@ -12022,6 +12074,96 @@ impl SemanticApp for BackupApp {
                     ),
                 ]))
             }
+            "local_due" => {
+                let zone = arg_str(args, "zone")?;
+                let grace = opt_u64(args, "grace_secs").unwrap_or(3600);
+                let rows = self.api.local_due(zone, grace, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("zone", Json::s(zone)),
+                    ("grace_secs", Json::Num(grace as f64)),
+                    (
+                        "jobs",
+                        Json::Arr(
+                            rows.iter()
+                                .map(|a| {
+                                    Json::obj(vec![
+                                        ("job_id", Json::s(&a.job_id)),
+                                        ("state", Json::s(format!("{:?}", a.state))),
+                                        ("label", Json::s(a.label())),
+                                        (
+                                            "missed_occurrences",
+                                            Json::Num(a.missed_occurrences as f64),
+                                        ),
+                                        (
+                                            "missed_count_capped",
+                                            Json::Bool(a.missed_count_capped),
+                                        ),
+                                        (
+                                            "latest_missed_unix",
+                                            a.latest_missed_unix
+                                                .map(|n| Json::Num(n as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "next_run_unix",
+                                            a.next_run_unix
+                                                .map(|n| Json::Num(n as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        ("overdue_secs", Json::Num(a.overdue_secs as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("stated-zone local due assessment from real history; runs nothing, daemon tick stays UTC"),
+                    ),
+                ]))
+            }
+            "run_orchestrated_tick" => {
+                let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
+                policy.now_unix = now.max(0) as u64;
+                if let Some(n) = opt_u64(args, "max_parallel") {
+                    policy.max_parallel = (n as usize).clamp(1, 64);
+                }
+                if opt_bool(args, "run_dependents", false) {
+                    policy.failure_policy =
+                        crabby_backup::orchestration::FailurePolicy::RunDependents;
+                }
+                // Optional fingerprint binding: the plan the
+                // approver saw must still be the plan that
+                // runs; a changed due set refuses whole.
+                if let Some(expected) = opt_str(args, "expected_fingerprint") {
+                    let plan = self
+                        .api
+                        .orchestration_plan(&policy, now)
+                        .map_err(classify)?;
+                    if plan.fingerprint() != expected {
+                        return Err(BusError::Failed {
+                            reason: format!(
+                                "orchestration plan changed since approval (fingerprint {} != expected {expected}); nothing ran",
+                                plan.fingerprint()
+                            ),
+                        });
+                    }
+                }
+                let tick = self
+                    .api
+                    .run_orchestrated_tick(&policy, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("ran", Json::Num(tick.ran() as f64)),
+                        ("failed", Json::Num(tick.failed() as f64)),
+                        ("deferred", Json::Num(tick.deferred() as f64)),
+                        ("fingerprint", Json::s(tick.plan.fingerprint())),
+                        ("report", Json::s(tick.report_text())),
+                    ]),
+                    "snapshots are additive; retention/GC are separate plan-first verbs",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -12868,6 +13010,47 @@ fn channel_offer_json(offer: &crabby_store::ChannelOffer) -> Json {
     ])
 }
 
+/// Parse batch artifact arguments: array of
+/// `app_id=/absolute/path` strings. Paths must be absolute
+/// (allowlisted form; the facade re-verifies size/SHA-256
+/// against the signed manifest before anything installs,
+/// and on-disk executors refuse symlinks). Bounded count.
+fn batch_artifacts_arg(args: &Json) -> Result<Vec<(String, PathBuf)>, BusError> {
+    let rows = match args.get("artifacts") {
+        None => return Ok(Vec::new()),
+        Some(_) => str_arr(args, "artifacts")?,
+    };
+    if rows.len() > 256 {
+        return Err(BusError::InvalidInput {
+            reason: "artifacts over the 256-app agent limit".into(),
+        });
+    }
+    let mut out = Vec::new();
+    for row in rows {
+        let (app_id, path) = row.split_once('=').ok_or_else(|| BusError::InvalidInput {
+            reason: format!("artifact {row:?} needs app_id=/absolute/path form"),
+        })?;
+        let path = PathBuf::from(path);
+        if app_id.is_empty() || !path.is_absolute() {
+            return Err(BusError::InvalidInput {
+                reason: format!("artifact {row:?} needs a non-empty app_id and an absolute path"),
+            });
+        }
+        out.push((app_id.to_string(), path));
+    }
+    Ok(out)
+}
+
+fn batch_requested_arg(args: &Json) -> Result<Vec<String>, BusError> {
+    let requested = str_arr(args, "requested")?;
+    if requested.is_empty() || requested.len() > 256 {
+        return Err(BusError::InvalidInput {
+            reason: "requested needs 1..=256 app ids".into(),
+        });
+    }
+    Ok(requested)
+}
+
 pub struct StoreApp {
     api: crabby_store::agent::AgentApi,
 }
@@ -12885,6 +13068,12 @@ impl StoreApp {
                 },
             ),
         }
+    }
+    /// Host opt-in for the on-disk batch/library verbs
+    /// (Leap-32): without a home they refuse honestly.
+    pub fn with_store_home(mut self, home: PathBuf) -> StoreApp {
+        self.api = self.api.with_store_home(home);
+        self
     }
     fn catalog(&self) -> Vec<(String, String, bool, bool, String)> {
         self.api
@@ -13095,6 +13284,54 @@ impl SemanticApp for StoreApp {
                     "reclaim_library",
                     &[("expected_reclaimable_bytes", "integer", false)],
                 ),
+                // Leap-32 wishlist / collections (local only).
+                verb("wishlist_list", false, &[]),
+                destructive(
+                    "wishlist_toggle",
+                    &[("app_id", "string", true), ("collection", "string", false)],
+                ),
+                // Leap-32 batch bus registration: the six
+                // facade batch verbs. Artifacts are
+                // app_id=/absolute/path file references,
+                // re-verified against the signed manifest;
+                // on-disk verbs refuse honestly until a host
+                // configures a store home.
+                destructive(
+                    "install_batch",
+                    &[
+                        ("requested", "array", true),
+                        ("artifacts", "array", true),
+                        ("relations", "array", false),
+                    ],
+                ),
+                destructive(
+                    "uninstall_batch",
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("cascade_dependents", "boolean", false),
+                        ("remove_orphans", "boolean", false),
+                    ],
+                ),
+                destructive(
+                    "install_batch_on_disk",
+                    &[
+                        ("requested", "array", true),
+                        ("artifacts", "array", true),
+                        ("relations", "array", false),
+                    ],
+                ),
+                destructive(
+                    "uninstall_batch_on_disk",
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("cascade_dependents", "boolean", false),
+                        ("remove_orphans", "boolean", false),
+                    ],
+                ),
+                destructive("recover_install_batch_on_disk", &[]),
+                destructive("recover_uninstalls_on_disk", &[]),
                 destructive("load_manifest", &[("path", "string", true)]),
                 destructive(
                     "install",
@@ -13168,6 +13405,51 @@ impl SemanticApp for StoreApp {
                     ),
                     Err(e) => format!("Reclaim library space (will refuse: {e})"),
                 }
+            }
+            "wishlist_toggle" => {
+                let app_id = arg_str(args, "app_id").unwrap_or("?");
+                let collection = opt_str(args, "collection").unwrap_or("Later");
+                format!(
+                    "Wish/unwish {app_id} in collection {collection:?} in the local store wishlist (persisted in the store home; downloads, installs and transmits nothing)"
+                )
+            }
+            "install_batch" | "install_batch_on_disk" => {
+                let requested = batch_requested_arg(args).unwrap_or_default();
+                let artifacts = batch_artifacts_arg(args).unwrap_or_default();
+                format!(
+                    "Batch install [{}] from artifact file(s) [{}]{}; whole batch preflighted against the signature-verified manifest (size/SHA-256, revocation, no downgrade) before any state change",
+                    requested.join(", "),
+                    artifacts
+                        .iter()
+                        .map(|(id, path)| format!("{id}={}", path.display()))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if action.ends_with("on_disk") {
+                        " on disk (journaled; refuses without a host store home)"
+                    } else {
+                        " in the facade state machine"
+                    }
+                )
+            }
+            "uninstall_batch" | "uninstall_batch_on_disk" => {
+                let requested = batch_requested_arg(args).unwrap_or_default();
+                format!(
+                    "Batch uninstall [{}]{} (cascade dependents: {}, remove orphans: {}); dependents-first plan preflighted whole, a blocked plan removes nothing",
+                    requested.join(", "),
+                    if action.ends_with("on_disk") {
+                        " on disk (journaled; refuses without a host store home)"
+                    } else {
+                        " in the facade state machine"
+                    },
+                    opt_bool(args, "cascade_dependents", false),
+                    opt_bool(args, "remove_orphans", false)
+                )
+            }
+            "recover_install_batch_on_disk" => {
+                "Recover an interrupted on-disk install batch from its journal (no journal is a clean no-op; drift refuses with the journal kept)".into()
+            }
+            "recover_uninstalls_on_disk" => {
+                "Finish an interrupted on-disk uninstall batch from its journal (no journal is a clean no-op; drift refuses with the journal kept)".into()
             }
             other => format!("store.{other}"),
         })
@@ -14344,6 +14626,46 @@ impl SemanticApp for StoreApp {
                     ),
                 ]))
             }
+            "wishlist_list" => {
+                let groups = self.api.wishlist_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    (
+                        "collections",
+                        Json::Arr(
+                            groups
+                                .iter()
+                                .map(|(name, apps)| {
+                                    Json::obj(vec![
+                                        ("collection", Json::s(name)),
+                                        ("apps", strs_json(apps)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("local only; no account, sharing, download or install"),
+                    ),
+                ]))
+            }
+            "wishlist_toggle" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let collection = opt_str(args, "collection").unwrap_or("Later").to_string();
+                let (wished, summary) = self
+                    .api
+                    .wishlist_toggle(&app_id, &collection, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("collection", Json::s(&collection)),
+                        ("wished", Json::Bool(wished)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "toggle again to undo; nothing downloaded or installed",
+                )
+            }
             "reclaim_library" => {
                 let report = self
                     .api
@@ -14360,6 +14682,179 @@ impl SemanticApp for StoreApp {
                         ("failures", strs_json(&report.failures)),
                     ]),
                     "current installs and unknown files kept; reinstall from a verified manifest to undo",
+                )
+            }
+            "install_batch" => {
+                let requested = batch_requested_arg(args)?;
+                let relations = relations_arg(args)?;
+                let mut artifacts: Vec<(String, Vec<u8>)> = Vec::new();
+                for (app_id, path) in batch_artifacts_arg(args)? {
+                    let meta = std::fs::symlink_metadata(&path).map_err(|e| BusError::Failed {
+                        reason: format!("artifact {}: {e}", path.display()),
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "artifact {} is not a regular non-symlink file",
+                                path.display()
+                            ),
+                        });
+                    }
+                    if meta.len() > 512 * 1024 * 1024 {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "artifact {} exceeds the maximum artifact size",
+                                path.display()
+                            ),
+                        });
+                    }
+                    let bytes = std::fs::read(&path).map_err(|e| BusError::Failed {
+                        reason: format!("artifact {}: {e}", path.display()),
+                    })?;
+                    artifacts.push((app_id, bytes));
+                }
+                let report = self
+                    .api
+                    .install_batch(
+                        &requested,
+                        &relations,
+                        &[],
+                        &crabby_store::OptionalPolicy::default(),
+                        &artifacts,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        (
+                            "installed",
+                            Json::Arr(
+                                report
+                                    .installed
+                                    .iter()
+                                    .map(|(id, v)| {
+                                        Json::obj(vec![
+                                            ("id", Json::s(id)),
+                                            ("version", Json::s(v)),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                        ("already_satisfied", strs_json(&report.already_satisfied)),
+                        ("total_bytes", Json::Num(report.total_bytes as f64)),
+                    ]),
+                    "uninstall each installed app (batch uninstall) to undo",
+                )
+            }
+            "uninstall_batch" => {
+                let requested = batch_requested_arg(args)?;
+                let relations = relations_arg(args)?;
+                let policy = crabby_store::UninstallPolicy {
+                    cascade_dependents: opt_bool(args, "cascade_dependents", false),
+                    remove_orphans: opt_bool(args, "remove_orphans", false),
+                };
+                let report = self
+                    .api
+                    .uninstall_batch(&requested, &relations, &[], &policy, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        (
+                            "removed",
+                            Json::Arr(
+                                report
+                                    .removed
+                                    .iter()
+                                    .map(|(id, v)| {
+                                        Json::obj(vec![
+                                            ("id", Json::s(id)),
+                                            ("version", Json::s(v)),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                        ("warnings", strs_json(&report.plan.warnings)),
+                        ("kept_orphans", strs_json(&report.plan.kept_orphans)),
+                    ]),
+                    "reinstall from a verified manifest to undo",
+                )
+            }
+            "install_batch_on_disk" => {
+                let requested = batch_requested_arg(args)?;
+                let relations = relations_arg(args)?;
+                let artifacts = batch_artifacts_arg(args)?;
+                let report = self
+                    .api
+                    .install_batch_on_disk(
+                        &requested,
+                        &relations,
+                        &[],
+                        &crabby_store::OptionalPolicy::default(),
+                        &artifacts,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("already_satisfied", strs_json(&report.already_satisfied)),
+                        ("rolled_back", strs_json(&report.rolled_back)),
+                        ("recovered", Json::Bool(report.recovered)),
+                    ]),
+                    "uninstall the batch (on-disk verb) to undo",
+                )
+            }
+            "uninstall_batch_on_disk" => {
+                let requested = batch_requested_arg(args)?;
+                let relations = relations_arg(args)?;
+                let policy = crabby_store::UninstallPolicy {
+                    cascade_dependents: opt_bool(args, "cascade_dependents", false),
+                    remove_orphans: opt_bool(args, "remove_orphans", false),
+                };
+                let report = self
+                    .api
+                    .uninstall_batch_on_disk(&requested, &relations, &[], &policy, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("warnings", strs_json(&report.warnings)),
+                        ("kept_orphans", strs_json(&report.kept_orphans)),
+                        ("recovered", Json::Bool(report.recovered)),
+                    ]),
+                    "reinstall from a verified manifest to undo",
+                )
+            }
+            "recover_install_batch_on_disk" => {
+                let report = self
+                    .api
+                    .recover_install_batch_on_disk(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("recovered", Json::Bool(report.recovered)),
+                    ]),
+                    "journal already reconciled; no undo",
+                )
+            }
+            "recover_uninstalls_on_disk" => {
+                let report = self
+                    .api
+                    .recover_uninstalls_on_disk(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("recovered", Json::Bool(report.recovered)),
+                    ]),
+                    "journal already reconciled; no undo",
                 )
             }
             "load_manifest" => {

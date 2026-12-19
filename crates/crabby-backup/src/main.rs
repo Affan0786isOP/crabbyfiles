@@ -551,6 +551,8 @@ struct App {
     service_dialog: bool,
     service_kind_idx: usize,
     service_interval_idx: usize,
+    /// Stated zone for the local due lines (Leap-32).
+    service_zone_idx: usize,
     /// Semantic hit registry rebuilt each frame (Tab order).
     hits: suite::Hits,
     a11y: SuiteA11y,
@@ -653,6 +655,7 @@ impl App {
             service_dialog: false,
             service_kind_idx: 0,
             service_interval_idx: 1,
+            service_zone_idx: 0,
             hits: suite::Hits::default(),
             a11y,
             a11y_shared: ui::A11yShared::new(),
@@ -1473,6 +1476,15 @@ impl App {
                 ),
                 (
                     rects[2],
+                    "service-zone",
+                    tr(
+                        &self.locale,
+                        "service.zone",
+                        &[("zone", self.service_zone_short())],
+                    ),
+                ),
+                (
+                    rects[3],
                     "service-close",
                     tr(&self.locale, "action.close", &[]),
                 ),
@@ -2032,6 +2044,9 @@ impl App {
             }
             "service-interval" => {
                 self.service_interval_idx = (self.service_interval_idx + 1) % 4;
+            }
+            "service-zone" => {
+                self.service_zone_idx = (self.service_zone_idx + 1) % 4;
             }
             "shared-open" => self.open_shared(),
             "shared-close" => {
@@ -3227,6 +3242,25 @@ impl App {
     fn service_interval(&self) -> u64 {
         [60, 300, 900, 3600][self.service_interval_idx % 4]
     }
+    /// Short zone name for the dialog button (full label
+    /// stays in the due line; the button must not truncate).
+    fn service_zone_short(&self) -> &'static str {
+        match self.service_zone_idx % 4 {
+            1 => "US -05:00 DST",
+            2 => "EU +01:00 DST",
+            3 => "+05:30",
+            _ => "UTC",
+        }
+    }
+    fn service_zone(&self) -> TimeZone {
+        // Stated zones only; the host zone is never guessed.
+        match self.service_zone_idx % 4 {
+            1 => TimeZone::parse("us:-05:00").unwrap(),
+            2 => TimeZone::parse("eu:+01:00").unwrap(),
+            3 => TimeZone::parse("+05:30").unwrap(),
+            _ => TimeZone::parse("utc").unwrap(),
+        }
+    }
     fn service_lines(&self) -> Vec<String> {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("crabby-backup"));
         let jobs = self
@@ -3245,6 +3279,30 @@ impl App {
                 &[("path", &jobs.display().to_string())],
             ),
         ];
+        {
+            // Leap-32 local due lines over the loaded jobs
+            // (demo jobs included, labelled by the main
+            // status): assessment only, nothing runs.
+            let zone = self.service_zone();
+            let now = now_unix();
+            let summary = self
+                .jobs
+                .iter()
+                .take(4)
+                .map(|v| {
+                    let history = load_history(&v.job.job_dir());
+                    let last = last_success_from_history(&history, &v.job.id);
+                    let a = assess_job_local(&v.job, last, zone, now, 3600);
+                    format!("{} {}", v.job.id, a.label())
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            lines.push(tr(
+                &self.locale,
+                "service.due_line",
+                &[("zone", &zone.label()), ("summary", &summary)],
+            ));
+        }
         match plan_service(self.service_kind(), &exe, &jobs, self.service_interval()) {
             Ok(plan) => {
                 for f in &plan.files {
@@ -4075,12 +4133,13 @@ fn service_dialog_rect(w: f32, h: f32) -> Rect {
     let dw = (w - 160.0).min(760.0);
     Rect::new((w - dw) / 2.0, (h - 500.0) / 2.0, dw, 500.0)
 }
-/// Scheduler kind / tick interval / close.
-fn service_button_rects(d: Rect) -> [Rect; 3] {
+/// Scheduler kind / tick interval / stated zone / close.
+fn service_button_rects(d: Rect) -> [Rect; 4] {
     let y = d.bottom() - 56.0;
     [
-        Rect::new(d.x() + 24.0, y, 300.0, 36.0),
-        Rect::new(d.x() + 336.0, y, 150.0, 36.0),
+        Rect::new(d.x() + 24.0, y, 240.0, 36.0),
+        Rect::new(d.x() + 276.0, y, 140.0, 36.0),
+        Rect::new(d.x() + 428.0, y, 200.0, 36.0),
         Rect::new(d.right() - 104.0, y, 80.0, 36.0),
     ]
 }
@@ -5306,6 +5365,11 @@ fn draw_service_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             "service.interval",
             &[("secs", &app.service_interval().to_string())],
         ),
+        tr(
+            &app.locale,
+            "service.zone",
+            &[("zone", app.service_zone_short())],
+        ),
         tr(&app.locale, "action.close", &[]),
     ];
     for (i, rect) in rects.iter().enumerate() {
@@ -6433,7 +6497,10 @@ fn apply_render_state(app: &mut App, state: RenderState) {
         RenderState::Service => {
             // Plan only: generated systemd files/steps for
             // the current exe + jobs file; nothing installed.
+            // Zone cycled to US DST so the Leap-32 local due
+            // line is visible in the shot.
             app.open_service();
+            app.service_zone_idx = 1;
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -7644,6 +7711,51 @@ fn main() {
                 "{}: no next run (manual schedule)",
                 local_schedule_label(schedule, zone)
             ),
+        }
+        return;
+    }
+    if let (Some(jobs_path), Some(zone_text)) = (&args.tz_due, &args.tz) {
+        // Leap-32: local-time due assessment from real
+        // history; runs nothing, daemon tick stays UTC.
+        let fail = |e: BackupError| -> ! {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(1);
+        };
+        let zone = match TimeZone::parse(zone_text) {
+            Ok(z) => z,
+            Err(e) => fail(e),
+        };
+        let jobs = match load_jobs_file(std::path::Path::new(jobs_path)) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: cannot load jobs file {jobs_path}: {e}");
+                std::process::exit(2);
+            }
+        };
+        let now = now_unix();
+        println!(
+            "Local due assessment in {} (grace 3600s; assessment only, nothing runs; daemon tick stays UTC):",
+            zone.label()
+        );
+        for job in &jobs {
+            let history = load_history(&job.job_dir());
+            let last = last_success_from_history(&history, &job.id);
+            let a = assess_job_local(job, last, zone, now, 3600);
+            println!(
+                "{} ({}): {} - missed {} occurrence(s){}, next {}",
+                job.id,
+                local_schedule_label(job.schedule, zone),
+                a.label(),
+                a.missed_occurrences,
+                if a.missed_count_capped {
+                    " (capped)"
+                } else {
+                    ""
+                },
+                a.next_run_unix
+                    .map(|n| zone.format_unix(n))
+                    .unwrap_or_else(|| "none".into())
+            );
         }
         return;
     }

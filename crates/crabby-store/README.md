@@ -533,7 +533,47 @@ approver plan names reclaimable count/bytes, optional
 expected-bytes binding refuses a changed reclaim set;
 re-audits from disk, current install/unknown files/
 symlinks never removed, malformed state refuses). Batch
-surfaces were deliberately untouched.
+surfaces were deliberately untouched then; Leap-32
+(below) wires them.
+
+Leap-32 closes the batch GUI/bus gap: a Batch dialog on
+the Updates and Library views (mode toggle install/
+uninstall, pick list, whole-batch plan lines, two-step
+Plan -> Confirm bound to mode + picks + plan summary;
+changing picks or mode voids the plan) executes the
+journaled on-disk executors — install from Downloads
+artifacts verified size/SHA-256 against the signed entry
+for every needed app, uninstall dependents-first under
+the plan — with demo/preview/malformed-state refusals and
+nothing executed from artifacts. The six facade batch
+verbs are registered on the bus (`store.install_batch`,
+`store.uninstall_batch`, `store.install_batch_on_disk`,
+`store.uninstall_batch_on_disk`,
+`store.recover_install_batch_on_disk`,
+`store.recover_uninstalls_on_disk`; destructive,
+confirmation-gated, approver plan names apps and
+artifact files; artifacts are `app_id=/absolute/path`
+references re-verified against the signed manifest;
+on-disk verbs refuse until a host configures a store
+home via `StoreApp::with_store_home`). Still owed:
+production signed manifest/server and real
+Downloads/Windows/macOS proof for the dialog.
+
+Leap-32 also adds wishlist / collections: a local-only
+list of wished catalog apps grouped by named collection
+(`src/wishlist.rs`; strict atomic 0600 `wishlist.txt` in
+the store home, symlink/corrupt/oversized refused, 256
+entry bound refuses rather than clamps). Detail >
+Wishlist... opens a modal dialog (collection cycling
+Later/Work/Personal, toggle rows, en/es/fr/de,
+Light/Dark/Glass, demo fixture refuses toggles and
+persists nothing); CLI `--wishlist [--home <dir>]` and
+`--wishlist-toggle <app-id> [--collection <name>]`; bus
+`store.wishlist_list` (sensitive read) and
+`store.wishlist_toggle` (confirmation-gated, approver
+plan names app + collection; both refuse without a host
+store home). Wishing downloads, installs and transmits
+nothing; there is no account, sharing or sync backend.
 
 ## Tests
 

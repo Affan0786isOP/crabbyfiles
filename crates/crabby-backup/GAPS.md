@@ -144,6 +144,19 @@ plan only — nothing written, installed or run,
 en/es/de/fr, Light/Dark/Glass) plus sensitive bus reads
 `backup.service_plan` (absolute exe/jobs paths required)
 and `backup.local_next_runs` (stated-zone evaluation).
+Leap-32 adds local-time due assessment
+(`assess_job_local`: exact mirror of the UTC due
+assessment over stated-zone local occurrences, DST gap
+shift included; CLI `--tz-due <jobs-file> --tz <zone>`,
+agent/bus `backup.local_due` sensitive read, service
+dialog zone cycling with local due lines en/es/de/fr)
+and bus registration for `backup.run_orchestrated_tick`
+(destructive, confirmation-gated, approver plan names
+due jobs/waves/fingerprint, optional
+expected_fingerprint binding refuses a changed plan) —
+the last facade verb without a bus row. The daemon tick
+itself still assesses on the UTC template; a stated-zone
+daemon tick remains open.
 
 Honest limits / not yet:
 
@@ -185,7 +198,9 @@ Honest limits / not yet:
   file. Jobs-file schedule times remain UTC; local-time
   evaluation is a stated-zone rule engine (fixed/US/EU
   DST), not a tz database and not host-zone detection, and
-  due assessment still runs on the UTC template.
+  due assessment in the daemon tick still runs on the
+  UTC template (Leap-32 local due assessment is
+  evaluation only, above).
 - **Signed manifests (Leap-23; auto-sign Leap-25).** Ed25519
   `manifest.sig` sidecars (`src/signing.rs`, CLI
   `--sign-manifest <job>:<snapshot>` / `--sign-all-manifests
