@@ -48,6 +48,12 @@ impl Capabilities {
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
+    /// Bits outside the defined set are not grantable: a driver
+    /// requiring an invented bit must not bind just because
+    /// policy happened to grant the same invented bit.
+    pub const fn is_known(self) -> bool {
+        self.0 & !0b11_1111 == 0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +123,10 @@ pub enum BindingState {
 pub enum RegistryError {
     Full,
     DuplicateDriver(&'static str),
+    /// Descriptor fields contradict each other or the bus model
+    /// (empty name, unknown capability bits, PCI driver with no
+    /// rules, PCI device with no id/address, ...).
+    InvalidDescriptor,
 }
 
 pub struct Registry<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> {
@@ -137,6 +147,26 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
     }
 
     pub fn register_driver(&mut self, d: DriverDescriptor) -> Result<usize, RegistryError> {
+        let bus_shape_ok = match d.bus {
+            // Bounded rule count: bind() scans every rule, so an
+            // unbounded static slice is unbounded work per bind.
+            Bus::Pci => {
+                !d.pci_rules.is_empty()
+                    && d.pci_rules.len() <= 64
+                    && d.named_id.is_empty()
+                    && d.pci_rules.iter().all(|r| {
+                        !(r.vendor == 0xFFFF
+                            && r.device == 0xFFFF
+                            && r.class == 0xFF
+                            && r.subclass == 0xFF
+                            && r.prog_if == 0xFF)
+                    })
+            }
+            Bus::Acpi | Bus::Platform => d.pci_rules.is_empty() && !d.named_id.is_empty(),
+        };
+        if d.name.is_empty() || !d.requires.is_known() || !bus_shape_ok {
+            return Err(RegistryError::InvalidDescriptor);
+        }
         if self
             .drivers
             .iter()
@@ -155,6 +185,19 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
     }
 
     pub fn register_device(&mut self, d: DeviceDescriptor) -> Result<usize, RegistryError> {
+        let bus_shape_ok = match d.bus {
+            Bus::Pci => {
+                d.named_id.is_empty()
+                    && matches!(d.pci_id, Some(id) if id.vendor != 0 && id.vendor != 0xFFFF)
+                    && matches!(d.pci_address, Some(a) if a.device < 32 && a.function < 8)
+            }
+            Bus::Acpi | Bus::Platform => {
+                d.pci_id.is_none() && d.pci_address.is_none() && !d.named_id.is_empty()
+            }
+        };
+        if !bus_shape_ok {
+            return Err(RegistryError::InvalidDescriptor);
+        }
         if self.device_count >= MAX_DEVICES {
             return Err(RegistryError::Full);
         }
@@ -430,6 +473,43 @@ mod tests {
         assert_eq!(
             r.register_driver(builtin::SERIAL_16550),
             Err(RegistryError::DuplicateDriver("serial-16550"))
+        );
+    }
+
+    #[test]
+    fn forged_descriptors_rejected() {
+        let mut r = Registry::<4, 4>::new();
+        // Unknown capability bit.
+        let mut d = builtin::SERIAL_16550;
+        d.requires = Capabilities(1 << 20);
+        assert_eq!(r.register_driver(d), Err(RegistryError::InvalidDescriptor));
+        // PCI driver with no rules would match nothing / anything.
+        let mut d = builtin::NVME;
+        d.pci_rules = &[];
+        assert_eq!(r.register_driver(d), Err(RegistryError::InvalidDescriptor));
+        // PCI device with aliased address (device 32 masks to 0).
+        let dev = DeviceDescriptor {
+            bus: Bus::Pci,
+            pci_id: PciId::from_config_dwords(0xA804_144D, 0x0108_0200),
+            pci_address: Some(PciAddress::new(0, 0, 32, 0)),
+            named_id: "",
+            label: "x",
+        };
+        assert_eq!(
+            r.register_device(dev),
+            Err(RegistryError::InvalidDescriptor)
+        );
+        // Platform device carrying a PCI identity.
+        let dev = DeviceDescriptor {
+            bus: Bus::Platform,
+            pci_id: PciId::from_config_dwords(0xA804_144D, 0x0108_0200),
+            pci_address: None,
+            named_id: "COM1",
+            label: "x",
+        };
+        assert_eq!(
+            r.register_device(dev),
+            Err(RegistryError::InvalidDescriptor)
         );
     }
 }

@@ -46,8 +46,18 @@ impl MediaSession {
         if self.source.trim().is_empty() {
             return Err("media session has no source attribution".into());
         }
+        for (name, v) in [
+            ("position", self.position_secs),
+            ("duration", self.duration_secs),
+        ] {
+            if let Some(v) = v {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(format!("media {name} is not a finite non-negative time"));
+                }
+            }
+        }
         if let (Some(pos), Some(dur)) = (self.position_secs, self.duration_secs) {
-            if pos < 0.0 || dur < 0.0 || pos > dur + 1.0 {
+            if pos > dur + 1.0 {
                 return Err("media position outside duration".into());
             }
         }
@@ -58,7 +68,11 @@ impl MediaSession {
     /// duration are known.
     pub fn progress(&self) -> Option<f32> {
         match (self.position_secs, self.duration_secs) {
-            (Some(pos), Some(dur)) if dur > 0.0 => Some((pos / dur).clamp(0.0, 1.0) as f32),
+            (Some(pos), Some(dur))
+                if pos.is_finite() && dur.is_finite() && pos >= 0.0 && dur > 0.0 =>
+            {
+                Some((pos / dur).clamp(0.0, 1.0) as f32)
+            }
             _ => None,
         }
     }
@@ -75,7 +89,12 @@ impl MediaSession {
 
 /// `3:07` for a position/duration in seconds.
 pub fn format_track_time(secs: f64) -> String {
-    let secs = secs.max(0.0) as i64;
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0:00".into();
+    }
+    // Cap at a week so a hostile duration cannot print an
+    // unbounded minute count.
+    let secs = secs.min(7.0 * 86_400.0) as i64;
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
@@ -164,8 +183,20 @@ mod tests {
         bad = s.clone();
         bad.position_secs = Some(999.0);
         assert!(bad.validate().is_err());
-        bad = s;
+        bad = s.clone();
         bad.duration_secs = None;
         assert_eq!(bad.progress(), None);
+        for v in [f64::NAN, f64::INFINITY, -1.0] {
+            bad = s.clone();
+            bad.position_secs = Some(v);
+            assert!(bad.validate().is_err(), "{v}");
+            assert_eq!(bad.progress(), None);
+            bad = s.clone();
+            bad.duration_secs = Some(v);
+            assert!(bad.validate().is_err(), "{v}");
+            assert_eq!(bad.progress(), None);
+        }
+        assert_eq!(format_track_time(f64::NAN), "0:00");
+        assert_eq!(format_track_time(f64::INFINITY), "0:00");
     }
 }

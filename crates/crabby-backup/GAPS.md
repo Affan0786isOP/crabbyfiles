@@ -170,8 +170,23 @@ Honest limits / not yet:
   `--signing-public-key <seed>` (derive/print public key +
   key id for an existing seed, seed never printed), so
   rotation is generate + re-sign/auto-sign with the new
-  seed + trust its public key. Still owed: key rotation
-  UI, bus registration. Leap-24 signed bundles: export carries
+  seed + trust its public key. Swoop-D key rotation:
+  plan-first `plan_key_rotation`/`execute_key_rotation`
+  (fingerprint over job + snapshot ids + manifest digests +
+  current key ids + new public key; execute re-plans under
+  the job lock and refuses a changed fingerprint; an invalid
+  existing signature blocks rotation so tampering cannot be
+  laundered into a trusted signature; same-key rotation is
+  a refused no-op; post-rotation verification must show
+  every snapshot trusted under the new key), CLI
+  `--rotate-signing-key-plan <job> --signing-key-file <new>`
+  / `--rotate-signing-key <job>:<fingerprint>` (execute also
+  repoints the job's signing-key-file line so auto-sign
+  follows), agent read-only `rotation_plan` verb (public key
+  only; no execute verb — the seed never passes through the
+  facade), and a GUI Rotate-key dialog (generate new seed
+  outside the destination / plan / confirm, en/es/de/fr).
+  Bus registration still owed. Leap-24 signed bundles: export carries
   the exact `manifest.sig` bytes as an 'S' record (an invalid
   sidecar refuses export), inspect/plan/import verify it
   against the bundled manifest with trusted/untrusted/

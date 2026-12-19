@@ -79,6 +79,7 @@ struct Meta {
     word_count: usize,
     reminder_at: Option<i64>,
     reminder_done: bool,
+    reminder_repeating: bool,
     notebook_name: Option<String>,
     body_plain: String,
     tags: Vec<String>,
@@ -128,6 +129,8 @@ pub enum FieldFilter {
     /// `is:reminder-done`.
     HasReminder,
     ReminderDone,
+    /// Pending repeating reminder (`is:reminder-repeating`).
+    ReminderRepeating,
     /// Pending reminder due before / at-or-after this Unix
     /// second (UTC day start): `due-before:` / `due-after:`.
     DueBefore(i64),
@@ -180,6 +183,7 @@ pub struct FilterContext<'a> {
     pub word_count: usize,
     pub reminder_at: Option<i64>,
     pub reminder_done: bool,
+    pub reminder_repeating: bool,
 }
 
 /// Append `ch` case-folded to `out`: Unicode lowercase, plus
@@ -226,6 +230,7 @@ impl FieldFilter {
             FieldFilter::HasLink => ctx.has_link,
             FieldFilter::HasReminder => ctx.reminder_at.is_some() && !ctx.reminder_done,
             FieldFilter::ReminderDone => ctx.reminder_at.is_some() && ctx.reminder_done,
+            FieldFilter::ReminderRepeating => ctx.reminder_repeating && !ctx.reminder_done,
             FieldFilter::DueBefore(t) => {
                 !ctx.reminder_done && ctx.reminder_at.is_some_and(|at| at < *t)
             }
@@ -310,6 +315,7 @@ fn parse_field_filter(raw: &str) -> Option<FieldFilter> {
         ("has", "link") => Some(FieldFilter::HasLink),
         ("has", "reminder") => Some(FieldFilter::HasReminder),
         ("is", "reminder-done") => Some(FieldFilter::ReminderDone),
+        ("is", "reminder-repeating") => Some(FieldFilter::ReminderRepeating),
         ("due-before", v) => parse_day(v).map(FieldFilter::DueBefore),
         ("due-after", v) => parse_day(v).map(FieldFilter::DueAfter),
         ("before", v) => parse_day(v).map(FieldFilter::Before),
@@ -613,6 +619,7 @@ impl SearchIndex {
                 word_count: note.word_count(),
                 reminder_at: note.reminder.map(|r| r.at),
                 reminder_done: note.reminder.is_some_and(|r| r.done),
+                reminder_repeating: note.reminder.is_some_and(|r| r.is_repeating()),
                 notebook_name: kept_notebook_name,
                 body_plain,
                 tags: note.tags.clone(),
@@ -779,6 +786,7 @@ impl SearchIndex {
                     word_count: meta.word_count,
                     reminder_at: meta.reminder_at,
                     reminder_done: meta.reminder_done,
+                    reminder_repeating: meta.reminder_repeating,
                 };
                 let field_ok = |f: &FieldFilter| f.matches(&ctx);
                 if !parsed.field_filters.iter().all(&field_ok)

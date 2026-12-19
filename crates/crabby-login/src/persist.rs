@@ -13,12 +13,63 @@
 //! session (it falls back to defaults and says so).
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Prefs files are tiny; anything larger is corrupt or forged
 /// and parses as defaults instead of being read unbounded.
 pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
 const MAX_VALUE_CHARS: usize = 128;
+
+/// Where greeter prefs live by default:
+/// `$XDG_CONFIG_HOME/crabby/login-prefs.txt` or
+/// `~/.config/crabby/login-prefs.txt` on Linux, Application Support
+/// on macOS, `%APPDATA%\Crabby\` on Windows. Absolute bases
+/// only; `None` when no usable base is known (prefs then stay
+/// session-only rather than landing in the cwd).
+pub fn default_path() -> Option<PathBuf> {
+    default_path_from(
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("APPDATA").map(PathBuf::from),
+        std::env::consts::OS,
+    )
+}
+
+/// Pure core of [`default_path`] (widgets pattern).
+pub fn default_path_from(
+    xdg_config_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    os: &str,
+) -> Option<PathBuf> {
+    let usable = |p: &PathBuf| {
+        let text = p.to_string_lossy();
+        if text.is_empty() {
+            return false;
+        }
+        if os == "windows" {
+            let b = text.as_bytes();
+            (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'))
+                || text.starts_with("\\\\")
+        } else {
+            text.starts_with('/')
+        }
+    };
+    let dir = match os {
+        "windows" => appdata.filter(|p| usable(p))?.join("Crabby"),
+        "macos" => home
+            .filter(|p| usable(p))?
+            .join("Library/Application Support/Crabby"),
+        _ => match xdg_config_home.filter(|p| usable(p)) {
+            Some(x) => x.join("crabby"),
+            None => home.filter(|p| usable(p))?.join(".config/crabby"),
+        },
+    };
+    Some(dir.join("login-prefs.txt"))
+}
 
 fn read_bounded(path: &Path) -> Option<String> {
     // No-follow, non-blocking open: a symlinked prefs file is
@@ -102,48 +153,80 @@ fn is_macos_canonical_link(path: &Path) -> bool {
     )
 }
 
-/// Write via a fresh, exclusively-created temp file in the same
-/// directory, then rename. A pre-planted symlink at a
-/// predictable temp path is never followed or truncated.
+/// Write via a fresh, exclusively-created temp file with an
+/// unpredictable name in the same directory, then rename and
+/// fsync the directory. A pre-planted symlink at any
+/// predictable temp path is never followed, truncated, or
+/// removed; the temp is 0600 on Unix.
 pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            check_parent_components(parent)?;
-            std::fs::create_dir_all(parent)?;
-            // Re-check after creation: a component swapped for
-            // a symlink between the preflight and mkdir must
-            // not redirect the temp+rename either.
-            check_parent_components(parent)?;
-        }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        check_parent_components(parent)?;
+        std::fs::create_dir_all(parent)?;
+        // Re-check after creation: a component swapped for a
+        // symlink between the preflight and mkdir must not
+        // redirect the temp+rename either.
+        check_parent_components(parent)?;
     }
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "prefs".into());
-    let tmp = path.with_file_name(format!(".{file_name}.tmp{}", std::process::id()));
-    // Only ever remove the temp file if we created it: a
-    // pre-existing file/symlink at that path is not ours.
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut last_err = None;
+    for attempt in 0..16u32 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{file_name}.tmp-{}-{nonce}-{seq}-{attempt}",
+            std::process::id()
+        );
+        let tmp = parent
+            .map(|p| p.join(&tmp_name))
+            .unwrap_or_else(|| PathBuf::from(&tmp_name));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(mut file) => {
+                let write_result = file
+                    .write_all(text.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(e) = write_result {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                if let Err(e) = std::fs::rename(&tmp, path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                #[cfg(unix)]
+                if let Some(dir) = parent {
+                    if let Ok(d) = std::fs::File::open(dir) {
+                        let _ = d.sync_all();
+                    }
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let mut file = options.open(&tmp)?;
-    let write_result = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp prefs file exists")
+    }))
 }
 
 /// A remembered value is only kept when it is a plausible
@@ -419,11 +502,11 @@ mod hostile_tests {
         let planted = base.join(format!(".prefs.txt.tmp{}", std::process::id()));
         let _ = std::os::unix::fs::symlink(&victim, &planted);
         let prefs = GreeterPrefs::default();
-        // create_new refuses the planted temp path outright.
-        assert!(prefs.save_to(&path).is_err());
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
-        std::fs::remove_file(&planted).unwrap();
+        // Unpredictable create-new temp: planted predictable
+        // names are neither followed nor removed, save succeeds.
         prefs.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(planted.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(GreeterPrefs::load_from(&path), prefs);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -487,5 +570,32 @@ mod hostile_tests {
         prefs.save_to(&plain).unwrap();
         assert_eq!(GreeterPrefs::load_from(&plain), prefs);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_path_absolute_bases_only() {
+        assert_eq!(
+            default_path_from(Some(PathBuf::from("/xdg")), None, None, "linux"),
+            Some(PathBuf::from("/xdg/crabby/login-prefs.txt"))
+        );
+        assert_eq!(
+            default_path_from(
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("/home/u")),
+                None,
+                "linux"
+            ),
+            Some(PathBuf::from("/home/u/.config/crabby/login-prefs.txt"))
+        );
+        assert_eq!(
+            default_path_from(
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("relative")),
+                None,
+                "linux"
+            ),
+            None
+        );
+        assert_eq!(default_path_from(None, None, None, "linux"), None);
     }
 }
