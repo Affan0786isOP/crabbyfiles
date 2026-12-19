@@ -84,9 +84,16 @@ pub use itip::{
     ReplyTransportPlan, ReplyTransportState, ITIP_HANDOFF_VERSION, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
 };
 pub mod journal;
+pub mod jscalendar;
 pub use journal::{
     journal_between, journal_category_counts, journal_on, journal_streak_days, parse_journal,
     search_journal, sorted_journal, write_journal_ics, JournalEntry, JournalStatus,
+};
+pub use jscalendar::{
+    event_from_jscalendar, event_to_jscalendar, export_jscalendar_group, format_duration,
+    format_local_datetime, import_jscalendar, parse_duration, parse_local_datetime,
+    parse_recurrence_rule, plan_event_patch, write_recurrence_rule, ImportReport, JVal, JsCalError,
+    JsCalResult, MAX_JSCAL_BYTES,
 };
 pub mod model;
 pub mod oauth_vault;

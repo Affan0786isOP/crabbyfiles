@@ -16,6 +16,12 @@ Guards the counts that silently stale between releases:
   RELEASE_CHECKLIST snapshot heading) vs crates/app version,
   and the checklist snapshot's screenshot/catalog/crate/suite
   counts vs source, so the snapshot cannot silently stale.
+- ARCHITECTURE current-status counts (crates, screenshots,
+  typed actions) and the draft-notes re-measure line (PNGs,
+  catalog, suite rows, crates) vs the same source truth, and
+  EVERY gallery header claim (the gallery carries stacked
+  historical header paragraphs; pinning only the first let a
+  later paragraph stale silently).
 - Draft notes must stay labelled DRAFT / not published while
   no v0.2.0 tag claim is made (publishing is Roshan-gated;
   this checker never publishes anything).
@@ -176,11 +182,7 @@ def check(root):
         if n != shots:
             problems.append(f"README claims {n} screenshots, disk has {shots}")
     gallery = read_text_bounded((root / "screenshots/README.md"))
-    m = re.search(r"\*\*(\d+) screenshots\.\*\*", gallery)
-    if not m:
-        problems.append("gallery header makes no screenshot-count claim")
-    elif int(m.group(1)) != shots:
-        problems.append(f"gallery header claims {m.group(1)} screenshots, disk has {shots}")
+    problems.extend(gallery_header_problems(gallery, shots))
     problems.extend(gallery_index_problems(root, gallery))
     crates = crate_count(root)
     claims = [int(n) for n in re.findall(r"\*\*(\d+) crates\*\*", readme)]
@@ -200,6 +202,7 @@ def check(root):
         problems.append("draft notes lost their DRAFT/not-published label")
     if "no `v0.2.0` tag" not in draft:
         problems.append("draft notes no longer state no v0.2.0 tag exists")
+    problems.extend(secondary_count_problems(root, size, shots, crates, rows))
     problems.extend(version_problems(root, size, shots, crates, rows))
     problems.extend(changelog_problems(root))
     problems.extend(doc_path_problems(root))
@@ -207,6 +210,64 @@ def check(root):
     problems.extend(github_template_problems(root))
     problems.extend(github_url_problems(root))
     problems.extend(license_security_problems(root))
+    return problems
+
+
+def gallery_header_problems(gallery, shots):
+    """Every stacked line-start "**N screenshots.**" header
+    paragraph in the gallery must equal disk; checking only the
+    first (re.search) left the second current header free to
+    stale. Inline historical counts deeper in the changelog
+    paragraphs are snapshots, not header claims, and exempt."""
+    claims = [_num(n) for n in re.findall(
+        r"^\*\*([0-9,]+) screenshots\.\*\*", gallery, re.M)]
+    if not claims:
+        return ["gallery header makes no screenshot-count claim"]
+    return [f"gallery header claims {n} screenshots, disk has {shots}"
+            for n in claims if n != shots]
+
+
+def secondary_count_problems(root, size, shots, crates, rows):
+    """ARCHITECTURE current-status and draft-notes re-measure
+    counts restate the README pins; unpinned, a catalog/gallery
+    landing updated README+checklist and left these stale."""
+    problems = []
+    arch_path = root / "docs/ARCHITECTURE.md"
+    if not arch_path.exists():
+        problems.append("docs/ARCHITECTURE.md is missing")
+    else:
+        arch = read_text_bounded(arch_path)
+        for label, pattern, actual in (
+            ("crate", r"\*\*([0-9,]+) crates\*\*", crates),
+            ("screenshot", r"\*\*([0-9,]+) screenshots\*\*", shots),
+            ("catalog", r"\*\*([0-9,]+) typed actions\*\*", size),
+        ):
+            claims = re.findall(pattern, arch)
+            if not claims:
+                problems.append(
+                    f"ARCHITECTURE makes no {label} count claim")
+            for n in claims:
+                if actual is not None and _num(n) != actual:
+                    problems.append(
+                        f"ARCHITECTURE claims {n} {label},"
+                        f" source is {actual}")
+    draft_path = root / "docs/releases/v0.2.0-draft-notes.md"
+    if draft_path.exists():
+        draft = read_text_bounded(draft_path)
+        for label, pattern, actual in (
+            ("screenshot", r"\(([0-9,]+) PNGs on `main`", shots),
+            ("catalog", r"catalog ([0-9,]+) typed actions", size),
+            ("suite-row", r"suite ([0-9,]+) rows", rows),
+            ("crate", r"suite [0-9,]+ rows, ([0-9,]+) crates", crates),
+        ):
+            m = re.search(pattern, draft)
+            if not m:
+                problems.append(
+                    f"draft notes re-measure makes no {label} claim")
+            elif actual is not None and _num(m.group(1)) != actual:
+                problems.append(
+                    f"draft notes re-measure claims {m.group(1)}"
+                    f" {label}, source is {actual}")
     return problems
 
 
@@ -818,6 +879,32 @@ def self_test():
         # unindexed glass, duplicate light, dangling gone,
         # TOC 2 vs disk 3
         assert len(problems) == 4, problems
+        # Secondary-count + stacked-header pin: matching
+        # ARCHITECTURE/draft claims and every gallery header
+        # pass; a stale second header, ARCHITECTURE count, and
+        # draft re-measure count each fail.
+        assert gallery_header_problems(
+            "**3 screenshots.** a\n**3 screenshots.** b\n", 3) == []
+        assert len(gallery_header_problems(
+            "**3 screenshots.** a\n**2 screenshots.** b\n", 3)) == 1
+        assert len(gallery_header_problems("no claim\n", 3)) == 1
+        (root / "docs/releases").mkdir(parents=True, exist_ok=True)
+        (root / "docs/ARCHITECTURE.md").write_text(
+            "**51 crates**, **2,127 screenshots**,"
+            " **691 typed actions**\n")
+        (root / "docs/releases/v0.2.0-draft-notes.md").write_text(
+            "(2,127 PNGs on `main` at re-measure; catalog 691"
+            " typed actions, suite 40 rows, 51 crates)\n")
+        assert secondary_count_problems(
+            root, 691, 2127, 51, 40) == []
+        (root / "docs/ARCHITECTURE.md").write_text(
+            "**50 crates**, **2,120 screenshots**,"
+            " **690 typed actions**\n")
+        (root / "docs/releases/v0.2.0-draft-notes.md").write_text(
+            "(2,120 PNGs on `main`; catalog 690 typed actions,"
+            " suite 39 rows, 50 crates)\n")
+        problems = secondary_count_problems(root, 691, 2127, 51, 40)
+        assert len(problems) == 7, problems
     return True
 
 
