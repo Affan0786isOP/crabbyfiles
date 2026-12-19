@@ -61,17 +61,21 @@ def check(path):
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError:
         return [f"{path}: not valid UTF-8"]
-    if any((ord(c) < 32 or 127 <= ord(c) <= 159)
-           and c not in "\n\t\r" for c in text):
-        return [f"{path}: contains control characters"]
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
+    if any((ord(c) < 32 or 127 <= ord(c) <= 159) and c not in "\n\t\r"
+           or ord(c) in (0x2028, 0x2029, 0xfeff)
+           or 0x200b <= ord(c) <= 0x200f
+           or 0x202a <= ord(c) <= 0x202e
+           or 0x2066 <= ord(c) <= 0x2069
+           or (c.isspace() and c not in " \t\r\n") for c in text):
+        return [f"{path}: contains control or non-ASCII whitespace characters"]
+    for lineno, raw in enumerate(text.split("\n"), 1):
+        line = raw.strip(" \t\r")
         if not line or line.startswith("#"):
             continue
         if "=" not in line:
             problems.append(f"{path}:{lineno}: not key=value: {line!r}")
             continue
-        key, value = (part.strip() for part in line.split("=", 1))
+        key, value = (part.strip(" \t\r") for part in line.split("=", 1))
         if key not in ALLOWED:
             problems.append(f"{path}:{lineno}: unknown key {key!r} "
                             "(plans name no target/device/shell)")
@@ -103,6 +107,10 @@ def check(path):
         name, size = chunk.split(":", 1)
         parts.append((name, size))
     names = [n for n, _ in parts]
+    if not parts or parts[-1] != ("home", "rest"):
+        problems.append(f"{path}: layout must end with home:rest, got {parts}")
+    if dict(parts).get("root") == "rest":
+        problems.append(f"{path}: root size must be fixed MiB, not rest")
     if names[:2] != ["efi", "root"] or len(names) != len(set(names)):
         problems.append(f"{path}: layout must start efi,root with unique "
                         f"names, got {names}")
@@ -140,8 +148,10 @@ def check(path):
     if values["encryption"] not in ("none", "luks"):
         problems.append(f"{path}: encryption must be none|luks")
     for key in ("hostname", "username"):
-        if not NAME.match(values[key]):
+        if not NAME.match(values[key]) or values[key].endswith("-"):
             problems.append(f"{path}: {key} {values[key]!r} invalid")
+    if values["username"] in ("root", "daemon", "bin", "sys", "nobody", "systemd-network"):
+        problems.append(f"{path}: username {values['username']!r} is a reserved system account")
     if not TOKEN.match(values["token"]):
         problems.append(f"{path}: token must match [A-Za-z0-9-]{{3,64}}")
     return problems
@@ -166,7 +176,7 @@ def main(argv):
         print(f"FAIL: {problem}", file=sys.stderr)
     if problems:
         return 1
-    print(f"install plan OK: {', '.join(argv)}")
+    print(f"install plan OK: {', '.join(repr(a) for a in argv)}")
     return 0
 
 

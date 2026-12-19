@@ -27,6 +27,9 @@ impl Default for Prefs {
 impl Prefs {
     pub fn parse(text: &str) -> Prefs {
         let mut p = Prefs::default();
+        if text.len() > 64 * 1024 {
+            return p;
+        }
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -89,8 +92,11 @@ impl Prefs {
         xdg_state: Option<std::ffi::OsString>,
         home: Option<std::ffi::OsString>,
     ) -> Option<PathBuf> {
-        if let Some(p) = env_prefs.map(PathBuf::from).filter(|p| p.is_absolute()) {
-            return Some(p);
+        if let Some(p) = env_prefs.map(PathBuf::from) {
+            // An explicit override that is relative refuses
+            // outright instead of silently writing the default
+            // location the caller did not name.
+            return if p.is_absolute() { Some(p) } else { None };
         }
         let base = xdg_state
             .map(PathBuf::from)
@@ -251,6 +257,11 @@ fn check_parent_components(parent: &std::path::Path) -> Result<(), String> {
 }
 
 fn is_macos_canonical_link(path: &std::path::Path) -> bool {
+    // macOS only: on Linux a planted /tmp -> private/tmp link is
+    // exactly the symlink escape this check exists to refuse.
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
     let Ok(target) = std::fs::read_link(path) else {
         return false;
     };

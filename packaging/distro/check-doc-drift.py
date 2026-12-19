@@ -201,7 +201,7 @@ def check(root):
         if text is None:
             fail(f"{name}: missing file or current-state block")
             continue
-        for claim in re.findall(r"(\d{1,9}) binaries", text):
+        for claim in re.findall(r"(?<![0-9])([0-9]{1,9}) binaries(?![0-9])", text):
             if int(claim) != binaries:
                 fail(f"{name}: claims {claim} binaries, "
                      f"catalog has {binaries}")
@@ -221,7 +221,7 @@ def check(root):
     # is current-state prose even outside the block).
     installer_doc = read(root, "docs/DISTRO_INSTALLER.md", problems) or ""
     claims = re.findall(
-        r"cargo test -p crabby-installer` — (\d{1,9}) (?:tests|`#\[test\]` in `src/`)",
+        r"cargo test -p crabby-installer` — (?<![0-9])([0-9]{1,9}) (?:tests|`#\[test\]` in `src/`)",
         installer_doc)
     if not claims:
         fail("docs/DISTRO_INSTALLER.md: no installer test-count claim")
@@ -299,18 +299,20 @@ def check(root):
 
     packages = read(root, "packaging/distro/live-build/config/"
                           "package-lists/crabby.list.chroot", problems) or ""
-    pkg_lines = {l.strip() for l in packages.splitlines()
-                 if l.strip() and not l.startswith("#")}
+    pkg_lines = {l.split("#", 1)[0].strip() for l in packages.splitlines()
+                 if l.split("#", 1)[0].strip()}
     if "live-boot" not in pkg_lines:
         fail("package list lost live-boot (persistence mechanism)")
     for banned in ("xterm", "firefox", "firefox-esr"):
-        if banned in pkg_lines:
+        if any(p == banned or p.startswith(banned + "/")
+               or p.startswith(banned + ":") or p.startswith(banned + "=")
+               for p in pkg_lines):
             fail(f"package list ships {banned} (docs say it does not)")
 
     build = read(root, "packaging/distro/build-iso.sh", problems) or ""
-    bootappend = re.search(r'--bootappend-live "([^"]*)"', build)
-    if bootappend and ("persistence" in bootappend.group(1)
-                       or "crabby.smoke" in bootappend.group(1)):
+    bootappends = re.findall(r"--bootappend-live\s+\"([^\"]*)\"", build) + \
+        re.findall(r"--bootappend-live\s+'([^']*)'", build)
+    if any("persistence" in b or "crabby.smoke" in b for b in bootappends):
         fail("default bootappend carries persistence/smoke "
              "(docs promise opt-in only)")
 

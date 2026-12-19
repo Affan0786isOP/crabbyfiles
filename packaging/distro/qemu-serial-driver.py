@@ -83,7 +83,9 @@ def open_log(path):
     if not os.path.isdir(parent):
         raise ValueError(
             "serial log directory not found: %s" % parent)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK
+    # No O_TRUNC yet: truncating before the hard-link check
+    # would destroy the victim the check exists to protect.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
@@ -94,10 +96,16 @@ def open_log(path):
                 "refusing symlinked serial log: %s" % path)
         raise
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             raise ValueError(
                 "serial log exists and is not a regular file: %s"
                 % path)
+        if st.st_nlink > 1:
+            raise ValueError(
+                "refusing hard-linked serial log: %s" % path)
+        os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
     except BaseException:
         os.close(fd)
         raise
@@ -127,11 +135,19 @@ def read_passphrase(fd):
         if remaining <= 0:
             raise SystemExit(
                 "FAIL: passphrase read timed out on fd %d" % fd)
-        ready, _, _ = select.select([fd], [], [], remaining)
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(
+                "FAIL: passphrase fd %d unusable: %s" % (fd, exc))
         if not ready:
             raise SystemExit(
                 "FAIL: passphrase read timed out on fd %d" % fd)
-        chunk = os.read(fd, 4096)
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError as exc:
+            raise SystemExit(
+                "FAIL: passphrase fd %d unreadable: %s" % (fd, exc))
         if not chunk:
             break
         chunks.append(chunk)
@@ -200,6 +216,13 @@ def main(argv=None):
                      "<= %d seconds" % MAX_TIMEOUT_SECS)
     if not 1 <= args.max_prompts <= 64:
         parser.error("--max-prompts must be between 1 and 64")
+    for marker in (args.expect, args.expect_absent):
+        if marker and (len(marker) > 256
+                       or any(ord(c) < 0x20 or ord(c) == 0x7f
+                              for c in marker)):
+            parser.error("markers must be <=256 chars, no controls")
+    if args.expect and args.expect == args.expect_absent:
+        parser.error("--expect and --expect-absent must differ")
     if not 3 <= args.passphrase_fd <= 1024:
         parser.error("--passphrase-fd must be an inherited fd "
                      "between 3 and 1024 (never stdin/stdout/stderr)")
@@ -301,19 +324,29 @@ def main(argv=None):
                 tail += chunk
                 # Answer at most one prompt per chunk; the prompt
                 # is the final, unterminated line of the output.
-                last_line = tail.rsplit(b"\n", 1)[-1]
-                if (prompts_answered < args.max_prompts
-                        and PROMPT_RE.search(
-                            last_line.decode("utf-8", "replace"))):
+                # Answer every complete prompt line in this
+                # chunk (a guest may re-prompt within one read),
+                # plus a final unterminated prompt line.
+                answered_now = False
+                while prompts_answered < args.max_prompts:
+                    lines = tail.split(b"\n")
+                    hit = None
+                    for idx, ln in enumerate(lines):
+                        if PROMPT_RE.search(ln.decode("utf-8", "replace")):
+                            hit = idx
+                            break
+                    if hit is None:
+                        break
                     try:
                         proc.stdin.write(passphrase + b"\n")
                         proc.stdin.flush()
                     except OSError:
-                        # Guest exited at the prompt; the marker
-                        # checks below report the failure.
                         break
                     prompts_answered += 1
-                    tail = b""
+                    answered_now = True
+                    tail = b"\n".join(lines[hit + 1:])
+                if answered_now:
+                    pass
                 elif b"\n" in tail:
                     tail = tail.rsplit(b"\n", 1)[-1]
                 # Bound the unterminated-line buffer: a guest
