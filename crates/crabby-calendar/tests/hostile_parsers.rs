@@ -298,4 +298,16 @@ fn uncovered_parsers_never_panic() {
         let mut losses = Vec::new();
         assert!(parse_recurrence_rule(&v, &mut losses).is_err(), "{bad}");
     }
+    // Out-of-range by* values are dropped with a loss note,
+    // never wrapped (byHour 256 is not hour 0).
+    let v = parse_json(
+        r#"{"frequency":"daily","byHour":[9,256,-1],"byMonthDay":[0,32,-31],"byDay":[{"day":"mo","nthOfPeriod":300}]}"#,
+    )
+    .expect("json parses");
+    let mut losses = Vec::new();
+    let rule = parse_recurrence_rule(&v, &mut losses).expect("rule parses");
+    assert_eq!(rule.by_hour, vec![9]);
+    assert_eq!(rule.by_month_day, vec![-31]);
+    assert_eq!(rule.by_weekday[0].ordinal, None);
+    assert_eq!(losses.len(), 3, "{losses:?}");
 }
