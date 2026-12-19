@@ -356,9 +356,13 @@ impl TableStore for HwTableStore<'_, '_> {
 /// assume, because a region boundary would silently break the
 /// stack mapping math).
 pub fn alloc_contiguous(frames: &mut FrameAllocator, pages: u64) -> Option<u64> {
+    if pages == 0 {
+        return None;
+    }
     let base = frames.allocate_frame()?;
     for i in 1..pages {
-        if frames.allocate_frame()? != base + i * 4096 {
+        let want = base.checked_add(i.checked_mul(4096)?)?;
+        if frames.allocate_frame()? != want {
             return None;
         }
     }

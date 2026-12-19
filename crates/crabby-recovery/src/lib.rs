@@ -316,41 +316,58 @@ impl RecoveryState {
         } else {
             reasons.push("No usable snapshot provider detected".into());
         }
-        if !self.points.is_empty() {
+        // Only verified points score: an unverified date-named
+        // directory (or sample data) is listed, never counted as
+        // protection. Freshness likewise needs a verified, sane,
+        // non-future point.
+        let verified_points = self.points.iter().filter(|p| p.verified).count();
+        let unverified_points = self.points.len() - verified_points;
+        let latest = self
+            .points
+            .iter()
+            .filter(|p| p.verified)
+            .filter_map(|p| p.created_unix)
+            .filter(|t| sane_point_time(*t, now_unix))
+            .max();
+        if verified_points > 0 {
             score += 30;
-            reasons.push(format!("{} restore point(s) found", self.points.len()));
-            // Freshness only from a sane, non-future point: a
-            // future-dated point must not score as brand new.
-            let latest = self
-                .points
-                .iter()
-                .filter_map(|p| p.created_unix)
-                .filter(|t| sane_point_time(*t, now_unix))
-                .max();
-            if self
-                .points
-                .iter()
-                .filter_map(|p| p.created_unix)
-                .any(|t| t > now_unix.saturating_add(86_400))
-            {
-                reasons.push("A restore point is future-dated and does not count as fresh".into());
-            }
+            reasons.push(format!("{verified_points} verified restore point(s) found"));
             if let Some(latest) = latest {
                 let age_days = now_unix.saturating_sub(latest).max(0) / 86_400;
                 if age_days <= 7 {
                     score += 25;
-                    reasons.push(format!("Latest point is {age_days} day(s) old"));
+                    reasons.push(format!("Latest verified point is {age_days} day(s) old"));
                 } else if age_days <= 30 {
                     score += 12;
-                    reasons.push(format!("Latest point is {age_days} days old"));
+                    reasons.push(format!("Latest verified point is {age_days} days old"));
                 } else {
-                    reasons.push(format!("Latest point is {age_days} days old (stale)"));
+                    reasons.push(format!(
+                        "Latest verified point is {age_days} days old (stale)"
+                    ));
                 }
             }
         } else {
-            reasons.push("No restore points found".into());
+            reasons.push("No verified restore points found".into());
         }
-        if self.backups.iter().any(|b| b.state == BackupState::Healthy) {
+        if unverified_points > 0 {
+            reasons.push(format!(
+                "{unverified_points} unverified restore point(s) do not count toward readiness"
+            ));
+        }
+        if self
+            .points
+            .iter()
+            .filter_map(|p| p.created_unix)
+            .any(|t| t > now_unix.saturating_add(86_400))
+        {
+            reasons.push("A restore point is future-dated and does not count as fresh".into());
+        }
+        // A Healthy backup only scores when a verified fresh
+        // point backs it; a bare state value proves nothing.
+        let fresh_verified = latest
+            .map(|t| now_unix.saturating_sub(t) <= 7 * 86_400)
+            .unwrap_or(false);
+        if fresh_verified && self.backups.iter().any(|b| b.state == BackupState::Healthy) {
             score += 15;
             reasons.push("A backup is up to date".into());
         } else {
@@ -360,7 +377,7 @@ impl RecoveryState {
     }
 
     pub fn readiness_label(score: u32) -> &'static str {
-        match score {
+        match score.min(100) {
             85..=100 => "Well covered",
             55..=84 => "Partially covered",
             25..=54 => "Thin coverage",
@@ -508,7 +525,14 @@ pub fn sanitize_text(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_control()
+                || matches!(c,
+                    '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
+            {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -525,6 +549,12 @@ pub fn sane_point_time(t: i64, now: i64) -> bool {
 fn find_in_path(name: &str) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
+            // Empty/relative PATH entries resolve under the launch
+            // cwd: a planted ./timeshift must not count as an
+            // installed provider.
+            if !dir.is_absolute() {
+                continue;
+            }
             let cand = dir.join(name);
             if is_executable_file(&cand) {
                 return Some(cand);
@@ -562,6 +592,9 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 pub fn root_fstype_from_mounts(mounts: &str) -> Option<String> {
+    // Last root mount wins: a later overmount of / is the
+    // effective root filesystem, not the first line in the table.
+    let mut found = None;
     for line in mounts.lines() {
         let mut f = line.split_whitespace();
         // A malformed/short line must not hide a later root line.
@@ -569,10 +602,10 @@ pub fn root_fstype_from_mounts(mounts: &str) -> Option<String> {
             continue;
         };
         if mount == "/" {
-            return Some(fstype.to_string());
+            found = Some(fstype.to_string());
         }
     }
-    None
+    found
 }
 
 /// Read a kernel-generated text file (`/proc/...`, `/sys/...`)
@@ -589,39 +622,393 @@ fn read_kernel_text(path: &Path, cap: u64) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Strict JSON object field extraction. The whole document must
+/// be one well-formed JSON object (no trailing garbage, no
+/// duplicate top-level keys, strict string escapes, no raw
+/// control characters, bounded nesting) and the field must be a
+/// top-level string. A `"comments"` buried in a nested object, a
+/// string value, or a malformed document proves nothing about a
+/// snapshot, so it must not verify one.
 pub fn json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = json[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            },
-            _ => out.push(c),
+    struct P<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl P<'_> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+                self.i += 1;
+            }
+        }
+        fn peek(&mut self) -> Option<u8> {
+            self.ws();
+            self.b.get(self.i).copied()
+        }
+        fn eat(&mut self, c: u8) -> Option<()> {
+            if self.peek() == Some(c) {
+                self.i += 1;
+                Some(())
+            } else {
+                None
+            }
+        }
+        fn string(&mut self) -> Option<String> {
+            self.eat(b'"')?;
+            let mut out = String::new();
+            loop {
+                let c = *self.b.get(self.i)?;
+                self.i += 1;
+                match c {
+                    b'"' => return Some(out),
+                    b'\\' => {
+                        let e = *self.b.get(self.i)?;
+                        self.i += 1;
+                        match e {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{8}'),
+                            b'f' => out.push('\u{c}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let hex = |p: &mut Self| -> Option<u32> {
+                                    let mut v = 0u32;
+                                    for _ in 0..4 {
+                                        let d = *p.b.get(p.i)? as char;
+                                        p.i += 1;
+                                        v = v * 16 + d.to_digit(16)?;
+                                    }
+                                    Some(v)
+                                };
+                                let mut cp = hex(self)?;
+                                if (0xd800..0xdc00).contains(&cp) {
+                                    // High surrogate needs its pair.
+                                    if self.b.get(self.i) != Some(&b'\\')
+                                        || self.b.get(self.i + 1) != Some(&b'u')
+                                    {
+                                        return None;
+                                    }
+                                    self.i += 2;
+                                    let lo = hex(self)?;
+                                    if !(0xdc00..0xe000).contains(&lo) {
+                                        return None;
+                                    }
+                                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                                } else if (0xdc00..0xe000).contains(&cp) {
+                                    return None;
+                                }
+                                out.push(char::from_u32(cp)?);
+                            }
+                            _ => return None,
+                        }
+                    }
+                    0x00..=0x1f => return None,
+                    _ => {
+                        // Copy one UTF-8 scalar (input is &str, so
+                        // sequences are well-formed; step by its
+                        // leading-byte length).
+                        let len = if c < 0x80 {
+                            1
+                        } else if c >= 0xf0 {
+                            4
+                        } else if c >= 0xe0 {
+                            3
+                        } else {
+                            2
+                        };
+                        let end = self.i - 1 + len;
+                        out.push_str(std::str::from_utf8(self.b.get(self.i - 1..end)?).ok()?);
+                        self.i = end;
+                    }
+                }
+            }
+        }
+        fn value(&mut self, depth: usize) -> Option<Option<String>> {
+            if depth > 32 {
+                return None;
+            }
+            match self.peek()? {
+                b'"' => self.string().map(Some),
+                b'{' => {
+                    self.i += 1;
+                    let mut seen: Vec<String> = Vec::new();
+                    if self.eat(b'}').is_some() {
+                        return Some(None);
+                    }
+                    loop {
+                        let k = self.string()?;
+                        if seen.contains(&k) {
+                            return None;
+                        }
+                        seen.push(k);
+                        self.eat(b':')?;
+                        self.value(depth + 1)?;
+                        if self.eat(b',').is_some() {
+                            continue;
+                        }
+                        self.eat(b'}')?;
+                        return Some(None);
+                    }
+                }
+                b'[' => {
+                    self.i += 1;
+                    if self.eat(b']').is_some() {
+                        return Some(None);
+                    }
+                    loop {
+                        self.value(depth + 1)?;
+                        if self.eat(b',').is_some() {
+                            continue;
+                        }
+                        self.eat(b']')?;
+                        return Some(None);
+                    }
+                }
+                b't' => self.lit("true"),
+                b'f' => self.lit("false"),
+                b'n' => self.lit("null"),
+                b'-' | b'0'..=b'9' => self.number(),
+                _ => None,
+            }
+        }
+        fn lit(&mut self, word: &str) -> Option<Option<String>> {
+            if self.b[self.i..].starts_with(word.as_bytes()) {
+                self.i += word.len();
+                Some(None)
+            } else {
+                None
+            }
+        }
+        fn number(&mut self) -> Option<Option<String>> {
+            let start = self.i;
+            if self.b.get(self.i) == Some(&b'-') {
+                self.i += 1;
+            }
+            match self.b.get(self.i) {
+                Some(b'0') => self.i += 1,
+                Some(b'1'..=b'9') => {
+                    while self
+                        .b
+                        .get(self.i)
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false)
+                    {
+                        self.i += 1;
+                    }
+                }
+                _ => return None,
+            }
+            if self.b.get(self.i) == Some(&b'.') {
+                self.i += 1;
+                if !self
+                    .b
+                    .get(self.i)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                while self
+                    .b
+                    .get(self.i)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
+                    self.i += 1;
+                }
+            }
+            if matches!(self.b.get(self.i), Some(b'e') | Some(b'E')) {
+                self.i += 1;
+                if matches!(self.b.get(self.i), Some(b'+') | Some(b'-')) {
+                    self.i += 1;
+                }
+                if !self
+                    .b
+                    .get(self.i)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                while self
+                    .b
+                    .get(self.i)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
+                    self.i += 1;
+                }
+            }
+            if self.i == start {
+                return None;
+            }
+            Some(None)
         }
     }
-    None
+    let mut p = P {
+        b: json.as_bytes(),
+        i: 0,
+    };
+    p.eat(b'{')?;
+    let mut seen: Vec<String> = Vec::new();
+    let mut found: Option<String> = None;
+    if p.eat(b'}').is_none() {
+        loop {
+            let k = p.string()?;
+            if seen.contains(&k) {
+                return None;
+            }
+            seen.push(k.clone());
+            p.eat(b':')?;
+            let v = p.value(0)?;
+            if k == key {
+                found = v;
+                if found.is_none() {
+                    // Present but not a string: not a string field.
+                    // Still validate the rest of the document.
+                }
+            }
+            if p.eat(b',').is_some() {
+                continue;
+            }
+            p.eat(b'}')?;
+            break;
+        }
+    }
+    p.ws();
+    if p.i != p.b.len() {
+        return None;
+    }
+    found
 }
 
+/// Strict-enough XML field extraction for snapper `info.xml`:
+/// comments/CDATA/processing instructions are skipped (a field
+/// inside a comment is not a field), duplicate fields are
+/// ambiguous and refuse, nested markup inside the field refuses,
+/// and entities are decoded (invalid entities refuse). Text is
+/// trimmed; empty is `None`.
 pub fn xml_field(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    let text = xml[start..end].trim();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.to_string())
+    if tag.is_empty()
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
     }
+    // Strip comments, CDATA and PIs; an unterminated one refuses.
+    let mut cleaned = String::with_capacity(xml.len());
+    let mut rest = xml;
+    loop {
+        let next = ["<!--", "<![CDATA[", "<?"]
+            .iter()
+            .filter_map(|m| rest.find(m).map(|i| (i, *m)))
+            .min_by_key(|(i, _)| *i);
+        let Some((i, marker)) = next else {
+            cleaned.push_str(rest);
+            break;
+        };
+        cleaned.push_str(&rest[..i]);
+        let close = match marker {
+            "<!--" => "-->",
+            "<![CDATA[" => "]]>",
+            _ => "?>",
+        };
+        let after = &rest[i + marker.len()..];
+        let end = after.find(close)?;
+        rest = &after[end + close.len()..];
+    }
+    let open = format!("<{tag}>");
+    let open_attr = format!("<{tag} ");
+    let close = format!("</{tag}>");
+    let mut found: Option<String> = None;
+    let mut hay = cleaned.as_str();
+    loop {
+        let plain = hay.find(&open);
+        let attr = hay.find(&open_attr);
+        let (idx, is_attr) = match (plain, attr) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    (a, false)
+                } else {
+                    (b, true)
+                }
+            }
+            (Some(a), None) => (a, false),
+            (None, Some(b)) => (b, true),
+            (None, None) => break,
+        };
+        if found.is_some() {
+            return None; // duplicate field: ambiguous
+        }
+        let after_open = if is_attr {
+            let gt = hay[idx..].find('>')? + idx;
+            if hay[..gt].ends_with('/') {
+                return None; // self-closing: no text field
+            }
+            &hay[gt + 1..]
+        } else {
+            &hay[idx + open.len()..]
+        };
+        let end = after_open.find(&close)?;
+        let raw = &after_open[..end];
+        if raw.contains('<') {
+            return None; // nested markup is not a text field
+        }
+        let text = decode_xml_entities(raw)?.trim().to_string();
+        if text.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        found = if text.is_empty() { None } else { Some(text) };
+        hay = &after_open[end + close.len()..];
+        // A second occurrence (even empty) is ambiguity; the
+        // loop's found check only fires when first was non-empty,
+        // so check explicitly here.
+        if hay.contains(&open) || hay.contains(&open_attr) {
+            return None;
+        }
+        break;
+    }
+    found
+}
+
+fn decode_xml_entities(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let semi = rest[i..].find(';')? + i;
+        let ent = &rest[i + 1..semi];
+        let ch = match ent {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let cp = if let Some(hex) = ent.strip_prefix("#x").or(ent.strip_prefix("#X")) {
+                    if hex.is_empty() || hex.len() > 6 {
+                        return None;
+                    }
+                    u32::from_str_radix(hex, 16).ok()?
+                } else if let Some(dec) = ent.strip_prefix('#') {
+                    if dec.is_empty() || dec.len() > 7 || !dec.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    dec.parse().ok()?
+                } else {
+                    return None;
+                };
+                char::from_u32(cp).filter(|c| !c.is_control())?
+            }
+        };
+        out.push(ch);
+        rest = &rest[semi + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 pub fn unix_from_ymd_hms(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
@@ -660,10 +1047,12 @@ pub fn unix_from_ymd_hms(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Op
         .checked_add(h as i64 * 3600 + mi as i64 * 60 + s as i64)
 }
 
-/// Strict unsigned decimal field: digits only (no sign, spaces
-/// or leading `+` that `parse` would otherwise accept).
-fn parse_digits(s: &str) -> Option<i64> {
-    if s.is_empty() || s.len() > 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
+/// Strict unsigned decimal field of an exact width: digits only
+/// (no sign, spaces or leading `+` that `parse` would otherwise
+/// accept), and exactly `width` of them, so a 10-digit field can
+/// never wrap through an `as u32` cast into a valid month/hour.
+fn parse_digits_width(s: &str, width: usize) -> Option<i64> {
+    if s.len() != width || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     s.parse().ok()
@@ -673,16 +1062,16 @@ pub fn parse_timeshift_dir_name(name: &str) -> Option<i64> {
     let (date, time) = name.split_once('_')?;
     let d: Vec<&str> = date.split('-').collect();
     let t: Vec<&str> = time.split('-').collect();
-    if d.len() != 3 || t.len() != 3 || d[0].len() != 4 {
+    if d.len() != 3 || t.len() != 3 {
         return None;
     }
     unix_from_ymd_hms(
-        parse_digits(d[0])?,
-        parse_digits(d[1])? as u32,
-        parse_digits(d[2])? as u32,
-        parse_digits(t[0])? as u32,
-        parse_digits(t[1])? as u32,
-        parse_digits(t[2])? as u32,
+        parse_digits_width(d[0], 4)?,
+        parse_digits_width(d[1], 2)? as u32,
+        parse_digits_width(d[2], 2)? as u32,
+        parse_digits_width(t[0], 2)? as u32,
+        parse_digits_width(t[1], 2)? as u32,
+        parse_digits_width(t[2], 2)? as u32,
     )
 }
 
@@ -690,23 +1079,23 @@ pub fn parse_snapper_date(s: &str) -> Option<i64> {
     let (date, time) = s.trim().split_once(' ')?;
     let d: Vec<&str> = date.split('-').collect();
     let t: Vec<&str> = time.split(':').collect();
-    if d.len() != 3 || t.len() != 3 || d[0].len() != 4 {
+    if d.len() != 3 || t.len() != 3 {
         return None;
     }
     unix_from_ymd_hms(
-        parse_digits(d[0])?,
-        parse_digits(d[1])? as u32,
-        parse_digits(d[2])? as u32,
-        parse_digits(t[0])? as u32,
-        parse_digits(t[1])? as u32,
-        parse_digits(t[2])? as u32,
+        parse_digits_width(d[0], 4)?,
+        parse_digits_width(d[1], 2)? as u32,
+        parse_digits_width(d[2], 2)? as u32,
+        parse_digits_width(t[0], 2)? as u32,
+        parse_digits_width(t[1], 2)? as u32,
+        parse_digits_width(t[2], 2)? as u32,
     )
 }
 
 /// Cap for snapshot metadata text (`info.json` / `info.xml`): a
 /// planted multi-GB or fifo file in a snapshot store must not be
 /// loaded whole (or block detection) before field extraction.
-const MAX_SNAPSHOT_INFO_BYTES: u64 = 1_048_576;
+const MAX_SNAPSHOT_INFO_BYTES: u64 = 65_536;
 
 fn read_snapshot_info(path: &Path) -> String {
     use std::io::Read;
@@ -718,11 +1107,23 @@ fn read_snapshot_info(path: &Path) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "linux")]
-        const O_NONBLOCK: i32 = 0o4000;
-        #[cfg(not(target_os = "linux"))]
-        const O_NONBLOCK: i32 = 0x0004;
-        opts.custom_flags(O_NONBLOCK);
+        // O_NOFOLLOW | O_NONBLOCK: a symlinked info/config file
+        // must not fabricate a verified point (or a valid config)
+        // from outside the store, and a fifo must not block.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const FLAGS: i32 = 0o400000 | 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const FLAGS: i32 = 0x0100 | 0x0004;
+        opts.custom_flags(FLAGS);
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            return String::new();
+        }
     }
     let Ok(file) = opts.open(path) else {
         return String::new();
@@ -746,7 +1147,7 @@ fn read_snapshot_info(path: &Path) -> String {
 /// must not exhaust memory or stall detection by sheer entry
 /// count. Real timeshift/snapper stores hold far fewer entries.
 const MAX_STORE_ENTRIES_SCANNED: usize = 8192;
-const MAX_STORE_SUBDIRS: usize = 4096;
+const MAX_STORE_SUBDIRS: usize = 1024;
 const MAX_SNAPPER_CONFIGS: usize = 256;
 
 fn list_subdirs(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
@@ -762,7 +1163,8 @@ fn list_subdirs_capped(
     // Cap during iteration, not after collecting: collecting
     // first is exactly the unbounded allocation being refused.
     for entry in std::fs::read_dir(path)?.take(max_scanned) {
-        let entry = entry?;
+        // One unreadable entry must not hide every other point.
+        let Ok(entry) = entry else { continue };
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             out.push(entry.path());
             if out.len() >= max_collected {
@@ -795,15 +1197,12 @@ fn snapper_config_names(dir: &Path) -> Vec<String> {
 /// backup-device choice. A garbage or empty file is not a
 /// configuration, however it got there.
 pub fn timeshift_config_valid(text: &str) -> bool {
-    let t = text.trim();
-    t.starts_with('{')
-        && t.ends_with('}')
-        && (json_string_field(t, "backup_device_uuid")
+    json_string_field(text, "backup_device_uuid")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+        || json_string_field(text, "backup_device_path")
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false)
-            || json_string_field(t, "backup_device_path")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false))
 }
 
 /// Build a Timeshift point from a store directory name + its
@@ -813,9 +1212,19 @@ pub fn timeshift_config_valid(text: &str) -> bool {
 /// as unverified, never claimed as a proven restore point.
 fn timeshift_point(name: &str, info: &str, now: i64) -> Option<RestorePoint> {
     let created = parse_timeshift_dir_name(name)?;
-    let comment = json_string_field(info, "comments").unwrap_or_default();
+    // Cap retained text: a planted store must not pin megabytes
+    // of label/tags per point in memory (and every export).
+    let comment: String = json_string_field(info, "comments")
+        .unwrap_or_default()
+        .chars()
+        .take(256)
+        .collect();
     let tags_raw = json_string_field(info, "tags").unwrap_or_default();
-    let tags: Vec<String> = tags_raw.split_whitespace().map(str::to_string).collect();
+    let tags: Vec<String> = tags_raw
+        .split_whitespace()
+        .take(16)
+        .map(|t| t.chars().take(64).collect())
+        .collect();
     let kind = if tags.iter().any(|t| t == "ondemand") {
         SnapshotKind::Manual
     } else if tags.is_empty() {
@@ -823,12 +1232,21 @@ fn timeshift_point(name: &str, info: &str, now: i64) -> Option<RestorePoint> {
     } else {
         SnapshotKind::Scheduled
     };
-    let info_t = info.trim();
-    let metadata_ok = info_t.starts_with('{')
-        && info_t.ends_with('}')
+    // json_string_field validates the whole document; a present
+    // `created` must also agree with the directory date, so
+    // metadata copied from another snapshot verifies nothing.
+    let created_field = json_string_field(info, "created");
+    let created_agrees = match &created_field {
+        None => true,
+        Some(c) => {
+            let c = c.trim();
+            c == name.replace('_', " ") || c.parse::<i64>().map(|t| t == created).unwrap_or(false)
+        }
+    };
+    let metadata_ok = created_agrees
         && (json_string_field(info, "comments").is_some()
             || json_string_field(info, "tags").is_some()
-            || json_string_field(info, "created").is_some());
+            || created_field.is_some());
     let verified = metadata_ok && sane_point_time(created, now);
     Some(RestorePoint {
         id: format!("timeshift:{name}"),
@@ -860,7 +1278,11 @@ fn snapper_point(num: &str, info: &str, now: i64) -> Option<RestorePoint> {
         return None;
     }
     let date_label = xml_field(info, "date").unwrap_or_default();
-    let desc = xml_field(info, "description").unwrap_or_default();
+    let desc: String = xml_field(info, "description")
+        .unwrap_or_default()
+        .chars()
+        .take(256)
+        .collect();
     let typ = xml_field(info, "type").unwrap_or_default();
     let kind = match typ.as_str() {
         "single" => SnapshotKind::Manual,
@@ -868,8 +1290,13 @@ fn snapper_point(num: &str, info: &str, now: i64) -> Option<RestorePoint> {
         _ => SnapshotKind::Unknown,
     };
     let created = parse_snapper_date(&date_label);
-    let verified = info.contains("<snapshot>")
-        && info.contains("</snapshot>")
+    let info_t = info.trim();
+    let info_t = info_t
+        .strip_prefix("<?xml")
+        .and_then(|r| r.split_once("?>").map(|(_, rest)| rest.trim()))
+        .unwrap_or(info_t);
+    let verified = info_t.starts_with("<snapshot>")
+        && info_t.ends_with("</snapshot>")
         && matches!(typ.as_str(), "single" | "pre" | "post")
         && created.map(|t| sane_point_time(t, now)).unwrap_or(false);
     Some(RestorePoint {
@@ -913,7 +1340,13 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
     let mut denied = false;
     for store in stores {
         let p = Path::new(store);
-        if !p.is_dir() {
+        // A symlinked store root points outside the expected
+        // store; its contents prove nothing about Timeshift.
+        if std::fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+            || !p.is_dir()
+        {
             continue;
         }
         match list_subdirs(p) {
@@ -992,7 +1425,11 @@ fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
     let store = Path::new("/.snapshots");
     let mut denied = false;
     let mut readable = false;
-    if store.is_dir() {
+    if store.is_dir()
+        && !std::fs::symlink_metadata(store)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+    {
         match list_subdirs(store) {
             Ok(dirs) => {
                 readable = true;
@@ -1125,10 +1562,13 @@ fn derive_backups(providers: &[Provider], points: &[RestorePoint], now: i64) -> 
             // future-dated point is reported, never counted fresh.
             let last = points
                 .iter()
-                .filter(|pt| pt.provider_id == p.id())
+                .filter(|pt| pt.provider_id == p.id() && pt.verified)
                 .filter_map(|pt| pt.created_unix)
                 .filter(|t| sane_point_time(*t, now))
                 .max();
+            let has_unverified = points
+                .iter()
+                .any(|pt| pt.provider_id == p.id() && !pt.verified);
             let has_future = points
                 .iter()
                 .filter(|pt| pt.provider_id == p.id())
@@ -1148,6 +1588,13 @@ fn derive_backups(providers: &[Provider], points: &[RestorePoint], now: i64) -> 
                         BackupState::Unknown,
                         format!(
                             "{} points are future-dated; freshness cannot be trusted.",
+                            p.name()
+                        ),
+                    ),
+                    None if has_unverified => (
+                        BackupState::Unknown,
+                        format!(
+                            "{} has only unverified points; no backup is confirmed.",
                             p.name()
                         ),
                     ),
@@ -1258,7 +1705,7 @@ pub fn sample_state(now: i64) -> RecoveryState {
     ];
     let mk =
         |id: &str, label: &str, age_days: i64, kind: SnapshotKind, size: u64, tags: &[&str]| {
-            let created = now - age_days * day - 3600;
+            let created = now.saturating_sub(age_days * day + 3600);
             RestorePoint {
                 id: format!("timeshift:sample-{id}"),
                 provider_id: "timeshift".into(),
@@ -1334,6 +1781,8 @@ pub fn sample_state(now: i64) -> RecoveryState {
 // ------------------------------------------------------------------
 
 pub fn format_unix_utc(unix: i64) -> String {
+    // i128 throughout: hostile i64 extremes must not overflow.
+    let unix = unix as i128;
     let days = unix.div_euclid(86_400);
     let secs = unix.rem_euclid(86_400);
     let z = days + 719_468;
@@ -1424,7 +1873,11 @@ pub fn validate_label(label: &str) -> Result<String, String> {
     if label.chars().count() > 80 {
         return Err("Label must be 80 characters or fewer.".into());
     }
-    if label.chars().any(|c| c.is_control()) {
+    if label.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2028}' | '\u{2029}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    }) {
         return Err("Label must not contain control characters.".into());
     }
     // The label lands in a command preview a user may paste into
@@ -1500,7 +1953,10 @@ pub fn plan_create_point(
         passed: provider_ok,
         detail: match provider {
             Some(p) => format!("{}: {}", p.name(), p.status.label()),
-            None => format!("Unknown provider \"{}\"", sanitize_text(provider_id)),
+            None => format!(
+                "Unknown provider \"{}\"",
+                sanitize_text(&provider_id.chars().take(128).collect::<String>())
+            ),
         },
     });
     checks.push(GateCheck {
@@ -1533,7 +1989,15 @@ pub fn plan_create_point(
             "Live scan.".into()
         },
     });
-    let label = label_ok.unwrap_or_else(|_| label.trim().to_string());
+    // Cap retained label/provider text: a rejected multi-MB label
+    // is still copied into the plan and preview otherwise.
+    let label: String = label_ok
+        .unwrap_or_else(|_| label.trim().to_string())
+        .chars()
+        .take(128)
+        .collect();
+    let provider_id_owned: String = provider_id.chars().take(128).collect();
+    let provider_id = provider_id_owned.as_str();
     // Preview is quoted even for a rejected label, so copying it
     // can never turn label text into shell syntax.
     let command_preview = match provider_id {
@@ -1636,8 +2100,14 @@ pub fn plan_recovery_drive(candidate: &DriveCandidate) -> RecoveryDrivePlan {
         blockers
             .push("Target has no label; refusing to plan against an unidentified device.".into());
     }
+    if candidate.label.chars().count() > 128 || candidate.label.chars().any(|c| c.is_control()) {
+        blockers.push(
+            "Target label is oversized or contains control characters; refusing to plan against an unidentified device."
+                .into(),
+        );
+    }
     RecoveryDrivePlan {
-        candidate_label: candidate.label.clone(),
+        candidate_label: candidate.label.chars().take(128).collect(),
         required_bytes: RECOVERY_DRIVE_MIN_BYTES,
         target_filesystem: "FAT32 (UEFI-bootable)".into(),
         steps: vec![
@@ -1736,14 +2206,25 @@ impl AuditLog {
         detail: &str,
     ) -> &AuditEntry {
         let seq = self.entries.len() as u64 + 1;
+        // Cap stored fields: a hostile caller must not pin
+        // unbounded strings in the log (or its hash input).
+        let cap = |v: &str| -> String {
+            if v.chars().count() > 512 {
+                let mut t: String = v.chars().take(512).collect();
+                t.push_str("...[truncated]");
+                t
+            } else {
+                v.to_string()
+            }
+        };
         let mut entry = AuditEntry {
             seq,
             unix: now_unix(),
             actor,
-            action: action.into(),
-            target: target.into(),
-            outcome: outcome.into(),
-            detail: detail.into(),
+            action: cap(action),
+            target: cap(target),
+            outcome: cap(outcome),
+            detail: cap(detail),
             prev_hash: self
                 .entries
                 .last()
@@ -1780,7 +2261,7 @@ impl AuditLog {
             .iter()
             .map(|e| {
                 Json::obj(vec![
-                    ("seq", Json::num(e.seq as i64)),
+                    ("seq", Json::UNum(e.seq)),
                     ("unix", Json::num(e.unix)),
                     ("actor", Json::str(e.actor.label())),
                     ("action", Json::str(&e.action)),
@@ -1802,6 +2283,7 @@ pub enum Json {
     Null,
     Bool(bool),
     Num(i64),
+    UNum(u64),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
@@ -1823,28 +2305,58 @@ impl Json {
         )
     }
     pub fn to_string(&self) -> String {
-        match self {
-            Json::Null => "null".into(),
-            Json::Bool(b) => b.to_string(),
-            Json::Num(n) => n.to_string(),
-            Json::Str(s) => format!("\"{}\"", escape_json(s)),
-            Json::Arr(items) => format!(
-                "[{}]",
-                items
-                    .iter()
-                    .map(|i| i.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Json::Obj(fields) => format!(
-                "{{{}}}",
-                fields
-                    .iter()
-                    .map(|(k, v)| format!("\"{}\":{}", escape_json(k), v.to_string()))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+        // Iterative serializer: deeply nested Json (pub enum)
+        // must not overflow the stack.
+        enum Work<'a> {
+            Val(&'a Json),
+            Raw(&'static str),
+            Key(&'a str),
         }
+        let mut out = String::new();
+        let mut stack = vec![Work::Val(self)];
+        while let Some(work) = stack.pop() {
+            match work {
+                Work::Raw(r) => out.push_str(r),
+                Work::Key(k) => {
+                    out.push('"');
+                    out.push_str(&escape_json(k));
+                    out.push_str("\":");
+                }
+                Work::Val(v) => match v {
+                    Json::Null => out.push_str("null"),
+                    Json::Bool(b) => out.push_str(&b.to_string()),
+                    Json::Num(n) => out.push_str(&n.to_string()),
+                    Json::UNum(n) => out.push_str(&n.to_string()),
+                    Json::Str(s) => {
+                        out.push('"');
+                        out.push_str(&escape_json(s));
+                        out.push('"');
+                    }
+                    Json::Arr(items) => {
+                        out.push('[');
+                        stack.push(Work::Raw("]"));
+                        for (i, item) in items.iter().enumerate().rev() {
+                            stack.push(Work::Val(item));
+                            if i > 0 {
+                                stack.push(Work::Raw(","));
+                            }
+                        }
+                    }
+                    Json::Obj(fields) => {
+                        out.push('{');
+                        stack.push(Work::Raw("}"));
+                        for (i, (k, val)) in fields.iter().enumerate().rev() {
+                            stack.push(Work::Val(val));
+                            stack.push(Work::Key(k));
+                            if i > 0 {
+                                stack.push(Work::Raw(","));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        out
     }
 }
 
@@ -1857,7 +2369,10 @@ pub fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+            c if (c as u32) < 0x20
+                || (0x7f..=0x9f).contains(&(c as u32))
+                || matches!(c, '\u{2028}' | '\u{2029}') =>
+            {
                 out.push_str(&format!("\\u{:04x}", c as u32))
             }
             c => out.push(c),
@@ -1926,9 +2441,7 @@ fn point_json(p: &RestorePoint) -> Json {
         ("kind", Json::str(p.kind.label())),
         (
             "size_bytes",
-            p.size_bytes
-                .map(|n| Json::num(n as i64))
-                .unwrap_or(Json::Null),
+            p.size_bytes.map(Json::UNum).unwrap_or(Json::Null),
         ),
         ("verified", Json::Bool(p.verified)),
         (
@@ -1991,27 +2504,42 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
                 .into(),
         );
     }
-    if state.points.is_empty() {
-        out.push("No restore points found: create one before the next system change.".into());
-    } else if let Some(latest) = state
+    let verified_latest = state
         .points
         .iter()
+        .filter(|p| p.verified)
         .filter_map(|p| p.created_unix)
         .filter(|t| sane_point_time(*t, now_unix))
-        .max()
-    {
+        .max();
+    if state.points.is_empty() {
+        out.push("No restore points found: create one before the next system change.".into());
+    } else if verified_latest.is_none() {
+        out.push(
+            "No verified restore point with a sane date: existing points are unproven.".into(),
+        );
+    } else if let Some(latest) = verified_latest {
         let age_days = now_unix.saturating_sub(latest).max(0) / 86_400;
         if age_days > 30 {
             out.push(format!(
-                "Latest restore point is {age_days} days old: create a fresh one."
+                "Latest verified restore point is {age_days} days old: create a fresh one."
             ));
         }
-        let unverified = state.points.iter().filter(|p| !p.verified).count();
-        if unverified > 0 {
-            out.push(format!(
-                "{unverified} restore point(s) are unverified: integrity is unproven."
-            ));
-        }
+    }
+    let unverified = state.points.iter().filter(|p| !p.verified).count();
+    if unverified > 0 {
+        out.push(format!(
+            "{unverified} restore point(s) are unverified: integrity is unproven."
+        ));
+    }
+    if state
+        .points
+        .iter()
+        .filter_map(|p| p.created_unix)
+        .any(|t| t > now_unix.saturating_add(86_400))
+    {
+        out.push(
+            "A restore point is future-dated: check the system clock and provider metadata.".into(),
+        );
     }
     if !state
         .backups
@@ -2035,7 +2563,10 @@ fn csv_field(raw: &str) -> String {
     // are scan data, so a leading = + - @ (or tab/CR) is quoted
     // with a leading apostrophe before any CSV quoting.
     let guarded;
-    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    // Spreadsheets trim leading spaces/BOM before evaluating a
+    // formula, so the guard must look past them too.
+    let probe = s.trim_start_matches([' ', '\u{feff}']);
+    let s = if probe.starts_with(['=', '+', '-', '@', '\t', '\r', '|', '%']) {
         guarded = format!("'{s}");
         &guarded
     } else {
@@ -2078,8 +2609,8 @@ pub fn export_inventory_csv(state: &RecoveryState) -> String {
     }
     for b in &state.backups {
         out.push_str(&format!(
-            "backup,backup:{},{},,{},{},{}\n",
-            csv_field(&b.provider_id),
+            "backup,{},{},,{},{},{}\n",
+            csv_field(&format!("backup:{}", b.provider_id)),
             csv_field(&b.provider_id),
             b.last_backup_unix
                 .map(|n| n.to_string())
@@ -2319,12 +2850,27 @@ pub fn agent_dispatch(
                     Json::Null,
                 );
             }
-            let keep_last = req
-                .label
-                .trim()
-                .parse::<usize>()
-                .unwrap_or(3)
-                .clamp(1, 100);
+            // Strict: a malformed keep_last is an error, never a
+            // silently substituted default the caller did not ask
+            // for. Empty means the documented default of 3.
+            let label = req.label.trim();
+            let keep_last = if label.is_empty() {
+                3
+            } else if label.len() <= 3
+                && label.bytes().all(|b| b.is_ascii_digit())
+                && label.parse::<usize>().map(|n| (1..=100).contains(&n)).unwrap_or(false)
+            {
+                label.parse().unwrap()
+            } else {
+                return respond(
+                    audit,
+                    false,
+                    "invalid_argument",
+                    "recovery.plan_retention label must be empty (default 3) or an integer 1..=100."
+                        .into(),
+                    Json::Null,
+                );
+            };
             let policy = RetentionPolicy {
                 keep_last,
                 ..RetentionPolicy::default()
@@ -2944,10 +3490,22 @@ fn deflate_fixed(data: &[u8]) -> Vec<u8> {
     w.finish()
 }
 
+/// Encode ARGB pixels as a PNG. Returns an empty vec for
+/// zero/oversized dimensions or a pixel-count mismatch instead
+/// of overflowing, aborting on a huge allocation, or emitting
+/// an invalid PNG that looks like success.
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
-    let stride = w * 3;
-    let mut raw = Vec::with_capacity(h * (1 + stride));
+    let Some(stride) = w.checked_mul(3) else {
+        return Vec::new();
+    };
+    let Some(raw_len) = h.checked_mul(stride + 1) else {
+        return Vec::new();
+    };
+    if w == 0 || h == 0 || raw_len > 64 * 1024 * 1024 || pixels.len() != w * h {
+        return Vec::new();
+    }
+    let mut raw = Vec::with_capacity(raw_len);
     let mut prev = vec![0u8; stride];
     for y in 0..h {
         let mut row = vec![0u8; stride];
@@ -2959,8 +3517,8 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
         }
         let cost = |f: &[u8]| {
             f.iter()
-                .map(|b| (*b as i8).unsigned_abs() as u32)
-                .sum::<u32>()
+                .map(|b| (*b as i8).unsigned_abs() as u64)
+                .sum::<u64>()
         };
         let sub: Vec<u8> = (0..stride)
             .map(|i| row[i].wrapping_sub(if i >= 3 { row[i - 3] } else { 0 }))
@@ -3241,9 +3799,12 @@ mod tests {
         assert_eq!(RecoveryState::readiness_label(score), "Not protected");
         assert!(reasons.len() >= 3);
 
+        // Sample points are unverified by construction, so they
+        // score only the available-provider component: sample
+        // data must never read as "Well covered".
         let demo = sample_state(now);
         let (score, _) = demo.readiness(now);
-        assert_eq!(score, 100);
+        assert_eq!(score, 30);
         assert_eq!(demo.points.len(), 5);
         assert!(demo.sample_data);
         assert!(demo.points.iter().all(|p| !p.verified));
@@ -3623,5 +4184,129 @@ mod tests {
         assert!(state.reset_options.iter().all(|r| !r.enabled));
         assert!(!state.sample_data);
         assert_eq!(state.backups.len(), state.providers.len());
+    }
+}
+
+#[cfg(test)]
+mod hostile_audit_tests {
+    use super::*;
+
+    #[test]
+    fn strict_json_and_xml_metadata() {
+        // Malformed / nested / duplicate / trailing-garbage JSON
+        // must not extract (and therefore not verify) a field.
+        for bad in [
+            "{\"comments\":\"x\" GARBAGE}",
+            "{\"x\":{\"comments\":\"hi\"}}",
+            "{\"comments\":\"a\",\"comments\":\"b\"}",
+            "{\"comments\":\"x\",}",
+            "{\"comments\":\"\\x\"}",
+            "{\"comments\":\"a\u{1b}b\"}",
+            "{\"comments\":123}",
+            "garbage {\"comments\":\"x\"}",
+        ] {
+            assert_eq!(json_string_field(bad, "comments"), None, "{bad}");
+        }
+        assert_eq!(
+            json_string_field("{\"comments\":\"a\\u0041\\n\"}", "comments").as_deref(),
+            Some("aA\n")
+        );
+        assert!(!timeshift_config_valid("{\"backup_device_uuid\":\"x\",}"));
+        assert!(!timeshift_config_valid(
+            "{\"x\":{\"backup_device_uuid\":\"u\"}}"
+        ));
+        assert!(timeshift_config_valid(
+            "{\"backup_device_uuid\":\"u\",\"n\":[1,true,null]}"
+        ));
+        // XML: comment-hidden, duplicate and nested fields refuse;
+        // entities decode.
+        assert_eq!(xml_field("<!-- <type>single</type> -->", "type"), None);
+        assert_eq!(
+            xml_field("<type>single</type><type>pre</type>", "type"),
+            None
+        );
+        assert_eq!(xml_field("<type><b>single</b></type>", "type"), None);
+        assert_eq!(
+            xml_field("<description>a &amp; b</description>", "description").as_deref(),
+            Some("a & b")
+        );
+        assert_eq!(
+            xml_field("<description>a &bogus; b</description>", "description"),
+            None
+        );
+    }
+
+    #[test]
+    fn date_fields_do_not_wrap() {
+        assert_eq!(
+            parse_timeshift_dir_name("2026-4294967297-15_10-00-00"),
+            None
+        );
+        assert_eq!(
+            parse_timeshift_dir_name("2026-01-15_4294967306-00-00"),
+            None
+        );
+        assert_eq!(parse_timeshift_dir_name("2026-1-15_10-00-00"), None);
+        assert_eq!(parse_snapper_date("2026-4294967297-15 10:00:00"), None);
+        assert!(parse_timeshift_dir_name("2026-01-15_10-00-00").is_some());
+    }
+
+    #[test]
+    fn unverified_points_do_not_score_or_healthy() {
+        let now = 1_800_000_000;
+        let mut state = sample_state(now);
+        state.sample_data = false;
+        state.backups = derive_backups(&state.providers, &state.points, now);
+        assert!(state
+            .backups
+            .iter()
+            .all(|b| b.state != BackupState::Healthy));
+        let (score, reasons) = state.readiness(now);
+        assert!(score < 85, "{score} {reasons:?}");
+        assert!(reasons.iter().any(|r| r.contains("unverified")));
+        // Verified fresh point + healthy backup reaches 100.
+        for p in &mut state.points {
+            p.verified = true;
+        }
+        state.backups = derive_backups(&state.providers, &state.points, now);
+        assert_eq!(state.readiness(now).0, 100);
+    }
+
+    #[test]
+    fn csv_and_sanitize_hostile() {
+        assert!(sanitize_text("a\u{202e}b\u{2028}c").contains("\\u{202e}"));
+        assert!(escape_json("a\u{85}b").contains("\\u0085"));
+        let mut state = sample_state(1_800_000_000);
+        state.backups[0].provider_id = "x,\"=cmd\n".into();
+        state.points[0].label = " =2+2".into();
+        let csv = export_inventory_csv(&state);
+        assert!(csv.contains("' =2+2"), "{csv}");
+        assert!(csv.contains("\"backup:x,\"\"=cmd"), "{csv}");
+    }
+
+    #[test]
+    fn png_and_format_extremes() {
+        assert!(encode_png_argb(&[], 0, 0).is_empty());
+        assert!(encode_png_argb(&[0], u32::MAX, u32::MAX).is_empty());
+        assert!(encode_png_argb(&[0, 0], 1, 1).is_empty());
+        assert!(!encode_png_argb(&[0xff000000], 1, 1).is_empty());
+        let _ = format_unix_utc(i64::MIN);
+        let _ = format_unix_utc(i64::MAX);
+        let _ = sample_state(i64::MIN);
+    }
+
+    #[test]
+    fn audit_fields_capped_and_json_deep() {
+        let mut audit = AuditLog::new();
+        audit.record(Actor::Agent, &"a".repeat(5000), "t", "ok", "d");
+        assert!(audit.entries()[0].action.len() < 600);
+        assert!(audit.verify().is_ok());
+        let mut v = Json::Num(1);
+        for _ in 0..500 {
+            v = Json::Arr(vec![v]);
+        }
+        assert!(v.to_string().starts_with("[[["));
+        // Avoid recursive drop of the deep value in the test.
+        std::mem::forget(v);
     }
 }

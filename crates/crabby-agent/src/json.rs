@@ -59,11 +59,18 @@ impl Json {
         }
     }
     pub fn as_i64(&self) -> Option<i64> {
-        self.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64)
+        // Beyond 2^53 an f64 cannot name an exact integer;
+        // refuse rather than let `as` saturate to i64::MAX,
+        // a value a verb would then act on as if requested.
+        self.as_f64()
+            .filter(|n| n.is_finite() && n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0)
+            .map(|n| n as i64)
     }
     pub fn as_u64(&self) -> Option<u64> {
         self.as_f64()
-            .filter(|n| *n >= 0.0 && n.fract() == 0.0)
+            .filter(|n| {
+                n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n < 9_007_199_254_740_992.0
+            })
             .map(|n| n as u64)
     }
     pub fn as_arr(&self) -> Option<&[Json]> {
@@ -137,6 +144,50 @@ impl Json {
             }
         }
     }
+}
+
+/// Read one newline-delimited frame into `line`, bounded at
+/// [`MAX_JSON_BYTES`] + terminator. Returns `false` only at
+/// EOF with no data. An oversized line is truncated to the
+/// cap (so [`Json::parse`] refuses it) and its remainder is
+/// drained in fixed chunks without allocating, so a hostile
+/// peer streaming one endless line cannot grow memory, and
+/// the next frame still starts at a line boundary. Mirrors
+/// the IPC transport's bounded read.
+pub(crate) fn read_frame_line<R: std::io::BufRead>(
+    input: &mut R,
+    line: &mut String,
+) -> std::io::Result<bool> {
+    line.clear();
+    let read = {
+        let mut limited = std::io::Read::take(&mut *input, (MAX_JSON_BYTES + 2) as u64);
+        std::io::BufRead::read_line(&mut limited, line)?
+    };
+    if read == 0 {
+        return Ok(false);
+    }
+    if !line.ends_with('\n') && line.len() > MAX_JSON_BYTES {
+        // Oversized frame: drain to the newline (or EOF)
+        // chunk-wise; the truncated prefix stays for the
+        // parse error.
+        loop {
+            let buf = input.fill_buf()?;
+            if buf.is_empty() {
+                break;
+            }
+            match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => {
+                    input.consume(i + 1);
+                    break;
+                }
+                None => {
+                    let n = buf.len();
+                    input.consume(n);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn write_escaped(out: &mut String, s: &str) {
@@ -314,9 +365,21 @@ impl Parser<'_> {
                     }
                 }
                 _ => {
-                    // Copy one UTF-8 char verbatim.
-                    let rest = &self.bytes[self.pos..];
-                    let text = std::str::from_utf8(rest)
+                    // Copy one UTF-8 char verbatim. Decode only
+                    // that char: validating the whole remaining
+                    // input per char made a long string O(n^2)
+                    // (a 1 MiB frame could pin the parser).
+                    let len = match b {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        _ => 4,
+                    };
+                    let slice = self
+                        .bytes
+                        .get(self.pos..self.pos + len)
+                        .ok_or("unexpected end")?;
+                    let text = std::str::from_utf8(slice)
                         .map_err(|_| "invalid utf-8 in string".to_string())?;
                     let c = text.chars().next().ok_or("unexpected end")?;
                     if (c as u32) < 0x20 {
@@ -345,9 +408,13 @@ impl Parser<'_> {
             return Err(format!("invalid json at offset {start}"));
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap();
-        text.parse::<f64>()
-            .map(Json::Num)
-            .map_err(|_| format!("invalid number {text:?}"))
+        // Reject overflow to infinity (1e999): Num(inf) would
+        // serialize back as null, silently changing the value's
+        // type between plan, hash, and execution.
+        match text.parse::<f64>() {
+            Ok(n) if n.is_finite() => Ok(Json::Num(n)),
+            _ => Err(format!("invalid number {text:?}")),
+        }
     }
 }
 
@@ -362,6 +429,39 @@ mod tests {
         assert_eq!(v.get("a").unwrap().as_arr().unwrap().len(), 5);
         let out = v.to_string_compact();
         assert_eq!(Json::parse(&out).unwrap(), v);
+    }
+
+    #[test]
+    fn rejects_non_finite_and_saturating_numbers() {
+        // 1e999 overflows f64 to infinity: not a JSON number
+        // this bus can represent, and must not become Num(inf)
+        // (which serializes back as null, a silent type change).
+        assert!(Json::parse("1e999").is_err());
+        assert!(Json::parse("-1e999").is_err());
+        // Beyond 2^53 an f64 cannot name an exact integer;
+        // as_u64/as_i64 must refuse instead of saturating to
+        // u64::MAX / i64::MAX, which verbs would act on.
+        assert_eq!(Json::Num(1e30).as_u64(), None);
+        assert_eq!(Json::Num(-1e30).as_i64(), None);
+        assert_eq!(Json::Num(f64::INFINITY).as_u64(), None);
+        assert_eq!(Json::Num(42.0).as_u64(), Some(42));
+        assert_eq!(Json::Num(-42.0).as_i64(), Some(-42));
+    }
+
+    #[test]
+    fn frame_line_read_is_bounded_and_resyncs() {
+        // One endless/oversized line must not be buffered
+        // whole, and must not swallow the following frame.
+        let mut input = std::io::Cursor::new(
+            format!("{}\n{{\"a\":1}}\n", "x".repeat(MAX_JSON_BYTES + 100)).into_bytes(),
+        );
+        let mut line = String::new();
+        assert!(read_frame_line(&mut input, &mut line).unwrap());
+        assert!(line.len() <= MAX_JSON_BYTES + 2, "{}", line.len());
+        assert!(Json::parse(line.trim()).is_err());
+        assert!(read_frame_line(&mut input, &mut line).unwrap());
+        assert_eq!(line.trim(), "{\"a\":1}");
+        assert!(!read_frame_line(&mut input, &mut line).unwrap());
     }
 
     #[test]

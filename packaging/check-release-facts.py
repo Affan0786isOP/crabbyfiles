@@ -133,8 +133,26 @@ def suite_rows(root):
     return len(data) - 1  # header
 
 
+MAX_SCREENSHOTS = 50000
+MAX_CRATES = 10000
+
+
+def _screenshot_paths(root):
+    """PNG paths under screenshots/, capped: an unbounded rglob
+    over a planted tree of millions of entries hung the checker
+    and built an unbounded dict before any claim was compared."""
+    paths = []
+    for path in (root / "screenshots").rglob("*.png"):
+        paths.append(path)
+        if len(paths) > MAX_SCREENSHOTS:
+            raise OSError(
+                f"screenshots/ has more than {MAX_SCREENSHOTS} "
+                "PNGs; refusing an unbounded gallery scan")
+    return paths
+
+
 def screenshot_count(root):
-    return sum(1 for _ in (root / "screenshots").rglob("*.png"))
+    return len(_screenshot_paths(root))
 
 
 def gallery_index_problems(root, gallery):
@@ -147,7 +165,7 @@ def gallery_index_problems(root, gallery):
     problems = []
     base = root / "screenshots"
     disk = {}
-    for p in base.rglob("*.png"):
+    for p in _screenshot_paths(root):
         rel = p.relative_to(base).as_posix()
         disk[rel] = disk.get(rel, 0) + 1
     refs = re.findall(r'<img src="([^"]+\.png)"', gallery)
@@ -180,7 +198,16 @@ def gallery_index_problems(root, gallery):
 
 
 def crate_count(root):
-    return sum(1 for p in (root / "crates").iterdir() if p.is_dir())
+    entries = dirs = 0
+    for p in (root / "crates").iterdir():
+        entries += 1
+        if entries > MAX_CRATES:
+            raise OSError(
+                f"crates/ has more than {MAX_CRATES} entries; "
+                "refusing an unbounded scan")
+        if p.is_dir():
+            dirs += 1
+    return dirs
 
 
 def check(root):
@@ -928,6 +955,7 @@ _DOCS = (
 
 def doc_path_problems(root):
     problems = []
+    script_names = None
     for rel in _DOCS:
         doc = root / rel
         if not doc.exists():
@@ -942,15 +970,26 @@ def doc_path_problems(root):
                     continue
                 seen.add(token)
                 if _PATH_RE.match(token):
-                    if not (root / token).exists():
+                    if ".." in token.split("/") or \
+                            not (root / token).exists():
                         problems.append(
                             f"{rel} references missing path {token}"
                         )
                 elif _BARE_SCRIPT_RE.match(token):
-                    found = any(
-                        next((root / d).rglob(token), None) is not None
-                        for d in ("packaging", "tools")
-                    )
+                    # One capped scan, cached: rglob per token
+                    # rescanned packaging/+tools/ for every bare
+                    # script name in every doc (quadratic).
+                    if script_names is None:
+                        script_names = set()
+                        for d in ("packaging", "tools"):
+                            for p in (root / d).rglob("*"):
+                                script_names.add(p.name)
+                                if len(script_names) > 50000:
+                                    raise OSError(
+                                        "packaging/+tools/ has "
+                                        "more than 50000 entries; "
+                                        "refusing unbounded scan")
+                    found = token in script_names
                     if not found:
                         problems.append(
                             f"{rel} references missing script {token}"

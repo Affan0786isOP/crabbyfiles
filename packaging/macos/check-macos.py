@@ -112,7 +112,9 @@ def main():
     if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
         parser.error("--root given more than once")
     args = parser.parse_args()
-    root = (pathlib.Path(args.root) if args.root
+    if args.root == "":
+        parser.error("--root must not be empty")
+    root = (pathlib.Path(args.root) if args.root is not None
             else pathlib.Path(__file__).resolve().parent.parent.parent)
     macos = root / "packaging/macos"
 
@@ -120,6 +122,8 @@ def main():
     match = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
     check(match is not None, "crates/app/Cargo.toml declares a version")
     version = match.group(1) if match else ""
+    check(re.fullmatch(r"\d+\.\d+\.\d+", version) is not None,
+          "crates/app version is plain X.Y.Z")
 
     core = load_plist(macos / "Info.plist")
     check(core.get("CFBundleVersion") == "__VERSION__"
@@ -156,7 +160,8 @@ def main():
     check(isinstance(bonjour, list)
           and "_crabby-share._tcp" in bonjour,
           "core plist declares the _crabby-share._tcp Bonjour service")
-    check(bool(core.get("NSLocalNetworkUsageDescription")),
+    check(isinstance(core.get("NSLocalNetworkUsageDescription"), str)
+          and bool(core["NSLocalNetworkUsageDescription"].strip()),
           "core plist explains local-network use")
 
     suite_text = read_text_bounded((macos / "Info-suite.plist.in"))

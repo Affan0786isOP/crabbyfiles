@@ -25,6 +25,17 @@ use crate::model::{
 /// Longest label announced for any single lock-screen element.
 pub const MAX_LABEL_CHARS: usize = 80;
 
+/// Account-list bound for the tree/diagnostics: refuse to
+/// build unbounded node lists or run quadratic duplicate
+/// scans over a hostile account list.
+const MAX_TREE_USERS: usize = 512;
+
+/// Hard bound on how much input the sanitiser will scan.
+/// Labels are capped at `max_chars`, but without a scan bound
+/// a hostile string of stripped/whitespace characters would
+/// be walked in full looking for real text.
+const MAX_SANITIZE_SCAN_CHARS: usize = 8192;
+
 /// Strip control characters, bidi overrides/isolates and
 /// zero-width characters, collapse whitespace runs to one
 /// space, and cap the result at `max_chars` characters
@@ -33,7 +44,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut chars = 0usize;
     let mut pending_space = false;
-    for c in text.chars() {
+    for c in text.chars().take(MAX_SANITIZE_SCAN_CHARS) {
         let hostile = c.is_control()
             || matches!(
                 c,
@@ -42,6 +53,17 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     | '\u{200E}' | '\u{200F}' | '\u{061C}'
                     | '\u{200B}'..='\u{200D}'
                     | '\u{FEFF}'
+                    // Word joiner, soft hyphen, combining grapheme
+                    // joiner, Mongolian vowel separator, variation
+                    // selectors, tag characters, object replacement
+                    // and Hangul fillers: all invisible spoofing kit.
+                    | '\u{2060}' | '\u{00AD}' | '\u{034F}' | '\u{180E}'
+                    | '\u{17B4}' | '\u{17B5}'
+                    | '\u{FE00}'..='\u{FE0F}'
+                    | '\u{E0100}'..='\u{E01EF}'
+                    | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
+                    | '\u{FFFC}' | '\u{115F}' | '\u{1160}'
+                    | '\u{3164}' | '\u{FFA0}'
             );
         if c.is_whitespace() {
             pending_space = !out.is_empty();
@@ -198,7 +220,7 @@ pub fn accessibility_tree(
         true,
         false,
     )];
-    for (i, user) in controller.users.iter().enumerate() {
+    for (i, user) in controller.users.iter().take(MAX_TREE_USERS).enumerate() {
         let selected = i == controller.selected;
         nodes.push(node(
             format!("user:{i}"),
@@ -449,7 +471,7 @@ pub fn diagnose(
         ));
     }
     let mut seen: Vec<&str> = Vec::new();
-    for user in &controller.users {
+    for user in controller.users.iter().take(MAX_TREE_USERS) {
         if seen.contains(&user.id.as_str()) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
@@ -463,6 +485,7 @@ pub fn diagnose(
     if controller
         .users
         .iter()
+        .take(MAX_TREE_USERS)
         .any(|u| !is_clean_label(&u.display_name, MAX_LABEL_CHARS))
     {
         out.push(diag(
@@ -643,6 +666,42 @@ mod tests {
         assert!(capped.ends_with('…'));
         assert!(is_clean_label("Guest", 80));
         assert!(!is_clean_label("a\u{2066}b", 80));
+    }
+
+    #[test]
+    fn sanitize_scan_is_bounded_and_format_chars_stripped() {
+        assert_eq!(
+            sanitize_display_text("a\u{2060}b\u{00ad}c\u{180e}d\u{fe0f}e\u{e0041}f", 80),
+            "abcdef"
+        );
+        let hostile = format!("{}x", "\u{202e}".repeat(100_000));
+        assert_eq!(sanitize_display_text(&hostile, 80), "");
+        let hostile = format!("{}x", " ".repeat(100_000));
+        assert_eq!(sanitize_display_text(&hostile, 80), "");
+    }
+
+    #[test]
+    fn tree_bounds_hostile_account_list_size() {
+        let users: Vec<UserAccount> = (0..5000)
+            .map(|i| UserAccount::new(format!("u{i}"), format!("User {i}"), "", true))
+            .collect();
+        let c = LockController::new(users, crate::model::CredentialKind::Pin);
+        let tree = accessibility_tree(
+            &c,
+            0,
+            None,
+            &BatteryStatus::new(50, BatteryState::Discharging, None),
+            &NetworkStatus {
+                kind: NetworkKind::Offline,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: false,
+            },
+            &AutoLockPolicy::default(),
+            &AccessibilitySettings::default(),
+            1_000,
+        );
+        assert!(tree.len() < 600, "tree bounded: {}", tree.len());
     }
 
     #[test]

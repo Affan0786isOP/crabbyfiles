@@ -453,20 +453,26 @@ impl TotpAccount {
         };
         // Label is a path segment: '+' is a literal plus there,
         // not a space (that rule is for query values only).
-        let label = percent_decode_plus(label, false)?;
+        // Split issuer/account on the RAW ':' before decoding:
+        // an encoded %3A is part of a name, not a separator an
+        // attacker can use to forge the displayed issuer.
         if label.starts_with(':') {
             return Err(TotpError::InvalidUri("label issuer is empty".into()));
         }
         let (label_issuer, account) = match label.split_once(':') {
-            Some((issuer, account)) => {
-                (Some(issuer.trim().to_string()), account.trim().to_string())
-            }
-            None => (None, label.trim().to_string()),
+            Some((issuer, account)) => (
+                Some(percent_decode_plus(issuer, false)?.trim().to_string()),
+                percent_decode_plus(account, false)?.trim().to_string(),
+            ),
+            None => (None, percent_decode_plus(label, false)?.trim().to_string()),
         };
         let mut secret_b32: Option<String> = None;
         let mut seen_keys: Vec<&str> = Vec::new();
         let mut issuer: Option<String> = None;
-        let mut algorithm = TotpAlgorithm::Sha256;
+        // Key URI Format default is SHA1 when `algorithm` is
+        // absent; defaulting to SHA256 silently enrolls a
+        // different code generator than the issuer intended.
+        let mut algorithm = TotpAlgorithm::Sha1;
         let mut digits = 6u32;
         let mut period_secs = 30u64;
         for pair in query.split('&').filter(|p| !p.is_empty()) {
@@ -477,6 +483,16 @@ impl TotpAccount {
                 .ok_or_else(|| TotpError::InvalidUri("bad parameter".into()))?;
             if seen_keys.contains(&key) {
                 return Err(TotpError::InvalidUri("duplicate otpauth parameter".into()));
+            }
+            // Case variants of known keys must not be silently
+            // ignored while defaults enroll instead.
+            if ["secret", "issuer", "algorithm", "digits", "period"]
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(key) && *k != key)
+            {
+                return Err(TotpError::InvalidUri(
+                    "otpauth parameter name has wrong case".into(),
+                ));
             }
             seen_keys.push(key);
             let value = percent_decode(value)?;
@@ -519,9 +535,16 @@ impl TotpAccount {
                 ));
             }
         }
-        let secret_b32 =
+        let mut secret_b32 =
             secret_b32.ok_or_else(|| TotpError::InvalidUri("missing secret parameter".into()))?;
-        let secret = base32_decode(&secret_b32)?;
+        let secret = base32_decode(&secret_b32);
+        // Best-effort wipe of the printed-secret copy.
+        unsafe {
+            for b in secret_b32.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        let secret = secret?;
         Self::new(
             issuer.as_deref().or(label_issuer.as_deref()).unwrap_or(""),
             &account,
@@ -578,9 +601,20 @@ impl TotpAccount {
         if code.len() > 64 {
             return VerifyOutcome::Rejected;
         }
+        if validate_digits(self.digits).is_err()
+            || self.period_secs == 0
+            || self.period_secs > 3600
+            || !(10..=MAX_SECRET_LEN).contains(&self.secret.len())
+        {
+            return VerifyOutcome::Rejected;
+        }
         // An unbounded window is a CPU denial of service and a
-        // guessing oracle; clamp to the documented maximum.
-        let window = window.min(MAX_VERIFY_WINDOW);
+        // guessing oracle; clamp counters and total drift
+        // (window * period) so a long period cannot make one
+        // code valid for hours.
+        let window = window
+            .min(MAX_VERIFY_WINDOW)
+            .min(300 / self.period_secs.max(1));
         let cleaned: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         if cleaned.len() != self.digits as usize || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
             return VerifyOutcome::Rejected;
@@ -826,6 +860,24 @@ mod tests {
             account.verify(&"1".repeat(10_000), 59, 1),
             VerifyOutcome::Rejected
         );
+    }
+
+    #[test]
+    fn otpauth_absent_algorithm_defaults_to_sha1() {
+        // Key URI Format: algorithm defaults to SHA1.
+        let acct = TotpAccount::from_otpauth_uri(
+            "otpauth://totp/Issuer:acct?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8",
+        )
+        .unwrap();
+        assert_eq!(acct.algorithm, TotpAlgorithm::Sha1);
+        assert_eq!(acct.code_at(59).unwrap(), "94287082");
+        // Encoded colon in account name is not an issuer separator.
+        let acct = TotpAccount::from_otpauth_uri(
+            "otpauth://totp/Evil%3Aacct?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        )
+        .unwrap();
+        assert_eq!(acct.issuer, "");
+        assert_eq!(acct.account, "Evil:acct");
     }
 
     #[test]

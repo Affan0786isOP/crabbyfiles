@@ -34,7 +34,7 @@
 use std::io::{BufRead, Write};
 
 use crate::host::{Host, SessionId};
-use crate::json::Json;
+use crate::json::{read_frame_line, Json};
 
 pub const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const DEFAULT_PROTOCOL: &str = "2025-03-26";
@@ -258,8 +258,10 @@ pub fn serve_stdio<R: BufRead, W: Write>(
 ) -> std::io::Result<()> {
     let mut line = String::new();
     loop {
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
+        // Bounded frame read: an oversized/endless line is
+        // refused by the parser cap without being buffered
+        // whole first (see json::read_frame_line).
+        if !read_frame_line(&mut input, &mut line)? {
             return Ok(());
         }
         let trimmed = line.trim();

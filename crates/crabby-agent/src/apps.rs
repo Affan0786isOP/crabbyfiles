@@ -21,8 +21,9 @@ use crabby_core::{
 };
 
 use crate::bus::{
-    arg_f64, arg_str, arg_u64, classify, opt_bool, opt_str, opt_u64, schema, ActionDescriptor,
-    BusError, CallOutcome, SemanticApp, UndoToken,
+    arg_bool, arg_f64, arg_str, arg_u64, classify, opt_arr, opt_bool, opt_bool_opt, opt_f64,
+    opt_i64, opt_str, opt_str_arr, opt_u64, schema, ActionDescriptor, BusError, CallOutcome,
+    SemanticApp, UndoToken,
 };
 use crate::json::Json;
 
@@ -85,7 +86,7 @@ impl FilesApp {
     fn request(&self, action: &str, args: &Json) -> Result<AgentRequest, BusError> {
         let path =
             |key: &str| -> Result<PathBuf, BusError> { Ok(PathBuf::from(arg_str(args, key)?)) };
-        let conflict = match opt_str(args, "conflict").unwrap_or("fail") {
+        let conflict = match opt_str(args, "conflict")?.unwrap_or("fail") {
             "fail" => AgentConflict::Fail,
             "skip" => AgentConflict::Skip,
             "rename" => AgentConflict::Rename,
@@ -98,8 +99,8 @@ impl FilesApp {
         Ok(match action {
             "list" => AgentRequest::List {
                 path: path("path")?,
-                include_hidden: opt_bool(args, "include_hidden", false),
-                limit: opt_u64(args, "limit").map(|n| n as usize),
+                include_hidden: opt_bool(args, "include_hidden", false)?,
+                limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
             "stat" => AgentRequest::Stat {
                 path: path("path")?,
@@ -107,19 +108,19 @@ impl FilesApp {
             "search" => AgentRequest::Search {
                 root: path("root")?,
                 query: arg_str(args, "query")?.to_string(),
-                include_hidden: opt_bool(args, "include_hidden", false),
-                limit: opt_u64(args, "limit").map(|n| n as usize),
+                include_hidden: opt_bool(args, "include_hidden", false)?,
+                limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
             "read_text" => AgentRequest::ReadText {
                 path: path("path")?,
-                max_bytes: opt_u64(args, "max_bytes").map(|n| n as usize),
+                max_bytes: opt_u64(args, "max_bytes")?.map(|n| n as usize),
             },
             "hash" => AgentRequest::Hash {
                 path: path("path")?,
             },
             "usage" => AgentRequest::Usage {
                 path: path("path")?,
-                include_hidden: opt_bool(args, "include_hidden", false),
+                include_hidden: opt_bool(args, "include_hidden", false)?,
             },
             "copy" => AgentRequest::Copy {
                 src: path("src")?,
@@ -143,17 +144,15 @@ impl FilesApp {
                     Some(Json::Arr(rows)) => rows
                         .iter()
                         .map(|row| {
-                            let path = row.get("path").and_then(Json::as_str).ok_or_else(|| {
-                                BusError::InvalidInput {
+                            let path =
+                                opt_str(row, "path")?.ok_or_else(|| BusError::InvalidInput {
                                     reason: "each renames row needs a string path".into(),
+                                })?;
+                            let new_name = opt_str(row, "new_name")?.ok_or_else(|| {
+                                BusError::InvalidInput {
+                                    reason: "each renames row needs a string new_name".into(),
                                 }
                             })?;
-                            let new_name =
-                                row.get("new_name").and_then(Json::as_str).ok_or_else(|| {
-                                    BusError::InvalidInput {
-                                        reason: "each renames row needs a string new_name".into(),
-                                    }
-                                })?;
                             Ok((PathBuf::from(path), new_name.to_string()))
                         })
                         .collect::<Result<Vec<_>, BusError>>()?,
@@ -169,15 +168,15 @@ impl FilesApp {
             },
             "checksum_create" => AgentRequest::ChecksumCreate {
                 path: path("path")?,
-                include_hidden: opt_bool(args, "include_hidden", false),
+                include_hidden: opt_bool(args, "include_hidden", false)?,
             },
             "checksum_verify" => AgentRequest::ChecksumVerify {
                 path: path("path")?,
             },
             "duplicates_find" => AgentRequest::DuplicatesFind {
                 path: path("path")?,
-                include_hidden: opt_bool(args, "include_hidden", false),
-                rule: match opt_str(args, "rule").unwrap_or("newest") {
+                include_hidden: opt_bool(args, "include_hidden", false)?,
+                rule: match opt_str(args, "rule")?.unwrap_or("newest") {
                     label => KeepRule::from_label(label).ok_or_else(|| BusError::InvalidInput {
                         reason: format!(
                             "unknown keep rule {label:?} \
@@ -192,8 +191,8 @@ impl FilesApp {
             // removed, groups pending host hash confirmation.
             "duplicates_detect_plan" => AgentRequest::DuplicatesDetectPlan {
                 path: path("path")?,
-                include_hidden: opt_bool(args, "include_hidden", false),
-                keeper: match opt_str(args, "keeper").unwrap_or("newest") {
+                include_hidden: opt_bool(args, "include_hidden", false)?,
+                keeper: match opt_str(args, "keeper")?.unwrap_or("newest") {
                     label => {
                         KeeperPolicy::from_label(label).ok_or_else(|| BusError::InvalidInput {
                             reason: format!(
@@ -203,7 +202,7 @@ impl FilesApp {
                         })?
                     }
                 },
-                limit: opt_u64(args, "limit").map(|n| n as usize),
+                limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
             // Leap-13: organize-by-rules dry-run plan. Rules
             // are caller-supplied objects; the core planner
@@ -211,26 +210,16 @@ impl FilesApp {
             // than failing the preview. Nothing is moved.
             "organize_plan" => AgentRequest::OrganizePlan {
                 path: path("path")?,
-                include_hidden: opt_bool(args, "include_hidden", false),
-                rules: match args.get("rules") {
-                    Some(Json::Arr(rows)) => rows
+                include_hidden: opt_bool(args, "include_hidden", false)?,
+                rules: match opt_arr(args, "rules")? {
+                    Some(rows) => rows
                         .iter()
                         .map(|row| {
-                            let text =
-                                |key: &str| row.get(key).and_then(Json::as_str).map(str::to_string);
-                            let strs = |key: &str| -> Vec<String> {
-                                row.get(key)
-                                    .and_then(Json::as_arr)
-                                    .map(|items| {
-                                        items
-                                            .iter()
-                                            .filter_map(Json::as_str)
-                                            .map(str::to_string)
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
+                            let text = |key: &str| -> Result<Option<String>, BusError> {
+                                Ok(opt_str(row, key)?.map(str::to_string))
                             };
-                            let collision = match text("collision").as_deref() {
+                            let strs = |key: &str| opt_str_arr(row, key);
+                            let collision = match text("collision")?.as_deref() {
                                 None => None,
                                 Some("block") => Some(OrganizeCollision::Block),
                                 Some("skip") => Some(OrganizeCollision::Skip),
@@ -245,38 +234,31 @@ impl FilesApp {
                                 }
                             };
                             let mut rule = OrganizeRuleSpec::new(
-                                text("name").unwrap_or_default(),
-                                text("dest_template").unwrap_or_default(),
+                                text("name")?.unwrap_or_default(),
+                                text("dest_template")?.unwrap_or_default(),
                             );
-                            rule.enabled =
-                                row.get("enabled").and_then(Json::as_bool).unwrap_or(true);
-                            rule.extensions = strs("extensions");
-                            rule.name_contains = text("name_contains");
-                            rule.name_prefix = text("name_prefix");
-                            rule.name_suffix = text("name_suffix");
-                            rule.name_glob = text("name_glob");
-                            rule.exclude_glob = text("exclude_glob");
-                            rule.min_size = opt_u64(row, "min_size");
-                            rule.max_size = opt_u64(row, "max_size");
-                            rule.modified_after = row.get("modified_after").and_then(Json::as_i64);
-                            rule.modified_before =
-                                row.get("modified_before").and_then(Json::as_i64);
-                            rule.older_than_days =
-                                row.get("older_than_days").and_then(Json::as_i64);
-                            rule.newer_than_days =
-                                row.get("newer_than_days").and_then(Json::as_i64);
-                            rule.match_dirs = row
-                                .get("match_dirs")
-                                .and_then(Json::as_bool)
-                                .unwrap_or(false);
-                            rule.rename_template = text("rename_template");
+                            rule.enabled = opt_bool_opt(row, "enabled")?.unwrap_or(true);
+                            rule.extensions = strs("extensions")?;
+                            rule.name_contains = text("name_contains")?;
+                            rule.name_prefix = text("name_prefix")?;
+                            rule.name_suffix = text("name_suffix")?;
+                            rule.name_glob = text("name_glob")?;
+                            rule.exclude_glob = text("exclude_glob")?;
+                            rule.min_size = opt_u64(row, "min_size")?;
+                            rule.max_size = opt_u64(row, "max_size")?;
+                            rule.modified_after = opt_i64(row, "modified_after")?;
+                            rule.modified_before = opt_i64(row, "modified_before")?;
+                            rule.older_than_days = opt_i64(row, "older_than_days")?;
+                            rule.newer_than_days = opt_i64(row, "newer_than_days")?;
+                            rule.match_dirs = opt_bool_opt(row, "match_dirs")?.unwrap_or(false);
+                            rule.rename_template = text("rename_template")?;
                             rule.collision = collision;
                             Ok(rule)
                         })
                         .collect::<Result<Vec<_>, BusError>>()?,
-                    _ => Vec::new(),
+                    None => Vec::new(),
                 },
-                collision: match opt_str(args, "collision").unwrap_or("block") {
+                collision: match opt_str(args, "collision")?.unwrap_or("block") {
                     "block" => OrganizeCollision::Block,
                     "skip" => OrganizeCollision::Skip,
                     "rename-suffix" => OrganizeCollision::RenameSuffix,
@@ -289,7 +271,7 @@ impl FilesApp {
                         })
                     }
                 },
-                limit: opt_u64(args, "limit").map(|n| n as usize),
+                limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
             // Leap-14: transfer-queue/copy-engine dry-run plan.
             // Nothing is copied; conflict/verify policies are
@@ -297,8 +279,8 @@ impl FilesApp {
             "transfer_plan" => AgentRequest::TransferPlan {
                 path: path("path")?,
                 dest: path("dest")?,
-                include_hidden: opt_bool(args, "include_hidden", false),
-                conflict: match opt_str(args, "conflict").unwrap_or("block") {
+                include_hidden: opt_bool(args, "include_hidden", false)?,
+                conflict: match opt_str(args, "conflict")?.unwrap_or("block") {
                     "block" => TransferConflict::Block,
                     "skip" => TransferConflict::Skip,
                     "overwrite" => TransferConflict::Overwrite,
@@ -313,7 +295,7 @@ impl FilesApp {
                         })
                     }
                 },
-                verify: match opt_str(args, "verify").unwrap_or("size_and_mtime") {
+                verify: match opt_str(args, "verify")?.unwrap_or("size_and_mtime") {
                     "none" => VerifyMode::None,
                     "size_and_mtime" => VerifyMode::SizeAndMtime,
                     "sampled_hash" => VerifyMode::SampledHash,
@@ -327,24 +309,24 @@ impl FilesApp {
                         })
                     }
                 },
-                workers: opt_u64(args, "workers").map(|n| n as usize),
-                bandwidth_bps: opt_u64(args, "bandwidth_bps"),
-                limit: opt_u64(args, "limit").map(|n| n as usize),
+                workers: opt_u64(args, "workers")?.map(|n| n as usize),
+                bandwidth_bps: opt_u64(args, "bandwidth_bps")?,
+                limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
             "storage_analyze" => AgentRequest::StorageAnalyze {
                 path: path("path")?,
-                include_hidden: opt_bool(args, "include_hidden", false),
-                stale_days: opt_u64(args, "stale_days").map(|n| n as u32),
-                limit: opt_u64(args, "limit").map(|n| n as usize),
+                include_hidden: opt_bool(args, "include_hidden", false)?,
+                stale_days: opt_u64(args, "stale_days")?.map(|n| n as u32),
+                limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
             // Cleanup recommendations preview (read-only):
             // candidates/totals/fingerprint only; nothing is
             // trashed by this verb.
             "cleanup_plan" => AgentRequest::CleanupPlan {
                 path: path("path")?,
-                include_hidden: opt_bool(args, "include_hidden", false),
-                categories: match args.get("categories") {
-                    Some(Json::Arr(rows)) => rows
+                include_hidden: opt_bool(args, "include_hidden", false)?,
+                categories: match opt_arr(args, "categories")? {
+                    Some(rows) => rows
                         .iter()
                         .map(|row| {
                             let tag = row.as_str().ok_or_else(|| BusError::InvalidInput {
@@ -361,9 +343,9 @@ impl FilesApp {
                             })
                         })
                         .collect::<Result<Vec<_>, BusError>>()?,
-                    _ => Vec::new(),
+                    None => Vec::new(),
                 },
-                limit: opt_u64(args, "limit").map(|n| n as usize),
+                limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
             "trash" => AgentRequest::Trash {
                 path: path("path")?,
@@ -1807,7 +1789,7 @@ impl SemanticApp for FilesApp {
     }
 
     fn undo(&mut self, token: &UndoToken, _now_unix: i64) -> Result<Json, BusError> {
-        let expected = token.payload.get("expected").and_then(Json::as_str);
+        let expected = opt_str(&token.payload, "expected")?;
         if self.agent.peek_undo().as_deref() != expected {
             return Err(BusError::Conflict {
                 reason: "a later files mutation is on top of the undo stack; undo it first".into(),
@@ -2098,7 +2080,7 @@ impl SemanticApp for CalculatorApp {
     ) -> Result<CallOutcome, BusError> {
         match action {
             "evaluate" => {
-                let mode = match opt_str(args, "angle_mode").unwrap_or("deg") {
+                let mode = match opt_str(args, "angle_mode")?.unwrap_or("deg") {
                     "deg" => crabby_calculator::AngleMode::Deg,
                     "rad" => crabby_calculator::AngleMode::Rad,
                     other => {
@@ -2456,21 +2438,14 @@ impl SemanticApp for CalculatorApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("restore_history") => {
-                let entries = token
-                    .payload
-                    .get("entries")
-                    .and_then(Json::as_arr)
+                let entries = opt_arr(&token.payload, "entries")?
                     .map(|a| a.to_vec())
                     .unwrap_or_default();
                 let mut restored = 0;
                 for entry in entries.iter().rev() {
-                    let expression = entry
-                        .get("expression")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let expression = opt_str(entry, "expression")?.unwrap_or("").to_string();
                     if !self
                         .api
                         .calc
@@ -2482,7 +2457,7 @@ impl SemanticApp for CalculatorApp {
                             0,
                             crabby_calculator::HistoryEntry {
                                 expression,
-                                result: entry.get("result").and_then(Json::as_f64).unwrap_or(0.0),
+                                result: opt_f64(entry, "result")?.unwrap_or(0.0),
                             },
                         );
                         restored += 1;
@@ -2491,7 +2466,7 @@ impl SemanticApp for CalculatorApp {
                 Ok(Json::obj(vec![("restored", Json::Num(restored as f64))]))
             }
             _ => {
-                let value = token.payload.get("value").and_then(Json::as_f64);
+                let value = opt_f64(&token.payload, "value")?;
                 self.api.set_memory(value, true, now).map_err(classify)?;
                 Ok(Json::obj(vec![(
                     "value",
@@ -2804,7 +2779,7 @@ impl SemanticApp for ClockApp {
                 }))
             }
             "upcoming_alarms" => {
-                let count = opt_u64(args, "count").unwrap_or(16) as usize;
+                let count = opt_u64(args, "count")?.unwrap_or(16) as usize;
                 let occurrences = self
                     .api
                     .upcoming_alarms(now, count)
@@ -2824,7 +2799,7 @@ impl SemanticApp for ClockApp {
             }
             "city_transitions" => {
                 let name = arg_str(args, "name")?;
-                let count = opt_u64(args, "count").unwrap_or(4) as usize;
+                let count = opt_u64(args, "count")?.unwrap_or(4) as usize;
                 match self
                     .api
                     .city_transitions(name, now, count)
@@ -2853,7 +2828,7 @@ impl SemanticApp for ClockApp {
                 }
             }
             "focus_plan" => {
-                let count = opt_u64(args, "count").unwrap_or(8) as usize;
+                let count = opt_u64(args, "count")?.unwrap_or(8) as usize;
                 let plan = self
                     .api
                     .focus_plan(now, count)
@@ -2884,21 +2859,16 @@ impl SemanticApp for ClockApp {
                 ])))
             }
             "sleep_options" => {
-                let wake = args
-                    .get("wake_unix")
-                    .and_then(Json::as_i64)
-                    .ok_or_else(|| BusError::InvalidInput {
-                        reason: "missing integer argument \"wake_unix\"".into(),
-                    })?;
+                let wake = opt_i64(args, "wake_unix")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing integer argument \"wake_unix\"".into(),
+                })?;
                 let options = self
                     .api
                     .sleep_options(
                         wake,
-                        args.get("cycle_min").and_then(Json::as_i64).unwrap_or(90),
-                        args.get("fall_asleep_min")
-                            .and_then(Json::as_i64)
-                            .unwrap_or(15),
-                        opt_u64(args, "count").unwrap_or(6) as u32,
+                        opt_i64(args, "cycle_min")?.unwrap_or(90),
+                        opt_i64(args, "fall_asleep_min")?.unwrap_or(15),
+                        opt_u64(args, "count")?.unwrap_or(6) as u32,
                     )
                     .map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![(
@@ -2925,10 +2895,8 @@ impl SemanticApp for ClockApp {
             }
             "daylight_year" => {
                 let name = arg_str(args, "name")?;
-                let year = args.get("year").and_then(Json::as_i64).ok_or_else(|| {
-                    BusError::InvalidInput {
-                        reason: "missing integer argument \"year\"".into(),
-                    }
+                let year = opt_i64(args, "year")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing integer argument \"year\"".into(),
                 })?;
                 let date = |d: crabby_clock::CivilDate| {
                     Json::s(format!("{:04}-{:02}-{:02}", d.year, d.month, d.day))
@@ -2962,10 +2930,8 @@ impl SemanticApp for ClockApp {
             }
             "dst_year" => {
                 let name = arg_str(args, "name")?;
-                let year = args.get("year").and_then(Json::as_i64).ok_or_else(|| {
-                    BusError::InvalidInput {
-                        reason: "missing integer argument \"year\"".into(),
-                    }
+                let year = opt_i64(args, "year")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing integer argument \"year\"".into(),
                 })?;
                 match self.api.dst_year(name, year).map_err(classify)? {
                     Some(y) => Ok(CallOutcome::read(Json::obj(vec![
@@ -3009,16 +2975,11 @@ impl SemanticApp for ClockApp {
             }
             "offset_timeline" => {
                 let name = arg_str(args, "name")?;
-                let from = args
-                    .get("from_unix")
-                    .and_then(Json::as_i64)
-                    .ok_or_else(|| BusError::InvalidInput {
-                        reason: "missing integer argument \"from_unix\"".into(),
-                    })?;
-                let to = args.get("to_unix").and_then(Json::as_i64).ok_or_else(|| {
-                    BusError::InvalidInput {
-                        reason: "missing integer argument \"to_unix\"".into(),
-                    }
+                let from = opt_i64(args, "from_unix")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing integer argument \"from_unix\"".into(),
+                })?;
+                let to = opt_i64(args, "to_unix")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing integer argument \"to_unix\"".into(),
                 })?;
                 match self.api.offset_timeline(name, from, to).map_err(classify)? {
                     Some(segments) => Ok(CallOutcome::read(Json::obj(vec![
@@ -3047,10 +3008,8 @@ impl SemanticApp for ClockApp {
             }
             "alarm_dst_impacts" => {
                 let name = arg_str(args, "name")?;
-                let year = args.get("year").and_then(Json::as_i64).ok_or_else(|| {
-                    BusError::InvalidInput {
-                        reason: "missing integer argument \"year\"".into(),
-                    }
+                let year = opt_i64(args, "year")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing integer argument \"year\"".into(),
                 })?;
                 let hour =
                     u32::try_from(arg_u64(args, "hour")?).map_err(|_| BusError::InvalidInput {
@@ -3103,10 +3062,7 @@ impl SemanticApp for ClockApp {
                 }
             }
             "timer_timeline" => {
-                let horizon = args
-                    .get("horizon_secs")
-                    .and_then(Json::as_i64)
-                    .unwrap_or(86_400);
+                let horizon = opt_i64(args, "horizon_secs")?.unwrap_or(86_400);
                 let finishes = self.api.timer_timeline(now, horizon).map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![(
                     "finishes",
@@ -3127,10 +3083,8 @@ impl SemanticApp for ClockApp {
                 )])))
             }
             "pace_plan" => {
-                let target = args
-                    .get("target_total_ms")
-                    .and_then(Json::as_i64)
-                    .ok_or_else(|| BusError::InvalidInput {
+                let target =
+                    opt_i64(args, "target_total_ms")?.ok_or_else(|| BusError::InvalidInput {
                         reason: "missing integer argument \"target_total_ms\"".into(),
                     })?;
                 let laps = arg_u64(args, "total_laps")? as usize;
@@ -3190,14 +3144,16 @@ impl SemanticApp for ClockApp {
             }
             "add_alarm" => {
                 let mut days = [false; 7];
-                if let Some(arr) = args.get("days").and_then(Json::as_arr) {
+                if let Some(arr) = opt_arr(args, "days")? {
                     if arr.len() != 7 {
                         return Err(BusError::InvalidInput {
                             reason: "days must have 7 entries (Sun..Sat)".into(),
                         });
                     }
                     for (i, d) in arr.iter().enumerate() {
-                        days[i] = d.as_bool().unwrap_or(false);
+                        days[i] = d.as_bool().ok_or_else(|| BusError::InvalidInput {
+                            reason: "days must be 7 booleans (Sun..Sat)".into(),
+                        })?;
                     }
                 }
                 let id = self
@@ -3233,11 +3189,10 @@ impl SemanticApp for ClockApp {
             }
             "set_alarm_enabled" => {
                 let id = arg_u64(args, "id")?;
-                let enabled = args.get("enabled").and_then(Json::as_bool).ok_or_else(|| {
-                    BusError::InvalidInput {
+                let enabled =
+                    opt_bool_opt(args, "enabled")?.ok_or_else(|| BusError::InvalidInput {
                         reason: "missing boolean argument \"enabled\"".into(),
-                    }
-                })?;
+                    })?;
                 let before = self
                     .api
                     .alarms
@@ -3327,7 +3282,7 @@ impl SemanticApp for ClockApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("delete_timer") => {
                 let id = arg_u64(&token.payload, "id")?;
                 let before = self.api.timers.len();
@@ -3346,7 +3301,7 @@ impl SemanticApp for ClockApp {
             }
             Some("set_alarm_enabled") => {
                 let id = arg_u64(&token.payload, "id")?;
-                let enabled = opt_bool(&token.payload, "enabled", true);
+                let enabled = opt_bool(&token.payload, "enabled", true)?;
                 self.api
                     .set_alarm_enabled(id, enabled, true, now)
                     .map_err(classify)?;
@@ -3358,25 +3313,25 @@ impl SemanticApp for ClockApp {
             Some("recreate_alarm") => {
                 let snap = token.payload.get("alarm").cloned().unwrap_or(Json::Null);
                 let mut days = [false; 7];
-                if let Some(arr) = snap.get("days").and_then(Json::as_arr) {
+                if let Some(arr) = opt_arr(&snap, "days")? {
                     for (i, d) in arr.iter().take(7).enumerate() {
-                        days[i] = d.as_bool().unwrap_or(false);
+                        days[i] = d.as_bool().ok_or_else(|| BusError::InvalidInput {
+                            reason: "alarm undo token days must be booleans".into(),
+                        })?;
                     }
                 }
                 let id = self
                     .api
                     .add_alarm(
-                        snap.get("label").and_then(Json::as_str).unwrap_or("Alarm"),
-                        u32::try_from(snap.get("hour").and_then(Json::as_u64).unwrap_or(0))
-                            .unwrap_or(u32::MAX),
-                        u32::try_from(snap.get("minute").and_then(Json::as_u64).unwrap_or(0))
-                            .unwrap_or(u32::MAX),
+                        opt_str(&snap, "label")?.unwrap_or("Alarm"),
+                        u32::try_from(opt_u64(&snap, "hour")?.unwrap_or(0)).unwrap_or(u32::MAX),
+                        u32::try_from(opt_u64(&snap, "minute")?.unwrap_or(0)).unwrap_or(u32::MAX),
                         days,
                         true,
                         now,
                     )
                     .map_err(classify)?;
-                if !opt_bool(&snap, "enabled", true) {
+                if !opt_bool(&snap, "enabled", true)? {
                     self.api
                         .set_alarm_enabled(id, false, true, now)
                         .map_err(classify)?;
@@ -3457,18 +3412,6 @@ impl ClipboardApp {
             }
         }
     }
-}
-
-/// Required boolean argument. A missing or non-boolean value
-/// is `InvalidInput`, never a default: defaulting `pinned`
-/// to false turned a malformed `clipboard.pin` call into a
-/// silent unpin.
-fn arg_bool(args: &Json, key: &str) -> Result<bool, BusError> {
-    args.get(key)
-        .and_then(Json::as_bool)
-        .ok_or_else(|| BusError::InvalidInput {
-            reason: format!("{key} (boolean) is required"),
-        })
 }
 
 fn entry_view_json(v: &crabby_clipboard::EntryView) -> Json {
@@ -3614,7 +3557,7 @@ impl ClipboardApp {
             "list" => {
                 let views = self
                     .api
-                    .list(opt_str(args, "query").unwrap_or(""))
+                    .list(opt_str(args, "query")?.unwrap_or(""))
                     .map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![(
                     "entries",
@@ -3786,7 +3729,7 @@ impl ClipboardApp {
         }
     }
     fn undo_inner(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("delete") => {
                 let id = arg_u64(&token.payload, "id")?;
                 self.api.delete(id, true, now).map_err(classify)?;
@@ -3805,12 +3748,8 @@ impl ClipboardApp {
             }
             Some("restore") => {
                 let mut ids = Vec::new();
-                if let Some(texts) = token.payload.get("texts").and_then(Json::as_arr) {
-                    for text in texts {
-                        if let Some(text) = text.as_str() {
-                            ids.push(Json::Num(self.api.add(text, now).map_err(classify)? as f64));
-                        }
-                    }
+                for text in opt_str_arr(&token.payload, "texts")? {
+                    ids.push(Json::Num(self.api.add(&text, now).map_err(classify)? as f64));
                 }
                 Ok(Json::obj(vec![("restored_ids", Json::Arr(ids))]))
             }
@@ -4023,7 +3962,7 @@ impl SemanticApp for PaintApp {
                 )])))
             }
             "image_stats" => {
-                let top_n = opt_u64(args, "top_n").unwrap_or(8) as usize;
+                let top_n = opt_u64(args, "top_n")?.unwrap_or(8) as usize;
                 let st = self.api.image_stats(top_n).map_err(classify)?;
                 let f32s =
                     |v: &[f32]| Json::Arr(v.iter().map(|n| Json::Num(f64::from(*n))).collect());
@@ -4074,12 +4013,12 @@ impl SemanticApp for PaintApp {
                     })
                 };
                 let tolerance =
-                    u16::try_from(opt_u64(args, "tolerance").unwrap_or(0)).map_err(|_| {
+                    u16::try_from(opt_u64(args, "tolerance")?.unwrap_or(0)).map_err(|_| {
                         BusError::InvalidInput {
                             reason: "argument \"tolerance\" out of range (u16)".into(),
                         }
                     })?;
-                let metric = match opt_str(args, "metric").unwrap_or("chebyshev") {
+                let metric = match opt_str(args, "metric")?.unwrap_or("chebyshev") {
                     "chebyshev" => crabby_paint::FillMetric::Chebyshev,
                     "euclidean" => crabby_paint::FillMetric::Euclidean,
                     "redmean" => crabby_paint::FillMetric::Redmean,
@@ -4100,7 +4039,7 @@ impl SemanticApp for PaintApp {
                         coord("y")?,
                         tolerance,
                         metric,
-                        opt_bool(args, "contiguous", true),
+                        opt_bool(args, "contiguous", true)?,
                     )
                     .map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![
@@ -4144,13 +4083,13 @@ impl SemanticApp for PaintApp {
                 ])))
             }
             "measure" => {
-                let unit_name = opt_str(args, "unit").unwrap_or("px");
+                let unit_name = opt_str(args, "unit")?.unwrap_or("px");
                 let unit = crabby_paint::pro_tools::MeasureUnit::from_name(unit_name).ok_or_else(
                     || BusError::InvalidInput {
                         reason: format!("unknown measure unit {unit_name:?} (px|mm|cm|in|pt|pc)"),
                     },
                 )?;
-                let dpi = args.get("dpi").and_then(Json::as_f64).unwrap_or(96.0) as f32;
+                let dpi = opt_f64(args, "dpi")?.unwrap_or(96.0) as f32;
                 let m = self
                     .api
                     .measure(
@@ -4192,7 +4131,7 @@ impl SemanticApp for PaintApp {
                         })
                     }
                 };
-                let method_name = opt_str(args, "method").unwrap_or("bayer4");
+                let method_name = opt_str(args, "method")?.unwrap_or("bayer4");
                 let method =
                     crabby_paint::pro_tools::DitherMethod::from_name(method_name).ok_or_else(
                         || BusError::InvalidInput {
@@ -4202,7 +4141,7 @@ impl SemanticApp for PaintApp {
                             ),
                         },
                     )?;
-                let strength = args.get("strength").and_then(Json::as_f64).unwrap_or(1.0) as f32;
+                let strength = opt_f64(args, "strength")?.unwrap_or(1.0) as f32;
                 let r = self
                     .api
                     .dither_preview(&palette, method, strength)
@@ -4244,7 +4183,7 @@ impl SemanticApp for PaintApp {
                         })
                     }
                 };
-                let epsilon = args.get("epsilon").and_then(Json::as_f64).unwrap_or(1.0) as f32;
+                let epsilon = opt_f64(args, "epsilon")?.unwrap_or(1.0) as f32;
                 let r = self.api.path_stats(&points, epsilon).map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![
                     ("input_points", Json::Num(r.input_points as f64)),
@@ -4392,7 +4331,7 @@ impl SemanticApp for PaintApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        if token.payload.get("op").and_then(Json::as_str) == Some("canvas_undo") {
+        if opt_str(&token.payload, "op")? == Some("canvas_undo") {
             // Through the facade (gate + audit + canvas
             // sanitising), never by driving history/canvas
             // fields directly around it.
@@ -4685,7 +4624,7 @@ impl SemanticApp for OfficeApp {
             },
             "history_plan" => A::HistoryPlan {
                 entries_text: arg_str(args, "entries_text")?.to_string(),
-                now_unix: opt_u64(args, "now_unix").unwrap_or(0),
+                now_unix: opt_u64(args, "now_unix")?.unwrap_or(0),
             },
             "writer_compare_plan" => A::WriterComparePlan {
                 other_text: arg_str(args, "other_text")?.to_string(),
@@ -4706,12 +4645,12 @@ impl SemanticApp for OfficeApp {
                 replacement: arg_str(args, "replacement")?.to_string(),
             },
             "slides_timing" => A::SlidesTiming {
-                wpm: u32::try_from(opt_u64(args, "wpm").unwrap_or(130)).map_err(|_| {
+                wpm: u32::try_from(opt_u64(args, "wpm")?.unwrap_or(130)).map_err(|_| {
                     BusError::InvalidInput {
                         reason: "wpm out of range".into(),
                     }
                 })?,
-                transition_secs: u32::try_from(opt_u64(args, "transition_secs").unwrap_or(5))
+                transition_secs: u32::try_from(opt_u64(args, "transition_secs")?.unwrap_or(5))
                     .map_err(|_| BusError::InvalidInput {
                         reason: "transition_secs out of range".into(),
                     })?,
@@ -5591,4 +5530,53 @@ mod catalog_pin_tests {
     }
 
     const CATALOG_PIN: usize = 761; // measured recount 2026-12-19 integrator landing: 739 (2026-12-18 fold-in) + 6 office verbs newly advertised (writer_toc/stats/insert_toc, slides_find/replace_all/timing) + task_manager.process_report + image_viewer.write_metadata_copy (facade actions, now wired available) + 14 facade-action descriptors auto-counted from main/Remy Leap-12/13 since the chunk base = 761
+}
+
+#[cfg(test)]
+mod wrong_type_arg_tests {
+    use super::*;
+
+    #[test]
+    fn files_wrong_typed_options_fail_closed() {
+        let app = FilesApp::new(
+            "agent",
+            AgentPolicy::default(),
+            std::env::temp_dir().join("crabby-agent-wrong-type-trash"),
+        )
+        .unwrap();
+        for (action, args) in [
+            (
+                "organize_plan",
+                Json::obj(vec![
+                    ("path", Json::s(".")),
+                    (
+                        "rules",
+                        Json::Arr(vec![Json::obj(vec![("enabled", Json::s("no"))])]),
+                    ),
+                ]),
+            ),
+            (
+                "organize_plan",
+                Json::obj(vec![("path", Json::s(".")), ("rules", Json::s("all"))]),
+            ),
+            (
+                "transfer_plan",
+                Json::obj(vec![
+                    ("path", Json::s(".")),
+                    ("dest", Json::s(".")),
+                    ("conflict", Json::Num(1.0)),
+                ]),
+            ),
+            (
+                "list",
+                Json::obj(vec![
+                    ("path", Json::s(".")),
+                    ("include_hidden", Json::s("yes")),
+                ]),
+            ),
+        ] {
+            let err = app.request(action, &args).unwrap_err();
+            assert_eq!(err.code(), "invalid_input", "{action} {args:?}");
+        }
+    }
 }

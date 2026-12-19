@@ -119,7 +119,23 @@ impl<'a> Poster<'a> {
 /// `None` = absent/unreadable (load decides which).
 fn store_fingerprint(store: &Path) -> Option<(u64, u64)> {
     use std::io::Read;
-    let file = std::fs::File::open(store).ok()?;
+    // No-follow/non-blocking/regular only: fingerprinting a
+    // fifo or symlink must not block or read through it.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        options.custom_flags(flags);
+    }
+    let file = options.open(store).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut buf = Vec::new();
     file.take(persist::MAX_STORE_BYTES + 1)
         .read_to_end(&mut buf)
@@ -197,6 +213,7 @@ pub fn store_summary_line_with_offset(
         Err(_) => Center::default(),
     };
     center.set_clock_from_unix(now_unix, offset_min);
+    center.expire_due(now_unix);
     Ok(format!(
         "live={} unread={} snoozed={} critical={} history={} focus={}",
         center.items().len(),

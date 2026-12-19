@@ -151,11 +151,13 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     }
     let hh: i32 = rest[..2].parse().ok()?;
     let mm: i32 = rest[2..].parse().ok()?;
-    // Real offsets run -12:00..=+14:00; +14:30 is not a zone.
-    if hh > 14 || mm > 59 || (hh == 14 && mm > 0) || (sign < 0 && hh > 12) {
+    // Real offsets run -12:00..=+14:00; +14:30 and -12:01 are
+    // not zones.
+    let total = sign * (hh * 60 + mm);
+    if mm > 59 || !(-12 * 60..=14 * 60).contains(&total) {
         return None;
     }
-    Some(sign * (hh * 60 + mm))
+    Some(total)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,6 +275,9 @@ mod tests {
         assert_eq!(parse_offset_hhmm("+1401"), None);
         assert_eq!(parse_offset_hhmm("-1200"), Some(-720));
         assert_eq!(parse_offset_hhmm("-1300"), None);
+        // -12:59 is past the westernmost real offset (-12:00).
+        assert_eq!(parse_offset_hhmm("-1259"), None);
+        assert_eq!(parse_offset_hhmm("-1201"), None);
         // Round-trip across a wide range incl. leap rules.
         for days in (-200_000..=200_000).step_by(977) {
             let (y, m, d) = civil_from_days(days);

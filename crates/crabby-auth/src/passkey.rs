@@ -366,6 +366,12 @@ impl RelyingParty {
     /// of it, over HTTPS (or http on localhost for development,
     /// matching WebAuthn secure-context rules).
     pub fn origin_in_scope(&self, origin: &str) -> bool {
+        // An invalid RP id (bare TLD, IP, uppercase, empty name)
+        // puts nothing in scope: without this, rp "com" would
+        // scope-match every .com origin.
+        if self.validate().is_err() {
+            return false;
+        }
         // A serialized origin is exactly scheme "://" host [":" port]:
         // no userinfo, path, query, fragment, backslash or percent
         // tricks. Anything else is not an origin a browser produced
@@ -1124,6 +1130,14 @@ pub fn check_client_data(
     expected_challenge: &[u8],
     rp: &RelyingParty,
 ) -> PasskeyResult<()> {
+    if data.cross_origin {
+        // Login-surface policy: a cross-origin (iframe)
+        // ceremony is refused here rather than left for each
+        // caller to notice in the parsed struct.
+        return Err(PasskeyError::Validation(
+            "cross-origin passkey ceremony refused".into(),
+        ));
+    }
     if data.ceremony != expected_ceremony {
         return Err(PasskeyError::Validation(
             "clientDataJSON ceremony type mismatch".into(),
@@ -1325,7 +1339,9 @@ pub enum CeremonyState {
 /// One ceremony's lifecycle. The challenge is single-use: once the
 /// ceremony completes, fails or expires, the same challenge can
 /// never be presented again.
-#[derive(Clone)]
+// No Clone: cloning would copy the challenge and defeat
+// single-use (both copies could complete) and the wipe on
+// completion/failure/expiry.
 pub struct Ceremony {
     pub kind: CeremonyType,
     pub rp_id: String,
@@ -1843,6 +1859,30 @@ mod tests {
         assert!(
             Ceremony::issue(CeremonyType::Get, "bad..id", (0..32u8).collect(), 60_000, 0).is_err()
         );
+    }
+
+    #[test]
+    fn invalid_rp_and_cross_origin_fail_closed() {
+        // An RP id that is itself invalid (bare TLD) must not
+        // put every host under it in scope.
+        let tld = RelyingParty {
+            id: "com".into(),
+            name: "X".into(),
+        };
+        assert!(!tld.origin_in_scope("https://anything.com"));
+        assert!(!tld.origin_in_scope("https://com"));
+        // Cross-origin ceremonies are refused by the policy
+        // check, not left for callers to notice.
+        let challenge: Vec<u8> = (0..32u8).collect();
+        let json = build_client_data_json(
+            CeremonyType::Get,
+            &challenge,
+            "https://login.example.com",
+            true,
+        );
+        let parsed = parse_client_data_json(&json).unwrap();
+        assert!(parsed.cross_origin);
+        assert!(check_client_data(&parsed, CeremonyType::Get, &challenge, &rp()).is_err());
     }
 
     #[test]

@@ -52,6 +52,10 @@ pub fn parse_rsdp(bytes: &[u8]) -> Result<Rsdp, AcpiError> {
     }
     let revision = bytes[15];
     let rsdt_addr = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    if rsdt_addr == 0 {
+        // The shell dereferences this address; 0 is not a table.
+        return Err(AcpiError::BadLength);
+    }
     let mut oem_id = [0u8; 6];
     oem_id.copy_from_slice(&bytes[9..15]);
     let xsdt_addr = if revision >= 2 {
@@ -65,7 +69,11 @@ pub fn parse_rsdp(bytes: &[u8]) -> Result<Rsdp, AcpiError> {
         if !checksum_ok(&bytes[0..length]) {
             return Err(AcpiError::BadChecksum);
         }
-        Some(u64::from_le_bytes(bytes[24..32].try_into().unwrap()))
+        let xsdt = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        if xsdt == 0 {
+            return Err(AcpiError::BadLength);
+        }
+        Some(xsdt)
     } else {
         None
     };
@@ -199,9 +207,13 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
             // A second window claiming buses an earlier stored
             // window already claims is ambiguous: first wins.
             || out[..stored].iter().any(|prev| {
-                prev.segment == entry.segment
+                (prev.segment == entry.segment
                     && entry.start_bus <= prev.end_bus
-                    && prev.start_bus <= entry.end_bus
+                    && prev.start_bus <= entry.end_bus)
+                    // Physically overlapping ECAM windows alias one
+                    // segment's config space as another's.
+                    || (entry.base < prev.base + prev.window_bytes()
+                        && prev.base < entry.base + entry.window_bytes())
             })
         {
             continue; // bogus entry: skip, do not trust the window
@@ -369,5 +381,70 @@ mod hostile_tests {
             end_bus: 5,
         };
         assert_eq!(e.window_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    fn fix_rsdp(b: &mut [u8; 36]) {
+        b[8] = 0;
+        b[32] = 0;
+        let s: u8 = b[0..20].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[8] = 0u8.wrapping_sub(s);
+        let s: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[32] = 0u8.wrapping_sub(s);
+    }
+    fn rsdp() -> [u8; 36] {
+        let mut b = [0u8; 36];
+        b[0..8].copy_from_slice(b"RSD PTR ");
+        b[9..15].copy_from_slice(b"CRABBY");
+        b[15] = 2;
+        b[16..20].copy_from_slice(&0xF_0000u32.to_le_bytes());
+        b[20..24].copy_from_slice(&36u32.to_le_bytes());
+        b[24..32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        fix_rsdp(&mut b);
+        b
+    }
+    #[test]
+    fn rsdp_zero_table_addresses_rejected() {
+        // find_table dereferences xsdt_addr/rsdt_addr: a checksummed
+        // RSDP naming address 0 must not become a null dereference.
+        let mut b = rsdp();
+        b[24..32].copy_from_slice(&0u64.to_le_bytes());
+        fix_rsdp(&mut b);
+        assert!(parse_rsdp(&b).is_err());
+        let mut b = rsdp();
+        b[15] = 0;
+        b[16..20].copy_from_slice(&0u32.to_le_bytes());
+        fix_rsdp(&mut b);
+        assert!(parse_rsdp(&b).is_err());
+    }
+    #[test]
+    fn mcfg_physically_overlapping_windows_skipped() {
+        // Two windows, different segments, same ECAM base: segment 1
+        // would alias segment 0 config space. Second must be skipped.
+        let mut b = [0u8; 44 + 32];
+        b[0..4].copy_from_slice(b"MCFG");
+        b[4..8].copy_from_slice(&76u32.to_le_bytes());
+        b[8] = 1;
+        b[10..16].copy_from_slice(b"CRABBY");
+        for (i, seg) in [0u16, 1].iter().enumerate() {
+            let off = 44 + i * 16;
+            b[off..off + 8].copy_from_slice(&0xB000_0000u64.to_le_bytes());
+            b[off + 8..off + 10].copy_from_slice(&seg.to_le_bytes());
+            b[off + 10] = 0;
+            b[off + 11] = 15;
+        }
+        let s: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+        let mut out = [McfgEntry {
+            base: 0,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 0,
+        }; 4];
+        let (n, truncated) = parse_mcfg(&b, &mut out).unwrap();
+        assert_eq!((n, truncated), (1, 0));
     }
 }

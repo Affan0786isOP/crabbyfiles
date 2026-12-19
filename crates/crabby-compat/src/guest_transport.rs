@@ -1224,8 +1224,33 @@ pub fn bind_guest_socket(
     }
 }
 
+/// `(dev, ino)` identity of the plain socket at `path`, for
+/// pinning at bind time and proving at removal time that the
+/// path still names the socket this process bound.
+#[cfg(unix)]
+pub fn guest_socket_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.file_type().is_socket())
+        .map(|m| (m.dev(), m.ino()))
+}
+
+/// Remove a socket this process bound, only while it still
+/// names the inode pinned at bind time: a foreign socket (or
+/// anything else) swapped onto the path during a long serve
+/// is left exactly as found.
+#[cfg(unix)]
+pub fn remove_guest_socket_if_unchanged(path: &std::path::Path, identity: Option<(u64, u64)>) {
+    if identity.is_some() && guest_socket_identity(path) == identity {
+        remove_guest_socket(path);
+    }
+}
+
 /// Remove a socket this process bound, only if it is still
 /// a socket (never a regular file someone swapped in).
+/// Prefer [`remove_guest_socket_if_unchanged`] with the
+/// identity pinned at bind time where the caller can.
 #[cfg(unix)]
 pub fn remove_guest_socket(path: &std::path::Path) {
     use std::os::unix::fs::FileTypeExt;
@@ -1492,6 +1517,25 @@ mod tests {
         std::fs::write(&path, b"not a socket").unwrap();
         remove_guest_socket(&path);
         assert!(path.exists());
+        std::fs::remove_file(&path).unwrap();
+        // Identity-pinned removal: a foreign socket swapped
+        // onto the path after bind survives; the bound socket
+        // itself is removed.
+        let listener = bind_guest_socket(&path).unwrap();
+        let identity = guest_socket_identity(&path);
+        assert!(identity.is_some());
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
+        let foreign = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        remove_guest_socket_if_unchanged(&path, identity);
+        assert!(path.exists(), "foreign socket left in place");
+        drop(foreign);
+        std::fs::remove_file(&path).unwrap();
+        let listener = bind_guest_socket(&path).unwrap();
+        let identity = guest_socket_identity(&path);
+        drop(listener);
+        remove_guest_socket_if_unchanged(&path, identity);
+        assert!(!path.exists(), "bound socket removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

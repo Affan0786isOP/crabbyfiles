@@ -16,7 +16,7 @@ import sys
 ALLOWED = {"disk_size_gib", "layout", "root_fs", "encryption",
            "hostname", "username", "token"}
 REQUIRED = ALLOWED
-NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+NAME = re.compile(r"^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 # Strict decimal only: int() alone accepts "+16", "1_6", and
 # non-ASCII digits, none of which a plan file may smuggle past.
 # Digit length is capped too: a several-thousand-digit value
@@ -106,6 +106,12 @@ def check(path):
     if names[:2] != ["efi", "root"] or len(names) != len(set(names)):
         problems.append(f"{path}: layout must start efi,root with unique "
                         f"names, got {names}")
+    # The documented layout leaves the rest to home: efi+root
+    # alone (or swap:rest) left the remainder unallocated /
+    # non-home while passing as a sane install plan.
+    if not parts or parts[-1] != ("home", "rest"):
+        problems.append(f"{path}: layout must end home:rest, "
+                        f"got {parts[-1] if parts else None}")
     for name, _ in parts:
         if not NAME.match(name):
             problems.append(f"{path}: partition name {name!r} invalid "
@@ -142,6 +148,10 @@ def check(path):
     for key in ("hostname", "username"):
         if not NAME.match(values[key]):
             problems.append(f"{path}: {key} {values[key]!r} invalid")
+    if values["username"] in ("root", "daemon", "bin", "sys",
+                              "nobody", "systemd-network"):
+        problems.append(f"{path}: username {values['username']!r} "
+                        "is a reserved system account")
     if not TOKEN.match(values["token"]):
         problems.append(f"{path}: token must match [A-Za-z0-9-]{{3,64}}")
     return problems

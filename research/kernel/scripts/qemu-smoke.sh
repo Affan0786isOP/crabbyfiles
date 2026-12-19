@@ -26,8 +26,10 @@
 # puts them elsewhere. Takes no arguments. Exit 2 = a requirement
 # is missing or an input path is unusable (nothing was tested);
 # exit 1 = built/booted but the verdict failed (a required marker
-# missing as an exact serial line, or a FAIL/PANIC/EXCEPTION/
-# NO-KEY marker present even if every OK marker also appeared);
+# missing, duplicated, or out of kernel-emission order as an exact
+# serial line, an oversize/unmeasurable serial log, or a
+# FAIL/PANIC/EXCEPTION/NO-KEY marker present even if every OK
+# marker also appeared);
 # exit 0 = PASS. Firmware/EFI inputs and the serial log are size-
 # capped: a hostile or runaway image/log must fail the test, not
 # fill the disk or memory. Offline regression tests for this
@@ -356,11 +358,21 @@ stop_qemu
 # keeps writing until stopped). Show head+tail past 1 MiB instead
 # of cat-ing without limit.
 LOG_SIZE="$(file_size "$LOG")"
-case "$LOG_SIZE" in ''|*[!0-9]*) LOG_SIZE=0 ;; esac
-if [ "$LOG_SIZE" -le 1048576 ]; then
+LOG_SIZE_KNOWN=1
+case "$LOG_SIZE" in
+    ''|*[!0-9]*)
+        LOG_SIZE=0
+        LOG_SIZE_KNOWN=0
+        ;;
+esac
+if [ "$LOG_SIZE_KNOWN" -eq 1 ] && [ "$LOG_SIZE" -le 1048576 ]; then
     cat "$LOG"
 else
-    echo "(serial log is $LOG_SIZE bytes; showing first/last 64 KiB)" >&2
+    if [ "$LOG_SIZE_KNOWN" -eq 1 ]; then
+        echo "(serial log is $LOG_SIZE bytes; showing first/last 64 KiB)" >&2
+    else
+        echo "(serial log size unknown; showing first/last 64 KiB)" >&2
+    fi
     head -c 65536 "$LOG"
     echo
     echo "(... truncated ...)"
@@ -368,34 +380,69 @@ else
     echo
 fi
 
-# Verdict. Markers must appear as exact serial lines (the kernel
-# prints each OK marker alone on a CRLF line): a substring match
-# would also accept CRABBY-KERNEL-PCI-OKAY, NOT-CRABBY-KERNEL-PCI-OK,
-# or a marker quoted inside some other line. Marker names contain
-# only [A-Z-], so they are safe as literal regex text.
+# Verdict. Markers must appear exactly once, in kernel-emission
+# order, as exact serial lines (the kernel prints each OK marker
+# alone on a CRLF line): a substring match would also accept
+# CRABBY-KERNEL-PCI-OKAY, NOT-CRABBY-KERNEL-PCI-OK, or a marker
+# quoted inside some other line, while presence-only matching
+# would accept a forged/replayed log with markers duplicated or
+# reversed. Marker names contain only [A-Z-], so they are safe as
+# literal regex text. Do not grep an oversize or unmeasurable log
+# at all: the cap is a verdict failure, not a reason to scan an
+# unbounded guest-controlled file.
 CR="$(printf '\r')"
 MISSING=""
-for marker in CRABBY-KERNEL-PCI-OK CRABBY-KERNEL-VIRTIO-PROBE-OK \
-              CRABBY-KERNEL-NVME-PROBE-OK CRABBY-KERNEL-HEAP-OK \
-              CRABBY-KERNEL-SCHED-OK CRABBY-KERNEL-USER-OK \
-              CRABBY-KERNEL-ELF-OK CRABBY-KERNEL-SYSCALL-OK \
-              CRABBY-KERNEL-PREEMPT-OK CRABBY-KERNEL-CPU-IRQ-OK \
-              CRABBY-KERNEL-HELLO-OK; do
-    grep -qE "^${marker}${CR}?$" "$LOG" || MISSING="$MISSING $marker"
-done
-# A failure marker anywhere in the log fails the run even if every
-# OK marker also appeared (e.g. panic after HELLO-OK, or a FAIL
-# line the injector saw but the old verdict ignored). CPU-OK-NO-KEY
-# alongside CPU-IRQ-OK is a contradictory log, not a pass.
 BAD=""
-if grep -qE "^CRABBY-KERNEL-(FAIL|PANIC|EXCEPTION)([ :].*)?${CR}?$" "$LOG"; then
-    BAD="failure marker (FAIL/PANIC/EXCEPTION) present"
-fi
-if grep -qE "^CRABBY-KERNEL-CPU-OK-NO-KEY( .*)?${CR}?$" "$LOG"; then
-    BAD="${BAD:+$BAD; }CPU-OK-NO-KEY present (keyboard IRQ not proven)"
-fi
-if [ "$LOG_SIZE" -gt 16777216 ]; then
-    BAD="${BAD:+$BAD; }serial log exceeds 16 MiB cap"
+if [ "$LOG_SIZE_KNOWN" -ne 1 ]; then
+    BAD="serial log size cannot be determined"
+elif [ "$LOG_SIZE" -gt 16777216 ]; then
+    BAD="serial log exceeds 16 MiB cap"
+else
+    previous_line=0
+    for marker in CRABBY-KERNEL-PCI-OK CRABBY-KERNEL-VIRTIO-PROBE-OK \
+                  CRABBY-KERNEL-NVME-PROBE-OK CRABBY-KERNEL-HEAP-OK \
+                  CRABBY-KERNEL-SCHED-OK CRABBY-KERNEL-USER-OK \
+                  CRABBY-KERNEL-ELF-OK CRABBY-KERNEL-SYSCALL-OK \
+                  CRABBY-KERNEL-PREEMPT-OK CRABBY-KERNEL-CPU-IRQ-OK \
+                  CRABBY-KERNEL-HELLO-OK; do
+        count="$(grep -acE "^${marker}${CR}?$" "$LOG" || true)"
+        case "$count" in
+            ''|*[!0-9]*)
+                BAD="${BAD:+$BAD; }cannot count marker $marker"
+                continue
+                ;;
+        esac
+        if [ "$count" -eq 0 ]; then
+            MISSING="$MISSING $marker"
+            continue
+        fi
+        if [ "$count" -ne 1 ]; then
+            BAD="${BAD:+$BAD; }duplicate marker $marker ($count occurrences)"
+        fi
+        line="$(grep -anE "^${marker}${CR}?$" "$LOG" | head -n 1 | cut -d: -f1)"
+        case "$line" in
+            ''|*[!0-9]*)
+                BAD="${BAD:+$BAD; }cannot locate marker $marker"
+                continue
+                ;;
+        esac
+        if [ "$line" -le "$previous_line" ]; then
+            BAD="${BAD:+$BAD; }marker $marker out of order"
+        else
+            previous_line="$line"
+        fi
+    done
+    # A failure marker anywhere in the log fails the run even if
+    # every OK marker also appeared (e.g. panic after HELLO-OK, or
+    # a FAIL line the injector saw but the old verdict ignored).
+    # CPU-OK-NO-KEY alongside CPU-IRQ-OK is a contradictory log,
+    # not a pass.
+    if grep -aqE "^CRABBY-KERNEL-(FAIL|PANIC|EXCEPTION)([ :].*)?${CR}?$" "$LOG"; then
+        BAD="${BAD:+$BAD; }failure marker (FAIL/PANIC/EXCEPTION) present"
+    fi
+    if grep -aqE "^CRABBY-KERNEL-CPU-OK-NO-KEY( .*)?${CR}?$" "$LOG"; then
+        BAD="${BAD:+$BAD; }CPU-OK-NO-KEY present (keyboard IRQ not proven)"
+    fi
 fi
 if [ -z "$MISSING" ] && [ -z "$BAD" ]; then
     echo "PASS: PCI enum + virtio/NVMe probe + heap + sched + userspace ELF/syscall/preempt + GDT/IDT/paging/stack + APIC timer + PS/2 IRQ verified"

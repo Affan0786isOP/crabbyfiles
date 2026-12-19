@@ -49,6 +49,23 @@ check_no_symlink() { # path
     echo "FAIL: refusing to stage through symlink: '$1'" >&2; exit 2
   fi
 }
+# The includes dir's own ancestors must not be symlinks either:
+# INC=link/includes.chroot stages through link/ even though the
+# final component is a plain directory.
+case "$INC" in
+  /*) _acc="" ;;
+  *) _acc="." ;;
+esac
+_rest=$INC
+while [ -n "$_rest" ]; do
+  case "$_rest" in
+    */*) _comp=${_rest%%/*}; _rest=${_rest#*/} ;;
+    *) _comp=$_rest; _rest="" ;;
+  esac
+  [ -n "$_comp" ] || continue
+  _acc="$_acc/$_comp"
+  check_no_symlink "$_acc"
+done
 for comp in "" usr usr/local usr/local/bin usr/share \
             usr/share/applications usr/share/icons \
             usr/share/icons/hicolor \
@@ -66,11 +83,16 @@ done
 # prefix that could silently drop catalog rows. Same shape as
 # the other packaging scripts' catalog loads.
 bounded_read() { # path cap -> stdout; rc1 unusable/oversize
-  [ -f "$1" ] || return 1
+  # Refuse symlinks/non-regular, then read cap+1 bytes: a file
+  # that grows (or lies about its size) after a wc check must
+  # refuse whole, never truncate silently into a partial catalog.
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
   _size=$(wc -c < "$1" 2>/dev/null | tr -d ' \t')
   case "$_size" in ''|*[!0-9]*) return 1 ;; esac
   [ "$_size" -le "$2" ] || return 1
-  head -c "$2" "$1" 2>/dev/null
+  _data=$(head -c "$(($2 + 1))" "$1" 2>/dev/null) || return 1
+  [ "${#_data}" -le "$2" ] || return 1
+  printf '%s' "$_data"
 }
 CATALOG_TEXT=$(bounded_read "$MANIFEST" 262144) || {
   echo "FAIL: cannot read catalog '$MANIFEST' (missing, not a regular file, or over 262144 bytes)" >&2
@@ -100,6 +122,12 @@ ROWS=0
 while IFS="$(printf '\037')" read -r id bin _rest; do
   case "$id" in ''|'#'*|id) continue ;; esac
   ROWS=$((ROWS + 1))
+  # Binary names become paths under BIN_DIR and INC and Exec=
+  # lines: a traversal/flag-shaped name must never stage.
+  case "$bin" in
+    ''|*[!A-Za-z0-9_-]*|-*)
+      echo "FAIL: catalog binary field is not a plain slug: $bin" >&2; exit 1 ;;
+  esac
   if [ -L "$BIN_DIR/$bin" ] || [ ! -f "$BIN_DIR/$bin" ] \
      || [ ! -x "$BIN_DIR/$bin" ]; then
     MISSING="$MISSING $bin"
@@ -157,6 +185,15 @@ while IFS="$(printf '\037')" read -r id bin name group cats comment \
   # In the ISO crabby-shell is the session, not a launchable app,
   # so it is hidden here even though user installs show it.
   [ "$bin" = crabby-shell ] && nodisplay=true
+  case "$args" in ''|%F|%U) ;; *)
+    echo "FAIL: catalog Exec args not allowlisted for $bin: $args" >&2; exit 1 ;;
+  esac
+  case "$terminal" in true|false) ;; *)
+    echo "FAIL: catalog Terminal not boolean for $bin: $terminal" >&2; exit 1 ;;
+  esac
+  case "$nodisplay" in true|false) ;; *)
+    echo "FAIL: catalog NoDisplay not boolean for $bin: $nodisplay" >&2; exit 1 ;;
+  esac
   # A pre-existing symlinked destination must never be written
   # through (the desktop entry redirect truncates its target).
   check_no_symlink "$INC/usr/local/bin/$bin"
@@ -213,6 +250,8 @@ for payload in \
   if [ -f "$INC/$_rel" ] && [ ! -L "$INC/$_rel" ]; then
     MANIFEST_LINES="$MANIFEST_LINES
 $payload"
+  else
+    echo "FAIL: profile payload missing or symlinked: $_rel" >&2; exit 1
   fi
 done
 check_no_symlink "$INC/usr/share/icons/hicolor/256x256/apps/crabbyfiles.png"
@@ -239,6 +278,8 @@ for helper in crabby-boot-smoke crabby-first-boot \
     chmod 755 "$INC/usr/local/bin/$helper"
     MANIFEST_LINES="$MANIFEST_LINES
 exec usr/local/bin/$helper"
+  else
+    echo "FAIL: shipped wrapper missing: $helper" >&2; exit 1
   fi
 done
 for autostart in etc/skel/.config/openbox/autostart \

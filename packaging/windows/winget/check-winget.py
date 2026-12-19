@@ -250,7 +250,10 @@ def check(root):
         for needle in (f"{apps} suite apps",
                        f"{tools} system tools",
                        f"{apps + tools} extra"):
-            if needle not in flat:
+            # Word-boundary: "115 suite apps" contains the
+            # substring "15 suite apps" and passed a wrong count.
+            if not re.search(rf"(?<!\d){re.escape(needle)}(?!\d)",
+                             flat):
                 problems.append(f"{label}: missing catalog count "
                                 f"{needle!r} (apps={apps} tools={tools})")
         if "each with its own Start Menu entry" in flat:
@@ -262,11 +265,14 @@ def check(root):
 
 def main():
     ap = argparse.ArgumentParser(allow_abbrev=False)
-    ap.add_argument("--root", type=pathlib.Path, default=ROOT)
+    ap.add_argument("--root", type=str, default=None)
     if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
         ap.error("--root given more than once")
     args = ap.parse_args()
-    problems = check(args.root)
+    if args.root == "":
+        ap.error("--root must not be empty")
+    problems = check(pathlib.Path(args.root)
+                     if args.root is not None else ROOT)
     for p in problems:
         print(f"winget drift: {p}")
     if problems:

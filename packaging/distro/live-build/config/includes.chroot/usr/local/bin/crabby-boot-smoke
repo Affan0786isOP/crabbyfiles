@@ -78,6 +78,7 @@ SERIAL="${CRABBY_SMOKE_SERIAL:-/dev/ttyS0}"
 # Conflicting duplicate probe keys fail closed via sentinels the
 # mode/token checks below reject.
 SMOKE_ON=0; SMOKE_OFF=0; BOOT_LIVE=0; PERSIST=0; NOPERSIST=0
+CMDLINE_AMBIGUOUS=0
 INSTALL_MODE=""; INSTALL_TOKEN=""; ROOT_UUID=""; SCENARIO=""
 PROBE_MODE=""; PROBE_TOKEN=""
 set -f
@@ -86,6 +87,10 @@ set -f
 # empty rather than blocking this root service on a fifo).
 # shellcheck disable=SC2086
 if [ -f "$CMDLINE_FILE" ]; then
+  _bytes=$(wc -c < "$CMDLINE_FILE" 2>/dev/null | tr -d ' \t')
+  case "$_bytes" in ''|*[!0-9]*) CMDLINE_AMBIGUOUS=1 ;;
+    *) [ "$_bytes" -gt 16384 ] && CMDLINE_AMBIGUOUS=1 ;;
+  esac
   set -- $(head -c 16384 "$CMDLINE_FILE" 2>/dev/null)
 else
   set --
@@ -94,7 +99,7 @@ _tok=""; _inq=0; _count=0; _chars=0
 for _word in "$@" ""; do
   if [ -n "$_word" ]; then
     _chars=$((_chars + ${#_word} + 1))
-    [ "$_chars" -gt 16384 ] && break
+    if [ "$_chars" -gt 16384 ]; then CMDLINE_AMBIGUOUS=1; break; fi
     if [ -n "$_tok" ]; then _tok="$_tok $_word"; else _tok=$_word; fi
     _rest=$_word
     while case "$_rest" in *'"'*) true ;; *) false ;; esac; do
@@ -105,46 +110,50 @@ for _word in "$@" ""; do
     break
   fi
   _count=$((_count + 1))
-  [ "$_count" -gt 512 ] && break
-  case "$_tok" in
+  if [ "$_count" -gt 512 ]; then CMDLINE_AMBIGUOUS=1; break; fi
+  # Quotes group and are stripped (Rust parity): a quoted
+  # "persistence" token counts, a quoted label does not.
+  _clean=$(printf '%s' "$_tok" | tr -d '"')
+  case "$_clean" in
     crabby.smoke=1) SMOKE_ON=1 ;;
     crabby.smoke=0) SMOKE_OFF=1 ;;
     boot=live) BOOT_LIVE=1 ;;
     persistence) PERSIST=1 ;;
     nopersistence) NOPERSIST=1 ;;
     crabby.installprobe=*)
-      _v=${_tok#crabby.installprobe=}
+      _v=${_clean#crabby.installprobe=}
       if [ -n "$INSTALL_MODE" ] && [ "$INSTALL_MODE" != "$_v" ]; then
         INSTALL_MODE="conflict"
       else INSTALL_MODE=$_v; fi ;;
     crabby.installtoken=*)
-      _v=${_tok#crabby.installtoken=}
+      _v=${_clean#crabby.installtoken=}
       if [ -n "$INSTALL_TOKEN" ] && [ "$INSTALL_TOKEN" != "$_v" ]; then
         INSTALL_TOKEN="!"
       else INSTALL_TOKEN=$_v; fi ;;
     root=UUID=*)
-      _v=${_tok#root=UUID=}
+      _v=${_clean#root=UUID=}
       if [ -n "$ROOT_UUID" ] && [ "$ROOT_UUID" != "$_v" ]; then
         ROOT_UUID="!"
       else ROOT_UUID=$_v; fi ;;
     crabby.powerlossscenario=*)
-      _v=${_tok#crabby.powerlossscenario=}
+      _v=${_clean#crabby.powerlossscenario=}
       if [ -n "$SCENARIO" ] && [ "$SCENARIO" != "$_v" ]; then
         SCENARIO="conflict"
       else SCENARIO=$_v; fi ;;
     crabby.persistprobe=*)
-      _v=${_tok#crabby.persistprobe=}
+      _v=${_clean#crabby.persistprobe=}
       if [ -n "$PROBE_MODE" ] && [ "$PROBE_MODE" != "$_v" ]; then
         PROBE_MODE="conflict"
       else PROBE_MODE=$_v; fi ;;
     crabby.persisttoken=*)
-      _v=${_tok#crabby.persisttoken=}
+      _v=${_clean#crabby.persisttoken=}
       if [ -n "$PROBE_TOKEN" ] && [ "$PROBE_TOKEN" != "$_v" ]; then
         PROBE_TOKEN="!"
       else PROBE_TOKEN=$_v; fi ;;
   esac
   _tok=""
 done
+[ "$_inq" = 1 ] && CMDLINE_AMBIGUOUS=1
 set --
 
 emit_and_poweroff() { # marker
@@ -177,7 +186,9 @@ bounded_probe_read() { # path cap -> stdout; rc1 unusable/oversize
   _sz=$(wc -c < "$1" 2>/dev/null | tr -d ' \t')
   case "$_sz" in ''|*[!0-9]*) return 1 ;; esac
   [ "$_sz" -gt "$2" ] && return 1
-  head -c "$2" "$1" 2>/dev/null
+  _data=$(head -c "$(($2 + 1))" "$1" 2>/dev/null) || return 1
+  [ "${#_data}" -le "$2" ] || return 1
+  printf '%s' "$_data"
 }
 
 # Suite payload verification against the manifest stage-suite.sh
@@ -232,6 +243,7 @@ if [ -n "$INSTALL_MODE" ]; then
   IROOT="${CRABBY_INSTALL_ROOT:-}"
   MOUNTS_FILE="${CRABBY_SMOKE_MOUNTS_FILE:-/proc/mounts}"
   IFAIL=""
+  [ "$CMDLINE_AMBIGUOUS" = 1 ] && IFAIL="$IFAIL cmdline-ambiguous;"
   case "$INSTALL_MODE" in
     install|verify|recovery) ;;
     *) IFAIL="$IFAIL bad-mode:$INSTALL_MODE;" ;;
@@ -297,16 +309,25 @@ if [ -n "$INSTALL_MODE" ]; then
     if [ -z "$IFAIL" ]; then
       # Bounded capture; the verdict line decides (corrupt
       # needs the load-refusal shape: no verdict line at all).
-      OUT=$(timeout 30 "$INSTALLER" --journal-status "$JOURNAL" 2>&1 \
-            | head -c 65536)
+      # Capture the installer rc too (suffix line): corrupt
+      # means the rc1 load-refusal shape, not any crash/silence.
+      OUT=$(timeout 30 sh -c '"$1" --journal-status "$2" 2>&1; echo "__CRABBY_RC__:$?"' \
+              sh "$INSTALLER" "$JOURNAL" | head -c 65537)
+      RC_LINE=$(printf '%s\n' "$OUT" | tail -n 1)
+      case "$RC_LINE" in
+        __CRABBY_RC__:*) INSTALLER_RC=${RC_LINE#__CRABBY_RC__:} ;;
+        *) INSTALLER_RC="missing" ;;
+      esac
       if [ "$SCENARIO" = "corrupt" ]; then
         case "$OUT" in
           *'verdict:'*) IFAIL="$IFAIL corrupt-journal-classified;" ;;
-          *) : ;; # load refusal: no verdict line, as required
+          *) [ "$INSTALLER_RC" = "1" ] \
+               || IFAIL="$IFAIL corrupt-journal-rc:$INSTALLER_RC;" ;;
         esac
       else
         case "$OUT" in
-          *"$WANT"*) : ;;
+          *"$WANT"*) [ "$INSTALLER_RC" = "0" ] \
+               || IFAIL="$IFAIL verdict-rc:$INSTALLER_RC;" ;;
           *) IFAIL="$IFAIL verdict-mismatch:$SCENARIO;" ;;
         esac
       fi
@@ -325,10 +346,12 @@ if [ -n "$INSTALL_MODE" ]; then
   [ "$PERSIST" = 1 ] && IFAIL="$IFAIL persistence-param;"
   MOUNTS_TEXT=$(bounded_probe_read "$MOUNTS_FILE" 1048576) \
     || IFAIL="$IFAIL mounts-unreadable;"
+  # Last / mount wins (overmounts): an ext4 line under a later
+  # overlay is not the effective root.
   ROOT_SRC=$(printf '%s\n' "$MOUNTS_TEXT" \
-    | awk '$2 == "/" {print $1; exit}' 2>/dev/null)
+    | awk '$2 == "/" {src=$1} END {print src}' 2>/dev/null)
   ROOT_FS=$(printf '%s\n' "$MOUNTS_TEXT" \
-    | awk '$2 == "/" {print $3; exit}' 2>/dev/null)
+    | awk '$2 == "/" {fs=$3} END {print fs}' 2>/dev/null)
   case "$ROOT_FS" in
     ''|overlay|tmpfs|squashfs|ramfs) IFAIL="$IFAIL root-fs:$ROOT_FS;" ;;
   esac
@@ -371,6 +394,7 @@ if [ -n "$PROBE_MODE" ]; then
   MARKER_FILE="$PROBE_HOME/.crabby-persistence-probe"
   DONE_FILE="$PROBE_HOME/.config/crabby/first-boot-done"
   PFAIL=""
+  [ "$CMDLINE_AMBIGUOUS" = 1 ] && PFAIL="$PFAIL cmdline-ambiguous;"
   case "$PROBE_MODE" in
     write|check|absent) ;;
     *) PFAIL="$PFAIL bad-mode:$PROBE_MODE;" ;;
