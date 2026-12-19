@@ -1073,6 +1073,103 @@ impl AgentApi {
         ))
     }
 
+    /// Full-depth RRULE expansion at the clock's offset
+    /// (Leap-12), read-gated.
+    pub fn rrule2_occurrences(
+        &self,
+        rule_text: &str,
+        dtstart_unix: i64,
+    ) -> Result<Option<Vec<i64>>, String> {
+        self.read_gate()?;
+        let rule = crate::leap12::parse_rrule2(rule_text)?;
+        Ok(crate::leap12::expand_rrule2(
+            &rule,
+            dtstart_unix,
+            self.offset_min,
+        ))
+    }
+
+    /// Plain-English description of an RRULE (Leap-12),
+    /// read-gated.
+    pub fn describe_rrule(&self, rule_text: &str) -> Result<String, String> {
+        self.read_gate()?;
+        let rule = crate::leap12::parse_rrule2(rule_text)?;
+        Ok(crate::leap12::describe_rrule2(&rule))
+    }
+
+    /// Minimum-cost assignment for a cost matrix (Leap-12),
+    /// read-gated.
+    pub fn assignment(
+        &self,
+        cost: &[Vec<i64>],
+    ) -> Result<Option<crate::leap12::Assignment>, String> {
+        self.read_gate()?;
+        Ok(crate::leap12::hungarian_assignment(cost))
+    }
+
+    /// Approximate planetary position by name (Leap-12),
+    /// read-gated.
+    pub fn planet_position(
+        &self,
+        planet_name: &str,
+        now_unix: i64,
+    ) -> Result<Option<crate::leap12::PlanetPosition>, String> {
+        self.read_gate()?;
+        let Some(planet) = crate::leap12::Planet::from_name(planet_name) else {
+            return Ok(None);
+        };
+        Ok(crate::leap12::planet_position(planet, now_unix))
+    }
+
+    /// Eclipse-possibility outlook for the nearest syzygy
+    /// (Leap-12), read-gated. Mean-motion possibility, not
+    /// a visibility prediction.
+    pub fn eclipse_outlook(
+        &self,
+        now_unix: i64,
+    ) -> Result<Option<crate::leap12::EclipseOutlook>, String> {
+        self.read_gate()?;
+        Ok(crate::leap12::eclipse_outlook(now_unix))
+    }
+
+    /// Weekly meeting anchored in one named city, reported
+    /// in another's local time across DST changes (Leap-12),
+    /// read-gated.
+    pub fn meeting_drift(
+        &self,
+        anchor_city: &str,
+        other_city: &str,
+        first_date: CivilDate,
+        anchor_minute_of_day: u32,
+        weeks: usize,
+    ) -> Result<Option<Vec<crate::leap12::DriftOccurrence>>, String> {
+        self.read_gate()?;
+        let Some(anchor) = WORLD_CITIES.iter().find(|c| c.name == anchor_city) else {
+            return Ok(None);
+        };
+        let Some(other) = WORLD_CITIES.iter().find(|c| c.name == other_city) else {
+            return Ok(None);
+        };
+        Ok(crate::leap12::meeting_drift(
+            anchor,
+            other,
+            first_date,
+            anchor_minute_of_day,
+            weeks,
+        ))
+    }
+
+    /// Holt trend forecast over a daily series (Leap-12),
+    /// read-gated.
+    pub fn series_forecast(
+        &self,
+        series: &[f64],
+        horizon: usize,
+    ) -> Result<Option<crate::leap12::HoltForecast>, String> {
+        self.read_gate()?;
+        Ok(crate::leap12::holt_forecast(series, horizon))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -1326,6 +1423,32 @@ impl AgentApi {
             read(
                 "announce_time",
                 "Accessibility time announcement at a verbosity level",
+            ),
+
+            read(
+                "rrule2_occurrences",
+                "Full-depth RRULE expansion (sub-daily, BYHOUR/BYWEEKNO/BYYEARDAY) at the clock offset",
+            ),
+            read("describe_rrule", "Plain-English description of an RRULE"),
+            read(
+                "assignment",
+                "Minimum-cost bipartite assignment for a cost matrix",
+            ),
+            read(
+                "planet_position",
+                "Approximate Keplerian planetary position, elongation and zodiac",
+            ),
+            read(
+                "eclipse_outlook",
+                "Eclipse-possibility outlook for the nearest syzygy (mean motion)",
+            ),
+            read(
+                "meeting_drift",
+                "Weekly meeting local-time drift in another city across DST changes",
+            ),
+            read(
+                "series_forecast",
+                "Holt linear-trend forecast over a daily series",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -2236,6 +2359,13 @@ mod tests {
                     "computus",
                     "focus_protocol_plan",
                     "announce_time",
+                    "rrule2_occurrences",
+                    "describe_rrule",
+                    "assignment",
+                    "planet_position",
+                    "eclipse_outlook",
+                    "meeting_drift",
+                    "series_forecast",
                 ]
                 .contains(&a.name)
             {
@@ -3049,5 +3179,79 @@ mod leap3_tests {
         assert!(denied
             .historical_date("Russia", CivilDate::new(1918, 1, 31).unwrap())
             .is_err());
+    }
+
+    #[test]
+    fn leap12_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let occurrences = api
+            .rrule2_occurrences("FREQ=DAILY;BYHOUR=9,17;COUNT=3", DEMO_NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(occurrences.len(), 3);
+        assert_eq!(
+            api.describe_rrule("FREQ=MONTHLY;BYDAY=-1FR").unwrap(),
+            "every month on the last Friday"
+        );
+        let assignment = api.assignment(&[vec![1, 9], vec![9, 1]]).unwrap().unwrap();
+        assert_eq!(assignment.total_cost, 2);
+        assert!(api.planet_position("Mars", DEMO_NOW).unwrap().is_some());
+        assert!(api.planet_position("Vulcan", DEMO_NOW).unwrap().is_none());
+        assert!(api.eclipse_outlook(DEMO_NOW).unwrap().is_some());
+        let drift = api
+            .meeting_drift(
+                "London",
+                "New York",
+                CivilDate::new(2026, 3, 2).unwrap(),
+                540,
+                4,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(drift.len(), 4);
+        let forecast = api
+            .series_forecast(&[60.0, 62.0, 64.0, 66.0, 68.0], 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(forecast.points.len(), 3);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "rrule2_occurrences",
+            "describe_rrule",
+            "assignment",
+            "planet_position",
+            "eclipse_outlook",
+            "meeting_drift",
+            "series_forecast",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied
+            .rrule2_occurrences("FREQ=DAILY;COUNT=1", DEMO_NOW)
+            .is_err());
+        assert!(denied.describe_rrule("FREQ=DAILY").is_err());
+        assert!(denied.assignment(&[vec![1]]).is_err());
+        assert!(denied.planet_position("Mars", DEMO_NOW).is_err());
+        assert!(denied.eclipse_outlook(DEMO_NOW).is_err());
+        assert!(denied
+            .meeting_drift(
+                "London",
+                "New York",
+                CivilDate::new(2026, 3, 2).unwrap(),
+                540,
+                4
+            )
+            .is_err());
+        assert!(denied.series_forecast(&[1.0; 8], 2).is_err());
     }
 }

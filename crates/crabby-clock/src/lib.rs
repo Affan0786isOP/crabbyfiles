@@ -84,6 +84,18 @@
 //! (verbosity, chimes, Braille, haptics, Morse), and
 //! temporal/planetary hours with a mean moon calendar.
 //!
+//! Leap-12 adds `leap12`: full RFC 5545 recurrence depth
+//! (sub-daily frequencies, BYHOUR/BYMINUTE/BYSECOND,
+//! BYYEARDAY, BYWEEKNO, recurrence-set algebra, plain-
+//! English descriptions), scheduling optimisation
+//! (Hungarian assignment, knapsack, bin packing, interval
+//! colouring, deadline sequencing), Keplerian planetary
+//! positions with eclipse-possibility estimation,
+//! multi-zone DST planning (merged calendars, meeting
+//! drift, date-line spread, itineraries), and focus/habit
+//! time-series analytics (Holt forecast, change points,
+//! autocorrelation, Markov transitions, streak survival).
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -95,6 +107,7 @@ pub mod analytics;
 pub mod dst;
 pub mod leap10;
 pub mod leap11;
+pub mod leap12;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -282,4 +295,23 @@ pub use leap11::{
     MAX_ANNOUNCE_CHARS, MAX_CONFLICT_EVENTS, MAX_CONFLICT_SEARCH_NODES, MAX_EXACT_CONFLICT_EVENTS,
     MAX_FAIRNESS_CANDIDATES, MAX_FAIRNESS_PARTICIPANTS, MAX_FOCUS_BLOCKS, MAX_FOCUS_WINDOWS,
     MAX_MOON_PHASES, MAX_ROTATION_WEEKS, SYNODIC_MONTH_DAYS,
+};
+
+pub use leap12::{
+    analyse_itinerary, autocorrelation, bin_packing, change_points, consistency_report,
+    date_spread, describe_rrule2, dominant_period, eclipse_outlook, eclipse_season,
+    expand_recurrence_set, expand_rrule2, format_rrule2, holt_forecast, hungarian_assignment,
+    interval_colouring, knapsack_time, markov_transitions, meeting_drift,
+    merged_transition_calendar, next_in_recurrence_set, next_rrule2_occurrence, offset_clusters,
+    parse_rrule2, planet_position, planet_positions, planet_visibility_at, precession_deg,
+    recurrence_set_overlap, rrule2_occurrences_between, seasonal_indices, sequence_deadline_jobs,
+    streak_survival, transition_clusters, upcoming_eclipse_possibilities, zodiac_sign, Assignment,
+    BinPackStrategy, BinPacking, ChangePoint, ConsistencyReport, DateSpread, DeadlineJob,
+    DriftOccurrence, EclipseKind, EclipseOutlook, HoltForecast, IntervalColouring, ItineraryLeg,
+    ItineraryReport, JobSequence, KnapsackItem, KnapsackPlan, MarkovReport, MergedTransition,
+    Planet, PlanetPosition, PlanetVisibility, RecurrenceSet, ResolvedLeg, Rrule2, Rrule2Freq,
+    StreakSurvival, DRACONIC_MONTH_DAYS, ECLIPSE_YEAR_DAYS, MAX_ASSIGNMENT_DIM, MAX_BY_LIST,
+    MAX_COLOUR_INTERVALS, MAX_FORECAST_STEPS, MAX_ITINERARY_LEGS, MAX_KNAPSACK_CAPACITY_MIN,
+    MAX_OPT_ITEMS, MAX_PLAN_CITIES, MAX_RRULE2_CHARS, MAX_RRULE2_OCCURRENCES, MAX_SERIES_POINTS,
+    MAX_SET_COMPONENTS, SAROS_DAYS, SYNODIC_MONTH_DAYS2,
 };
