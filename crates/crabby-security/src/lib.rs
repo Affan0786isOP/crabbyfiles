@@ -29,6 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod depth;
 pub mod i18n;
 pub mod totp;
+pub mod totp_verify;
 pub mod vault;
 mod winmac;
 pub use depth::{
@@ -4439,6 +4440,12 @@ pub struct Args {
     pub hash: Option<String>,
     pub locale: Option<String>,
     pub scan: Option<String>,
+    /// `--totp-enroll <vault-entry-id>`: create replay+throttle
+    /// state for the entry (master password on stdin).
+    pub totp_enroll: Option<u64>,
+    /// `--totp-verify <vault-entry-id>`: verify a code for the
+    /// entry (master password, then code, on stdin).
+    pub totp_verify: Option<u64>,
     pub help: bool,
 }
 
@@ -4455,7 +4462,14 @@ USAGE:
   crabby-security --hash FILE       SHA-256 of FILE, then exit
   crabby-security --scan FILE       hash + ClamAV scan if installed, then exit
   crabby-security --locale en|es|fr|de   UI chrome language (probe evidence stays English)
-Env: CRABBY_SEC_THEME, CRABBY_SEC_RENDER, CRABBY_LOCALE
+  crabby-security --totp-enroll ID  enroll vault entry ID for TOTP verification:
+                                    master password on stdin (one line), then exit
+  crabby-security --totp-verify ID  verify a TOTP code for vault entry ID:
+                                    master password, then code, on stdin (two lines)
+                                    exit 0 accepted, 3 rejected/replay, 4 locked out,
+                                    1 error (incl. missing/corrupt state: fail closed)
+                                    Password/code are never taken from argv or env.
+Env: CRABBY_SEC_THEME, CRABBY_SEC_RENDER, CRABBY_LOCALE, CRABBY_SECURITY_HOME
 ";
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
@@ -4504,6 +4518,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, Strin
             "--locale" => "--locale",
             "--hash" => "--hash",
             "--scan" => "--scan",
+            "--totp-enroll" => "--totp-enroll",
+            "--totp-verify" => "--totp-verify",
             _ => "",
         };
         if !canon.is_empty() {
@@ -4550,10 +4566,61 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, Strin
             }
             "--hash" => a.hash = Some(take_value(inline, &mut it, "--hash")?),
             "--scan" => a.scan = Some(take_value(inline, &mut it, "--scan")?),
+            "--totp-enroll" => {
+                a.totp_enroll = Some(parse_entry_id(
+                    &take_value(inline, &mut it, "--totp-enroll")?,
+                    "--totp-enroll",
+                )?);
+            }
+            "--totp-verify" => {
+                a.totp_verify = Some(parse_entry_id(
+                    &take_value(inline, &mut it, "--totp-verify")?,
+                    "--totp-verify",
+                )?);
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
+    // TOTP modes read secrets from stdin and exit; combining
+    // them with any other mode (or each other) is a usage
+    // error, never a silently ignored flag.
+    if a.totp_enroll.is_some() || a.totp_verify.is_some() {
+        if a.totp_enroll.is_some() && a.totp_verify.is_some() {
+            return Err("--totp-enroll and --totp-verify cannot be combined".into());
+        }
+        if a.help
+            || a.once
+            || a.json
+            || a.hash.is_some()
+            || a.scan.is_some()
+            || a.render.is_some()
+            || a.page.is_some()
+            || a.theme.is_some()
+            || a.locale.is_some()
+        {
+            return Err(
+                "--totp-enroll/--totp-verify cannot be combined with other arguments".into(),
+            );
+        }
+    }
     Ok(a)
+}
+
+/// Vault entry ids are canonical positive decimals: no sign,
+/// no leading zeros, no whitespace tricks.
+fn parse_entry_id(value: &str, name: &str) -> Result<u64, String> {
+    let parsed = if !value.is_empty()
+        && !(value.len() > 1 && value.starts_with('0'))
+        && value.bytes().all(|b| b.is_ascii_digit())
+    {
+        value.parse::<u64>().ok()
+    } else {
+        None
+    };
+    match parsed {
+        Some(id) if id > 0 => Ok(id),
+        _ => Err(format!("{name} needs a positive vault entry id")),
+    }
 }
 
 // ------------------------------------------------------------------ PNG (screenshots)
