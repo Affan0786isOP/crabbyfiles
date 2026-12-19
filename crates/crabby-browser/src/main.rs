@@ -1306,6 +1306,10 @@ impl App {
                 let mut runtime = None;
                 self.apply_media_env(&mut doc);
                 if fetched.is_html {
+                    // Header CSP before any subresource/script:
+                    // meta policies were collected at parse,
+                    // header policies intersect with them.
+                    doc.apply_csp_headers(&fetched.headers);
                     // External CSS first (document order), then
                     // webfonts, scripts, then images.
                     doc.load_external_stylesheets();
@@ -2781,25 +2785,42 @@ impl App {
             return;
         }
         let notes = form.notes.clone();
-        let submission = match form.build_submission(submitter, None) {
+        let mut submission = match form.build_submission(submitter, None) {
             Ok(s) => s,
             Err(e) => {
                 self.status = format!("Form not submitted: {e}");
                 return;
             }
         };
+        // CSP form-action / sandbox allow-forms gate, with
+        // upgrade-insecure-requests rewriting http actions.
+        let document_url = page.doc.source_url.clone();
+        match page
+            .doc
+            .csp
+            .check_form_action(&document_url, &submission.url)
+        {
+            Ok(url) => submission.url = url,
+            Err(e) => {
+                self.status = format!("Form not submitted: {e}");
+                return;
+            }
+        }
         match submission.method {
             FormMethod::Get => {
                 self.navigate_input(&submission.url);
             }
             FormMethod::Post => {
-                let request = HttpRequest::post(
+                let mut request = HttpRequest::post(
                     submission
                         .content_type
                         .as_deref()
                         .unwrap_or("application/x-www-form-urlencoded"),
                     submission.body,
                 );
+                // Browsers send Origin on form POSTs.
+                request.origin = origin_of(&document_url);
+                request.credentials = CredentialsMode::Include;
                 let fetched = fetch_request(&submission.url, &request);
                 if let Some((final_url, title)) =
                     self.load_fetched(fetched, &submission.url, "Form submission")
