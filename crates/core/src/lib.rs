@@ -203,7 +203,8 @@ pub mod zstd;
 pub use agent::{
     validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentDuplicateGroup,
     AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentPlan, AgentPolicy, AgentRequest,
-    AgentResponse, AgentResult, AgentStorageFile, AuditEntry, AuditOutcome, RootGrant,
+    AgentResponse, AgentResult, AgentSavedSearch, AgentStorageFile, AuditEntry, AuditOutcome,
+    RootGrant,
 };
 pub use archive::{
     contained_join, crc32, create_contained_dir, deflate, detect_format, extract_archive,
@@ -530,7 +531,7 @@ pub use volumes::{
     next_free_letter, parse_blkid_export, parse_drive_letter, parse_fstab, parse_mount_flags,
     parse_mountinfo, parse_net_use, parse_proc_mounts, relabel_plan, space_state, this_pc_group,
     this_pc_volumes, unescape_octal, unmount_plan, validate_label, volume_kind_for,
-    windows_drive_kind, BlkidInfo, FstabEntry, FstabIssue, FsClass, LabelIssue, MappedDrive,
+    windows_drive_kind, BlkidInfo, FsClass, FstabEntry, FstabIssue, LabelIssue, MappedDrive,
     MountEntry, MountFlags, PlanRefusal, SpaceState, ThisPcGroup, ThisPcOptions, Volume,
     VolumeKind, VolumePlan,
 };

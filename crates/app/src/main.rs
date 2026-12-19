@@ -134,6 +134,7 @@ mod i18n;
 mod i18n_dialogs;
 mod i18n_extra;
 mod icons;
+mod index_ui;
 mod migration;
 mod nearby_net;
 mod network;
@@ -142,6 +143,7 @@ mod ops_ui;
 mod organize;
 mod plugins;
 mod properties;
+mod saved_search_ui;
 mod settings;
 mod shell_integration;
 mod speedtest;
@@ -156,6 +158,7 @@ use archive_ui::ArchiveState;
 use explorer_depth::CrumbOverflow;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use folder_tools::{CompareDlg, OrganizeDlg};
+use index_ui::IndexDlg;
 use migration::WizardDlg;
 use nearby_net::NearbyNet;
 use network::NetworkState;
@@ -163,6 +166,7 @@ use open_with_ui::OpenWithDlg;
 use ops_ui::OpsUi;
 use organize::{DragState, GitBadge, TagDlg};
 use properties::PropertiesDlg;
+use saved_search_ui::SavedSearchDlg;
 use settings::{AppSettings, SettingsDlg};
 use speedtest::SpeedDlg;
 use terminal::TerminalPane;
@@ -843,6 +847,11 @@ struct App {
     index: Option<crabby_core::FileIndex>,
     index_status: String,
     index_rx: Option<std::sync::mpsc::Receiver<IndexMsg>>,
+    /// Cooperative cancel for the running index build (startup,
+    /// watch-triggered, or dialog update/rebuild alike).
+    index_cancel: Option<std::sync::Arc<AtomicBool>>,
+    index_dlg: Option<IndexDlg>,
+    saved_dlg: Option<SavedSearchDlg>,
     global: Option<GlobalSearch>,
     dup_view: Option<Vec<crabby_core::DuplicateGroup>>,
     /// Cleanup plan preview for `dup_view` (Leap-9): keep rule,
@@ -974,7 +983,10 @@ impl App {
             show_hidden: settings.show_hidden,
             view: settings.view,
             columns: Vec::new(),
-            film_thumbs: RefCell::new(ThumbCache::with_defaults()),
+            film_thumbs: RefCell::new(ThumbCache::new(
+                (settings.thumb_budget_mb.clamp(1, 256) as usize) * 1024 * 1024,
+                crabby_core::thumb_cache::DEFAULT_THUMB_MAX_ENTRIES,
+            )),
             gallery_image: RefCell::new(None),
             thumb_tx,
             thumb_rx,
@@ -1044,6 +1056,9 @@ impl App {
             index: None,
             index_status: String::new(),
             index_rx: None,
+            index_cancel: None,
+            index_dlg: None,
+            saved_dlg: None,
             global: None,
             dup_view: None,
             dup_rule: crabby_core::KeepRule::default(),

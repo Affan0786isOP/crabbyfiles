@@ -505,6 +505,9 @@ pub(crate) struct AppSettings {
     pub receive_folder: String,
     pub index_roots: Vec<String>,
     pub index_exclusions: Vec<String>,
+    /// Decoded-thumbnail cache budget in MiB (index/cache
+    /// dialog cycles 4/8/16/32; clamped on load).
+    pub thumb_budget_mb: i64,
     /// Interface language: "system" or a locale tag ("es", "ar", ...).
     pub language: String,
     pub update_check_on_startup: bool,
@@ -581,6 +584,7 @@ impl Default for AppSettings {
             receive_folder: String::new(),
             index_roots: Vec::new(),
             index_exclusions: Vec::new(),
+            thumb_budget_mb: 16,
             language: "system".to_string(),
             // Off by default: no update server exists yet, and the
             // app must never phone home unasked (docs/PRIVACY.md).
@@ -765,6 +769,10 @@ impl AppSettings {
                 .to_string(),
             index_roots: clean_string_list(string_array(cfg, "index.roots"), 64),
             index_exclusions: clean_string_list(string_array(cfg, "index.exclusions"), 256),
+            thumb_budget_mb: cfg
+                .get_int("cache.thumb_budget_mb")
+                .unwrap_or(d.thumb_budget_mb)
+                .clamp(1, 256),
             language: cfg
                 .get_string("appearance.language")
                 .filter(|v| !v.trim().is_empty())
@@ -927,6 +935,10 @@ impl AppSettings {
         };
         cfg.set("index.roots", arr(&self.index_roots));
         cfg.set("index.exclusions", arr(&self.index_exclusions));
+        cfg.set(
+            "cache.thumb_budget_mb",
+            ConfigValue::Integer(self.thumb_budget_mb.clamp(1, 256)),
+        );
         cfg.set(
             "updates.check_on_startup",
             ConfigValue::Bool(self.update_check_on_startup),

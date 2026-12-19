@@ -1871,3 +1871,24 @@ the worker; cancel discards the result, and the
 single-entry/solid-7z limits are stated in the dialog.
 Remaining Explorer debt is real-hardware / real-server
 proof only (see TESTING_BACKLOG).
+
+## Closed 2026-12-18 (Explorer index/cache + saved-search managers, chief lane 1)
+
+Indexing and thumbnail caching gained their management
+surface: a dialog over core `FileIndex::status` /
+`ThumbCache::snapshot` with roots/exclusions/file/counts/
+content/size/built/stale/truncated honesty, update,
+confirmation-gated rebuild and delete, and a real cooperative
+cancel that restores the previous index (startup, watch, and
+dialog runs share the cancel flag); thumbnail occupancy,
+counters, clear-with-exact-report, and a persisted budget
+cycle. Saved searches gained a manager (open/rename/edit
+query/duplicate/confirm-delete/reorder/export `.search-ms` +
+`.savedSearch` with unexpressible-clause reporting, live
+result counts). Global search gained PageUp/PageDown,
+Ctrl+Home/End, Ctrl+Enter containing-folder, Ctrl+Shift+C
+copy-path. Agent `files.index_status` /
+`files.saved_searches` landed read-only (catalog 691 -> 693).
+Network delete/rename/mkdir/upload hints no longer claim a
+completed server change is discarded. Remaining Explorer debt
+is real-hardware / real-server proof only (TESTING_BACKLOG).

@@ -3612,6 +3612,45 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 note: String::new(),
             });
         }
+        "index-cache" => {
+            // Index/cache manager over the seeded index (the
+            // harness waits for it above), with a few decoded +
+            // negative thumbnails so occupancy/stats are real.
+            for i in 0..24u64 {
+                let key = crabby_core::thumb_cache::ThumbKey::new(
+                    root.join(format!("Pictures/photo-{i}.jpg")),
+                    100_000 + i,
+                    1_766_000_000,
+                    180,
+                    140,
+                );
+                if i % 8 == 7 {
+                    app.film_thumbs.borrow_mut().insert_negative(key);
+                } else {
+                    let img = render::Image {
+                        width: 180,
+                        height: 140,
+                        pixels: vec![0xFF80_8080; 180 * 140],
+                    };
+                    app.film_thumbs.borrow_mut().insert(key, img, 180 * 140 * 4);
+                }
+            }
+            app.open_index_dialog();
+        }
+        "saved-searches" => {
+            // Saved-search manager seeded with three collections
+            // (result counts read the seeded index).
+            app.library.collections = vec![
+                crabby_core::Collection::new("Quarterly reports", "ext:pdf size:>10kb", Vec::new()),
+                crabby_core::Collection::new("Photos", "ext:jpg;png", Vec::new()),
+                crabby_core::Collection::new(
+                    "Recent documents",
+                    "ext:docx;md dm:week",
+                    vec![root.join("Documents")],
+                ),
+            ];
+            app.open_saved_search_manager();
+        }
         _ => return false,
     }
     let mut fb = Framebuffer::new(w as u32, h as u32);

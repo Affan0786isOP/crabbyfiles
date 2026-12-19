@@ -424,6 +424,15 @@ pub enum AgentRequest {
         bandwidth_bps: Option<u64>,
         limit: Option<usize>,
     },
+    /// Read-only status of a persisted search-index file inside
+    /// a granted root (the file the Explorer index/cache dialog
+    /// manages). Counts only: indexed root paths are never
+    /// disclosed, only how many roots the index covers.
+    IndexStatus { path: PathBuf },
+    /// Read-only list of saved searches / collections in a
+    /// library sidecar file inside a granted root. Names,
+    /// queries, and root counts; root paths stay undisclosed.
+    SavedSearches { path: PathBuf },
     /// Move to the agent trash. Needs the trash grant. Undoable.
     Trash { path: PathBuf },
     /// Undo the most recent mutation by this agent.
@@ -454,6 +463,8 @@ impl AgentRequest {
             AgentRequest::StorageAnalyze { .. } => "storage_analyze",
             AgentRequest::OrganizePlan { .. } => "organize_plan",
             AgentRequest::TransferPlan { .. } => "transfer_plan",
+            AgentRequest::IndexStatus { .. } => "index_status",
+            AgentRequest::SavedSearches { .. } => "saved_searches",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
             AgentRequest::Redo => "redo",
@@ -476,6 +487,8 @@ impl AgentRequest {
                 | AgentRequest::StorageAnalyze { .. }
                 | AgentRequest::OrganizePlan { .. }
                 | AgentRequest::TransferPlan { .. }
+                | AgentRequest::IndexStatus { .. }
+                | AgentRequest::SavedSearches { .. }
                 | AgentRequest::BatchRenamePlan { .. }
         )
     }
@@ -494,6 +507,8 @@ impl AgentRequest {
             | AgentRequest::DuplicatesDetectPlan { path, .. }
             | AgentRequest::StorageAnalyze { path, .. }
             | AgentRequest::OrganizePlan { path, .. }
+            | AgentRequest::IndexStatus { path }
+            | AgentRequest::SavedSearches { path }
             | AgentRequest::Trash { path } => vec![path.clone()],
             AgentRequest::TransferPlan { path, dest, .. } => {
                 vec![path.clone(), dest.clone()]
@@ -572,6 +587,16 @@ pub struct AgentStorageFile {
     /// True when another hard link already holds the unique-byte
     /// credit; trashing this link alone reclaims nothing.
     pub hardlink_duplicate: bool,
+}
+
+/// One saved search / collection as reported to the agent:
+/// name and query (the caller can already read the sidecar
+/// inside its grant), root count only, never root paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSavedSearch {
+    pub name: String,
+    pub query: String,
+    pub root_count: usize,
 }
 
 /// Typed result of a successful request.
@@ -758,6 +783,18 @@ pub enum AgentResponse {
         /// Walk or plan hit a bound: results may be incomplete.
         truncated: bool,
     },
+    /// Outcome of `IndexStatus` (read-only, counts only).
+    IndexStatus {
+        path: PathBuf,
+        /// Size of the index file itself.
+        file_bytes: u64,
+        status: crate::index::IndexStatus,
+    },
+    /// Outcome of `SavedSearches` (read-only).
+    SavedSearches {
+        path: PathBuf,
+        collections: Vec<AgentSavedSearch>,
+    },
     Trashed {
         original: PathBuf,
         trashed: PathBuf,
@@ -924,6 +961,12 @@ enum Validated {
         bandwidth_bps: Option<u64>,
         limit: usize,
     },
+    IndexStatus {
+        path: PathBuf,
+    },
+    SavedSearches {
+        path: PathBuf,
+    },
     Trash {
         path: PathBuf,
     },
@@ -1045,6 +1088,17 @@ impl Validated {
                     conflict.label()
                 ),
                 vec![root.clone(), dest.clone()],
+            ),
+            Validated::IndexStatus { path } => (
+                format!(
+                    "Report search-index status of {} (read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
+            ),
+            Validated::SavedSearches { path } => (
+                format!("List saved searches in {} (read-only)", path.display()),
+                vec![path.clone()],
             ),
             Validated::Trash { path } => (
                 format!("Move {} to trash", path.display()),
@@ -2408,6 +2462,26 @@ impl Agent {
                     limit: self.cap(*limit),
                 })
             }
+            AgentRequest::IndexStatus { path } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_file() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a regular file: {}", path.display()),
+                    });
+                }
+                Ok(Validated::IndexStatus { path })
+            }
+            AgentRequest::SavedSearches { path } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_file() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a regular file: {}", path.display()),
+                    });
+                }
+                Ok(Validated::SavedSearches { path })
+            }
             AgentRequest::Trash { path } => {
                 if !self.policy.allow_trash {
                     return Err(AgentError::PermissionDenied {
@@ -2556,6 +2630,40 @@ impl Agent {
                 path,
                 include_hidden,
             } => Ok(self.run_usage(path, include_hidden)),
+            Validated::IndexStatus { path } => {
+                let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let index =
+                    crate::index::FileIndex::load(&path).map_err(|e| AgentError::InvalidInput {
+                        reason: format!("not a readable search index: {e}"),
+                    })?;
+                // Counts only: strip root paths before reporting.
+                let mut status = index.status();
+                status.roots = Vec::new();
+                Ok(AgentResponse::IndexStatus {
+                    path,
+                    file_bytes,
+                    status,
+                })
+            }
+            Validated::SavedSearches { path } => {
+                let store = crate::library::LibraryStore::load(&path).map_err(|e| {
+                    AgentError::InvalidInput {
+                        reason: format!("not a readable library sidecar: {e}"),
+                    }
+                })?;
+                Ok(AgentResponse::SavedSearches {
+                    path,
+                    collections: store
+                        .collections
+                        .iter()
+                        .map(|c| AgentSavedSearch {
+                            name: c.name.clone(),
+                            query: c.query.clone(),
+                            root_count: c.roots.len(),
+                        })
+                        .collect(),
+                })
+            }
             Validated::Copy {
                 src,
                 dest,
@@ -6023,5 +6131,65 @@ mod tests {
             }),
             Err(AgentError::OutsideRoot { .. })
         ));
+    }
+
+    #[test]
+    fn index_status_and_saved_searches_are_read_only_counts() {
+        let f = fixture("agent-index-status");
+        fs::write(f.root.join("report.pdf"), b"%PDF").unwrap();
+        let (index, _) = crate::index::FileIndex::build(std::slice::from_ref(&f.root));
+        let index_file = f.root.join("index.bin");
+        index.save(&index_file).unwrap();
+        let mut store = crate::library::LibraryStore::new();
+        store.upsert_collection(crate::library::Collection::new(
+            "Reports",
+            "ext:pdf",
+            vec![f.root.clone()],
+        ));
+        let library_file = f.root.join("library.toml");
+        store.save(&library_file).unwrap();
+        let mut agent = Agent::new("a", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        match agent
+            .execute(AgentRequest::IndexStatus { path: index_file })
+            .unwrap()
+        {
+            AgentResponse::IndexStatus {
+                file_bytes, status, ..
+            } => {
+                assert!(file_bytes > 0);
+                assert_eq!(status.root_count(), 1);
+                assert!(status.roots.is_empty(), "root paths never disclosed");
+                assert!(status.entries >= 2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match agent
+            .execute(AgentRequest::SavedSearches { path: library_file })
+            .unwrap()
+        {
+            AgentResponse::SavedSearches { collections, .. } => {
+                assert_eq!(collections.len(), 1);
+                assert_eq!(collections[0].name, "Reports");
+                assert_eq!(collections[0].query, "ext:pdf");
+                assert_eq!(collections[0].root_count, 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Outside the grant refuses; a non-index file refuses.
+        assert!(agent
+            .execute(AgentRequest::IndexStatus {
+                path: f.outside.join("index.bin"),
+            })
+            .is_err());
+        assert!(matches!(
+            agent.execute(AgentRequest::IndexStatus {
+                path: f.root.join("report.pdf"),
+            }),
+            Err(AgentError::InvalidInput { .. })
+        ));
+        assert!(!AgentRequest::IndexStatus {
+            path: PathBuf::from("x"),
+        }
+        .is_mutation());
     }
 }

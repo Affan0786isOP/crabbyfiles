@@ -104,6 +104,11 @@ app, the testing still owed before the app can be called done.
 ### Explorer (chief)
 
 - [ ] Standard end gate for the completed app
+- [ ] Index/cache + saved-search managers (next8): real-profile
+      cancel/rebuild timing on Roshan's large tree, screen-reader
+      pass over both dialogs, `.search-ms`/`.savedSearch` exports
+      opened by real Windows Explorer / macOS Finder (VM/unit
+      evidence only so far)
 - [ ] Real-Windows proof: OLE drag-out, NTFS ACL read/apply incl.
       special-permissions editor (landed, windows-gnu
       compile-checked, model/UI unit-tested, Linux-VM

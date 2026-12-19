@@ -121,6 +121,12 @@ impl FilesApp {
                 path: path("path")?,
                 include_hidden: opt_bool(args, "include_hidden", false),
             },
+            "index_status" => AgentRequest::IndexStatus {
+                path: path("path")?,
+            },
+            "saved_searches" => AgentRequest::SavedSearches {
+                path: path("path")?,
+            },
             "copy" => AgentRequest::Copy {
                 src: path("src")?,
                 dest: path("dest")?,
@@ -1376,6 +1382,47 @@ fn response_json(r: &AgentResponse) -> Json {
                 ),
             ])
         }
+        AgentResponse::IndexStatus {
+            path,
+            file_bytes,
+            status,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("file_bytes", Json::Num(*file_bytes as f64)),
+            ("root_count", Json::Num(status.root_count() as f64)),
+            ("entries", Json::Num(status.entries as f64)),
+            ("files", Json::Num(status.files as f64)),
+            ("folders", Json::Num(status.folders as f64)),
+            ("symlinks", Json::Num(status.symlinks as f64)),
+            ("hidden", Json::Num(status.hidden as f64)),
+            ("total_bytes", Json::Num(status.total_bytes as f64)),
+            ("content_docs", Json::Num(status.content_docs as f64)),
+            ("content_terms", Json::Num(status.content_terms as f64)),
+            ("built_unix", Json::Num(status.built_unix as f64)),
+            ("truncated", Json::Bool(status.truncated)),
+            (
+                "estimated_memory_bytes",
+                Json::Num(status.estimated_memory_bytes as f64),
+            ),
+        ]),
+        AgentResponse::SavedSearches { path, collections } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            (
+                "collections",
+                Json::Arr(
+                    collections
+                        .iter()
+                        .map(|c| {
+                            Json::obj(vec![
+                                ("name", Json::s(&c.name)),
+                                ("query", Json::s(&c.query)),
+                                ("root_count", Json::Num(c.root_count as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]),
         AgentResponse::Trashed { original, trashed } => Json::obj(vec![
             ("original", Json::s(original.to_string_lossy())),
             ("trashed", Json::s(trashed.to_string_lossy())),
@@ -1562,6 +1609,22 @@ impl SemanticApp for FilesApp {
                 false,
                 false,
                 p(&[]),
+            ),
+            desc(
+                "files",
+                "index_status",
+                "Status of a persisted search-index file inside a granted root (counts only, indexed root paths never disclosed); read-only",
+                false,
+                false,
+                p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "saved_searches",
+                "List saved searches/collections in a library sidecar inside a granted root (name, query, root count; root paths never disclosed); read-only",
+                false,
+                false,
+                p(&[("path", "string", true)]),
             ),
             desc(
                 "files",
@@ -5336,7 +5399,7 @@ mod catalog_pin_tests {
             // Paint Leap-6 pro-tools reads (663 + 4 = 667)
             // + Text Editor Leap-5/6 body reads (667 + 7
             // = 674 bundle; + list_redacted + 16 main verbs
-            // since bundle base = 691 union pin below),
+            // since bundle base = 693 union pin below),
             // facade verbs wired with real dispatch/schema.
             "paint.seam_score",
             "paint.measure",
@@ -5364,5 +5427,5 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 691; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 693; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union + 2 Explorer index/saved-search reads = 693)
 }

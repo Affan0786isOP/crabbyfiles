@@ -7,6 +7,39 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Explorer index/cache + saved-search managers (2026-12-18)
+- **Search index & thumbnail cache dialog** (command palette):
+  index state, roots, exclusions, index file/size, entry/file/
+  folder/hidden counts, content docs/terms, indexed bytes,
+  in-memory estimate, built date/staleness, truncation honesty;
+  Update now, confirmation-gated Rebuild, real cooperative
+  Cancel build (previous index restored on cancel/failure,
+  including watch-triggered runs), confirmation-gated Delete
+  index; thumbnail occupancy vs budget with usage bar,
+  hit/miss/eviction counters, Clear cache reporting exactly
+  what was freed, persisted 4/8/16/32 MiB budget cycle applied
+  live. Keyboard + mouse + accessibility tree/buttons.
+- **Saved searches & collections manager** (command palette;
+  the collections command now opens it): name/query/scope with
+  live result counts against the current index (honestly
+  unknown until ready), open, rename, edit query, duplicate,
+  confirmation-gated delete, Alt+Up/Down reorder, and export
+  to the current folder as Windows `.search-ms` or macOS
+  `.savedSearch` with collision naming and unexpressible
+  clauses counted/reported. Empty/duplicate names and empty
+  queries refuse without changing anything.
+- **Global search keyboard depth**: PageUp/PageDown,
+  Ctrl+Home/End, Ctrl+Enter opens the containing folder with
+  the result selected, Ctrl+Shift+C copies the result path.
+- **Agent verbs** `files.index_status` and
+  `files.saved_searches` (read-only, granted-root files only,
+  counts/names/queries with root paths never disclosed);
+  bus catalog 691 -> 693.
+- **Network hint honesty**: delete/rename/new-folder/upload
+  progress dialogs now say a change already sent to the server
+  finishes and is reported done, not discarded (only
+  listings/downloads discard on cancel).
+
 ### Explorer network + archive-open worker jobs (2026-12-18)
 - **Network locations no longer block the window**: connect,
   browse, download (single + recursive), paste-upload, delete,

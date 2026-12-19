@@ -87,6 +87,17 @@ pub(crate) enum IndexMsg {
     Failed(String),
 }
 
+/// How a background index run treats the stored crawl.
+/// `Auto` is startup/settings behavior (incremental, full
+/// refresh when older than a day); `Update` and `Rebuild` are
+/// the index/cache dialog's explicit actions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum IndexMode {
+    Auto,
+    Update,
+    Rebuild,
+}
+
 pub(crate) struct NearbyDlg {
     pub addr: TextField,
     pub pin: TextField,
@@ -144,6 +155,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("clear-tag-filter", "cmd.clear_tag_filter", ""),
     ("save-search", "cmd.save_search", "Ctrl+S"),
     ("collections", "cmd.collections", ""),
+    ("index-cache", "cmd.index_cache", ""),
     ("compress-zip", "cmd.compress_zip", ""),
     ("compress-targz", "cmd.compress_targz", ""),
     ("compress-7z", "cmd.compress_7z", ""),
@@ -1545,14 +1557,8 @@ impl App {
                 }
                 self.begin_save_search();
             }
-            "collections" => {
-                // Open the first saved search, or an empty global
-                // search ready to save as one.
-                match self.library.collections.first().cloned() {
-                    Some(c) => self.open_collection(&c.name, &c.query),
-                    None => self.open_global_search(None),
-                }
-            }
+            "collections" => self.open_saved_search_manager(),
+            "index-cache" => self.open_index_dialog(),
             "settings" => self.open_settings(0),
             "check-updates" => self.check_for_updates(true),
             "reload-plugins" => {
@@ -3719,28 +3725,42 @@ impl App {
     /// by default) from scratch, honoring configured exclusions.
     /// The UI thread only polls `index_rx`.
     pub(crate) fn start_indexing(&mut self) {
+        self.start_indexing_mode(IndexMode::Auto);
+    }
+
+    /// Spawn the background indexer in `mode`. Returns false
+    /// (and says why in `index_status`) when indexing is
+    /// disabled, no roots resolve, or a build already runs.
+    /// The previous index moves to the worker and comes back
+    /// on cancel/failure, so global search never loses its
+    /// index to a failed or cancelled rebuild; only a
+    /// successful run replaces (and persists) it.
+    pub(crate) fn start_indexing_mode(&mut self, mode: IndexMode) -> bool {
+        if self.index_rx.is_some() {
+            self.index_status = i18n::t("idx.already");
+            return false;
+        }
         if std::env::var_os("CRABBY_INDEX_DISABLE").is_some() {
             self.index_status = i18n::t("index.disabled");
-            return;
+            return false;
         }
-        let mut roots: Vec<PathBuf> = Vec::new();
-        if let Some(root) = std::env::var_os("CRABBY_INDEX_ROOT") {
-            roots.push(PathBuf::from(root));
-        } else {
-            roots = self.settings.index_root_paths();
-            if roots.is_empty() {
-                if let Some(home) = crabby_core::home_dir() {
-                    roots.push(home);
-                }
-            }
-        }
+        let roots = self.index_roots_resolved();
         if roots.is_empty() {
             self.index_status = i18n::t("index.unavailable");
-            return;
+            return false;
         }
         let file = crate::settings::index_path();
         let mut skip_paths = self.settings.index_exclusion_paths();
         skip_paths.push(file.clone());
+        // Hand the live index to the worker when it covers the
+        // same roots; a roots change starts from the stored
+        // file (filtered the same way) or from scratch.
+        let previous = self
+            .index
+            .take()
+            .filter(|idx| idx.roots() == roots.as_slice());
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        self.index_cancel = Some(cancel.clone());
         let (tx, rx) = channel::<IndexMsg>();
         self.index_rx = Some(rx);
         self.index_status = i18n::t("index.indexing");
@@ -3752,64 +3772,119 @@ impl App {
             let progress = |n: usize| {
                 let _ = tx.send(IndexMsg::Progress(n));
             };
-            let cancel = AtomicBool::new(false);
-            let loaded = crabby_core::FileIndex::load(&file)
-                .ok()
-                .filter(|idx| idx.roots() == roots.as_slice());
-            let result = match loaded {
+            let loaded = previous.or_else(|| {
+                crabby_core::FileIndex::load(&file)
+                    .ok()
+                    .filter(|idx| idx.roots() == roots.as_slice())
+            });
+            // Rebuild keeps the old index only as the restore
+            // copy; the crawl itself starts empty.
+            let (restore, work) = match mode {
+                IndexMode::Rebuild => (loaded, None),
+                _ => (None, loaded),
+            };
+            let result = match work {
                 Some(mut idx) => {
                     let age = crabby_core::entry::now_unix() - idx.built_unix();
-                    let updated = if age > 86_400 {
+                    let updated = if mode == IndexMode::Auto && age > 86_400 {
                         idx.refresh(&roots, &options, &progress, &cancel)
                     } else {
                         idx.update(&roots, &options, &progress, &cancel)
                     };
-                    updated.map(|stats| {
-                        let mut msg = i18n::tf(
-                            "index.ready_delta",
-                            &[
-                                ("count", &i18n::fmt_int(idx.len() as i64)),
-                                ("docs", &i18n::fmt_int(idx.content_doc_count() as i64)),
-                                ("added", &i18n::fmt_int(stats.added as i64)),
-                                ("removed", &i18n::fmt_int(stats.removed as i64)),
-                                ("changed", &i18n::fmt_int(stats.changed as i64)),
-                            ],
-                        );
-                        if stats.truncated {
-                            msg.push_str(&i18n::t("index.capped"));
+                    match updated {
+                        Ok(stats) => {
+                            let mut msg = i18n::tf(
+                                "index.ready_delta",
+                                &[
+                                    ("count", &i18n::fmt_int(idx.len() as i64)),
+                                    ("docs", &i18n::fmt_int(idx.content_doc_count() as i64)),
+                                    ("added", &i18n::fmt_int(stats.added as i64)),
+                                    ("removed", &i18n::fmt_int(stats.removed as i64)),
+                                    ("changed", &i18n::fmt_int(stats.changed as i64)),
+                                ],
+                            );
+                            if stats.truncated {
+                                msg.push_str(&i18n::t("index.capped"));
+                            }
+                            Ok((idx, msg))
                         }
-                        (idx, msg)
-                    })
+                        // rebuild() restores the pre-run entries
+                        // on error, so `idx` is still the old
+                        // index: hand it back, never drop it.
+                        Err(e) => Err((Some(idx), e)),
+                    }
                 }
-                None => crabby_core::FileIndex::build_with(&roots, &options, &progress, &cancel)
-                    .map(|(idx, stats)| {
-                        let mut msg = i18n::tf(
-                            "index.ready_size",
-                            &[
-                                ("count", &i18n::fmt_int(idx.len() as i64)),
-                                ("docs", &i18n::fmt_int(stats.content_docs as i64)),
-                                ("size", &i18n::fmt_size(stats.total_bytes)),
-                            ],
-                        );
-                        if stats.truncated {
-                            msg.push_str(&i18n::t("index.capped"));
+                None => {
+                    match crabby_core::FileIndex::build_with(&roots, &options, &progress, &cancel) {
+                        Ok((idx, stats)) => {
+                            let mut msg = i18n::tf(
+                                "index.ready_size",
+                                &[
+                                    ("count", &i18n::fmt_int(idx.len() as i64)),
+                                    ("docs", &i18n::fmt_int(stats.content_docs as i64)),
+                                    ("size", &i18n::fmt_size(stats.total_bytes)),
+                                ],
+                            );
+                            if stats.truncated {
+                                msg.push_str(&i18n::t("index.capped"));
+                            }
+                            Ok((idx, msg))
                         }
-                        (idx, msg)
-                    }),
+                        Err(e) => Err((restore, e)),
+                    }
+                }
             };
             match result {
                 Ok((idx, msg)) => {
                     let _ = idx.save(&file);
                     let _ = tx.send(IndexMsg::Ready(Box::new(idx), msg));
                 }
-                Err(e) => {
-                    let _ = tx.send(IndexMsg::Failed(i18n::tf(
-                        "index.failed",
-                        &[("error", &e.to_string())],
-                    )));
+                Err((Some(idx), e)) => {
+                    let msg = if matches!(e, crabby_core::IndexError::Cancelled) {
+                        i18n::t("idx.cancelled")
+                    } else {
+                        i18n::tf("index.failed", &[("error", &e.to_string())])
+                    };
+                    let _ = tx.send(IndexMsg::Ready(Box::new(idx), msg));
+                }
+                Err((None, e)) => {
+                    let msg = if matches!(e, crabby_core::IndexError::Cancelled) {
+                        i18n::t("idx.cancelled")
+                    } else {
+                        i18n::tf("index.failed", &[("error", &e.to_string())])
+                    };
+                    let _ = tx.send(IndexMsg::Failed(msg));
                 }
             }
         });
+        true
+    }
+
+    /// Roots the indexer covers: env override, else configured
+    /// roots, else home. Shared by the worker and the
+    /// index/cache dialog so both report the same set.
+    pub(crate) fn index_roots_resolved(&self) -> Vec<PathBuf> {
+        if let Some(root) = std::env::var_os("CRABBY_INDEX_ROOT") {
+            return vec![PathBuf::from(root)];
+        }
+        let roots = self.settings.index_root_paths();
+        if !roots.is_empty() {
+            return roots;
+        }
+        crabby_core::home_dir().into_iter().collect()
+    }
+
+    /// Ask the running index build to stop at its next
+    /// checkpoint. False when nothing is building.
+    pub(crate) fn cancel_indexing(&mut self) -> bool {
+        match &self.index_cancel {
+            Some(cancel) if self.index_rx.is_some() => {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.index_status = i18n::t("idx.cancelling");
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn poll_index(&mut self) -> bool {
@@ -3829,6 +3904,7 @@ impl App {
                     self.index = Some(*idx);
                     self.index_status = msg;
                     self.index_rx = None;
+                    self.index_cancel = None;
                     if self.global.is_some() {
                         self.run_global_query();
                     }
@@ -3838,6 +3914,7 @@ impl App {
                 Ok(IndexMsg::Failed(msg)) => {
                     self.index_status = msg;
                     self.index_rx = None;
+                    self.index_cancel = None;
                     changed = true;
                     break;
                 }
@@ -3959,6 +4036,25 @@ impl App {
             self.tab().selected = [entry.path.to_path_buf()].into_iter().collect();
             self.tab().status = i18n::tf("search.revealed", &[("name", &entry.name())]);
         }
+    }
+
+    /// Ctrl+Enter on a result: open its containing folder
+    /// (for a folder result, its parent) with the result
+    /// selected — the Explorer "Open file location" verb.
+    fn open_global_containing_folder(&mut self) {
+        let entry = self
+            .global
+            .as_ref()
+            .and_then(|g| g.results.get(g.sel))
+            .map(|hit| hit.entry.clone());
+        let Some(entry) = entry else { return };
+        let Some(parent) = entry.path.parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        self.global = None;
+        self.navigate(parent);
+        self.tab().selected = [entry.path.to_path_buf()].into_iter().collect();
+        self.tab().status = i18n::tf("search.revealed", &[("name", &entry.name())]);
     }
 
     pub(crate) fn global_rect(w: f32, h: f32) -> Rect {
@@ -4242,6 +4338,8 @@ impl App {
         self.draw_open_with(p, text, w, h);
         self.draw_trash_browser(p, text, w, h);
         self.draw_volumes(p, text, w, h);
+        self.draw_saved_search_manager(p, text, w, h);
+        self.draw_index_dialog(p, text, w, h);
         self.draw_properties(p, text, w, h);
         self.draw_ops(p, text, w, h);
         self.draw_wizard(p, text, w, h);
@@ -4352,6 +4450,14 @@ impl App {
             self.volumes_key(key, mods);
             return Some(false);
         }
+        if self.saved_dlg.is_some() {
+            self.saved_key(key, mods);
+            return Some(false);
+        }
+        if self.index_dlg.is_some() {
+            self.index_key(key, mods);
+            return Some(false);
+        }
         if self.tag_dlg.is_some() {
             self.tag_dialog_key(key, mods);
             return Some(false);
@@ -4390,6 +4496,22 @@ impl App {
             match key {
                 Key::Escape => self.global = None,
                 Key::Char('s') if mods.primary() => self.begin_save_search(),
+                // Ctrl+Shift+C copies the selected result's path
+                // (the copy-path shortcut everywhere else);
+                // plain Ctrl+C stays with the query field.
+                Key::Char('C' | 'c') if mods.primary() && mods.shift => {
+                    if let Some(entry) = self
+                        .global
+                        .as_ref()
+                        .and_then(|g| g.results.get(g.sel))
+                        .map(|hit| hit.entry.clone())
+                    {
+                        let path = entry.path.display().to_string();
+                        window.set_primary_text(path.clone());
+                        window.set_clipboard_text(path.clone());
+                        self.tab().status = i18n::tf("search.copied_path", &[("path", &path)]);
+                    }
+                }
                 Key::Up => {
                     if let Some(g) = &mut self.global {
                         g.sel = g.sel.saturating_sub(1);
@@ -4400,6 +4522,27 @@ impl App {
                         g.sel = (g.sel + 1).min(g.results.len().saturating_sub(1));
                     }
                 }
+                Key::PageUp => {
+                    if let Some(g) = &mut self.global {
+                        g.sel = g.sel.saturating_sub(10);
+                    }
+                }
+                Key::PageDown => {
+                    if let Some(g) = &mut self.global {
+                        g.sel = (g.sel + 10).min(g.results.len().saturating_sub(1));
+                    }
+                }
+                Key::Home if mods.primary() => {
+                    if let Some(g) = &mut self.global {
+                        g.sel = 0;
+                    }
+                }
+                Key::End if mods.primary() => {
+                    if let Some(g) = &mut self.global {
+                        g.sel = g.results.len().saturating_sub(1);
+                    }
+                }
+                Key::Enter if mods.primary() => self.open_global_containing_folder(),
                 Key::Enter => self.open_global_result(),
                 _ => {
                     if let Some(g) = &mut self.global {
@@ -4754,6 +4897,12 @@ impl App {
         }
         if self.volumes_dlg.is_some() {
             return self.volumes_click(x, y, w, h);
+        }
+        if self.saved_dlg.is_some() {
+            return self.saved_click(x, y, w, h);
+        }
+        if self.index_dlg.is_some() {
+            return self.index_click(x, y, w, h);
         }
         if self.tag_dlg.is_some() {
             return self.tag_dialog_click(x, y, w, h);

@@ -294,7 +294,7 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 691-action catalog stays host-side (registry.descriptors;
+    // 693-action catalog stays host-side (registry.descriptors;
     // +4 Viewer Leap-2 verbs health/search_images/read_metadata/
     // analyze_image (read_color_profile was already counted,
     // now bus-reachable), +4 PDF Leap-2 verbs properties/list_links/follow_link/
@@ -335,11 +335,11 @@ fn suite_actions_and_registry_listing() {
     // since the 631 pin, dispatch now wired) = 645,
     // +18 Leap-14/Paint verbs (p1 x9 + shell/search x5
     // auto-counted since the 645 pin, dispatch now wired;
-    // files/office/paint x4 new) = 691), and
+    // files/office/paint x4 new) = 693), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 691);
-    assert!(list.len() < 691);
+    assert_eq!(reg.descriptors().len(), 693);
+    assert!(list.len() < 693);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -363,7 +363,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (691): auth/login/lock control verbs
+    // Host-side catalog (693): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {
@@ -743,6 +743,55 @@ fn files_health_reports_counts_without_root_paths() {
     assert!(
         !text.contains(&base.to_string_lossy().into_owned()),
         "health leaked a root path: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn files_index_status_and_saved_searches_are_bus_reachable() {
+    let base = temp_workspace("files-index-status");
+    std::fs::write(base.join("report.pdf"), b"%PDF").unwrap();
+    let (index, _) = crabby_core::index::FileIndex::build(std::slice::from_ref(&base));
+    let index_file = base.join("index.bin");
+    index.save(&index_file).unwrap();
+    let mut store = crabby_core::library::LibraryStore::new();
+    store.upsert_collection(crabby_core::library::Collection::new(
+        "Reports",
+        "ext:pdf",
+        vec![base.clone()],
+    ));
+    let library_file = base.join("library.toml");
+    store.save(&library_file).unwrap();
+    let mut reg = registry(&base, &["readonly"]);
+    let reply = reg
+        .call(
+            "test",
+            "files.index_status",
+            &args(vec![("path", Json::s(index_file.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    assert_eq!(reply.get("root_count").and_then(Json::as_u64), Some(1));
+    assert!(reply.get("entries").and_then(Json::as_u64).unwrap() >= 2);
+    let reply = reg
+        .call(
+            "test",
+            "files.saved_searches",
+            &args(vec![("path", Json::s(library_file.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    let collections = reply.get("collections").unwrap().as_arr().unwrap();
+    assert_eq!(collections.len(), 1);
+    assert_eq!(
+        collections[0].get("name").and_then(Json::as_str),
+        Some("Reports")
+    );
+    assert_eq!(
+        collections[0].get("root_count").and_then(Json::as_u64),
+        Some(1)
     );
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -1092,6 +1092,20 @@ impl App {
             self.menu_action(id, window);
             return true;
         }
+        if let Some(id) = action_id.strip_prefix("idx:") {
+            if self.index_dlg.is_none() {
+                return false;
+            }
+            self.index_action(id);
+            return true;
+        }
+        if let Some(id) = action_id.strip_prefix("saved:") {
+            if self.saved_dlg.is_none() {
+                return false;
+            }
+            self.saved_action(id);
+            return true;
+        }
         if let Some(id) = action_id.strip_prefix("palette:") {
             if self.palette.is_none() {
                 return false;
@@ -1868,6 +1882,73 @@ impl App {
         // so AT users got no announcement when it opened.
         if let Some(menu) = &self.menu {
             children.push(menu_a11y_node(&mut b, menu));
+        }
+        // Index/cache manager: dialog + action buttons.
+        if self.index_dlg.is_some() {
+            let r = Self::index_rect(w, h);
+            let buttons: Vec<_> = crate::index_ui::BUTTONS
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    b.node(
+                        Role::Button,
+                        self.index_button_label(id),
+                        Self::index_button_rect(r, i),
+                    )
+                    .action_id(format!("idx:{id}"))
+                })
+                .collect();
+            children.push(
+                b.node(Role::Dialog, i18n::t("idx.title"), r)
+                    .value(self.index_status.clone())
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(buttons),
+            );
+        }
+        // Saved-search manager: dialog + collection rows + buttons.
+        if self.saved_dlg.is_some() {
+            let r = Self::saved_rect(w, h);
+            let mut saved_children: Vec<_> = self
+                .library
+                .collections
+                .iter()
+                .take(6)
+                .enumerate()
+                .map(|(i, c)| {
+                    b.node(
+                        Role::ListItem,
+                        c.name.clone(),
+                        Rect::new(
+                            r.left() + 16.0,
+                            r.top() + 96.0 + i as f32 * 52.0,
+                            r.width() - 32.0,
+                            48.0,
+                        ),
+                    )
+                    .value(c.query.clone())
+                })
+                .collect();
+            for (i, id) in crate::saved_search_ui::BUTTONS.iter().enumerate() {
+                saved_children.push(
+                    b.node(
+                        Role::Button,
+                        Self::saved_button_label(id),
+                        Self::saved_button_rect(r, i),
+                    )
+                    .action_id(format!("saved:{id}")),
+                );
+            }
+            children.push(
+                b.node(Role::Dialog, i18n::t("saved.title"), r)
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(saved_children),
+            );
         }
         // Command palette: dialog + query field + matched commands
         // (geometry mirrors features::draw_palette).
