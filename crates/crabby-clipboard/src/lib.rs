@@ -64,7 +64,15 @@
 //! (URL cleaning, dedent/reindent, wrap/unwrap, smart
 //! punctuation pipelines), BM25 ranked search with typo
 //! expansion, and conflict-free CRDT history merge with
-//! tombstones.
+//! tombstones, and Leap-15 depth: temporal rhythm
+//! analytics (hour-of-week, kind-transition Markov chain,
+//! inter-arrival percentiles, streaks), TF-IDF topic
+//! extraction with co-occurrence, line-containment
+//! clustering with keeper recommendation, snapshot-diff
+//! auditing, encoding forensics with repair plans, and
+//! value-density eviction simulation. Sensitive entries
+//! are excluded from every Leap-15 subsystem before any
+//! scanning, with no withheld count reported.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -102,6 +110,7 @@ pub mod insights;
 pub mod interchange;
 pub mod journal;
 pub mod langdetect;
+pub mod leap15;
 pub mod lineage;
 pub mod markdown;
 pub mod metrics;
@@ -375,4 +384,16 @@ pub use smartpaste::{
 pub use tables::{
     decode_entities, entry_tables, extract_html_list, extract_html_tables, extract_rtf_table,
     list_to_markdown, table_report, ExtractedTable, ListItem, TableReport,
+};
+
+pub use leap15::{
+    compare_eviction_policies, containment_between, containment_clusters, encoding_census,
+    encoding_repair_plan, encoding_report, encoding_report_text, entry_keywords,
+    entry_value_points, predict_next_kind, rhythm_report, rhythm_summary_lines, simulate_eviction,
+    snapshot_diff, snapshot_diff_lines, topic_report, topic_terms, weekday_label,
+    ContainmentCluster, ContainmentEdge, ContainmentRelation, ContainmentReport, EncodingCensus,
+    EncodingIssue, EncodingReport, EncodingVerdict, EvictionBudget, EvictionPolicyKind,
+    EvictionSimulation, InterArrivalStats, KindTopics, LineEnding, NextKindPrediction, RepairStep,
+    RhythmReport, SnapshotChange, SnapshotDiff, SnapshotFlag, TermPair, TopicReport, TopicTerm,
+    MAX_CONTAINMENT_ENTRIES, MAX_LEAP15_ENTRIES, MAX_LEAP15_LISTED, MAX_LEAP15_SCAN_BYTES,
 };

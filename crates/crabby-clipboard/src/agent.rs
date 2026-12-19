@@ -61,6 +61,10 @@ use crate::insights::{
 use crate::interchange::{parse_cf_html, CfHtml};
 use crate::journal::{plan_bulk, BulkAction, BulkPlan};
 use crate::langdetect::{analyze_entry, LanguageReport};
+use crate::leap15::{
+    containment_clusters, encoding_report as leap15_encoding_report, rhythm_report, topic_report,
+    ContainmentReport, EncodingReport, RhythmReport, TopicReport,
+};
 use crate::markdown::{convert_entry_markdown, MarkdownConversion};
 use crate::metrics::{entry_metrics, TextMetrics};
 use crate::mime::{negotiate_mime, NegotiatedMime};
@@ -710,6 +714,34 @@ impl AgentApi {
             ActionInfo {
                 name: "data_query",
                 description: "Leap-13 JSONPath-lite query over one entry's JSON/YAML/TOML content; sensitive entries refused, sensitive-looking hits dropped",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "rhythm_report",
+                description: "Leap-15 temporal rhythm report (hour-of-week, kind transitions, streaks); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "topic_report",
+                description: "Leap-15 TF-IDF topic extraction with co-occurrence; terms come from non-sensitive entries only",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "containment_clusters",
+                description: "Leap-15 line-containment clusters with keeper recommendation; sensitive entries never fingerprinted or listed",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "encoding_report",
+                description: "Leap-15 encoding forensics for one entry (BOM, line endings, mojibake, invisible controls); sensitive entries refused",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -2545,6 +2577,76 @@ impl AgentApi {
             })
     }
 
+    /// Leap-15 temporal rhythm report; sensitive entries
+    /// are excluded before bucketing and never counted.
+    pub fn rhythm_report(&mut self, now: i64) -> Result<RhythmReport, String> {
+        self.read_gate("rhythm_report", now)?;
+        Ok(rhythm_report(&self.history, now))
+    }
+
+    /// Leap-15 TF-IDF topic report; terms derive only
+    /// from non-sensitive entries.
+    pub fn topic_report(&mut self, limit: usize, now: i64) -> Result<TopicReport, String> {
+        self.read_gate("topic_report", now)?;
+        topic_report(&self.history, limit).map_err(|e| {
+            self.log(
+                now,
+                "topic_report",
+                "bad limit".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-15 line-containment clusters; sensitive
+    /// entries are never fingerprinted, clustered or
+    /// listed.
+    pub fn containment_clusters(
+        &mut self,
+        threshold: f64,
+        now: i64,
+    ) -> Result<ContainmentReport, String> {
+        self.read_gate("containment_clusters", now)?;
+        containment_clusters(&self.history, threshold).map_err(|e| {
+            self.log(
+                now,
+                "containment_clusters",
+                "bad threshold".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-15 encoding forensics for one entry; counts
+    /// only, sensitive entries refused (re-detected).
+    pub fn encoding_report(&mut self, id: u64, now: i64) -> Result<EncodingReport, String> {
+        let entry = self.leap12_entry("encoding_report", id, now)?;
+        if entry.is_sensitive() {
+            self.log(
+                now,
+                "encoding_report",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            return Err("sensitive entries are refused".into());
+        }
+        leap15_encoding_report(&entry).map_err(|e| {
+            self.log(
+                now,
+                "encoding_report",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -3732,5 +3834,64 @@ mod tests {
         assert!(denied.compress_history(300).is_err());
         assert!(denied.transcribe_entry(note_id, "braille", 301).is_err());
         assert!(denied.data_query(data_id, "$.items", 302).is_err());
+    }
+    #[test]
+    fn leap15_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        // Monday 2026-12-14 10:00 UTC.
+        let base = 1_797_242_400i64;
+        let note_id = add(&mut history, "alpha line\nbeta line\ngamma line", base);
+        add(
+            &mut history,
+            "alpha line\nbeta line\ngamma line\ndelta line",
+            base + 3600,
+        );
+        let secret_id = add(&mut history, "password: hunter2secret", base + 7200);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let rhythm = api.rhythm_report(base + 86_400).unwrap();
+        assert_eq!(rhythm.entries, 2);
+        assert_eq!(rhythm.hour_of_week[0][10], 1);
+        let topics = api.topic_report(5, base + 86_400).unwrap();
+        assert_eq!(topics.entries, 2);
+        assert!(topics.top_terms.iter().all(|t| !t.term.contains("hunter2")));
+        assert!(api.topic_report(0, base + 86_400).is_err());
+        let clusters = api.containment_clusters(0.8, base + 86_400).unwrap();
+        assert_eq!(clusters.clusters.len(), 1);
+        assert!(!clusters.clusters[0].ids.contains(&secret_id));
+        assert!(api.containment_clusters(0.1, base + 86_400).is_err());
+        let encoding = api.encoding_report(note_id, base + 86_400).unwrap();
+        assert_eq!(encoding.lines, 3);
+        assert!(api.encoding_report(secret_id, base + 86_400).is_err());
+        for name in [
+            "rhythm_report",
+            "topic_report",
+            "containment_clusters",
+            "encoding_report",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.rhythm_report(base).is_err());
+        assert!(denied.topic_report(5, base).is_err());
+        assert!(denied.containment_clusters(0.8, base).is_err());
+        assert!(denied.encoding_report(note_id, base).is_err());
     }
 }
