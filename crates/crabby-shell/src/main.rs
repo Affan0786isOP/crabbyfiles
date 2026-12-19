@@ -79,11 +79,23 @@
 //!     profile list|capture <name>|apply <name> [--confirm]|
 //!     delete <name> [--confirm]
 //!
+//! Family-gate seam (report, and with --publish write, the
+//! family decision snapshot other components read; strict
+//! args, exit 2 on unknown/repeated/missing flags, exit 1 on
+//! validation/IO failure, exit 0 even when blocked):
+//!   crabby-shell family-gate --child NAME [--category CAT]
+//!     [--date YYYY-MM-DD] [--hour H] [--publish]
+//!   Without --publish nothing is written. Date/hour default
+//!   to now (CRABBY_TZ_OFFSET_SECS / local offset, as the
+//!   clock). Backend roots follow the Settings applets, so
+//!   CRABBY_SETTINGS_FILE isolates the seam with preferences.
+//!
 //! Session-services loop (idle watcher + actuators, family
 //! watcher, policy audit; strict args, usage + exit 2 on any
 //! unknown/repeated/conflicting flag):
 //!   crabby-shell session-services [--once | --max-ticks N]
-//!     [--wake-cap-secs N] [--tz-offset-secs N]
+//!     [--wake-cap-secs N]
+//!     [--tz-offset-secs N | --tz-file PATH]
 //!     [--lock-idle-secs N] [--dry-run] [--family-child NAME]
 //!     [--activity-file PATH] [--power-root PATH]
 //!     [--session-kind x11|wayland|unknown]
@@ -95,7 +107,9 @@
 //!     every loop flag above)
 //! Honest limits: user activity is only the --activity-file
 //! mtime seam (no input events are read); the family date/hour
-//! use the fixed --tz-offset-secs (no DST/tz database); a
+//! use the fixed --tz-offset-secs, or the DST-aware offset
+//! from a --tz-file TZif database loaded once at startup
+//! (never re-read; no system-zone discovery); a
 //! family block is surfaced and audited, not enforced; and
 //! --dry-run is OFF by default — without it, idle deadlines
 //! run real systemctl/loginctl/xset commands. Backend roots
@@ -10401,7 +10415,8 @@ fn settings_cli(args: &[String]) -> i32 {
 /// stderr on any argument error (exit 2).
 const SESSION_SERVICES_USAGE: &str = "\
 usage: crabby-shell session-services [--once | --max-ticks N]
-         [--wake-cap-secs N] [--tz-offset-secs N]
+         [--wake-cap-secs N]
+         [--tz-offset-secs N | --tz-file PATH]
          [--lock-idle-secs N] [--dry-run] [--family-child NAME]
          [--activity-file PATH] [--power-root PATH]
          [--session-kind x11|wayland|unknown]
@@ -10411,7 +10426,14 @@ usage: crabby-shell session-services [--once | --max-ticks N]
   --max-ticks N        stop after N ticks (N >= 1; default: run on)
   --wake-cap-secs N    cap the sleep between ticks (1..=3600, default 60)
   --tz-offset-secs N   fixed local offset from UTC for the family
-                       date/hour (-86400..=86400, default 0; no DST)
+                       date/hour (-86400..=86400, default 0; no DST;
+                       conflicts with --tz-file)
+  --tz-file PATH       TZif timezone database file (e.g. a zoneinfo
+                       file) for the family date/hour; the offset
+                       is resolved per tick, so DST transitions
+                       are followed. Loaded once at startup and
+                       never re-read; conflicts with
+                       --tz-offset-secs
   --lock-idle-secs N   lock after N idle seconds (N >= 0, default 0 = never)
   --dry-run            plan idle actions but execute none of them
   --family-child NAME  follow this family profile (block is surfaced
@@ -10424,8 +10446,9 @@ usage: crabby-shell session-services [--once | --max-ticks N]
                        non-regular files refused) and exit; requires
                        --activity-file and conflicts with every
                        loop flag (--once/--max-ticks/--wake-cap-secs/
-                       --tz-offset-secs/--lock-idle-secs/--dry-run/
-                       --family-child/--power-root/--session-kind)
+                       --tz-offset-secs/--tz-file/--lock-idle-secs/
+                       --dry-run/--family-child/--power-root/
+                       --session-kind)
   --power-root PATH    power-supply sysfs root
                        (default /sys/class/power_supply)
   --session-kind KIND  x11|wayland|unknown (default: detect from
@@ -10441,6 +10464,9 @@ struct SessionServicesArgs {
     max_ticks: Option<u64>,
     wake_cap_secs: i64,
     tz_offset_secs: i64,
+    /// TZif database path; parse guarantees it is not combined
+    /// with an explicit `--tz-offset-secs`.
+    tz_file: Option<std::path::PathBuf>,
     lock_idle_secs: i64,
     dry_run: bool,
     family_child: Option<String>,
@@ -10482,6 +10508,7 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     let mut max_ticks: Option<u64> = None;
     let mut wake_cap_secs: Option<i64> = None;
     let mut tz_offset_secs: Option<i64> = None;
+    let mut tz_file: Option<std::path::PathBuf> = None;
     let mut lock_idle_secs: Option<i64> = None;
     let mut dry_run = false;
     let mut family_child: Option<String> = None;
@@ -10542,6 +10569,16 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                     return Err("--tz-offset-secs must be in -86400..=86400".into());
                 }
                 tz_offset_secs = Some(n);
+            }
+            "--tz-file" => {
+                if tz_file.is_some() {
+                    return Err("--tz-file given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--tz-file")?;
+                if value.is_empty() {
+                    return Err("--tz-file must be non-empty".into());
+                }
+                tz_file = Some(std::path::PathBuf::from(value));
             }
             "--lock-idle-secs" => {
                 if lock_idle_secs.is_some() {
@@ -10612,6 +10649,9 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     if once && max_ticks.is_some() {
         return Err("--once conflicts with --max-ticks".into());
     }
+    if tz_file.is_some() && tz_offset_secs.is_some() {
+        return Err("--tz-file conflicts with --tz-offset-secs".into());
+    }
     if touch_activity {
         // Producer mode touches the seam and exits; every
         // loop-shaping flag is meaningless there, so each is
@@ -10624,6 +10664,8 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
             Some("--wake-cap-secs")
         } else if tz_offset_secs.is_some() {
             Some("--tz-offset-secs")
+        } else if tz_file.is_some() {
+            Some("--tz-file")
         } else if lock_idle_secs.is_some() {
             Some("--lock-idle-secs")
         } else if dry_run {
@@ -10648,6 +10690,7 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
         max_ticks: if once { Some(1) } else { max_ticks },
         wake_cap_secs: wake_cap_secs.unwrap_or(60),
         tz_offset_secs: tz_offset_secs.unwrap_or(0),
+        tz_file,
         lock_idle_secs: lock_idle_secs.unwrap_or(0),
         dry_run,
         family_child,
@@ -10872,10 +10915,14 @@ fn print_session_services_tick(report: &crabby_shell::session_services::SessionT
 /// exit without loading services or running any command.
 /// Honest limits: user activity is only the `--activity-file`
 /// mtime seam (no input events are read), the family
-/// date/hour use the fixed `--tz-offset-secs` (no DST or tz
-/// database), a family block is surfaced and audited but not
+/// date/hour use the fixed `--tz-offset-secs` or, with
+/// `--tz-file`, the per-tick offset from that TZif database
+/// (loaded once at startup, never re-read, no system-zone
+/// discovery), a family block is surfaced and audited but not
 /// enforced, and without `--dry-run` idle deadlines execute
-/// real `systemctl`/`loginctl`/`xset` commands.
+/// real `systemctl`/`loginctl`/`xset` commands. An unreadable
+/// or invalid `--tz-file` is a usage error (exit 2) before
+/// any service state is loaded.
 fn session_services_cli(args: &[String]) -> i32 {
     use crabby_shell::idle_actuators::{
         detect_session_kind_from_env, ActuatorOptions, CommandExecutor,
@@ -10912,6 +10959,23 @@ fn session_services_cli(args: &[String]) -> i32 {
             }
         };
     }
+    // Load the timezone database eagerly: a bad --tz-file is
+    // a usage error (exit 2), never a silent fixed-offset
+    // fallback mid-run.
+    let tz_database = match &parsed.tz_file {
+        Some(path) => match crabby_shell::tz_database::TzDatabase::load(path) {
+            Ok(database) => Some(std::sync::Arc::new(database)),
+            Err(error) => {
+                eprintln!(
+                    "crabby-shell session-services: --tz-file {}: {error}",
+                    path.display()
+                );
+                eprintln!("{SESSION_SERVICES_USAGE}");
+                return 2;
+            }
+        },
+        None => None,
+    };
     let roots = crabby_shell::settings_applet_backends::default_roots();
     let on_ac = on_ac_from_sysfs(&parsed.power_root);
     let session_kind = parsed
@@ -10933,6 +10997,7 @@ fn session_services_cli(args: &[String]) -> i32 {
         max_ticks: parsed.max_ticks,
         wake_cap_secs: parsed.wake_cap_secs,
         tz_offset_secs: parsed.tz_offset_secs,
+        tz_database,
     };
     let clock = SystemClock;
     let mut probe = SysfsProbe::new(parsed.power_root, parsed.activity_file);
@@ -10973,6 +11038,161 @@ fn session_services_cli(args: &[String]) -> i32 {
         summary.audit_errors,
         parsed.dry_run,
     );
+    0
+}
+
+/// Usage for `crabby-shell family-gate`, printed to stderr
+/// on any structural argument error (exit 2).
+const FAMILY_GATE_USAGE: &str = "\
+usage: crabby-shell family-gate --child NAME [--category CAT]
+         [--date YYYY-MM-DD] [--hour H] [--publish]
+  --child NAME    family profile to decide for (required)
+  --category CAT  app category being launched (optional)
+  --date DATE     local date YYYY-MM-DD (default: today)
+  --hour H        local hour 0..=23 (default: current hour)
+  --publish       write the family-gate seam file; without
+                  it, only report the decision, write nothing";
+
+struct FamilyGateArgs {
+    child: String,
+    category: Option<String>,
+    date: Option<String>,
+    hour: Option<String>,
+    publish: bool,
+}
+
+/// Strict structural parse, mirroring session-services:
+/// unknown, repeated, or value-less flags and a missing
+/// --child are errors (caller prints usage, exits 2). Value
+/// validation (names, date, hour range) is the caller's
+/// exit-1 path, via `family_gate` itself.
+fn parse_family_gate_args(args: &[String]) -> Result<FamilyGateArgs, String> {
+    let mut child: Option<String> = None;
+    let mut category: Option<String> = None;
+    let mut date: Option<String> = None;
+    let mut hour: Option<String> = None;
+    let mut publish = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--publish" => {
+                if publish {
+                    return Err("--publish given more than once".into());
+                }
+                publish = true;
+            }
+            "--child" => {
+                if child.is_some() {
+                    return Err("--child given more than once".into());
+                }
+                child = Some(session_services_value(args, &mut i, "--child")?);
+            }
+            "--category" => {
+                if category.is_some() {
+                    return Err("--category given more than once".into());
+                }
+                category = Some(session_services_value(args, &mut i, "--category")?);
+            }
+            "--date" => {
+                if date.is_some() {
+                    return Err("--date given more than once".into());
+                }
+                date = Some(session_services_value(args, &mut i, "--date")?);
+            }
+            "--hour" => {
+                if hour.is_some() {
+                    return Err("--hour given more than once".into());
+                }
+                hour = Some(session_services_value(args, &mut i, "--hour")?);
+            }
+            other => {
+                return Err(format!("unknown argument: {other}"));
+            }
+        }
+        i += 1;
+    }
+    let Some(child) = child else {
+        return Err("--child is required".into());
+    };
+    Ok(FamilyGateArgs {
+        child,
+        category,
+        date,
+        hour,
+        publish,
+    })
+}
+
+/// `crabby-shell family-gate` — report the family decision
+/// for one child, and with `--publish` write it to the
+/// family-gate seam (`family_gate::publish_family_gate`).
+/// Backend roots and the date/hour defaults follow the
+/// session-services/clock conventions: `default_roots` (so
+/// `CRABBY_SETTINGS_FILE` isolates the seam) and
+/// `civil_date_hour(unix_now(), tz_offset())`. Exit 0 on
+/// success, including blocked decisions (this is a report,
+/// not enforcement); 1 on validation/IO failure; 2 on usage
+/// errors.
+fn family_gate_cli(args: &[String]) -> i32 {
+    use crabby_shell::family_gate::{
+        decision_token, family_gate_file, publish_family_gate, render_family_gate,
+    };
+    let parsed = match parse_family_gate_args(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("crabby-shell family-gate: {error}");
+            eprintln!("{FAMILY_GATE_USAGE}");
+            return 2;
+        }
+    };
+    let (today, now_hour) =
+        crabby_shell::session_services_loop::civil_date_hour(unix_now(), tz_offset());
+    let date = parsed.date.unwrap_or(today);
+    let hour = match &parsed.hour {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(h) if (0..=23).contains(&h) => h as u8,
+            _ => {
+                eprintln!("crabby-shell family-gate: invalid hour: {raw:?} (0..=23)");
+                return 1;
+            }
+        },
+        None => now_hour,
+    };
+    let roots = crabby_shell::settings_applet_backends::default_roots();
+    let category = parsed.category.as_deref();
+    let decision = if parsed.publish {
+        match publish_family_gate(&roots, &parsed.child, hour, &date, category) {
+            Ok(decision) => {
+                println!("path={}", family_gate_file(&roots).display());
+                decision
+            }
+            Err(error) => {
+                eprintln!("crabby-shell family-gate: {error}");
+                return 1;
+            }
+        }
+    } else {
+        let decision = crabby_shell::family_usage::family_decision_now(
+            &roots,
+            &parsed.child,
+            hour,
+            &date,
+            category,
+        );
+        // Render (and discard) so report mode validates
+        // exactly what publish mode would write.
+        if let Err(error) = render_family_gate(&parsed.child, &date, hour, &decision, category) {
+            eprintln!("crabby-shell family-gate: {error}");
+            return 1;
+        }
+        decision
+    };
+    let (token, remaining) = decision_token(&decision);
+    println!("decision={token}");
+    match remaining {
+        Some(mins) => println!("remaining-mins={mins}"),
+        None => println!("remaining-mins=none"),
+    }
     0
 }
 
@@ -11051,6 +11271,7 @@ fn print_help() {
          \x20 crabby-shell --screenshot [full|window]\n\
          \x20 crabby-shell --serve-notifications   headless notification server\n\
          \x20 crabby-shell session-services [--once] [--dry-run] ...\n\
+         \x20 crabby-shell family-gate --child NAME [--publish] ...\n\
          \x20    session-services loop; WARNING: without --dry-run, idle\n\
          \x20    deadlines run real systemctl/loginctl/xset commands\n\
          Env: CRABBY_SHELL_VIEW, CRABBY_SHELL_THEME=light|dark|glass,\n\
@@ -11085,6 +11306,9 @@ fn main() {
     // strictly, so even --help there is a usage error (exit 2).
     if args.first().map(String::as_str) == Some("session-services") {
         std::process::exit(session_services_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("family-gate") {
+        std::process::exit(family_gate_cli(&args[1..]));
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
@@ -13001,6 +13225,7 @@ mod session_services_cli_tests {
             &["--max-ticks", "2"],
             &["--wake-cap-secs", "5"],
             &["--tz-offset-secs", "0"],
+            &["--tz-file", "/tmp/zone"],
             &["--lock-idle-secs", "0"],
             &["--dry-run"],
             &["--family-child", "kid"],
@@ -13197,6 +13422,75 @@ mod session_services_cli_tests {
             ])),
             1,
             "touch refusal exits 1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_services_tz_file_parse_and_conflicts() {
+        let parsed = parse_session_services_args(&ss_args(&["--once", "--tz-file", "/tmp/zone"]))
+            .expect("--tz-file parses");
+        assert_eq!(
+            parsed.tz_file.as_deref(),
+            Some(std::path::Path::new("/tmp/zone"))
+        );
+        // No --tz-file: fixed-offset mode, default offset 0.
+        let parsed = parse_session_services_args(&ss_args(&["--once"])).expect("loop args parse");
+        assert!(parsed.tz_file.is_none());
+        assert_eq!(parsed.tz_offset_secs, 0);
+
+        // --tz-file and an explicit --tz-offset-secs conflict,
+        // in either order; neither silently wins.
+        for args in [
+            ss_args(&["--tz-file", "/tmp/zone", "--tz-offset-secs", "0"]),
+            ss_args(&["--tz-offset-secs", "-18000", "--tz-file", "/tmp/zone"]),
+        ] {
+            let err = parse_session_services_args(&args)
+                .err()
+                .expect("--tz-file + --tz-offset-secs must conflict");
+            assert!(
+                err.contains("--tz-file conflicts with --tz-offset-secs"),
+                "{err}"
+            );
+            assert_eq!(session_services_cli(&args), 2, "conflict exits 2");
+        }
+        // Repeated and value-less --tz-file are usage errors.
+        let err =
+            parse_session_services_args(&ss_args(&["--tz-file", "/tmp/a", "--tz-file", "/tmp/b"]))
+                .err()
+                .expect("repeated --tz-file is an error");
+        assert!(err.contains("--tz-file given more than once"), "{err}");
+        let err = parse_session_services_args(&ss_args(&["--tz-file"]))
+            .err()
+            .expect("value-less --tz-file is an error");
+        assert!(err.contains("--tz-file needs a value"), "{err}");
+    }
+
+    #[test]
+    fn session_services_tz_file_missing_or_invalid_exits_2() {
+        let dir = seam_dir("tz-file");
+        let missing = dir.join("no-such-zone");
+        assert_eq!(
+            session_services_cli(&ss_args(&[
+                "--once",
+                "--dry-run",
+                "--tz-file",
+                &missing.to_string_lossy(),
+            ])),
+            2,
+            "unreadable --tz-file exits 2 before any tick"
+        );
+        let invalid = dir.join("not-a-zone");
+        std::fs::write(&invalid, b"this is not a TZif file").unwrap();
+        assert_eq!(
+            session_services_cli(&ss_args(&[
+                "--once",
+                "--dry-run",
+                "--tz-file",
+                &invalid.to_string_lossy(),
+            ])),
+            2,
+            "invalid --tz-file exits 2 before any tick"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

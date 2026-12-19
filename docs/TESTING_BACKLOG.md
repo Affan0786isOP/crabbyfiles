@@ -1073,6 +1073,30 @@ app, the testing still owed before the app can be called done.
       binding end to end, incl. a same-model disk swap
       refusing; devices exposing neither serial nor WWN
       characterised (current evidence is fixtures only)
+- [x] Interrupted-install recovery journal + classifier
+      (2026-12-18, glint): journal records sealed manifest
+      digest, device+serial binding, mode, journal phase
+      and per-job module/destructive/phase (no secrets);
+      guarded storage (atomic 0600 writes, symlink/fifo/
+      corrupt refusal on load); classifier verdicts
+      (not-started / resume-from-job / completed / manual
+      intervention / identity mismatch) with the
+      never-guess rule (started/failed destructive-class
+      or unknown job is manual intervention, identity
+      mismatch refuses);
+      read-only `crabby-installer --journal-status PATH`
+      (strict rc2 args, identity labelled not re-probed);
+      installer 206 lib + 17 bin tests, offline.
+      Fixture evidence only; see docs/DISTRO_HELPER.md
+      "Interrupted-install recovery journal"
+- [ ] Helper writes the recovery journal during real
+      execution + recovery resume proof: journal placement
+      (target vs live medium) settled, resume after
+      interruption proven on QEMU (gate 3) and real
+      hardware (gate 5), incl. power loss mid-destructive-
+      job classifying as manual intervention and a swapped
+      disk refusing on identity mismatch (current evidence
+      is fixtures only; execution still gate-refused)
 - [x] Helper implementation + security review landed
       (#559-#593): validation/IPC/audit/polkit staging,
       sandbox execution backend, GUI polkit client,
@@ -1597,17 +1621,47 @@ app, the testing still owed before the app can be called done.
       0600 create); unit pins + mutation fixtures in
       test-packaging. Fixture/seam evidence only, no systemd
       user session run
+- [x] Complete-OS applet consumers round 9 (2026-12-18,
+      glint): family-gate seam — `crabby-shell family-gate
+      --child NAME [--publish]` publishes the
+      `family_decision_now` verdict to guarded strict-format
+      `applets/family-gate.txt` (atomic 0600, symlink refusal,
+      strict rc2 CLI, report-only default); crabby-auth shared
+      bounded parser + guarded loader + fail-closed stale
+      evaluation; crabby-login/crabby-lock consult
+      `CRABBY_FAMILY_GATE_FILE` and refuse the model auth
+      attempt with the family reason before lockout/
+      authenticator (no lockout penalty, preview honesty
+      kept). Fixture/model evidence only
+- [x] Session-services DST timezone database (2026-12-18,
+      glint): `LoopOptions.tz_database` resolves the family
+      date/hour offset per tick via `TzDatabase::offset_at`
+      (fixed `tz_offset_secs` remains the fallback), CLI
+      `--tz-file PATH` opt-in (conflicts with
+      `--tz-offset-secs`/`--touch-activity`, duplicate/
+      value-less rc2, unreadable/invalid file rc2 at
+      startup, never re-read, no system-zone discovery).
+      Synthetic TZif v1 fixture: spring-forward tick flips
+      local 18:59 to 20:00 and the family decision to
+      Bedtime, fixed-offset control stays allowed.
+      Fixture evidence only; live real-tzdata proof stays
+      in the applet-backends live-session item below
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade
-      consulting `policy_gate`, login/lock consulting
-      `family_decision_now` (usage accounting landed round 3,
-      `family_usage`), shell file views consuming
+      consulting `policy_gate`, a real greeter/session-lock
+      consuming the round-9 family-gate seam (login/lock
+      previews consult it; enforcement in a real session
+      owed), shell file views consuming
       `explorer_view_defaults`, session loop driving
       `session_services` with real input-device activity
       and blank/lock/suspend on a live session (runner +
       CLI landed round 7, packaged dry-run unit + touch
-      producer round 8, activity is seam-file only), family session
+      producer round 8, activity is seam-file only;
+      `--tz-file` DST offset resolution is synthetic-TZif
+      fixture evidence only — a real system tzdata file
+      across a live DST transition, incl. tzdata-update/
+      zone-change restart behavior, is still owed), family session
       watcher observing a real login, policy audit written
       by the real agent facade,
       per-module rendered proof that backend state shows

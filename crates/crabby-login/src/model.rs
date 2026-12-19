@@ -22,6 +22,9 @@
 
 // Shared login/lock model (single copy in `crabby-auth`):
 // credential entry, lockout, authenticator boundary.
+pub use crabby_auth::family_gate::{
+    load_family_gate, parse_family_gate, FamilyGate, GateDecision, GateVerdict,
+};
 /// Historical name for the shared authenticator trait.
 pub use crabby_auth::Authenticator as LoginAuthenticator;
 pub use crabby_auth::{
@@ -540,6 +543,13 @@ pub enum SubmitResult {
     /// Demo flow already signed in; submit again is refused
     /// rather than re-running the authenticator.
     AlreadySignedInDemo,
+    /// Family limits refuse this user right now (fresh block,
+    /// or a stale blocking verdict failing closed). The
+    /// authenticator was not consulted and no lockout penalty
+    /// was recorded.
+    FamilyBlocked {
+        reason: &'static str,
+    },
 }
 
 // ---------- entry feedback (wrong attempt / caps / shake) ----------
@@ -608,6 +618,13 @@ pub struct GreeterController {
     /// Where the user list came from, shown honestly in the UI.
     pub users_source: String,
     pub sessions_source: String,
+    /// Family-limits verdict consulted before an attempt, when
+    /// the binary loaded one (`CRABBY_FAMILY_GATE_FILE`). `None`
+    /// = no gate; behaviour is then exactly as before.
+    family_gate: Option<FamilyGate>,
+    /// Local offset (minutes east of UTC) used to turn `now`
+    /// into the civil date/hour the gate is keyed by.
+    family_offset_min: i32,
 }
 
 impl GreeterController {
@@ -629,7 +646,38 @@ impl GreeterController {
             announcement: "Sign in. Choose a user and enter your password.".into(),
             users_source,
             sessions_source,
+            family_gate: None,
+            family_offset_min: 0,
         }
+    }
+
+    /// Install (or clear) the family-limits gate. `offset_min`
+    /// is the local fixed offset the gate's date/hour are in.
+    pub fn set_family_gate(&mut self, gate: Option<FamilyGate>, offset_min: i32) {
+        self.family_gate = gate;
+        self.family_offset_min = offset_min;
+    }
+
+    pub fn family_gate(&self) -> Option<&FamilyGate> {
+        self.family_gate.as_ref()
+    }
+
+    /// Gate verdict for the selected user at `now_unix`, or
+    /// `None` when no gate is installed / no user is selected.
+    pub fn family_verdict(&self, now_unix: i64) -> Option<GateVerdict> {
+        let gate = self.family_gate.as_ref()?;
+        let user = self.current_user()?;
+        let local = crate::time::civil_from_unix(now_unix, self.family_offset_min);
+        let date = format!("{:04}-{:02}-{:02}", local.year, local.month, local.day);
+        Some(gate.evaluate(&user.username, &date, local.hour as u8))
+    }
+
+    /// Human reason when family limits currently refuse the
+    /// selected user, for the announcement/status line.
+    pub fn family_blocked_reason(&self, now_unix: i64) -> Option<&'static str> {
+        self.family_verdict(now_unix)
+            .filter(|v| v.blocks_login())
+            .and_then(|v| v.reason())
     }
 
     pub fn current_user(&self) -> Option<&LoginUser> {
@@ -721,6 +769,14 @@ impl GreeterController {
         if self.phase == GreeterPhase::SignedInDemo {
             self.entry.clear();
             return SubmitResult::AlreadySignedInDemo;
+        }
+        // Family limits refuse before lockout/authenticator:
+        // not a wrong credential, so no penalty, and the entry
+        // is cleared rather than left sitting in the field.
+        if let Some(reason) = self.family_blocked_reason(now_unix) {
+            self.entry.clear();
+            self.announcement = format!("{reason} Preview only: does not log you in.");
+            return SubmitResult::FamilyBlocked { reason };
         }
         let session_id = self
             .current_session()
@@ -1115,5 +1171,155 @@ mod shell_depth_tests {
         // Session switch ends the demo signed-in state.
         assert!(c.select_session(1));
         assert_eq!(c.phase, GreeterPhase::Greeter);
+    }
+}
+
+#[cfg(test)]
+mod family_gate_tests {
+    use super::*;
+
+    // now = 0 at offset 0 is 1970-01-01 hour 0.
+    fn gate(child: &str, date: &str, hour: u8, decision: &str, rest: &str) -> FamilyGate {
+        parse_family_gate(&format!(
+            "crabby-family-gate 1\nchild\t{child}\ndate\t{date}\nhour\t{hour}\n\
+             decision\t{decision}\n{rest}"
+        ))
+        .unwrap()
+    }
+
+    fn fresh(decision: &str, rest: &str) -> FamilyGate {
+        gate("roshan", "1970-01-01", 0, decision, rest)
+    }
+
+    struct PanicAuth;
+    impl LoginAuthenticator for PanicAuth {
+        fn verify(&mut self, _ctx: &AuthContext<'_>) -> AuthOutcome {
+            panic!("authenticator must not be consulted when family-blocked")
+        }
+        fn backend_label(&self) -> &'static str {
+            "panic"
+        }
+    }
+
+    fn controller_with(gate: Option<FamilyGate>) -> GreeterController {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "sample".into(),
+            "sample".into(),
+        );
+        c.set_family_gate(gate, 0);
+        for ch in "secret".chars() {
+            c.entry.push(ch);
+        }
+        c
+    }
+
+    #[test]
+    fn blocked_refuses_with_reason_and_no_penalty() {
+        for (decision, rest, needle) in [
+            (
+                "bedtime",
+                "remaining-mins\tnone\ncategory\tnone\n",
+                "bedtime",
+            ),
+            (
+                "screen-time-exhausted",
+                "remaining-mins\tnone\ncategory\tnone\n",
+                "Screen time",
+            ),
+            (
+                "category-blocked",
+                "remaining-mins\tnone\ncategory\tgames\n",
+                "category",
+            ),
+        ] {
+            let mut c = controller_with(Some(fresh(decision, rest)));
+            let reason = c.family_blocked_reason(0).expect("blocked state exposed");
+            assert!(reason.contains(needle), "{reason}");
+            let result = c.submit(&mut PanicAuth, 0);
+            assert_eq!(result, SubmitResult::FamilyBlocked { reason });
+            assert!(c.announcement.contains(needle));
+            assert!(c.announcement.contains("does not log you in"));
+            assert_eq!(c.entry.len(), 0, "entry cleared");
+            assert_eq!(c.current_lockout().consecutive_failures, 0, "no penalty");
+            assert_eq!(c.phase, GreeterPhase::Greeter);
+        }
+    }
+
+    #[test]
+    fn stale_blocking_fails_closed() {
+        let stale = gate(
+            "roshan",
+            "1969-12-31",
+            23,
+            "bedtime",
+            "remaining-mins\tnone\ncategory\tnone\n",
+        );
+        let mut c = controller_with(Some(stale));
+        assert!(matches!(
+            c.submit(&mut PanicAuth, 0),
+            SubmitResult::FamilyBlocked { .. }
+        ));
+    }
+
+    #[test]
+    fn allowed_stale_allowed_no_gate_and_other_child_unchanged() {
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        // Fresh allowed, with and without remaining minutes.
+        for rest in [
+            "remaining-mins\t30\ncategory\tnone\n",
+            "remaining-mins\tnone\ncategory\tnone\n",
+        ] {
+            let mut c = controller_with(Some(fresh("allowed", rest)));
+            assert_eq!(c.family_blocked_reason(0), None);
+            assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+        }
+        // Stale allowed does not block.
+        let stale = gate(
+            "roshan",
+            "1969-12-31",
+            23,
+            "allowed",
+            "remaining-mins\t30\ncategory\tnone\n",
+        );
+        let mut c = controller_with(Some(stale));
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+        // No gate at all.
+        let mut c = controller_with(None);
+        assert_eq!(c.family_verdict(0), None);
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+        // Gate for a different child, and no-profile for this one.
+        let other = gate(
+            "family",
+            "1970-01-01",
+            0,
+            "bedtime",
+            "remaining-mins\tnone\ncategory\tnone\n",
+        );
+        let mut c = controller_with(Some(other));
+        assert_eq!(c.family_verdict(0), Some(GateVerdict::NoProfile));
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+        let mut c = controller_with(Some(fresh(
+            "no-profile",
+            "remaining-mins\tnone\ncategory\tnone\n",
+        )));
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+    }
+
+    #[test]
+    fn switching_user_leaves_the_block_behind() {
+        let mut c = controller_with(Some(fresh(
+            "bedtime",
+            "remaining-mins\tnone\ncategory\tnone\n",
+        )));
+        assert!(c.family_blocked_reason(0).is_some());
+        assert!(c.select_user(1)); // family, not the gated child
+        assert_eq!(c.family_blocked_reason(0), None);
+        for ch in "secret".chars() {
+            c.entry.push(ch);
+        }
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
     }
 }

@@ -7,6 +7,59 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Family-gate seam for login/lock (2026-12-18)
+- **Login/lock consult family decisions**: shell
+  `family_decision_now` verdicts were invisible outside
+  crabby-shell, so bedtime/screen-time/category blocks never
+  reached the login/lock models. New `crabby-shell family-gate
+  --child NAME [--category CAT] [--date D] [--hour H]
+  [--publish]` (strict rc2 args; report-only by default)
+  publishes a guarded strict-format `applets/family-gate.txt`
+  seam (atomic 0600, symlink refusal); crabby-auth gains the
+  shared bounded parser, guarded loader, and fail-closed
+  evaluation (a stale blocking verdict still blocks);
+  crabby-login/crabby-lock read `CRABBY_FAMILY_GATE_FILE` and
+  refuse the model auth attempt with the family reason before
+  lockout/authenticator, no lockout penalty. Both stay
+  previews; real greeter/session-lock enforcement and
+  live-session proof owed. Gallery drift repaired in-branch
+  (calendar CalDAV-auth trio indexed, 2124 to 2127 exact).
+### Interrupted-install recovery journal (2026-12-18)
+- **Journal + recovery classifier + read-only status CLI**:
+  new `install_journal` module records an install run's
+  sealed manifest digest, target device+serial binding,
+  mode, journal phase and per-job module/destructive-flag/
+  phase (no secrets), stored atomically at 0600 with
+  symlink/fifo/corrupt refusal on load. The classifier
+  judges an interrupted run from the journal plus freshly
+  probed identity facts — not-started, resume-from-job,
+  completed, manual intervention or identity mismatch —
+  under a never-guess rule: a started/failed
+  destructive-class or unknown job is manual intervention,
+  and a digest/serial mismatch refuses rather than letting
+  a swapped disk inherit the run. New `crabby-installer
+  --journal-status PATH` prints the recorded state and verdict read-only
+  (strict rc2 args; identity labelled not re-probed).
+  Fixture evidence only: the helper does not yet write
+  the journal during a real run, destructive execution
+  remains gate-refused, and QEMU/real-hardware recovery
+  proof (incl. power loss mid-destructive-job) is owed.
+
+### Session-services DST timezone database (2026-12-18)
+- **`--tz-file` for `crabby-shell session-services`**: the
+  loop's family date/hour can now resolve its UTC offset
+  per tick from a TZif timezone database
+  (`LoopOptions.tz_database`) instead of only the fixed
+  `--tz-offset-secs`, so DST transitions are followed
+  without a restart or a new offset. `--tz-file PATH`
+  conflicts with `--tz-offset-secs` and with
+  `--touch-activity` (strict rc2 args); the file is loaded
+  once at startup and an unreadable or invalid file exits
+  2 with a named error, never a silent fixed-offset
+  fallback. The database is never re-read and no system
+  zone is discovered. Synthetic TZif fixture evidence
+  (spring-forward flips the family bedtime decision);
+  live proof against real system tzdata owed.
 ### Hyprland window-control apply (2026-12-18)
 - **Guest focus/close on Hyprland feeds, title-matched**:
   feed ids are folded 64-bit addresses, so new

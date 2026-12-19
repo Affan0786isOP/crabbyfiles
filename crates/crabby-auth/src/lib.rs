@@ -37,6 +37,7 @@
 //! (Unix seconds) as a parameter so lockout timing is
 //! deterministic in tests.
 
+pub mod family_gate;
 #[cfg(feature = "greetd-ipc")]
 pub mod greetd;
 pub mod passkey;

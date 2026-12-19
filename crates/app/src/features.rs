@@ -135,6 +135,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("network-connect", "cmd.network_connect", ""),
     ("network-disconnect", "cmd.network_disconnect", "Esc"),
     ("tags", "cmd.tags", ""),
+    ("open-with", "menu.open_with", ""),
     ("toggle-shelf", "cmd.toggle_shelf", "Ctrl+Shift+D"),
     ("add-shelf", "cmd.add_shelf", ""),
     ("paste-file", "cmd.paste_file", "Ctrl+Alt+V"),
@@ -1523,6 +1524,7 @@ impl App {
                 self.set_sort_spec(crabby_core::SortSpec::single(SortKey::Modified, false));
             }
             "tags" => self.open_tag_dialog(),
+            "open-with" => self.open_with_selected(),
             "toggle-shelf" => self.toggle_shelf(),
             "add-shelf" => self.add_selected_to_shelf(),
             "paste-file" => self.paste_as_file(window),
@@ -4230,6 +4232,7 @@ impl App {
         self.draw_connect_dialog(p, text, w, h);
         self.draw_hostkey_prompt(p, text, w, h);
         self.draw_tag_dialog(p, text, w, h);
+        self.draw_open_with(p, text, w, h);
         self.draw_properties(p, text, w, h);
         self.draw_ops(p, text, w, h);
         self.draw_wizard(p, text, w, h);
@@ -4307,6 +4310,10 @@ impl App {
         }
         if self.confirm_delete.is_some() {
             self.confirm_delete_key(key);
+            return Some(false);
+        }
+        if self.open_with_dlg.is_some() {
+            self.open_with_key(key, mods);
             return Some(false);
         }
         if self.tag_dlg.is_some() {
@@ -4684,6 +4691,9 @@ impl App {
         }
         if self.confirm_delete.is_some() {
             return self.confirm_delete_click(x, y, w, h);
+        }
+        if self.open_with_dlg.is_some() {
+            return self.open_with_click(x, y, w, h);
         }
         if self.tag_dlg.is_some() {
             return self.tag_dialog_click(x, y, w, h);

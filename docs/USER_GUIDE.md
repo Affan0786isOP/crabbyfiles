@@ -55,6 +55,22 @@ nothing else to install.
 - **Select** — click, Ctrl+click to toggle, Shift+click for a range,
   Ctrl+A for all. Arrow keys move the selection.
 - **Open** — double-click or Enter.
+- **Open with** — right-click a file → *Open with…* (or the command
+  palette) to pick which app opens it. Candidates are ranked: your
+  chosen default first, then the system default, recently used apps,
+  and other apps that declare the type (discovered from `.desktop`
+  files and `mimeapps.list` on Linux; on Windows/macOS the list is
+  your defaults plus the system default). Tick *Always use for …*
+  to make the choice the default for that type; defaults, recents,
+  and always-ask types persist in `associations.txt` in the data
+  dir. CrabbyFiles identifies files by both name and content:
+  a file whose contents are executable code under a document name
+  (say, `invoice.pdf` that is really a Windows program), a
+  double extension (`invoice.pdf.exe`), an unknown type, or a
+  type that runs code on double-click (`.exe`, `.bat`, `.ps1`,
+  `.sh`, installers, …) opens the chooser with a warning instead
+  of launching silently. The system default is always one row
+  away in the chooser, so nothing becomes unopenable.
 - **Copy / cut / paste** — Ctrl+C, Ctrl+X, Ctrl+V (also in the right-click
   menu). Paste, delete, and drag-and-drop run as background jobs in a
   queue with a progress dialog (overall + per-job bars, pause/resume/

@@ -212,48 +212,10 @@ pub(crate) fn mime_guess(extension: &str, is_dir: bool) -> &'static str {
     if is_dir {
         return "inode/directory";
     }
-    match extension {
-        "txt" | "log" => "text/plain",
-        "md" => "text/markdown",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "js" | "mjs" => "text/javascript",
-        "json" => "application/json",
-        "xml" => "application/xml",
-        "csv" => "text/csv",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        "pdf" => "application/pdf",
-        "zip" => "application/zip",
-        "7z" => "application/x-7z-compressed",
-        "tar" => "application/x-tar",
-        "gz" => "application/gzip",
-        "bz2" => "application/x-bzip2",
-        "xz" => "application/x-xz",
-        "zst" => "application/zstd",
-        "mp3" => "audio/mpeg",
-        "flac" => "audio/flac",
-        "wav" => "audio/wav",
-        "ogg" => "audio/ogg",
-        "mp4" | "m4v" => "video/mp4",
-        "mkv" => "video/x-matroska",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "exe" | "dll" => "application/vnd.microsoft.portable-executable",
-        "sh" => "application/x-shellscript",
-        "rs" => "text/rust",
-        "py" => "text/x-python",
-        "" => "application/octet-stream",
-        _ => "application/octet-stream",
-    }
+    // One registry for the whole Explorer (core open_with):
+    // Properties, the open-with chooser, and the open policy
+    // must never disagree about what a type is.
+    crabby_core::mime_for_extension(extension).unwrap_or("application/octet-stream")
 }
 
 /// Does a pasted digest match either computed hash? Whitespace and

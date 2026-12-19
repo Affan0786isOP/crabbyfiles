@@ -137,6 +137,7 @@ mod icons;
 mod migration;
 mod nearby_net;
 mod network;
+mod open_with_ui;
 mod ops_ui;
 mod organize;
 mod plugins;
@@ -156,6 +157,7 @@ use folder_tools::{CompareDlg, OrganizeDlg};
 use migration::WizardDlg;
 use nearby_net::NearbyNet;
 use network::NetworkState;
+use open_with_ui::OpenWithDlg;
 use ops_ui::OpsUi;
 use organize::{DragState, GitBadge, TagDlg};
 use properties::PropertiesDlg;
@@ -857,6 +859,11 @@ struct App {
     /// ext:/kind:/size:/modified:/hidden: query.
     filter_error: Option<String>,
     tag_dlg: Option<TagDlg>,
+    /// Open-with chooser (core association service) plus the
+    /// user's association store sidecar.
+    open_with_dlg: Option<OpenWithDlg>,
+    associations: crabby_core::AssociationStore,
+    associations_path: PathBuf,
     git_badges: HashMap<PathBuf, GitBadge>,
     shelf: Vec<PathBuf>,
     shelf_open: bool,
@@ -1058,6 +1065,9 @@ impl App {
             tag_filter: None,
             filter_error: None,
             tag_dlg: None,
+            open_with_dlg: None,
+            associations: crabby_core::AssociationStore::load_from(&settings::associations_path()),
+            associations_path: settings::associations_path(),
             git_badges: HashMap::new(),
             shelf: Vec::new(),
             shelf_open: false,
@@ -1842,6 +1852,9 @@ impl App {
             self.navigate(path);
         } else if self.try_open_archive(&entry.path.clone()) {
             // Browsing as a virtual folder (or an error was reported).
+        } else if self.open_file_with_policy(entry) {
+            // Chosen handler launched, or the open-with chooser
+            // is showing (dangerous/unknown/masquerade/always-ask).
         } else {
             let _ = platform::shell::open_path(&entry.path);
             self.tab().status = i18n::tf("main.opening", &[("name", &entry.name)]);
@@ -3569,7 +3582,7 @@ fn hidden_rect(right: f32, list_x: f32) -> Rect {
 /// and archive context menus.
 pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
     Some(match id {
-        "open" | "arc-open" => MenuIcon::Open,
+        "open" | "arc-open" | "open-with" => MenuIcon::Open,
         "quick-look" => MenuIcon::QuickLook,
         "copy" => MenuIcon::Copy,
         "cut" => MenuIcon::Cut,
@@ -3789,6 +3802,7 @@ impl App {
         let entries = if on_entry {
             let mut v = vec![
                 item("open", i18n::t("menu.open"), "Enter"),
+                item("open-with", i18n::t("menu.open_with"), ""),
                 item("quick-look", i18n::t("menu.quick_look"), "Space"),
                 header(i18n::t("main.menu_clipboard")),
                 item("copy", i18n::t("menu.copy"), "Ctrl+C"),
@@ -3943,6 +3957,7 @@ impl App {
     fn menu_action(&mut self, id: &str, window: &mut dyn Window) {
         match id {
             "open" => self.open_selected(),
+            "open-with" => self.open_with_selected(),
             "copy" => self.set_clipboard_files(window, false),
             "cut" => self.set_clipboard_files(window, true),
             "copy-path" => {

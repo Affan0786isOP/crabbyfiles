@@ -10,6 +10,7 @@ pub mod config_watch;
 pub mod core;
 pub mod desktop;
 pub mod desktop_icon_layout;
+pub mod family_gate;
 pub mod family_session;
 pub mod family_usage;
 pub mod idle_actuators;
@@ -84,6 +85,7 @@ pub mod switcher;
 pub mod system_tray_model;
 pub mod taskbar_pins;
 pub mod taskbar_progress_model;
+pub mod tz_database;
 
 pub use suite::{
     desktop_entry, exe_dir, launcher_apps, merge_launcher_apps, pinned_defaults, program_name,

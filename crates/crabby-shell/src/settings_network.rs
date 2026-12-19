@@ -13,13 +13,15 @@
 //! * IPv4 addresses are best-effort from `/proc/net/fib_trie` `LOCAL`
 //!   entries and are *not* attributed to a specific interface, because
 //!   that file does not attribute them either.
-//! * Wi-Fi scanning/connection, VPN connection, system-wide proxy/DNS/IP
-//!   application, firewall enforcement, hotspot broadcast, and radio
-//!   (airplane/Wi-Fi) switching have no backend yet (they need
-//!   NetworkManager / nl80211 / WireGuard/OpenVPN / nftables / hostapd
-//!   wiring). Those preferences are stored and validated, and every
-//!   outcome/row says "stored" or "needs backend" instead of pretending
-//!   the system changed. [`capabilities`] is the machine-readable list.
+//! * Wi-Fi scanning/connection, VPN connection, proxy/DNS/IP
+//!   application, hotspot broadcast, and radio (airplane/Wi-Fi)
+//!   switching run through the real backend executor at the bottom
+//!   of this file (`scan_wifi_networks_with` /
+//!   `apply_agent_action_with`: nmcli/rfkill/iw/resolvectl/
+//!   gsettings, allowlisted argv, fallbacks, read-back). The pure
+//!   model entry points (`scan_wifi_networks`, `StubBackend`) still
+//!   refuse without a runner, and firewall enforcement refuses
+//!   outright (privileged; never sudo from Settings).
 //! * Firewall *status* is `Unknown` until a real nftables/iptables probe
 //!   exists; `ip_forward` is reported separately and never dressed up
 //!   as "firewall on".
@@ -46,6 +48,9 @@ pub enum Capability {
     LiveReadout,
     /// Validated and persisted preference; no backend applies it yet.
     StoredOnly,
+    /// A real backend executor applies it on confirm
+    /// (`apply_agent_action_with` / `scan_wifi_networks_with`).
+    Backend,
     /// Not implemented; needs a named backend before it can work.
     Unsupported,
     /// Cannot be determined with the probes available.
@@ -57,6 +62,7 @@ impl Capability {
         match self {
             Capability::LiveReadout => "live",
             Capability::StoredOnly => "stored",
+            Capability::Backend => "backend",
             Capability::Unsupported => "not yet available",
             Capability::Unknown => "unknown",
         }
@@ -80,24 +86,24 @@ pub fn capabilities() -> Vec<CapabilityInfo> {
     };
     vec![
         c("Wi-Fi interface/rfkill readout", LiveReadout, "/sys/class/net + /sys/class/rfkill + /proc/net/wireless"),
-        c("Wi-Fi scan / connect / forget-on-system", Unsupported, "needs nl80211 or NetworkManager; saved-network prefs are stored only"),
+        c("Wi-Fi scan / connect / forget-on-system", Backend, "nmcli scan/connect/delete with iw scan fallback; secured networks need a saved profile (no passphrase collected)"),
         c("Ethernet link/carrier/speed readout", LiveReadout, "/sys/class/net/<iface>/{operstate,carrier,speed,duplex}"),
         c("VPN interface detection", LiveReadout, "wg*/tun*/tap*/ppp* interfaces in /sys/class/net"),
-        c("VPN connect/disconnect", Unsupported, "needs WireGuard/OpenVPN/IKEv2 backend; profiles store no secrets"),
+        c("VPN connect/disconnect", Backend, "nmcli connection up/down for NetworkManager VPN/WireGuard profiles; profiles store no secrets"),
         c("Proxy environment readout", LiveReadout, "http_proxy/https_proxy/all_proxy env, credentials redacted"),
-        c("System-wide proxy application", StoredOnly, "preference stored; desktop/session proxy wiring pending"),
+        c("System-wide proxy application", Backend, "gsettings org.gnome.system.proxy with read-back; KDE kwriteconfig fallback for mode"),
         c("DNS server readout", LiveReadout, "/etc/resolv.conf nameserver/search lines"),
-        c("DNS configuration application", StoredOnly, "preference stored; systemd-resolved/NetworkManager wiring pending"),
+        c("DNS configuration application", Backend, "resolvectl dns/domain/dnsovertls with NetworkManager fallback; DoH has no backend and refuses"),
         c("IP address/gateway readout", LiveReadout, "/proc/net/route, /proc/net/if_inet6, /proc/net/fib_trie (v4 unattributed)"),
-        c("Static IP / DHCP application", StoredOnly, "preference stored and validated; network backend pending"),
+        c("Static IP / DHCP application", Backend, "nmcli connection modify ipv4/ipv6 method/addresses/gateway + device reapply"),
         c("Firewall status", Unknown, "no nftables/iptables probe yet; ip_forward is reported separately"),
-        c("Firewall rule enforcement", Unsupported, "needs nftables backend and privilege; profile preference is stored only"),
+        c("Firewall rule enforcement", Unsupported, "privileged nftables/ufw helper needed; Crabby never sudo-es from Settings, profile stays stored"),
         c("Data usage counters", LiveReadout, "/sys/class/net statistics + /proc/net/dev; counters are since boot/interface reset"),
         c("Data limit enforcement", StoredOnly, "limit/warning preference stored; nothing throttles traffic yet"),
-        c("Mobile hotspot broadcast", Unsupported, "needs hostapd/NetworkManager AP mode; SSID/band preference stored, password never stored"),
+        c("Mobile hotspot broadcast", Backend, "nmcli device wifi hotspot for open networks; secured hotspot refuses (password never stored/collected)"),
         c("Airplane mode readout", LiveReadout, "rfkill soft/hard block state when present"),
-        c("Airplane / radio switching", StoredOnly, "preference stored; rfkill/NetworkManager wiring pending"),
-        c("Metered connection marking", StoredOnly, "preference stored per interface; no consumer enforces it yet"),
+        c("Airplane / radio switching", Backend, "nmcli radio with rfkill fallback and read-back"),
+        c("Metered connection marking", Backend, "nmcli connection.metered on the active connection; enforcement is NetworkManager/apps"),
     ]
 }
 
@@ -2117,9 +2123,9 @@ impl WifiNetwork {
     }
 }
 
-/// Honest stub: there is no nl80211/NetworkManager scan backend yet, so
-/// this returns an explicit unsupported error instead of an empty list
-/// that would look like "no networks nearby".
+/// Model-only entry point (no runner): explicit unsupported error
+/// instead of an empty list that would look like "no networks
+/// nearby". The real scan is [`scan_wifi_networks_with`].
 pub fn scan_wifi_networks() -> Result<Vec<WifiNetwork>, Unsupported> {
     Err(Unsupported {
         feature: "Wi-Fi scan",
@@ -2336,7 +2342,7 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
                 toggle(
                     "network.wifi_enabled",
                     "Wi-Fi",
-                    "Stored preference; radio switching pending backend",
+                    "Applies via nmcli radio / rfkill with read-back",
                     s.wifi_enabled,
                     StoredOnly,
                 ),
@@ -2357,14 +2363,14 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
                 info(
                     "network.wifi.scan",
                     "Available networks",
-                    "Scanning needs an nl80211/NetworkManager backend",
-                    "Not yet available".into(),
-                    Unsupported,
+                    "Scans via nmcli (rescan) with iw fallback when the backend runs",
+                    "Backend scan".into(),
+                    Backend,
                 ),
                 info(
                     "network.wifi.connected",
                     "Connected network",
-                    "Current SSID needs a Wi-Fi backend",
+                    "Current SSID from the nmcli backend scan (connected flag)",
                     "Unknown".into(),
                     Unknown,
                 ),
@@ -2427,7 +2433,7 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
                 toggle(
                     "network.ethernet_enabled",
                     "Ethernet",
-                    "Stored preference; link control pending backend",
+                    "Applies via nmcli device connect/disconnect with read-back",
                     s.ethernet_enabled,
                     StoredOnly,
                 ),
@@ -2501,23 +2507,23 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
             info(
                 "network.vpn.desired",
                 "Desired connection",
-                "Stored preference; connecting needs a VPN backend",
+                "Connects via nmcli connection up/down",
                 s.desired_vpn.clone().unwrap_or_else(|| "None".into()),
                 StoredOnly,
             ),
             info(
                 "network.vpn.connect",
                 "Connect / disconnect",
-                "Needs a WireGuard/OpenVPN/IKEv2 backend",
-                "Not yet available".into(),
-                Unsupported,
+                "NetworkManager VPN/WireGuard profiles via nmcli",
+                "Backend".into(),
+                Backend,
             ),
         ],
         Section::Proxy => vec![
             choice(
                 "network.proxy.mode",
                 "Proxy mode",
-                "Stored; system-wide application pending session wiring",
+                "Applies via gsettings proxy with read-back",
                 &["off", "manual", "auto-pac"],
                 s.proxy.mode.as_str(),
                 StoredOnly,
@@ -2658,7 +2664,7 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
             choice(
                 "network.ip.v4_mode",
                 "IPv4 assignment",
-                "Stored; applying needs a network backend",
+                "Applies via resolvectl/NetworkManager backend",
                 &["dhcp", "static", "link-local", "disabled"],
                 s.ip.v4_mode.as_str(),
                 StoredOnly,
@@ -2666,7 +2672,7 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
             choice(
                 "network.ip.v6_mode",
                 "IPv6 assignment",
-                "Stored; applying needs a network backend",
+                "Applies via resolvectl/NetworkManager backend",
                 &["dhcp", "static", "link-local", "disabled"],
                 s.ip.v6_mode.as_str(),
                 StoredOnly,
@@ -2816,7 +2822,7 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
             toggle(
                 "network.hotspot.enabled",
                 "Mobile hotspot",
-                "Stored preference; broadcast needs hostapd/NetworkManager AP mode",
+                "Open hotspot via nmcli; secured hotspot needs a passphrase Crabby never collects",
                 s.hotspot.enabled,
                 StoredOnly,
             ),
@@ -3489,8 +3495,9 @@ fn apply_action_inner(
     }
 }
 
-/// Honest backend stub: the shell can call this today and will get a
-/// named, explicit "not yet available" instead of a silent no-op.
+/// Model-only backend (no runner): named, explicit "not yet
+/// available" instead of a silent no-op. The real backend is
+/// [`apply_agent_action_with`].
 pub struct StubBackend;
 
 impl StubBackend {
@@ -3508,6 +3515,1372 @@ impl StubBackend {
 // ---------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------
+
+// ---------------------------------------------------------------------
+// Real backend executor (NetworkManager / rfkill / resolvectl /
+// gsettings). The model above stays pure; this section is the
+// reviewed backend `StubBackend` always said was missing. Every
+// command is allowlisted argv (never a shell, never sudo), user
+// values are validated before entering an argv, fallback chains
+// run only when the primary tool is absent/fails, and mutating
+// actions are read back where the tool can report state: a
+// read-back that disagrees is a failure, never a claimed success.
+// Secrets are still never collected: connecting to a secured
+// network with no saved profile, or broadcasting a secured
+// hotspot, fails/refuses honestly instead of prompting here.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendStatus {
+    Applied,
+    StoredOnly,
+    Unavailable,
+    Failed,
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendOutcome {
+    pub status: BackendStatus,
+    pub message: String,
+    /// Every argv actually attempted, in order (audit/display).
+    pub attempted: Vec<Vec<String>>,
+}
+
+impl BackendOutcome {
+    fn new(status: BackendStatus, message: String, attempted: Vec<Vec<String>>) -> Self {
+        Self {
+            status,
+            message,
+            attempted,
+        }
+    }
+    pub fn applied(&self) -> bool {
+        self.status == BackendStatus::Applied
+    }
+}
+
+pub const NETWORK_BACKEND_PROGRAMS: &[&str] = &[
+    "nmcli",
+    "rfkill",
+    "iw",
+    "resolvectl",
+    "gsettings",
+    "kwriteconfig6",
+    "kwriteconfig5",
+];
+
+fn valid_ssid_arg(s: &str) -> bool {
+    valid_ssid(s) && !s.starts_with('-')
+}
+fn valid_iface(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 15
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+fn valid_profile_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && !s.starts_with('-') && s.chars().all(|c| !c.is_control())
+}
+
+type Runner<'a> = &'a dyn crate::settings_backends::CommandRunner;
+
+fn run_argv(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    argv: &[&str],
+) -> Result<crate::settings_backends::CommandOutput, String> {
+    debug_assert!(NETWORK_BACKEND_PROGRAMS.contains(&argv[0]));
+    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    attempted.push(owned.clone());
+    runner.run(&owned)
+}
+
+/// Split one `nmcli -t` line on unescaped `:`, unescaping `\:`/`\\`.
+pub fn split_nmcli_terse(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(n @ (':' | '\\')) => cur.push(n),
+                Some(n) => {
+                    cur.push('\\');
+                    cur.push(n);
+                }
+                None => cur.push('\\'),
+            },
+            ':' => fields.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+fn security_from_nmcli(s: &str) -> WifiSecurity {
+    let up = s.to_ascii_uppercase();
+    if up.is_empty() || up == "--" {
+        WifiSecurity::Open
+    } else if up.contains("802.1X") {
+        if up.contains("WPA3") {
+            WifiSecurity::Wpa3Enterprise
+        } else {
+            WifiSecurity::Wpa2Enterprise
+        }
+    } else if up.contains("WPA3") && up.contains("WPA2") {
+        WifiSecurity::Wpa2Wpa3
+    } else if up.contains("WPA3") || up.contains("SAE") {
+        WifiSecurity::Wpa3
+    } else if up.contains("WEP") && !up.contains("WPA") {
+        WifiSecurity::Wep
+    } else {
+        WifiSecurity::Wpa2
+    }
+}
+
+fn band_from_freq_mhz(freq: u32) -> Option<HotspotBand> {
+    match freq {
+        2400..=2500 => Some(HotspotBand::Band24),
+        4900..=5900 => Some(HotspotBand::Band5),
+        5901..=7125 => Some(HotspotBand::Band6),
+        _ => None,
+    }
+}
+
+/// Parse `nmcli -t -f IN-USE,SSID,BSSID,SIGNAL,CHAN,FREQ,SECURITY
+/// device wifi list`. SIGNAL is a percentage; `signal_dbm` is the
+/// conventional estimate `pct/2 - 100` (labelled an estimate in
+/// the UI), because nmcli does not report dBm. Hidden SSIDs
+/// (empty) are skipped, duplicates keep the strongest reading.
+pub fn parse_nmcli_wifi_list(stdout: &str) -> Vec<WifiNetwork> {
+    let mut by_ssid: BTreeMap<String, WifiNetwork> = BTreeMap::new();
+    for line in stdout.lines() {
+        let f = split_nmcli_terse(line.trim());
+        if f.len() < 7 || f[1].is_empty() {
+            continue;
+        }
+        let pct: Option<i32> = f[3].trim().parse().ok();
+        let freq: u32 = f[5]
+            .trim()
+            .trim_end_matches("MHz")
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        let net = WifiNetwork {
+            ssid: f[1].clone(),
+            bssid: (!f[2].is_empty()).then(|| f[2].clone()),
+            signal_dbm: pct.map(|p| p.clamp(0, 100) / 2 - 100),
+            channel: f[4].trim().parse().ok(),
+            band: band_from_freq_mhz(freq),
+            security: security_from_nmcli(&f[6]),
+            connected: f[0].trim() == "*",
+            saved: false,
+        };
+        match by_ssid.get(&net.ssid) {
+            Some(old)
+                if old.connected
+                    || old.signal_dbm.unwrap_or(-999) >= net.signal_dbm.unwrap_or(-999) => {}
+            _ => {
+                by_ssid.insert(net.ssid.clone(), net);
+            }
+        }
+    }
+    let mut nets: Vec<WifiNetwork> = by_ssid.into_values().collect();
+    nets.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then(
+                b.signal_dbm
+                    .unwrap_or(-999)
+                    .cmp(&a.signal_dbm.unwrap_or(-999)),
+            )
+            .then(a.ssid.cmp(&b.ssid))
+    });
+    nets.truncate(64);
+    nets
+}
+
+/// Parse `iw dev <iface> scan` output (real dBm here). Blocks
+/// start with `BSS <mac>(on <iface>)`.
+pub fn parse_iw_scan(stdout: &str) -> Vec<WifiNetwork> {
+    let mut nets: Vec<WifiNetwork> = Vec::new();
+    let mut cur: Option<WifiNetwork> = None;
+    let mut privacy = false;
+    let mut rsn = false;
+    let mut wpa = false;
+    let flush = |cur: &mut Option<WifiNetwork>,
+                 privacy: bool,
+                 rsn: bool,
+                 wpa: bool,
+                 nets: &mut Vec<WifiNetwork>| {
+        if let Some(mut n) = cur.take() {
+            n.security = if rsn {
+                WifiSecurity::Wpa2
+            } else if wpa {
+                WifiSecurity::Wpa2
+            } else if privacy {
+                WifiSecurity::Wep
+            } else {
+                WifiSecurity::Open
+            };
+            if !n.ssid.is_empty() {
+                nets.push(n);
+            }
+        }
+    };
+    for line in stdout.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("BSS ") {
+            flush(&mut cur, privacy, rsn, wpa, &mut nets);
+            privacy = false;
+            rsn = false;
+            wpa = false;
+            let mac = rest.split(['(', ' ']).next().unwrap_or("");
+            cur = Some(WifiNetwork {
+                ssid: String::new(),
+                bssid: (!mac.is_empty()).then(|| mac.to_string()),
+                signal_dbm: None,
+                channel: None,
+                band: None,
+                security: WifiSecurity::Open,
+                connected: rest.contains(" -- associated"),
+                saved: false,
+            });
+            continue;
+        }
+        let Some(n) = cur.as_mut() else { continue };
+        if let Some(v) = t.strip_prefix("SSID:") {
+            n.ssid = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("signal:") {
+            n.signal_dbm = v
+                .split_whitespace()
+                .next()
+                .and_then(|x| x.parse::<f32>().ok())
+                .map(|x| x.round() as i32);
+        } else if let Some(v) = t.strip_prefix("freq:") {
+            if let Ok(freq) = v.trim().parse::<u32>() {
+                n.band = band_from_freq_mhz(freq);
+            }
+        } else if t.starts_with("DS Parameter set: channel") {
+            n.channel = t.rsplit(' ').next().and_then(|x| x.parse().ok());
+        } else if t.starts_with("capability:") {
+            privacy = t.contains("Privacy");
+        } else if t.starts_with("RSN:") {
+            rsn = true;
+        } else if t.starts_with("WPA:") {
+            wpa = true;
+        }
+    }
+    flush(&mut cur, privacy, rsn, wpa, &mut nets);
+    nets.sort_by(|a, b| {
+        b.connected.cmp(&a.connected).then(
+            b.signal_dbm
+                .unwrap_or(-999)
+                .cmp(&a.signal_dbm.unwrap_or(-999)),
+        )
+    });
+    nets.truncate(64);
+    nets
+}
+
+/// Parse `nmcli -t -f NAME,TYPE,DEVICE connection show --active`
+/// into (name, type, device) triples.
+pub fn parse_nmcli_active(stdout: &str) -> Vec<(String, String, String)> {
+    stdout
+        .lines()
+        .filter_map(|l| {
+            let f = split_nmcli_terse(l.trim());
+            (f.len() >= 3 && !f[0].is_empty()).then(|| (f[0].clone(), f[1].clone(), f[2].clone()))
+        })
+        .collect()
+}
+
+/// Parse `nmcli -t -f DEVICE,TYPE,STATE device status`.
+pub fn parse_nmcli_devices(stdout: &str) -> Vec<(String, String, String)> {
+    parse_nmcli_active(stdout)
+}
+
+fn active_connections(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+) -> Vec<(String, String, String)> {
+    match run_argv(
+        runner,
+        attempted,
+        &[
+            "nmcli",
+            "-t",
+            "-f",
+            "NAME,TYPE,DEVICE",
+            "connection",
+            "show",
+            "--active",
+        ],
+    ) {
+        Ok(out) if out.success => parse_nmcli_active(&out.stdout),
+        _ => Vec::new(),
+    }
+}
+
+fn devices(runner: Runner<'_>, attempted: &mut Vec<Vec<String>>) -> Vec<(String, String, String)> {
+    match run_argv(
+        runner,
+        attempted,
+        &["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device", "status"],
+    ) {
+        Ok(out) if out.success => parse_nmcli_devices(&out.stdout),
+        _ => Vec::new(),
+    }
+}
+
+/// Real Wi-Fi scan: nmcli (rescan) first, `iw` fallback per
+/// wireless interface. Saved flags come from NM profile names.
+/// An empty result from a working backend is a real empty list;
+/// no working backend is `Err`, never a fake "no networks".
+pub fn scan_wifi_networks_with(runner: Runner<'_>) -> Result<Vec<WifiNetwork>, BackendOutcome> {
+    let mut attempted = Vec::new();
+    let mut last_err: String;
+    match run_argv(
+        runner,
+        &mut attempted,
+        &[
+            "nmcli",
+            "-t",
+            "-f",
+            "IN-USE,SSID,BSSID,SIGNAL,CHAN,FREQ,SECURITY",
+            "device",
+            "wifi",
+            "list",
+            "--rescan",
+            "yes",
+        ],
+    ) {
+        Ok(out) if out.success => {
+            let mut nets = parse_nmcli_wifi_list(&out.stdout);
+            if let Ok(profiles) = run_argv(
+                runner,
+                &mut attempted,
+                &["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"],
+            ) {
+                if profiles.success {
+                    let saved: Vec<String> = profiles
+                        .stdout
+                        .lines()
+                        .filter_map(|l| {
+                            let f = split_nmcli_terse(l.trim());
+                            (f.len() >= 2 && f[1].contains("wireless")).then(|| f[0].clone())
+                        })
+                        .collect();
+                    for n in &mut nets {
+                        n.saved = saved.iter().any(|s| s == &n.ssid);
+                    }
+                }
+            }
+            return Ok(nets);
+        }
+        Ok(out) => {
+            last_err = out
+                .stderr
+                .trim()
+                .lines()
+                .last()
+                .unwrap_or("nmcli failed")
+                .into()
+        }
+        Err(e) => last_err = e,
+    }
+    // iw fallback: enumerate wireless interfaces, scan each.
+    if let Ok(out) = run_argv(runner, &mut attempted, &["iw", "dev"]) {
+        if out.success {
+            let ifaces: Vec<String> = out
+                .stdout
+                .lines()
+                .filter_map(|l| {
+                    l.trim()
+                        .strip_prefix("Interface ")
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|i| valid_iface(i))
+                .collect();
+            for iface in ifaces.iter().take(4) {
+                if let Ok(scan) = run_argv(runner, &mut attempted, &["iw", "dev", iface, "scan"]) {
+                    if scan.success {
+                        return Ok(parse_iw_scan(&scan.stdout));
+                    }
+                    last_err = scan
+                        .stderr
+                        .trim()
+                        .lines()
+                        .last()
+                        .unwrap_or("iw scan failed (often needs privileges)")
+                        .into();
+                }
+            }
+        }
+    }
+    Err(BackendOutcome::new(
+        BackendStatus::Unavailable,
+        format!("Wi-Fi scan unavailable: {last_err}; no networks were listed"),
+        attempted,
+    ))
+}
+
+fn radio_apply(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    what: &str,
+    on: bool,
+) -> BackendOutcome {
+    // what: "wifi" | "all"
+    let state = if on { "on" } else { "off" };
+    let primary = run_argv(runner, attempted, &["nmcli", "radio", what, state]);
+    let primary_ok = matches!(&primary, Ok(out) if out.success);
+    if !primary_ok {
+        let rf = if what == "all" { "all" } else { "wifi" };
+        let verb = if on { "unblock" } else { "block" };
+        match run_argv(runner, attempted, &["rfkill", verb, rf]) {
+            Ok(out) if out.success => {}
+            Ok(out) => {
+                return BackendOutcome::new(
+                    BackendStatus::Failed,
+                    format!(
+                        "radio {what} {state} failed via nmcli and rfkill: {}",
+                        out.stderr.trim().lines().last().unwrap_or("no output")
+                    ),
+                    attempted.clone(),
+                )
+            }
+            Err(e) => {
+                return BackendOutcome::new(
+                    BackendStatus::Unavailable,
+                    format!("radio {what} {state} unavailable: nmcli/rfkill not usable ({e}); nothing changed"),
+                    attempted.clone(),
+                )
+            }
+        }
+    }
+    // Read back: nmcli radio <what> prints enabled/disabled.
+    if let Ok(out) = run_argv(runner, attempted, &["nmcli", "radio", what]) {
+        if out.success {
+            let reported = out.stdout.trim().to_ascii_lowercase();
+            let enabled = reported.starts_with("enabled") || reported == "on";
+            let disabled = reported.starts_with("disabled") || reported == "off";
+            if (on && disabled) || (!on && enabled) {
+                return BackendOutcome::new(
+                    BackendStatus::Failed,
+                    format!(
+                        "radio {what} {state} ran but read-back still reports {reported}; not claiming success"
+                    ),
+                    attempted.clone(),
+                );
+            }
+            if enabled || disabled {
+                return BackendOutcome::new(
+                    BackendStatus::Applied,
+                    format!("{what} radio {state} (read back: {reported})"),
+                    attempted.clone(),
+                );
+            }
+        }
+    }
+    BackendOutcome::new(
+        BackendStatus::Applied,
+        format!("{what} radio {state} command succeeded (no read-back available)"),
+        attempted.clone(),
+    )
+}
+
+fn nmcli_simple(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    argv: &[&str],
+    ok_message: String,
+) -> BackendOutcome {
+    match run_argv(runner, attempted, argv) {
+        Ok(out) if out.success => {
+            BackendOutcome::new(BackendStatus::Applied, ok_message, attempted.clone())
+        }
+        Ok(out) => BackendOutcome::new(
+            BackendStatus::Failed,
+            format!(
+                "{} failed: {}",
+                argv[0],
+                out.stderr
+                    .trim()
+                    .lines()
+                    .last()
+                    .filter(|l| !l.is_empty())
+                    .or_else(|| out.stdout.trim().lines().last())
+                    .unwrap_or("no output")
+            ),
+            attempted.clone(),
+        ),
+        Err(e) => BackendOutcome::new(
+            BackendStatus::Unavailable,
+            format!("{} unavailable: {e}; nothing changed", argv[0]),
+            attempted.clone(),
+        ),
+    }
+}
+
+fn split_host_port(v: &str) -> Option<(String, u16)> {
+    let (host, port) = v.rsplit_once(':')?;
+    let host = host.trim_matches(['[', ']']);
+    if host.is_empty()
+        || host.starts_with('-')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+    {
+        return None;
+    }
+    Some((host.to_string(), port.parse().ok()?))
+}
+
+fn proxy_apply(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    p: &ProxySettings,
+) -> BackendOutcome {
+    let mode = match p.mode {
+        ProxyMode::Off => "none",
+        ProxyMode::Manual => "manual",
+        ProxyMode::AutoPac => "auto",
+    };
+    let mut steps: Vec<Vec<String>> = vec![vec![
+        "gsettings".into(),
+        "set".into(),
+        "org.gnome.system.proxy".into(),
+        "mode".into(),
+        mode.into(),
+    ]];
+    if p.mode == ProxyMode::Manual {
+        for (schema, value) in [
+            ("org.gnome.system.proxy.http", &p.http),
+            ("org.gnome.system.proxy.https", &p.https),
+            ("org.gnome.system.proxy.socks", &p.socks),
+        ] {
+            if let Some(v) = value {
+                let Some((host, port)) = split_host_port(v) else {
+                    return BackendOutcome::new(
+                        BackendStatus::Refused,
+                        format!("proxy value {v:?} is not host:port; nothing applied"),
+                        attempted.clone(),
+                    );
+                };
+                steps.push(vec![
+                    "gsettings".into(),
+                    "set".into(),
+                    schema.into(),
+                    "host".into(),
+                    host,
+                ]);
+                steps.push(vec![
+                    "gsettings".into(),
+                    "set".into(),
+                    schema.into(),
+                    "port".into(),
+                    port.to_string(),
+                ]);
+            }
+        }
+        if p.use_for_all {
+            steps.push(vec![
+                "gsettings".into(),
+                "set".into(),
+                "org.gnome.system.proxy".into(),
+                "use-same-proxy".into(),
+                "true".into(),
+            ]);
+        }
+        if !p.bypass.is_empty()
+            && p.bypass
+                .iter()
+                .all(|b| !b.contains(['\'', '"', '\\']) && !b.chars().any(|c| c.is_control()))
+        {
+            let list = format!(
+                "[{}]",
+                p.bypass
+                    .iter()
+                    .map(|b| format!("'{b}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            steps.push(vec![
+                "gsettings".into(),
+                "set".into(),
+                "org.gnome.system.proxy".into(),
+                "ignore-hosts".into(),
+                list,
+            ]);
+        }
+    }
+    if p.mode == ProxyMode::AutoPac {
+        if let Some(url) = &p.pac_url {
+            if url.starts_with('-') || url.chars().any(|c| c.is_control() || c == '\'') {
+                return BackendOutcome::new(
+                    BackendStatus::Refused,
+                    "PAC URL failed validation; nothing applied".into(),
+                    attempted.clone(),
+                );
+            }
+            steps.push(vec![
+                "gsettings".into(),
+                "set".into(),
+                "org.gnome.system.proxy".into(),
+                "autoconfig-url".into(),
+                url.clone(),
+            ]);
+        }
+    }
+    for step in &steps {
+        let refs: Vec<&str> = step.iter().map(|s| s.as_str()).collect();
+        match run_argv(runner, attempted, &refs) {
+            Ok(out) if out.success => {}
+            Ok(out) => {
+                return BackendOutcome::new(
+                    BackendStatus::Failed,
+                    format!(
+                        "gsettings proxy apply failed at {}: {}",
+                        step.join(" "),
+                        out.stderr.trim().lines().last().unwrap_or("no output")
+                    ),
+                    attempted.clone(),
+                )
+            }
+            Err(e) => {
+                // KDE fallback for the mode at least.
+                let kde_mode = match p.mode {
+                    ProxyMode::Off => "0",
+                    ProxyMode::Manual => "1",
+                    ProxyMode::AutoPac => "2",
+                };
+                for tool in ["kwriteconfig6", "kwriteconfig5"] {
+                    if let Ok(out) = run_argv(
+                        runner,
+                        attempted,
+                        &[
+                            tool,
+                            "--file",
+                            "kioslaverc",
+                            "--group",
+                            "Proxy Settings",
+                            "--key",
+                            "ProxyType",
+                            kde_mode,
+                        ],
+                    ) {
+                        if out.success {
+                            return BackendOutcome::new(
+                                BackendStatus::Applied,
+                                format!(
+                                    "proxy mode {mode} written via {tool} (KDE); per-protocol hosts need KDE proxy settings"
+                                ),
+                                attempted.clone(),
+                            );
+                        }
+                    }
+                }
+                return BackendOutcome::new(
+                    BackendStatus::Unavailable,
+                    format!("proxy apply unavailable: gsettings/kwriteconfig not usable ({e}); stored only"),
+                    attempted.clone(),
+                );
+            }
+        }
+    }
+    // Read back the mode.
+    if let Ok(out) = run_argv(
+        runner,
+        attempted,
+        &["gsettings", "get", "org.gnome.system.proxy", "mode"],
+    ) {
+        if out.success {
+            let got = out.stdout.trim().trim_matches('\'');
+            if got != mode {
+                return BackendOutcome::new(
+                    BackendStatus::Failed,
+                    format!(
+                        "proxy mode read back as {got:?}, expected {mode:?}; not claiming success"
+                    ),
+                    attempted.clone(),
+                );
+            }
+            return BackendOutcome::new(
+                BackendStatus::Applied,
+                format!("proxy {mode} applied via gsettings (read back confirmed)"),
+                attempted.clone(),
+            );
+        }
+    }
+    BackendOutcome::new(
+        BackendStatus::Applied,
+        format!("proxy {mode} applied via gsettings"),
+        attempted.clone(),
+    )
+}
+
+fn dns_apply(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    d: &DnsSettings,
+    iface: Option<&str>,
+) -> BackendOutcome {
+    if d.mode == DnsMode::EncryptedHttps {
+        return BackendOutcome::new(
+            BackendStatus::Refused,
+            "DNS-over-HTTPS has no systemd-resolved/NetworkManager backend here; stored only, nothing applied".into(),
+            attempted.clone(),
+        );
+    }
+    let iface = match iface.filter(|i| valid_iface(i)) {
+        Some(i) => i.to_string(),
+        None => match devices(runner, attempted)
+            .into_iter()
+            .find(|(_, t, s)| t != "loopback" && s.starts_with("connected"))
+        {
+            Some((dev, _, _)) => dev,
+            None => {
+                return BackendOutcome::new(
+                    BackendStatus::Unavailable,
+                    "no connected interface found for DNS apply; stored only".into(),
+                    attempted.clone(),
+                )
+            }
+        },
+    };
+    if d.mode == DnsMode::Auto {
+        let out = nmcli_simple(
+            runner,
+            attempted,
+            &["resolvectl", "revert", &iface],
+            format!("DNS on {iface} reverted to automatic (resolvectl)"),
+        );
+        if out.applied() {
+            return out;
+        }
+        // NM fallback: clear manual DNS on the active connection.
+        if let Some((name, _, _)) = active_connections(runner, attempted)
+            .into_iter()
+            .find(|(_, _, dev)| dev == &iface)
+        {
+            return nmcli_simple(
+                runner,
+                attempted,
+                &[
+                    "nmcli",
+                    "connection",
+                    "modify",
+                    "id",
+                    &name,
+                    "ipv4.dns",
+                    "",
+                    "ipv4.ignore-auto-dns",
+                    "no",
+                    "ipv6.dns",
+                    "",
+                    "ipv6.ignore-auto-dns",
+                    "no",
+                ],
+                format!("DNS on {name} reverted to automatic (NetworkManager)"),
+            );
+        }
+        return out;
+    }
+    // Manual / DoT.
+    for server in &d.servers {
+        if server.parse::<IpAddr>().is_err() {
+            return BackendOutcome::new(
+                BackendStatus::Refused,
+                format!("DNS server {server:?} is not an IP address; nothing applied"),
+                attempted.clone(),
+            );
+        }
+    }
+    if d.servers.is_empty() {
+        return BackendOutcome::new(
+            BackendStatus::Refused,
+            "manual DNS with no servers; nothing applied".into(),
+            attempted.clone(),
+        );
+    }
+    let mut argv: Vec<&str> = vec!["resolvectl", "dns", &iface];
+    argv.extend(d.servers.iter().map(|s| s.as_str()));
+    let mut out = nmcli_simple(
+        runner,
+        attempted,
+        &argv,
+        format!(
+            "DNS on {iface} set to {} (resolvectl)",
+            d.servers.join(", ")
+        ),
+    );
+    if out.applied() {
+        if d.mode == DnsMode::EncryptedTls {
+            let tls = nmcli_simple(
+                runner,
+                attempted,
+                &["resolvectl", "dnsovertls", &iface, "yes"],
+                format!("DNS-over-TLS enabled on {iface} (resolvectl)"),
+            );
+            if !tls.applied() {
+                out.message = format!(
+                    "{}; but DNS-over-TLS could not be enabled: {}",
+                    out.message, tls.message
+                );
+                out.status = BackendStatus::Failed;
+            }
+        }
+        if !d.search_domains.is_empty()
+            && d.search_domains
+                .iter()
+                .all(|s| valid_profile_name(s) && !s.contains(' '))
+        {
+            let mut dom: Vec<&str> = vec!["resolvectl", "domain", &iface];
+            dom.extend(d.search_domains.iter().map(|s| s.as_str()));
+            let _ = run_argv(runner, attempted, &dom);
+        }
+        // Read back.
+        if let Ok(rb) = run_argv(runner, attempted, &["resolvectl", "dns", &iface]) {
+            if rb.success && !d.servers.iter().any(|s| rb.stdout.contains(s.as_str())) {
+                out.status = BackendStatus::Failed;
+                out.message = format!(
+                    "DNS apply ran but resolvectl read-back does not list {}; not claiming success",
+                    d.servers.join(", ")
+                );
+            }
+        }
+        out.attempted = attempted.clone();
+        return out;
+    }
+    // NM fallback.
+    if let Some((name, _, _)) = active_connections(runner, attempted)
+        .into_iter()
+        .find(|(_, _, dev)| dev == &iface)
+    {
+        let joined = d.servers.join(" ");
+        let mut fallback = nmcli_simple(
+            runner,
+            attempted,
+            &[
+                "nmcli",
+                "connection",
+                "modify",
+                "id",
+                &name,
+                "ipv4.dns",
+                &joined,
+                "ipv4.ignore-auto-dns",
+                "yes",
+            ],
+            format!(
+                "DNS on {name} set to {joined} (NetworkManager; reconnect/reapply may be needed)"
+            ),
+        );
+        if fallback.applied() {
+            let _ = run_argv(runner, attempted, &["nmcli", "device", "reapply", &iface]);
+            fallback.attempted = attempted.clone();
+        }
+        return fallback;
+    }
+    out
+}
+
+fn ip_apply(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    ip: &IpSettings,
+) -> BackendOutcome {
+    let active = active_connections(runner, attempted);
+    let target = match &ip.interface {
+        Some(iface) if valid_iface(iface) => active
+            .iter()
+            .find(|(_, _, dev)| dev == iface)
+            .map(|(name, _, dev)| (name.clone(), dev.clone())),
+        Some(_) => {
+            return BackendOutcome::new(
+                BackendStatus::Refused,
+                "interface name failed validation; nothing applied".into(),
+                attempted.clone(),
+            )
+        }
+        None => active
+            .iter()
+            .find(|(_, t, _)| t != "loopback")
+            .map(|(name, _, dev)| (name.clone(), dev.clone())),
+    };
+    let Some((name, dev)) = target else {
+        return BackendOutcome::new(
+            BackendStatus::Unavailable,
+            "no active NetworkManager connection to apply IP settings to; stored only".into(),
+            attempted.clone(),
+        );
+    };
+    let mut args: Vec<String> = vec![
+        "nmcli".into(),
+        "connection".into(),
+        "modify".into(),
+        "id".into(),
+        name.clone(),
+    ];
+    let mut push_family = |family: &str,
+                           mode: IpMode,
+                           addr: &Option<String>,
+                           gw: &Option<String>|
+     -> Result<(), String> {
+        let method = match mode {
+            IpMode::Dhcp => "auto",
+            IpMode::Static => "manual",
+            IpMode::LinkLocal => "link-local",
+            IpMode::Disabled => "disabled",
+        };
+        args.push(format!("{family}.method"));
+        args.push(method.into());
+        if mode == IpMode::Static {
+            let addr = addr
+                .as_deref()
+                .ok_or_else(|| format!("{family} static mode needs an address"))?;
+            let (host, prefix) = addr
+                .split_once('/')
+                .ok_or_else(|| format!("{family} address {addr:?} is not CIDR"))?;
+            host.parse::<IpAddr>()
+                .map_err(|_| format!("{family} address {addr:?} is invalid"))?;
+            let max = if family == "ipv4" { 32 } else { 128 };
+            if prefix.parse::<u32>().map(|p| p > max).unwrap_or(true) {
+                return Err(format!("{family} prefix in {addr:?} is out of range"));
+            }
+            args.push(format!("{family}.addresses"));
+            args.push(addr.into());
+            if let Some(gw) = gw {
+                gw.parse::<IpAddr>()
+                    .map_err(|_| format!("{family} gateway {gw:?} is invalid"))?;
+                args.push(format!("{family}.gateway"));
+                args.push(gw.into());
+            }
+        } else {
+            args.push(format!("{family}.addresses"));
+            args.push(String::new());
+            args.push(format!("{family}.gateway"));
+            args.push(String::new());
+        }
+        Ok(())
+    };
+    if let Err(e) = push_family("ipv4", ip.v4_mode, &ip.v4_address, &ip.v4_gateway)
+        .and_then(|()| push_family("ipv6", ip.v6_mode, &ip.v6_address, &ip.v6_gateway))
+    {
+        return BackendOutcome::new(BackendStatus::Refused, e, attempted.clone());
+    }
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let mut out = nmcli_simple(
+        runner,
+        attempted,
+        &refs,
+        format!("IP settings applied to {name} (NetworkManager)"),
+    );
+    if out.applied() {
+        match run_argv(runner, attempted, &["nmcli", "device", "reapply", &dev]) {
+            Ok(rb) if rb.success => {
+                out.message = format!("IP settings applied to {name} and reapplied on {dev}");
+            }
+            _ => {
+                out.message = format!(
+                    "IP settings written to {name}; live reapply on {dev} did not confirm (takes effect on reconnect)"
+                );
+            }
+        }
+        out.attempted = attempted.clone();
+    }
+    out
+}
+
+/// The real backend: apply one agent action through
+/// NetworkManager/rfkill/resolvectl/gsettings with fallbacks and
+/// read-back. Pure-preference actions report `StoredOnly`;
+/// privileged firewall enforcement refuses (never sudo).
+pub fn apply_agent_action_with(action: &AgentAction, runner: Runner<'_>) -> BackendOutcome {
+    let mut attempted: Vec<Vec<String>> = Vec::new();
+    let stored = |what: &str, attempted: Vec<Vec<String>>| {
+        BackendOutcome::new(
+            BackendStatus::StoredOnly,
+            format!("{what} is a stored preference; no system change needed"),
+            attempted,
+        )
+    };
+    match action {
+        AgentAction::SetWifiEnabled(on) => radio_apply(runner, &mut attempted, "wifi", *on),
+        AgentAction::SetAirplaneMode(on) => {
+            // Airplane on = radios off.
+            radio_apply(runner, &mut attempted, "all", !*on)
+        }
+        AgentAction::SetEthernetEnabled(on) => {
+            let eth = devices(runner, &mut attempted)
+                .into_iter()
+                .find(|(_, t, _)| t == "ethernet");
+            match eth {
+                Some((dev, _, _)) if valid_iface(&dev) => {
+                    let verb = if *on { "connect" } else { "disconnect" };
+                    let mut out = nmcli_simple(
+                        runner,
+                        &mut attempted,
+                        &["nmcli", "device", verb, &dev],
+                        format!("Ethernet {dev} {verb}ed via NetworkManager"),
+                    );
+                    if out.applied() {
+                        let state = devices(runner, &mut attempted)
+                            .into_iter()
+                            .find(|(d, _, _)| d == &dev)
+                            .map(|(_, _, s)| s)
+                            .unwrap_or_default();
+                        let connected = state.starts_with("connected");
+                        if connected != *on && !state.is_empty() {
+                            out.status = BackendStatus::Failed;
+                            out.message = format!(
+                                "Ethernet {verb} ran but {dev} read back as {state:?}; not claiming success"
+                            );
+                        }
+                        out.attempted = attempted;
+                    }
+                    out
+                }
+                _ => BackendOutcome::new(
+                    BackendStatus::Unavailable,
+                    "no Ethernet device reported by NetworkManager; nothing changed".into(),
+                    attempted,
+                ),
+            }
+        }
+        AgentAction::ConnectWifi { ssid } => {
+            if !valid_ssid_arg(ssid) {
+                return BackendOutcome::new(
+                    BackendStatus::Refused,
+                    format!("SSID {ssid:?} failed validation; nothing attempted"),
+                    attempted,
+                );
+            }
+            let mut out = nmcli_simple(
+                runner,
+                &mut attempted,
+                &["nmcli", "device", "wifi", "connect", ssid],
+                format!("Connected to {ssid} (NetworkManager)"),
+            );
+            if out.applied() {
+                let active = active_connections(runner, &mut attempted);
+                if !active.iter().any(|(name, _, _)| name == ssid) {
+                    out.status = BackendStatus::Failed;
+                    out.message = format!(
+                        "connect to {ssid} ran but it is not the active connection on read-back; not claiming success"
+                    );
+                }
+                out.attempted = attempted;
+            } else if out.status == BackendStatus::Failed {
+                out.message = format!(
+                    "{} (a secured network with no saved profile needs its passphrase in a keyring prompt; Crabby collects none)",
+                    out.message
+                );
+            }
+            out
+        }
+        AgentAction::ForgetWifi { ssid } => {
+            if !valid_ssid_arg(ssid) {
+                return BackendOutcome::new(
+                    BackendStatus::Refused,
+                    "SSID failed validation; nothing attempted".into(),
+                    attempted,
+                );
+            }
+            nmcli_simple(
+                runner,
+                &mut attempted,
+                &["nmcli", "connection", "delete", "id", ssid],
+                format!("Forgot saved network {ssid} (NetworkManager profile deleted)"),
+            )
+        }
+        AgentAction::SaveWifi(w) => {
+            if !valid_ssid_arg(&w.ssid) {
+                return BackendOutcome::new(
+                    BackendStatus::Refused,
+                    "SSID failed validation; nothing attempted".into(),
+                    attempted,
+                );
+            }
+            // Only tune an existing NM profile; creating one for a
+            // secured network would need a passphrase we never hold.
+            nmcli_simple(
+                runner,
+                &mut attempted,
+                &[
+                    "nmcli",
+                    "connection",
+                    "modify",
+                    "id",
+                    &w.ssid,
+                    "connection.autoconnect",
+                    if w.auto_connect { "yes" } else { "no" },
+                    "connection.metered",
+                    if w.metered { "yes" } else { "no" },
+                ],
+                format!(
+                    "Saved-network preferences applied to existing profile {} (auto-connect {}, metered {})",
+                    w.ssid, w.auto_connect, w.metered
+                ),
+            )
+        }
+        AgentAction::SetWifiAutoConnect(on) => {
+            let wifi: Vec<String> = active_connections(runner, &mut attempted)
+                .into_iter()
+                .filter(|(_, t, _)| t.contains("wireless"))
+                .map(|(name, _, _)| name)
+                .collect();
+            if wifi.is_empty() {
+                return stored("Wi-Fi auto-connect (no active Wi-Fi profile to tune)", attempted);
+            }
+            let mut last = None;
+            for name in &wifi {
+                last = Some(nmcli_simple(
+                    runner,
+                    &mut attempted,
+                    &[
+                        "nmcli",
+                        "connection",
+                        "modify",
+                        "id",
+                        name,
+                        "connection.autoconnect",
+                        if *on { "yes" } else { "no" },
+                    ],
+                    format!("auto-connect {} for {name}", if *on { "on" } else { "off" }),
+                ));
+            }
+            let mut out = last.unwrap();
+            out.attempted = attempted;
+            out
+        }
+        AgentAction::SetMacRandomization(mode) => {
+            let (rand, cloned) = match mode {
+                MacRandomization::Off => ("1", "permanent"),
+                MacRandomization::On => ("2", "random"),
+                MacRandomization::PerNetwork => ("2", "stable"),
+            };
+            let wifi: Vec<String> = active_connections(runner, &mut attempted)
+                .into_iter()
+                .filter(|(_, t, _)| t.contains("wireless"))
+                .map(|(name, _, _)| name)
+                .collect();
+            if wifi.is_empty() {
+                return stored(
+                    "MAC randomization (no active Wi-Fi profile to tune)",
+                    attempted,
+                );
+            }
+            let mut last = None;
+            for name in &wifi {
+                last = Some(nmcli_simple(
+                    runner,
+                    &mut attempted,
+                    &[
+                        "nmcli",
+                        "connection",
+                        "modify",
+                        "id",
+                        name,
+                        "802-11-wireless.mac-address-randomization",
+                        rand,
+                        "802-11-wireless.cloned-mac-address",
+                        cloned,
+                    ],
+                    format!("MAC randomization {} for {name} (next connect)", mode.as_str()),
+                ));
+            }
+            let mut out = last.unwrap();
+            out.attempted = attempted;
+            out
+        }
+        AgentAction::ConnectVpn { id } => {
+            if !valid_profile_name(id) {
+                return BackendOutcome::new(
+                    BackendStatus::Refused,
+                    "VPN profile id failed validation".into(),
+                    attempted,
+                );
+            }
+            let mut out = nmcli_simple(
+                runner,
+                &mut attempted,
+                &["nmcli", "connection", "up", "id", id],
+                format!("VPN {id} connected (NetworkManager)"),
+            );
+            if out.applied() {
+                let active = active_connections(runner, &mut attempted);
+                if !active.iter().any(|(name, _, _)| name == id) {
+                    out.status = BackendStatus::Failed;
+                    out.message = format!(
+                        "VPN {id} up ran but is not active on read-back; not claiming success"
+                    );
+                }
+                out.attempted = attempted;
+            }
+            out
+        }
+        AgentAction::DisconnectVpn => {
+            let vpns: Vec<String> = active_connections(runner, &mut attempted)
+                .into_iter()
+                .filter(|(_, t, _)| t == "vpn" || t == "wireguard" || t == "tun")
+                .map(|(name, _, _)| name)
+                .collect();
+            if vpns.is_empty() {
+                return BackendOutcome::new(
+                    BackendStatus::Applied,
+                    "no active VPN connection to disconnect (read back from NetworkManager)".into(),
+                    attempted,
+                );
+            }
+            let mut last = None;
+            for name in &vpns {
+                last = Some(nmcli_simple(
+                    runner,
+                    &mut attempted,
+                    &["nmcli", "connection", "down", "id", name],
+                    format!("VPN {name} disconnected"),
+                ));
+            }
+            let mut out = last.unwrap();
+            out.attempted = attempted;
+            out
+        }
+        AgentAction::SetProxy(p) => proxy_apply(runner, &mut attempted, p),
+        AgentAction::SetDns(d) => dns_apply(runner, &mut attempted, d, None),
+        AgentAction::SetIp(ip) => ip_apply(runner, &mut attempted, ip),
+        AgentAction::SetFirewall(f) => BackendOutcome::new(
+            BackendStatus::Refused,
+            format!(
+                "firewall enforcement (enabled={}, profile={}) needs a privileged nftables/ufw helper; Crabby never runs sudo from Settings, so this stays a stored preference",
+                f.enabled,
+                f.profile.as_str()
+            ),
+            attempted,
+        ),
+        AgentAction::SetHotspot(h) => {
+            if !h.enabled {
+                let mut out = nmcli_simple(
+                    runner,
+                    &mut attempted,
+                    &["nmcli", "connection", "down", "id", "Hotspot"],
+                    "Hotspot stopped (NetworkManager)".into(),
+                );
+                if !out.applied() {
+                    out.message = format!(
+                        "hotspot stop: {} (it may already be off)",
+                        out.message
+                    );
+                }
+                return out;
+            }
+            if h.security != WifiSecurity::Open {
+                return BackendOutcome::new(
+                    BackendStatus::Refused,
+                    "secured hotspot needs a passphrase, which Crabby never stores or collects here; stored only (open hotspot can be started)".into(),
+                    attempted,
+                );
+            }
+            if !valid_ssid_arg(&h.ssid) {
+                return BackendOutcome::new(
+                    BackendStatus::Refused,
+                    "hotspot SSID failed validation".into(),
+                    attempted,
+                );
+            }
+            let band = match h.band {
+                HotspotBand::Band24 => "bg",
+                HotspotBand::Band5 => "a",
+                HotspotBand::Band6 => {
+                    return BackendOutcome::new(
+                        BackendStatus::Refused,
+                        "NetworkManager hotspot does not expose 6 GHz band selection here; stored only".into(),
+                        attempted,
+                    )
+                }
+            };
+            let mut argv: Vec<String> = vec![
+                "nmcli".into(),
+                "device".into(),
+                "wifi".into(),
+                "hotspot".into(),
+                "ssid".into(),
+                h.ssid.clone(),
+                "band".into(),
+                band.into(),
+            ];
+            if let Some(ch) = h.channel {
+                argv.push("channel".into());
+                argv.push(ch.to_string());
+            }
+            let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+            let mut out = nmcli_simple(
+                runner,
+                &mut attempted,
+                &refs,
+                format!("Open hotspot {} broadcasting (NetworkManager)", h.ssid),
+            );
+            if out.applied() {
+                let active = active_connections(runner, &mut attempted);
+                if !active
+                    .iter()
+                    .any(|(name, _, _)| name == "Hotspot" || name == &h.ssid)
+                {
+                    out.status = BackendStatus::Failed;
+                    out.message =
+                        "hotspot start ran but no hotspot connection is active on read-back; not claiming success"
+                            .into();
+                }
+                out.attempted = attempted;
+            }
+            out
+        }
+        AgentAction::SetInterfaceMetered { interface, metered } => {
+            if !valid_iface(interface) {
+                return BackendOutcome::new(
+                    BackendStatus::Refused,
+                    "interface name failed validation".into(),
+                    attempted,
+                );
+            }
+            match active_connections(runner, &mut attempted)
+                .into_iter()
+                .find(|(_, _, dev)| dev == interface)
+            {
+                Some((name, _, _)) => nmcli_simple(
+                    runner,
+                    &mut attempted,
+                    &[
+                        "nmcli",
+                        "connection",
+                        "modify",
+                        "id",
+                        &name,
+                        "connection.metered",
+                        if *metered { "yes" } else { "no" },
+                    ],
+                    format!(
+                        "{name} ({interface}) marked {}metered (NetworkManager)",
+                        if *metered { "" } else { "not " }
+                    ),
+                ),
+                None => stored(
+                    "metered flag (no active connection on that interface)",
+                    attempted,
+                ),
+            }
+        }
+        AgentAction::SetMeteredDefault(_)
+        | AgentAction::SetDataLimit { .. }
+        | AgentAction::ResetDataUsage { .. }
+        | AgentAction::UpsertVpnProfile(_)
+        | AgentAction::RemoveVpnProfile { .. } => stored(action.id(), attempted),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3658,10 +5031,10 @@ mod tests {
 
     #[test]
     fn validators() {
-        assert!(valid_ssid("Home Net"));
-        assert!(!valid_ssid(""));
-        assert!(!valid_ssid(&"x".repeat(33)));
-        assert!(!valid_ssid(" padded "));
+        assert!(valid_ssid_arg("Home Net"));
+        assert!(!valid_ssid_arg(""));
+        assert!(!valid_ssid_arg(&"x".repeat(33)));
+        assert!(!valid_ssid_arg(" padded "));
         assert!(valid_host_port("proxy.example.com:8080"));
         assert!(valid_host_port("[2606:4700::1]:3128"));
         assert!(!valid_host_port("proxy.example.com:0"));
@@ -3805,10 +5178,11 @@ mod tests {
             assert!(r.len() >= 3, "{} has {} rows", section.label(), r.len());
             assert!(r.iter().all(|row| row.id.starts_with("network.")));
         }
-        // Honesty spot-checks: scan/connect/firewall-status are not "live".
+        // Honesty spot-checks: scan is backend-applied, firewall
+        // status is still unknown (no probe), neither is "live".
         let wifi = rows(Section::Wifi, &s, &snap);
         let scan = wifi.iter().find(|r| r.id == "network.wifi.scan").unwrap();
-        assert_eq!(scan.capability, Capability::Unsupported);
+        assert_eq!(scan.capability, Capability::Backend);
         let fw = rows(Section::Firewall, &s, &snap);
         let status = fw
             .iter()
@@ -4101,5 +5475,291 @@ mod tests {
         }
         assert_eq!(audit.entries().len(), 3);
         assert_eq!(audit.entries()[0].seq, 4);
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn nmcli_wifi_parse_escapes_dedupes_sorts() {
+        let out = "*:Home\\:Net:AA\\:BB\\:CC\\:DD\\:EE\\:FF:80:6:2437 MHz:WPA2\n\
+                   :Home\\:Net:11\\:22:40:6:2437 MHz:WPA2\n\
+                   :Cafe:22\\:33:90:36:5180 MHz:--\n\
+                   :Corp:33\\:44:50:44:5220 MHz:WPA2 802.1X\n\
+                   ::44\\:55:99:1:2412 MHz:WPA3\n";
+        let nets = parse_nmcli_wifi_list(out);
+        assert_eq!(nets.len(), 3);
+        assert_eq!(nets[0].ssid, "Home:Net");
+        assert!(nets[0].connected);
+        assert_eq!(nets[0].bssid.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(nets[0].signal_dbm, Some(-60));
+        assert_eq!(nets[0].band, Some(HotspotBand::Band24));
+        assert_eq!(nets[1].ssid, "Cafe");
+        assert_eq!(nets[1].security, WifiSecurity::Open);
+        assert_eq!(nets[1].band, Some(HotspotBand::Band5));
+        assert_eq!(nets[2].security, WifiSecurity::Wpa2Enterprise);
+    }
+
+    #[test]
+    fn iw_scan_parse_real_dbm() {
+        let out = "BSS aa:bb:cc:dd:ee:ff(on wlan0) -- associated\n\
+                   \tfreq: 5180\n\tsignal: -52.00 dBm\n\tSSID: Home\n\
+                   \tcapability: ESS Privacy ShortSlotTime (0x0411)\n\tRSN:\t * Version: 1\n\
+                   BSS 11:22:33:44:55:66(on wlan0)\n\
+                   \tfreq: 2412\n\tsignal: -80.00 dBm\n\tSSID: OpenNet\n\
+                   \tcapability: ESS ShortSlotTime (0x0401)\n";
+        let nets = parse_iw_scan(out);
+        assert_eq!(nets.len(), 2);
+        assert_eq!(nets[0].ssid, "Home");
+        assert_eq!(nets[0].signal_dbm, Some(-52));
+        assert!(nets[0].connected);
+        assert_eq!(nets[0].security, WifiSecurity::Wpa2);
+        assert_eq!(nets[1].security, WifiSecurity::Open);
+    }
+
+    #[test]
+    fn scan_nmcli_then_saved_flags_and_iw_fallback() {
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "nmcli",
+                    "-t",
+                    "-f",
+                    "IN-USE,SSID,BSSID,SIGNAL,CHAN,FREQ,SECURITY",
+                    "device",
+                    "wifi",
+                    "list",
+                    "--rescan",
+                    "yes",
+                ],
+                CommandOutput::ok(":Home:AA\\:BB:70:6:2437 MHz:WPA3\n"),
+            )
+            .on(
+                &["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"],
+                CommandOutput::ok("Home:802-11-wireless\nWired:802-3-ethernet\n"),
+            );
+        let nets = scan_wifi_networks_with(&runner).unwrap();
+        assert_eq!(nets.len(), 1);
+        assert!(nets[0].saved);
+        assert_eq!(nets[0].security, WifiSecurity::Wpa3);
+
+        // nmcli absent -> iw fallback.
+        let runner = MockRunner::new()
+            .on(
+                &["iw", "dev"],
+                CommandOutput::ok("phy#0\n\tInterface wlan0\n"),
+            )
+            .on(
+                &["iw", "dev", "wlan0", "scan"],
+                CommandOutput::ok(
+                    "BSS aa:bb(on wlan0)\n\tfreq: 2412\n\tsignal: -60.00 dBm\n\tSSID: X\n",
+                ),
+            );
+        let nets = scan_wifi_networks_with(&runner).unwrap();
+        assert_eq!(nets[0].ssid, "X");
+
+        // Nothing works -> honest Err, not empty list.
+        let err = scan_wifi_networks_with(&MockRunner::new()).unwrap_err();
+        assert_eq!(err.status, BackendStatus::Unavailable);
+    }
+
+    #[test]
+    fn wifi_radio_fallback_and_readback_mismatch() {
+        // nmcli set fails, rfkill works, read-back agrees.
+        let runner = MockRunner::new()
+            .on(&["rfkill", "block", "wifi"], CommandOutput::ok(""))
+            .on(&["nmcli", "radio", "wifi"], CommandOutput::ok("disabled\n"));
+        let out = apply_agent_action_with(&AgentAction::SetWifiEnabled(false), &runner);
+        assert!(out.applied(), "{}", out.message);
+        // Read-back disagrees -> failure, never claimed.
+        let runner = MockRunner::new()
+            .on(&["nmcli", "radio", "wifi", "off"], CommandOutput::ok(""))
+            .on(&["nmcli", "radio", "wifi"], CommandOutput::ok("enabled\n"));
+        let out = apply_agent_action_with(&AgentAction::SetWifiEnabled(false), &runner);
+        assert_eq!(out.status, BackendStatus::Failed);
+        // Crafted SSID refused before any argv.
+        let out = apply_agent_action_with(
+            &AgentAction::ConnectWifi {
+                ssid: "--help".into(),
+            },
+            &MockRunner::new(),
+        );
+        assert_eq!(out.status, BackendStatus::Refused);
+        assert!(out.attempted.is_empty());
+    }
+
+    #[test]
+    fn connect_vpn_proxy_dns_ip_hotspot_firewall() {
+        let active = "Home:802-11-wireless:wlan0\nwork:vpn:tun0\n";
+        let runner = MockRunner::new()
+            .on(
+                &["nmcli", "device", "wifi", "connect", "Home"],
+                CommandOutput::ok("Device 'wlan0' successfully activated"),
+            )
+            .on(
+                &[
+                    "nmcli",
+                    "-t",
+                    "-f",
+                    "NAME,TYPE,DEVICE",
+                    "connection",
+                    "show",
+                    "--active",
+                ],
+                CommandOutput::ok(active),
+            );
+        assert!(apply_agent_action_with(
+            &AgentAction::ConnectWifi {
+                ssid: "Home".into()
+            },
+            &runner
+        )
+        .applied());
+
+        let runner = MockRunner::new()
+            .on(
+                &["nmcli", "connection", "up", "id", "work"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "nmcli",
+                    "-t",
+                    "-f",
+                    "NAME,TYPE,DEVICE",
+                    "connection",
+                    "show",
+                    "--active",
+                ],
+                CommandOutput::ok(active),
+            );
+        assert!(
+            apply_agent_action_with(&AgentAction::ConnectVpn { id: "work".into() }, &runner)
+                .applied()
+        );
+
+        let mut proxy = ProxySettings::default();
+        proxy.mode = ProxyMode::Manual;
+        proxy.http = Some("proxy.example.com:8080".into());
+        proxy.bypass.clear();
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.system.proxy",
+                    "mode",
+                    "manual",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.system.proxy.http",
+                    "host",
+                    "proxy.example.com",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.system.proxy.http",
+                    "port",
+                    "8080",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["gsettings", "get", "org.gnome.system.proxy", "mode"],
+                CommandOutput::ok("'manual'\n"),
+            );
+        assert!(apply_agent_action_with(&AgentAction::SetProxy(proxy), &runner).applied());
+
+        let dns = DnsSettings {
+            mode: DnsMode::Manual,
+            servers: vec!["1.1.1.1".into()],
+            search_domains: vec![],
+            encrypted_url: None,
+        };
+        let runner = MockRunner::new()
+            .on(
+                &["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device", "status"],
+                CommandOutput::ok("wlan0:wifi:connected\n"),
+            )
+            .on(
+                &["resolvectl", "dns", "wlan0", "1.1.1.1"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["resolvectl", "dns", "wlan0"],
+                CommandOutput::ok("Link 2 (wlan0): 1.1.1.1\n"),
+            );
+        assert!(apply_agent_action_with(&AgentAction::SetDns(dns), &runner).applied());
+
+        let mut ip = IpSettings::default();
+        ip.v4_mode = IpMode::Static;
+        ip.v4_address = Some("192.168.1.10/24".into());
+        ip.v4_gateway = Some("192.168.1.1".into());
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "nmcli",
+                    "-t",
+                    "-f",
+                    "NAME,TYPE,DEVICE",
+                    "connection",
+                    "show",
+                    "--active",
+                ],
+                CommandOutput::ok(active),
+            )
+            .on(
+                &[
+                    "nmcli",
+                    "connection",
+                    "modify",
+                    "id",
+                    "Home",
+                    "ipv4.method",
+                    "manual",
+                    "ipv4.addresses",
+                    "192.168.1.10/24",
+                    "ipv4.gateway",
+                    "192.168.1.1",
+                    "ipv6.method",
+                    "auto",
+                    "ipv6.addresses",
+                    "",
+                    "ipv6.gateway",
+                    "",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["nmcli", "device", "reapply", "wlan0"],
+                CommandOutput::ok(""),
+            );
+        let out = apply_agent_action_with(&AgentAction::SetIp(ip), &runner);
+        assert!(out.applied(), "{}", out.message);
+
+        // Secured hotspot + firewall refuse honestly, no sudo argv.
+        let mut hs = HotspotSettings::default();
+        hs.enabled = true;
+        let out = apply_agent_action_with(&AgentAction::SetHotspot(hs), &MockRunner::new());
+        assert_eq!(out.status, BackendStatus::Refused);
+        assert!(out.attempted.is_empty());
+        let out = apply_agent_action_with(
+            &AgentAction::SetFirewall(FirewallSettings::default()),
+            &MockRunner::new(),
+        );
+        assert_eq!(out.status, BackendStatus::Refused);
+        assert!(out.message.contains("never runs sudo"));
     }
 }

@@ -12,10 +12,10 @@
 //!   `/proc/self/status`. All read-only.
 //! - `/etc/shadow` is never read, and this module has no field that
 //!   could hold a password, PIN, token, or biometric template.
-//!   Password changes belong to PAM/`passwd`; PIN and biometric
-//!   sign-in, account creation/removal, cloud sync, and email
-//!   sign-in are not implemented, and their actions return an
-//!   explicit [`StubError`] instead of pretending to work.
+//!   The backend executor at the bottom runs `passwd` in a
+//!   terminal, fprintd enrollment, Howdy face enrollment, and
+//!   profile-picture copy; PIN, account creation/removal, cloud
+//!   sync, and email sign-in still refuse explicitly.
 //! - Preferences that are only stored (auto-login, require sign-in
 //!   on wake) say "stored" until a display manager / logind backend
 //!   applies them.
@@ -550,11 +550,11 @@ impl SignInMethod {
             SignInMethod::Pin => SignInStatus::Unavailable(
                 "PIN sign-in needs display-manager/PAM integration Crabby does not have yet.",
             ),
-            SignInMethod::Fingerprint => SignInStatus::Unavailable(
-                "Fingerprint sign-in needs fprintd integration Crabby does not have yet.",
+            SignInMethod::Fingerprint => SignInStatus::ManagedBySystem(
+                "Enrolls through fprintd when present; templates stay in fprintd, never in Crabby.",
             ),
-            SignInMethod::Face => SignInStatus::Unavailable(
-                "Face sign-in needs camera/IR hardware support Crabby does not have yet.",
+            SignInMethod::Face => SignInStatus::ManagedBySystem(
+                "Enrolls through Howdy when present (needs admin + camera); models stay in Howdy.",
             ),
         }
     }
@@ -1438,8 +1438,8 @@ pub fn rows(settings: &AccountsSettings, snap: &AccountsSnapshot) -> Vec<Account
         "accounts.your_info.picture",
         Section::YourInfo,
         "Profile picture",
-        "Not available yet; initials are shown instead",
-        false,
+        "Copies a PNG/JPEG you choose to ~/.face (display-manager picture)",
+        true,
     ));
 
     // Sign-in options
@@ -1733,6 +1733,362 @@ fn on_off(b: bool) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------------
+// Real backend executor. The model entry points above still
+// refuse without a runner; this section is the backend:
+// password status via `passwd -S` and change via a terminal
+// running `passwd` (Crabby never sees the password), fingerprint
+// enrollment/status via fprintd, face enrollment via Howdy when
+// present (its privilege failure is reported, never sudo'd),
+// profile picture copied to ~/.face after magic-byte validation.
+// PIN sign-in and account creation refuse honestly: there is no
+// PAM PIN module to configure and useradd needs admin.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecStatus {
+    Applied,
+    Spawned,
+    Unavailable,
+    Failed,
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecOutcome {
+    pub status: ExecStatus,
+    pub message: String,
+    pub attempted: Vec<Vec<String>>,
+}
+
+impl ExecOutcome {
+    fn new(status: ExecStatus, message: String, attempted: Vec<Vec<String>>) -> Self {
+        Self {
+            status,
+            message,
+            attempted,
+        }
+    }
+    pub fn applied(&self) -> bool {
+        matches!(self.status, ExecStatus::Applied | ExecStatus::Spawned)
+    }
+}
+
+pub const ACCOUNTS_BACKEND_PROGRAMS: &[&str] = &[
+    "passwd",
+    "fprintd-list",
+    "fprintd-enroll",
+    "fprintd-delete",
+    "howdy",
+];
+
+type Runner<'a> = &'a dyn crate::settings_backends::CommandRunner;
+
+fn run_argv(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    argv: &[&str],
+) -> Result<crate::settings_backends::CommandOutput, String> {
+    debug_assert!(ACCOUNTS_BACKEND_PROGRAMS.contains(&argv[0]));
+    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    attempted.push(owned.clone());
+    runner.run(&owned)
+}
+
+pub fn valid_username_strict(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+/// Parse `passwd -S <user>`: `user P 01/01/2026 0 99999 7 -1`
+/// (P = password set, L = locked, NP = no password).
+pub fn parse_passwd_status(stdout: &str) -> Option<&'static str> {
+    match stdout.split_whitespace().nth(1)? {
+        "P" => Some("password set (PAM)"),
+        "L" => Some("password locked"),
+        "NP" => Some("no password set"),
+        _ => None,
+    }
+}
+
+/// Parse `fprintd-list <user>` enrolled finger lines.
+pub fn parse_fprintd_list(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim().trim_start_matches('-').trim();
+            // "- #0: right-index-finger" or a bare finger name.
+            let finger = t.rsplit(':').next()?.trim();
+            (finger.contains("finger") || finger.contains("thumb")).then(|| finger.to_string())
+        })
+        .take(10)
+        .collect()
+}
+
+/// Live sign-in status lines for the Accounts page, probed from
+/// the real tools. Absent tools say so.
+pub fn probe_signin_with(
+    runner: Runner<'_>,
+    dirs: &[std::path::PathBuf],
+    username: &str,
+) -> Vec<(SignInMethod, String)> {
+    let mut attempted = Vec::new();
+    let mut out = Vec::new();
+    let password = if valid_username_strict(username) {
+        match run_argv(runner, &mut attempted, &["passwd", "-S", username]) {
+            Ok(o) if o.success => parse_passwd_status(&o.stdout)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "managed by PAM (status unreadable)".into()),
+            _ => "managed by PAM (passwd status unavailable)".into(),
+        }
+    } else {
+        "managed by PAM".into()
+    };
+    out.push((SignInMethod::Password, password));
+    out.push((
+        SignInMethod::Pin,
+        "not available: no PAM PIN module to configure".into(),
+    ));
+    let fingerprint = if !crate::settings_backends::tool_in_dirs("fprintd-list", dirs) {
+        "fprintd not installed".to_string()
+    } else if valid_username_strict(username) {
+        match run_argv(runner, &mut attempted, &["fprintd-list", username]) {
+            Ok(o) if o.success => {
+                let fingers = parse_fprintd_list(&o.stdout);
+                if fingers.is_empty() {
+                    "fprintd present; no fingers enrolled".into()
+                } else {
+                    format!("enrolled: {}", fingers.join(", "))
+                }
+            }
+            Ok(o) => format!(
+                "fprintd present; status failed: {}",
+                o.stderr.trim().lines().last().unwrap_or("no device?")
+            ),
+            Err(e) => format!("fprintd unavailable: {e}"),
+        }
+    } else {
+        "fprintd present".into()
+    };
+    out.push((SignInMethod::Fingerprint, fingerprint));
+    out.push((
+        SignInMethod::Face,
+        if crate::settings_backends::tool_in_dirs("howdy", dirs) {
+            "Howdy present; enrollment needs admin".into()
+        } else {
+            "Howdy not installed".into()
+        },
+    ));
+    out
+}
+
+const TERMINALS: &[&str] = &[
+    "gnome-terminal",
+    "konsole",
+    "xfce4-terminal",
+    "alacritty",
+    "kitty",
+    "foot",
+    "xterm",
+];
+
+/// Configure a sign-in method through the real backend.
+/// Password opens a terminal running `passwd` (spawned, pid in
+/// the message; Crabby never handles the secret). Fingerprint
+/// runs `fprintd-enroll` (caller gives it a generous timeout and
+/// the user touches the reader). Face runs `howdy add`, which
+/// will honestly fail without admin. PIN refuses.
+pub fn configure_signin_with(
+    method: SignInMethod,
+    runner: Runner<'_>,
+    dirs: &[std::path::PathBuf],
+    username: &str,
+) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    match method {
+        SignInMethod::Pin => ExecOutcome::new(
+            ExecStatus::Refused,
+            "PIN sign-in has no PAM module to configure here; your password remains the sign-in method".into(),
+            attempted,
+        ),
+        SignInMethod::Password => {
+            let Some(term) = TERMINALS
+                .iter()
+                .find(|t| crate::settings_backends::tool_in_dirs(t, dirs))
+            else {
+                return ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    "no terminal emulator found to run passwd; run `passwd` in a terminal yourself".into(),
+                    attempted,
+                );
+            };
+            let argv: Vec<String> = match *term {
+                "gnome-terminal" => vec![term.to_string(), "--".into(), "passwd".into()],
+                _ => vec![term.to_string(), "-e".into(), "passwd".into()],
+            };
+            attempted.push(argv.clone());
+            match std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(child) => ExecOutcome::new(
+                    ExecStatus::Spawned,
+                    format!(
+                        "Opened {term} running passwd (pid {}); Crabby never sees your password",
+                        child.id()
+                    ),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("{term} could not start: {e}; run `passwd` yourself"),
+                    attempted,
+                ),
+            }
+        }
+        SignInMethod::Fingerprint => {
+            if !valid_username_strict(username) {
+                return ExecOutcome::new(
+                    ExecStatus::Refused,
+                    "username failed validation; enrollment not started".into(),
+                    attempted,
+                );
+            }
+            match run_argv(runner, &mut attempted, &["fprintd-enroll", username]) {
+                Ok(o) if o.success && o.stdout.contains("enroll-completed") => {
+                    ExecOutcome::new(
+                        ExecStatus::Applied,
+                        format!("Fingerprint enrolled for {username} (fprintd)"),
+                        attempted,
+                    )
+                }
+                Ok(o) if o.success => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!(
+                        "fprintd-enroll finished without enroll-completed: {}",
+                        o.stdout.trim().lines().last().unwrap_or("no output")
+                    ),
+                    attempted,
+                ),
+                Ok(o) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!(
+                        "fingerprint enrollment failed: {}",
+                        o.stderr
+                            .trim()
+                            .lines()
+                            .last()
+                            .filter(|l| !l.is_empty())
+                            .or_else(|| o.stdout.trim().lines().last())
+                            .unwrap_or("no output")
+                    ),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("fprintd-enroll unavailable: {e}; nothing enrolled"),
+                    attempted,
+                ),
+            }
+        }
+        SignInMethod::Face => match run_argv(runner, &mut attempted, &["howdy", "add"]) {
+            Ok(o) if o.success => ExecOutcome::new(
+                ExecStatus::Applied,
+                "Face model added via Howdy".into(),
+                attempted,
+            ),
+            Ok(o) => ExecOutcome::new(
+                ExecStatus::Failed,
+                format!(
+                    "Howdy enrollment failed (it needs admin and a camera): {}",
+                    o.stderr
+                        .trim()
+                        .lines()
+                        .last()
+                        .filter(|l| !l.is_empty())
+                        .or_else(|| o.stdout.trim().lines().last())
+                        .unwrap_or("no output")
+                ),
+                attempted,
+            ),
+            Err(e) => ExecOutcome::new(
+                ExecStatus::Unavailable,
+                format!("Howdy unavailable: {e}; nothing enrolled"),
+                attempted,
+            ),
+        },
+    }
+}
+
+/// Set the profile picture: validate PNG/JPEG magic + size cap,
+/// copy to `~/.face` and `~/.face.icon` (what display managers
+/// and AccountsService read), verify the copy.
+pub fn set_profile_picture(home: &std::path::Path, source: &std::path::Path) -> ExecOutcome {
+    let bytes = match std::fs::read(source) {
+        Ok(b) => b,
+        Err(e) => {
+            return ExecOutcome::new(
+                ExecStatus::Unavailable,
+                format!("could not read {}: {e}", source.display()),
+                Vec::new(),
+            )
+        }
+    };
+    if bytes.len() > 8 * 1024 * 1024 {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            "profile picture over 8 MiB; choose a smaller image".into(),
+            Vec::new(),
+        );
+    }
+    let is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G']);
+    let is_jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+    if !is_png && !is_jpeg {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            "profile picture must be PNG or JPEG (magic bytes checked); nothing copied".into(),
+            Vec::new(),
+        );
+    }
+    for name in [".face", ".face.icon"] {
+        let dest = home.join(name);
+        if let Err(e) = std::fs::write(&dest, &bytes) {
+            return ExecOutcome::new(
+                ExecStatus::Failed,
+                format!("could not write {}: {e}", dest.display()),
+                Vec::new(),
+            );
+        }
+        match std::fs::read(&dest) {
+            Ok(back) if back == bytes => {}
+            _ => {
+                return ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("profile picture read-back disagrees at {}", dest.display()),
+                    Vec::new(),
+                )
+            }
+        }
+    }
+    ExecOutcome::new(
+        ExecStatus::Applied,
+        format!(
+            "Profile picture set from {} ({} bytes, ~/.face + ~/.face.icon)",
+            source.display(),
+            bytes.len()
+        ),
+        Vec::new(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1864,12 +2220,14 @@ users:x:100:roshan,family
             SignInMethod::Password.status(),
             SignInStatus::ManagedBySystem(_)
         ));
-        for method in [
-            SignInMethod::Pin,
-            SignInMethod::Fingerprint,
-            SignInMethod::Face,
-        ] {
-            assert!(matches!(method.status(), SignInStatus::Unavailable(_)));
+        // PIN has no backend; fingerprint/face are managed by
+        // fprintd/Howdy through the executor.
+        assert!(matches!(
+            SignInMethod::Pin.status(),
+            SignInStatus::Unavailable(_)
+        ));
+        for method in [SignInMethod::Fingerprint, SignInMethod::Face] {
+            assert!(matches!(method.status(), SignInStatus::ManagedBySystem(_)));
         }
         let mut s = SignInSettings::default();
         assert!(is_valid(&s.validate()));
@@ -2110,5 +2468,81 @@ sync.enabled=true
         assert!(is_valid(&s.validate()));
         // Unknown id is a no-op.
         assert_eq!(apply(&mut s, "accounts.nope"), "");
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn probe_and_configure_signin() {
+        assert_eq!(
+            parse_passwd_status("ros P 01/01/2026 0 99999 7 -1"),
+            Some("password set (PAM)")
+        );
+        assert_eq!(
+            parse_passwd_status("ros L 01/01/2026 0 99999 7 -1"),
+            Some("password locked")
+        );
+        assert_eq!(
+            parse_fprintd_list("found 1 devices\nDevice at /net/reactivated/Fprint/Device/0\nFingerprints for user ros on Synaptics:\n - #0: right-index-finger\n"),
+            vec!["right-index-finger".to_string()]
+        );
+        let runner = MockRunner::new().on(
+            &["passwd", "-S", "ros"],
+            CommandOutput::ok("ros P 01/01/2026 0 99999 7 -1\n"),
+        );
+        let probe = probe_signin_with(&runner, &[], "ros");
+        assert!(probe[0].1.contains("password set"));
+        assert!(probe[2].1.contains("not installed"));
+
+        // PIN refuses; fingerprint enrolls only on completed.
+        assert_eq!(
+            configure_signin_with(SignInMethod::Pin, &MockRunner::new(), &[], "ros").status,
+            ExecStatus::Refused
+        );
+        let runner = MockRunner::new().on(
+            &["fprintd-enroll", "ros"],
+            CommandOutput::ok(
+                "Enrolling right-index-finger finger.\nenroll-stage-passed\nenroll-completed\n",
+            ),
+        );
+        assert!(configure_signin_with(SignInMethod::Fingerprint, &runner, &[], "ros").applied());
+        let runner = MockRunner::new().on(
+            &["fprintd-enroll", "ros"],
+            CommandOutput::ok("enroll-failed\n"),
+        );
+        assert_eq!(
+            configure_signin_with(SignInMethod::Fingerprint, &runner, &[], "ros").status,
+            ExecStatus::Failed
+        );
+        assert_eq!(
+            configure_signin_with(SignInMethod::Fingerprint, &MockRunner::new(), &[], "--help")
+                .status,
+            ExecStatus::Refused
+        );
+        // No terminal -> honest guidance, no spawn.
+        assert_eq!(
+            configure_signin_with(SignInMethod::Password, &MockRunner::new(), &[], "ros").status,
+            ExecStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn profile_picture_magic_and_copy() {
+        let home = std::env::temp_dir().join(format!("crabby-acct-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let src = home.join("pic.png");
+        std::fs::write(&src, [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+        let out = set_profile_picture(&home, &src);
+        assert!(out.applied(), "{}", out.message);
+        assert!(home.join(".face").is_file() && home.join(".face.icon").is_file());
+        let bad = home.join("bad.png");
+        std::fs::write(&bad, b"not an image").unwrap();
+        assert_eq!(set_profile_picture(&home, &bad).status, ExecStatus::Refused);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
