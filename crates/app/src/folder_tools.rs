@@ -385,7 +385,7 @@ impl App {
         });
         dlg.job = Some(OrganizeJob { rx, cancel });
         dlg.confirm = false;
-        dlg.status = crate::i18n::t("sto.scanning").replace("{count}", "…");
+        dlg.status = crate::i18n::tf("sto.scanning", &[("count", "…")]);
     }
 
     pub(crate) fn poll_organize(&mut self) -> bool {
@@ -592,7 +592,7 @@ impl App {
         }
         self.save_library();
         if !done.is_empty() {
-            self.undo_stack.push(ops::UndoAction::RenameBatch {
+            self.push_undo(ops::UndoAction::RenameBatch {
                 renames: done.clone(),
             });
         }

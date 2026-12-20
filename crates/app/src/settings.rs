@@ -231,6 +231,17 @@ pub(crate) fn trust_path() -> PathBuf {
     config_dir().join("trusted-devices.txt")
 }
 
+/// Operation-journal sidecar (core `opjournal` text form):
+/// write-ahead record of batch renames plus committed
+/// transfer/trash/organize transactions, so undo and crash
+/// recovery survive restart. Next to the library/session files.
+pub(crate) fn journal_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CRABBY_JOURNAL_FILE") {
+        return PathBuf::from(path);
+    }
+    data_dir().join("operation-journal.txt")
+}
+
 pub(crate) fn library_path() -> PathBuf {
     if let Some(path) = std::env::var_os("CRABBY_LIBRARY_FILE") {
         return PathBuf::from(path);

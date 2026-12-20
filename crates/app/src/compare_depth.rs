@@ -1439,8 +1439,7 @@ impl App {
         }
         let fixed = done.len();
         if !done.is_empty() {
-            self.undo_stack
-                .push(ops::UndoAction::RenameBatch { renames: done });
+            self.push_undo(ops::UndoAction::RenameBatch { renames: done });
         }
         if let Some(dlg) = &mut self.name_audit {
             dlg.confirm_fix_all = false;

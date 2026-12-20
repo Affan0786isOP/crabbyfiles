@@ -9,7 +9,7 @@ use crabby_core::nearby::{
     pairing_payload, send_files_with_control, TransferControl, TransferState, TrustAssessment,
 };
 use crabby_core::preview::preview_document_file;
-use crabby_core::rename::{batch_rename, RenameSpec};
+use crabby_core::rename::RenameSpec;
 use render::image::decode_image;
 use render::Image;
 use std::net::ToSocketAddrs;
@@ -192,6 +192,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("organize", "cmd.organize", ""),
     ("storage", "cmd.storage", ""),
     ("links", "cmd.links", ""),
+    ("journal", "cmd.journal", ""),
     ("pin", "cmd.pin", ""),
     ("speed-test", "cmd.speed_test", ""),
     ("toggle-reduce-motion", "cmd.toggle_reduce_motion", ""),
@@ -1478,6 +1479,9 @@ impl App {
         if self.links_wheel(delta_y) {
             return;
         }
+        if self.journal_wheel(delta_y) {
+            return;
+        }
         if self.archive.session.is_some()
             && self.hover.x >= self.content_left(w)
             && self.hover.x < self.content_right(w)
@@ -1621,6 +1625,7 @@ impl App {
             "name-audit" => self.open_name_audit(),
             "storage" => self.open_storage(),
             "links" => self.open_links(),
+            "journal" => self.open_journal(),
             "checksum-create" => self.run_checksum_create(),
             "checksum-verify" => self.run_checksum_verify(),
             "nearby" => self.open_nearby(),
@@ -1894,7 +1899,11 @@ impl App {
             return;
         }
         let batch = self.batch.take().unwrap();
-        match batch_rename(&batch.paths, &spec) {
+        // Journaled execution: opjournal planner (chains/cycles
+        // ordered, temp staging) with a write-ahead transaction,
+        // so a crash mid-batch is recoverable and the batch is
+        // one undo step. See journal_depth.
+        match self.journaled_batch_rename(&batch.paths, &spec) {
             Ok(new_paths) => {
                 self.reload();
                 self.tab().selected = new_paths.into_iter().collect();
@@ -1902,7 +1911,7 @@ impl App {
             }
             Err(e) => {
                 self.reload();
-                self.tab().status = i18n::tf("batch.failed", &[("error", &format!("{e:?}"))]);
+                self.tab().status = i18n::tf("batch.failed", &[("error", &e)]);
             }
         }
     }
@@ -2477,6 +2486,28 @@ impl App {
             let trash = crabby_core::trash::Trash::home();
             match crabby_core::execute_plan(&plan, &plan.fingerprint(), &trash) {
                 Ok(report) => {
+                    // Journal exactly what was trashed (per-file
+                    // outcomes), so the cleanup is recoverable /
+                    // undoable from the journal after restart.
+                    let steps: Vec<crabby_core::opjournal::JournalStep> = report
+                        .outcomes
+                        .iter()
+                        .filter_map(|outcome| match outcome {
+                            crabby_core::RemovalOutcome::Trashed { path, trashed_to } => {
+                                Some(crabby_core::opjournal::JournalStep::done(
+                                    crabby_core::opjournal::JournalStepKind::Trash {
+                                        original: path.clone(),
+                                        trashed: trashed_to.clone(),
+                                    },
+                                ))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !steps.is_empty() {
+                        let label = format!("Duplicate cleanup {} items", steps.len());
+                        self.journal_record(&label, steps);
+                    }
                     let count = i18n::fmt_int(report.trashed_count() as i64);
                     let size = i18n::fmt_size(report.reclaimed_bytes);
                     self.tab().status = if report.skipped_count() == 0 {
@@ -4574,6 +4605,7 @@ impl App {
         self.draw_organize(p, text, w, h);
         self.draw_storage(p, text, w, h);
         self.draw_links(p, text, w, h);
+        self.draw_journal(p, text, w, h);
         self.draw_update_dialog(p, text, w, h);
         self.draw_plugin_consent(p, text, w, h);
         self.draw_crash_prompt(p, text, w, h);
@@ -4662,6 +4694,9 @@ impl App {
             return Some(false);
         }
         if self.links_key(key, mods, window) {
+            return Some(false);
+        }
+        if self.journal_key(key, window) {
             return Some(false);
         }
         if self.nearby_net.incoming.is_some() {
@@ -5057,6 +5092,9 @@ impl App {
         if self.storage_dlg.is_some() {
             return true;
         }
+        if self.journal_dlg.is_some() {
+            return true;
+        }
         if self.links_text(s) {
             return true;
         }
@@ -5178,6 +5216,9 @@ impl App {
             return true;
         }
         if self.links_click(x, y, w, h, window) {
+            return true;
+        }
+        if self.journal_click(x, y, w, h, window) {
             return true;
         }
         if self.nearby_net.incoming.is_some() {

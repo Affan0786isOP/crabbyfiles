@@ -360,7 +360,7 @@ impl App {
                 OpEvent::Finished { id, kind, outcome } => {
                     let summary = summarize_outcome(&outcome, kind);
                     for action in outcome.undo {
-                        self.undo_stack.push(action);
+                        self.push_undo(action);
                     }
                     if let Some(job) = self.ops.jobs.iter_mut().find(|j| j.id == id) {
                         job.finished = Some(summary.clone());

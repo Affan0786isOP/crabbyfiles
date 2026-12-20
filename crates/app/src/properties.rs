@@ -1350,7 +1350,7 @@ impl App {
                 Ok(new_path) => {
                     self.library.rename_path(&old, &new_path);
                     self.save_library();
-                    self.undo_stack.push(ops::UndoAction::Rename {
+                    self.push_undo(ops::UndoAction::Rename {
                         from: old,
                         to: new_path.clone(),
                     });
@@ -1577,7 +1577,7 @@ impl App {
             }
         }
         if let Some(action) = chmod_undo {
-            self.undo_stack.push(action);
+            self.push_undo(action);
         }
         if let Some(dlg) = &mut self.properties {
             dlg.status = if notes.is_empty() {

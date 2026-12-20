@@ -3906,6 +3906,101 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             }
             app.tab().status.clear();
         }
+        "operation-journal" => {
+            // Journal browser over seeded transactions: committed
+            // rename batch + transfer + trash, one interrupted
+            // batch awaiting recovery (accent state + verdicts).
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-journal-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join("Documents"));
+            let _ = std::fs::write(dir.join("Documents/report-2026.pdf"), vec![3u8; 4096]);
+            let _ = std::fs::write(dir.join("Documents/budget-2026.xlsx"), vec![4u8; 2048]);
+            let _ = std::fs::write(dir.join("harbour.jpg"), vec![5u8; 8192]);
+            // Interrupted batch state: first rename landed,
+            // second never ran.
+            let _ = std::fs::write(dir.join("notes-2026.txt"), b"notes");
+            let _ = std::fs::write(dir.join("todo.txt"), b"todo");
+            app.navigate(dir.clone());
+            app.wait_for_load(Duration::from_secs(5));
+            app.journal =
+                crate::journal_depth::JournalService::at(dir.join("operation-journal.txt"));
+            use crabby_core::opjournal::{JournalStep, JournalStepKind, TransactionState};
+            let now = 1_797_728_400;
+            let _ = app.journal.journal.record_committed_steps(
+                "Batch rename 2 items",
+                vec![
+                    JournalStep::done(JournalStepKind::Rename {
+                        from: dir.join("Documents/report.pdf"),
+                        to: dir.join("Documents/report-2026.pdf"),
+                    }),
+                    JournalStep::done(JournalStepKind::Rename {
+                        from: dir.join("Documents/budget.xlsx"),
+                        to: dir.join("Documents/budget-2026.xlsx"),
+                    }),
+                ],
+                now - 3600,
+            );
+            let _ = app.journal.journal.record_committed_steps(
+                "Copy harbour.jpg to Pictures",
+                vec![JournalStep::done(JournalStepKind::Copy {
+                    from: dir.join("harbour.jpg"),
+                    to: dir.join("Pictures/harbour.jpg"),
+                })],
+                now - 1800,
+            );
+            let _ = app.journal.journal.record_committed_steps(
+                "Move invoice.pdf to Documents",
+                vec![JournalStep::done(JournalStepKind::Move {
+                    from: dir.join("invoice.pdf"),
+                    to: dir.join("Documents/invoice.pdf"),
+                })],
+                now - 1500,
+            );
+            let _ = app.journal.journal.record_committed_steps(
+                "Duplicate cleanup 2 items",
+                vec![
+                    JournalStep::done(JournalStepKind::Trash {
+                        original: dir.join("Copies/report.pdf"),
+                        trashed: dir.join(".trash/report.pdf"),
+                    }),
+                    JournalStep::done(JournalStepKind::Trash {
+                        original: dir.join("Copies/photo.jpg"),
+                        trashed: dir.join(".trash/photo.jpg"),
+                    }),
+                ],
+                now - 1200,
+            );
+            let _ = app.journal.journal.record_committed_steps(
+                "Create folder Documents",
+                vec![JournalStep::done(JournalStepKind::CreateDir {
+                    path: dir.join("Documents"),
+                })],
+                now - 900,
+            );
+            if let Ok(id) = app.journal.journal.begin(
+                "Batch rename 2 items",
+                vec![
+                    JournalStep::done(JournalStepKind::Rename {
+                        from: dir.join("notes.txt"),
+                        to: dir.join("notes-2026.txt"),
+                    }),
+                    JournalStep::new(JournalStepKind::Rename {
+                        from: dir.join("todo.txt"),
+                        to: dir.join("todo-2026.txt"),
+                    }),
+                ],
+                now - 600,
+            ) {
+                let _ = app
+                    .journal
+                    .journal
+                    .transition(id, TransactionState::InProgress);
+            }
+            app.journal.save();
+            app.open_journal();
+            app.tab().status.clear();
+        }
         "duplicate-finder" => {
             // Duplicate finder with confirmed groups + detection
             // plan header.

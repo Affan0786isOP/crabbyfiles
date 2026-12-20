@@ -1950,3 +1950,29 @@ credential-named links/targets excluded and counted).
 Remaining Explorer debt is real-hardware / real-OS proof only
 (TESTING_BACKLOG), plus `opjournal` recovery UI (journal is
 written by batch operations; no journal browser surface yet).
+
+## Closed 2026-12-19 (Explorer operation journal, chief lane next12)
+
+The `opjournal` model is wired end to end: persistent journal
+loaded at startup with recovery decode (torn tail counted,
+unreadable file disables recording, never overwritten), pruned
+to 200 (interrupted transactions exempt), saved atomically.
+All undoable GUI actions journal through one `push_undo`
+funnel (ops-queue copy/move/trash, renames, organize and
+name-audit batches); duplicate-cleanup trash and new-folder
+creation journal directly. Batch rename executes through the
+explicit-mapping planner with a write-ahead transaction
+(persisted before the first rename; failed write-ahead aborts
+untouched), step states, and one undo step. Journal
+browser/recovery dialog (filters, step detail with live
+verdicts, two-step rollback/roll-forward with manual-review
+ambiguity, journal undo/redo, prune, reload, copy report);
+startup status surfaces interrupted transactions, recovery
+never automatic; Ctrl+Z/Y fall through to the journal after
+restart and in-memory undo/redo keep journal state in step.
+Agent `files.journal_status` read-only (catalog measured 729;
+paths/labels never disclosed, credential-named transactions
+excluded and counted). Honest non-coverage: chmod (no journal
+step kind), OS Recycle Bin/Trash deletes, and sync-apply
+(counts-only report) are not journaled. Remaining Explorer
+debt is real-hardware / real-OS proof only (TESTING_BACKLOG).

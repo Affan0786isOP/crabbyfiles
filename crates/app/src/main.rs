@@ -137,6 +137,7 @@ mod i18n_dialogs;
 mod i18n_extra;
 mod icons;
 mod index_ui;
+mod journal_depth;
 mod migration;
 mod nearby_net;
 mod network;
@@ -164,6 +165,7 @@ use explorer_depth::CrumbOverflow;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use folder_tools::OrganizeDlg;
 use index_ui::IndexDlg;
+use journal_depth::{JournalDlg, JournalService};
 use migration::WizardDlg;
 use nearby_net::NearbyNet;
 use network::NetworkState;
@@ -940,6 +942,10 @@ struct App {
     organize: Option<OrganizeDlg>,
     storage_dlg: Option<StorageDlg>,
     links_dlg: Option<LinksDlg>,
+    /// Persistent operation journal (core opjournal): loaded at
+    /// startup, written on every journaled mutation.
+    journal: JournalService,
+    journal_dlg: Option<JournalDlg>,
     /// Last known window width (for RTL sidebar geometry in
     /// helpers that don't receive `w`).
     win_w: f32,
@@ -1156,6 +1162,8 @@ impl App {
             organize: None,
             storage_dlg: None,
             links_dlg: None,
+            journal: JournalService::load(),
+            journal_dlg: None,
             win_w: 1180.0,
             composition: None,
             candidates: None,
@@ -1197,6 +1205,19 @@ impl App {
             .is_some_and(|v| matches!(v, "0" | "false" | "no" | "off"));
         if force || (!suppress && app.settings.first_run && !app.settings.wizard_done) {
             app.open_wizard();
+        }
+        // Interrupted journal transactions (crash mid-batch)
+        // surface immediately; recovery itself is explicit in
+        // the journal dialog, never automatic.
+        let recovery = app.journal.needs_recovery();
+        if recovery > 0 {
+            app.tab().status = i18n::tf(
+                "jrnl.recovery_notice",
+                &[("count", &i18n::fmt_int(recovery as i64))],
+            );
+        } else if let Some(error) = &app.journal.load_error {
+            let error = error.clone();
+            app.tab().status = i18n::tf("jrnl.load_failed", &[("error", &error)]);
         }
         app
     }
@@ -2080,10 +2101,22 @@ impl App {
     fn undo_op(&mut self) {
         match self.undo_stack.undo() {
             Ok(Some(action)) => {
+                self.journal_mark_undone(&action);
                 self.reload();
                 self.tab().status = i18n::tf("main.undid", &[("action", &describe_undo(&action))]);
             }
-            Ok(None) => self.tab().status = i18n::t("main.nothing_undo"),
+            // In-memory stack empty (e.g. after restart): the
+            // persistent journal still knows the last action.
+            Ok(None) => match self.journal_undo() {
+                Some(Ok(what)) => {
+                    self.reload();
+                    self.tab().status = i18n::tf("main.undid", &[("action", &what)]);
+                }
+                Some(Err(e)) => {
+                    self.tab().status = i18n::tf("main.undo_failed", &[("error", &e)])
+                }
+                None => self.tab().status = i18n::t("main.nothing_undo"),
+            },
             Err(e) => {
                 self.tab().status = i18n::tf("main.undo_failed", &[("error", &e.to_string())])
             }
@@ -2092,10 +2125,20 @@ impl App {
     fn redo_op(&mut self) {
         match self.undo_stack.redo() {
             Ok(Some(action)) => {
+                self.journal_mark_redone(&action);
                 self.reload();
                 self.tab().status = i18n::tf("main.redid", &[("action", &describe_undo(&action))]);
             }
-            Ok(None) => self.tab().status = i18n::t("main.nothing_redo"),
+            Ok(None) => match self.journal_redo() {
+                Some(Ok(what)) => {
+                    self.reload();
+                    self.tab().status = i18n::tf("main.redid", &[("action", &what)]);
+                }
+                Some(Err(e)) => {
+                    self.tab().status = i18n::tf("main.redo_failed", &[("error", &e)])
+                }
+                None => self.tab().status = i18n::t("main.nothing_redo"),
+            },
             Err(e) => {
                 self.tab().status = i18n::tf("main.redo_failed", &[("error", &e.to_string())])
             }
@@ -2115,6 +2158,14 @@ impl App {
         }
         match std::fs::create_dir(&candidate) {
             Ok(()) => {
+                self.journal_record(
+                    &format!("Create folder {}", candidate.display()),
+                    vec![crabby_core::opjournal::JournalStep::done(
+                        crabby_core::opjournal::JournalStepKind::CreateDir {
+                            path: candidate.clone(),
+                        },
+                    )],
+                );
                 self.reload();
                 self.tab().selected = HashSet::from([candidate.clone()]);
                 self.start_rename(candidate);
@@ -2143,7 +2194,7 @@ impl App {
                 Ok(new_path) => {
                     self.library.rename_path(&path, &new_path);
                     self.save_library();
-                    self.undo_stack.push(ops::UndoAction::Rename {
+                    self.push_undo(ops::UndoAction::Rename {
                         from: path,
                         to: new_path.clone(),
                     });
@@ -3668,6 +3719,7 @@ pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
         "migration" => MenuIcon::Migration,
         "arc-up" => MenuIcon::Up,
         "arc-close" => MenuIcon::Close,
+        "journal" => MenuIcon::List,
         _ => return None,
     })
 }
@@ -3925,6 +3977,7 @@ impl App {
                 item("organize", i18n::t("main.menu_auto_organize_this"), ""),
                 item("storage", i18n::t("menu.storage"), ""),
                 item("links", i18n::t("menu.links"), ""),
+                item("journal", i18n::t("menu.journal"), ""),
                 item("pin", i18n::t("main.menu_pin_this"), ""),
                 item("toggle-shelf", i18n::t("menu.shelf"), "Ctrl+Shift+D"),
                 item("nearby", i18n::t("menu.nearby"), ""),
@@ -4058,6 +4111,7 @@ impl App {
             "organize" => self.open_organize(),
             "storage" => self.open_storage(),
             "links" => self.open_links(),
+            "journal" => self.open_journal(),
             "migration" => self.open_wizard(),
             "add-shelf" => self.add_selected_to_shelf(),
             "toggle-shelf" => self.toggle_shelf(),
@@ -5490,6 +5544,9 @@ fn main() {
     }
     if std::env::var_os("CRABBY_LINKS").is_some() {
         app.open_links();
+    }
+    if std::env::var_os("CRABBY_JOURNAL").is_some() {
+        app.open_journal();
     }
     if std::env::var_os("CRABBY_DUPLICATES").is_some() {
         app.open_duplicates();

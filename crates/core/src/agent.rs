@@ -500,6 +500,14 @@ pub enum AgentRequest {
     /// is credential-named are excluded and counted, never
     /// named; nothing is repointed or removed.
     LinkScan { path: PathBuf, limit: Option<usize> },
+    /// Read-only status of an operation-journal file inside a
+    /// granted root (the file the Explorer journal dialog
+    /// manages, `crate::opjournal`). Counts and recent
+    /// transaction metadata only: recorded paths and labels are
+    /// never disclosed, and a transaction touching a
+    /// credential-named path is excluded from the list and
+    /// counted. Recovery/undo execution stays with the host/GUI.
+    JournalStatus { path: PathBuf, limit: Option<usize> },
     /// Move to the agent trash. Needs the trash grant. Undoable.
     Trash { path: PathBuf },
     /// Undo the most recent mutation by this agent.
@@ -540,6 +548,7 @@ impl AgentRequest {
             AgentRequest::SyncPlan { .. } => "sync_plan",
             AgentRequest::NameAudit { .. } => "name_audit",
             AgentRequest::LinkScan { .. } => "link_scan",
+            AgentRequest::JournalStatus { .. } => "journal_status",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
             AgentRequest::Redo => "redo",
@@ -572,6 +581,7 @@ impl AgentRequest {
                 | AgentRequest::SyncPlan { .. }
                 | AgentRequest::NameAudit { .. }
                 | AgentRequest::LinkScan { .. }
+                | AgentRequest::JournalStatus { .. }
                 | AgentRequest::BatchRenamePlan { .. }
         )
     }
@@ -597,6 +607,7 @@ impl AgentRequest {
             | AgentRequest::TrashStatus { path, .. }
             | AgentRequest::NameAudit { path, .. }
             | AgentRequest::LinkScan { path, .. }
+            | AgentRequest::JournalStatus { path, .. }
             | AgentRequest::Trash { path } => vec![path.clone()],
             AgentRequest::CompareFolders { left, right, .. }
             | AgentRequest::SyncPlan { left, right, .. } => {
@@ -694,6 +705,21 @@ pub struct AgentSavedSearch {
     pub name: String,
     pub query: String,
     pub root_count: usize,
+}
+
+/// One recent journal transaction as reported to the agent:
+/// identity/state/step tallies only. Labels and recorded paths
+/// stay host-side (a label can embed a path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentJournalTransaction {
+    pub id: u64,
+    pub created_unix: i64,
+    pub state: crate::opjournal::TransactionState,
+    pub steps: usize,
+    pub done_steps: usize,
+    pub failed_steps: usize,
+    /// `(kind label, count)` sorted by label; fixed vocabulary.
+    pub kinds: Vec<(&'static str, usize)>,
 }
 
 /// Typed result of a successful request.
@@ -976,6 +1002,20 @@ pub enum AgentResponse {
         excluded_entries: usize,
         truncated: bool,
     },
+    /// Outcome of `JournalStatus` (read-only, counts/metadata
+    /// only; `recent` is newest-first, capped at the limit).
+    JournalStatus {
+        path: PathBuf,
+        file_bytes: u64,
+        /// Torn/corrupt tail lines recovery decode dropped.
+        dropped_lines: usize,
+        summary: crate::opjournal::JournalSummary,
+        recent: Vec<AgentJournalTransaction>,
+        /// Transactions withheld from `recent` because a step
+        /// touches a credential-named path (counted, never named).
+        excluded_transactions: usize,
+        truncated: bool,
+    },
     Trashed {
         original: PathBuf,
         trashed: PathBuf,
@@ -1187,6 +1227,10 @@ enum Validated {
         path: PathBuf,
         limit: usize,
     },
+    JournalStatus {
+        path: PathBuf,
+        limit: usize,
+    },
     Trash {
         path: PathBuf,
     },
@@ -1384,6 +1428,13 @@ impl Validated {
             Validated::LinkScan { path, .. } => (
                 format!(
                     "Scan for broken or looping links under {} (read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
+            ),
+            Validated::JournalStatus { path, .. } => (
+                format!(
+                    "Report operation-journal status of {} (counts only, read-only)",
                     path.display()
                 ),
                 vec![path.clone()],
@@ -2933,6 +2984,24 @@ impl Agent {
                     limit: self.cap(*limit),
                 })
             }
+            AgentRequest::JournalStatus { path, limit } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_file() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a regular file: {}", path.display()),
+                    });
+                }
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::JournalStatus {
+                    path,
+                    limit: self.cap(*limit),
+                })
+            }
             AgentRequest::Trash { path } => {
                 if !self.policy.allow_trash {
                     return Err(AgentError::PermissionDenied {
@@ -3212,6 +3281,68 @@ impl Agent {
             total_problems,
             excluded_entries: excluded,
             truncated: report.truncated,
+        })
+    }
+
+    fn run_journal_status(&self, path: PathBuf, limit: usize) -> AgentResult<AgentResponse> {
+        let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let store = crate::opjournal::JournalStore::new(path.clone());
+        let (journal, dropped_lines) = store.load().map_err(|e| AgentError::InvalidInput {
+            reason: format!("not a readable operation journal: {e}"),
+        })?;
+        let summary = journal.summary();
+        let mut recent = Vec::new();
+        let mut excluded_transactions = 0usize;
+        let mut visible = 0usize;
+        for txn in journal.transactions.iter().rev() {
+            // A step touching a credential-named path withholds
+            // the whole transaction from the list: even its kind
+            // mix/timing is that file's activity record.
+            let sensitive = txn.steps.iter().any(|step| {
+                let (before, after) = step.kind.before_after();
+                [before, Some(after)].into_iter().flatten().any(|p| {
+                    p.components().any(|c| {
+                        crabby_agent_types::is_sensitive_file_name(&c.as_os_str().to_string_lossy())
+                    })
+                })
+            });
+            if sensitive {
+                excluded_transactions += 1;
+                continue;
+            }
+            visible += 1;
+            if recent.len() >= limit {
+                continue;
+            }
+            let mut kinds: std::collections::HashMap<&'static str, usize> =
+                std::collections::HashMap::new();
+            for step in &txn.steps {
+                *kinds.entry(step.kind.label()).or_default() += 1;
+            }
+            let mut kinds: Vec<(&'static str, usize)> = kinds.into_iter().collect();
+            kinds.sort_unstable();
+            recent.push(AgentJournalTransaction {
+                id: txn.id,
+                created_unix: txn.created_unix,
+                state: txn.state,
+                steps: txn.steps.len(),
+                done_steps: txn.done_steps(),
+                failed_steps: txn
+                    .steps
+                    .iter()
+                    .filter(|s| s.state == crate::opjournal::StepState::Failed)
+                    .count(),
+                kinds,
+            });
+        }
+        Ok(AgentResponse::JournalStatus {
+            path,
+            file_bytes,
+            dropped_lines,
+            summary,
+            truncated: visible > recent.len(),
+            recent,
+            excluded_transactions,
         })
     }
 
@@ -3599,6 +3730,7 @@ impl Agent {
             } => Ok(self.run_sync_plan(left, right, mode, hash, include_hidden, limit)?),
             Validated::NameAudit { path, limit } => Ok(self.run_name_audit(path, limit)),
             Validated::LinkScan { path, limit } => Ok(self.run_link_scan(path, limit)?),
+            Validated::JournalStatus { path, limit } => self.run_journal_status(path, limit),
             Validated::Trash { path } => {
                 let trashed = self.move_into_trash(&path)?;
                 self.push_record(Record::Trash {
@@ -7177,6 +7309,85 @@ mod tests {
         }
         // Nothing was repointed or removed.
         assert!(f.root.join("broken.txt").symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn journal_status_is_read_only_and_excludes_sensitive() {
+        let f = fixture("agent-journal-status");
+        let journal_file = f.root.join("operation-journal.txt");
+        let mut journal = crate::opjournal::Journal::new();
+        journal
+            .record_committed_renames(
+                "Rename /secret/label/path.txt",
+                &[(f.root.join("a.txt"), f.root.join("b.txt"))],
+                10,
+            )
+            .unwrap();
+        journal
+            .record_committed_renames(
+                "sensitive",
+                &[(f.root.join(".env"), f.root.join("env.bak"))],
+                11,
+            )
+            .unwrap();
+        let pending = journal
+            .begin(
+                "interrupted",
+                vec![crate::opjournal::JournalStep::new(
+                    crate::opjournal::JournalStepKind::Move {
+                        from: f.root.join("c.txt"),
+                        to: f.root.join("d.txt"),
+                    },
+                )],
+                12,
+            )
+            .unwrap();
+        journal
+            .transition(pending, crate::opjournal::TransactionState::InProgress)
+            .unwrap();
+        crate::opjournal::JournalStore::new(journal_file.clone())
+            .save(&journal)
+            .unwrap();
+        let before = fs::read(&journal_file).unwrap();
+        let mut agent = Agent::new("a", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        let request = AgentRequest::JournalStatus {
+            path: journal_file.clone(),
+            limit: Some(1),
+        };
+        assert!(!request.is_mutation());
+        let plan = agent.plan(&request).unwrap();
+        assert!(!plan.mutates && !plan.requires_confirmation);
+        match agent.execute(request).unwrap() {
+            AgentResponse::JournalStatus {
+                dropped_lines,
+                summary,
+                recent,
+                excluded_transactions,
+                truncated,
+                ..
+            } => {
+                assert_eq!(dropped_lines, 0);
+                assert_eq!(summary.transactions, 3);
+                assert_eq!(summary.committed, 2);
+                assert_eq!(summary.needs_recovery, 1);
+                assert_eq!(excluded_transactions, 1, ".env txn counted, never listed");
+                assert_eq!(recent.len(), 1, "limit caps the list");
+                assert_eq!(recent[0].id, pending, "newest first");
+                assert_eq!(recent[0].kinds, vec![("move", 1)]);
+                assert!(truncated);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(fs::read(&journal_file).unwrap(), before, "read-only");
+        // A non-journal file refuses instead of guessing.
+        let bogus = f.root.join("bogus.txt");
+        fs::write(&bogus, "hello\n").unwrap();
+        assert!(agent
+            .execute(AgentRequest::JournalStatus {
+                path: bogus,
+                limit: None,
+            })
+            .is_err());
     }
 
     #[test]

@@ -99,6 +99,23 @@ app, the testing still owed before the app can be called done.
 - [ ] Honest remaining limits written in the PR body and mirrored
       as unchecked boxes below
 
+## Explorer operation journal/recovery (2026-12-19, chief lane next12)
+- [ ] Real-crash proof: kill/power-loss mid batch-rename and
+      mid transfer on real Windows/macOS/Linux volumes, then
+      rollback and roll-forward from the journal dialog
+      (headless/unit evidence only so far)
+- [ ] Real-Windows/macOS proof: journal undo of trash/copy
+      against OS Recycle Bin/Trash locations, case-only and
+      cycle batch renames on case-insensitive volumes,
+      non-UTF8 names in journal paths on Windows (lossy by
+      design, manual-review surface)
+- [ ] Screen-reader proof: journal dialog rows, buttons, and
+      actions under AT-SPI/UIA/NSAccessibility (headless tree
+      only so far)
+- [ ] Large-journal proof: 200-transaction prune, 10k-step
+      batch write-ahead save latency, recovery probing over
+      network/unmounted paths (Unknown verdicts)
+
 ## Chief lane
 
 ### Explorer (chief)
@@ -1421,9 +1438,9 @@ app, the testing still owed before the app can be called done.
 ## Chief Leap-11 bundles + integration catalog wiring (2026-12-18, catalog 574 -> 612)
 - [ ] Explorer Leap-11 batch rename: batch-rename dialog
       Light/Dark/Glass screenshots (chain/cycle/collision rows,
-      blocked/unchanged states, staged temp steps) plus the
-      operation-journal recovery prompt (interrupted batch,
-      undo/redo states); real-input batch rename on a real
+      blocked/unchanged states, staged temp steps); operation-
+      journal dialog Light/Dark/Glass landed next12 (interrupted
+      batch + verdicts); real-input batch rename on a real
       folder incl. case-only rename on real Windows and macOS
       (case-insensitive volumes) and journal recovery with
       non-Unicode paths on real Windows/macOS

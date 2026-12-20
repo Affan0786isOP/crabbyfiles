@@ -830,6 +830,7 @@ impl App {
             || self.organize.is_some()
             || self.storage_dlg.is_some()
             || self.links_dlg.is_some()
+            || self.journal_dlg.is_some()
             || self.global.is_some()
             || self.tag_dlg.is_some()
             || self.batch.is_some()
@@ -1207,6 +1208,25 @@ impl App {
                 return true;
             }
             self.links_action(id, window);
+            return true;
+        }
+        if let Some(id) = action_id.strip_prefix("jrnl:") {
+            if self.journal_dlg.is_none() {
+                return false;
+            }
+            if let Some(index) = id
+                .strip_prefix("row:")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                if let Some(dlg) = &mut self.journal_dlg {
+                    if index < dlg.rows.len() {
+                        dlg.selected = index;
+                        dlg.detail_scroll = 0;
+                    }
+                }
+                return true;
+            }
+            self.journal_action(id, window);
             return true;
         }
         if let Some(id) = action_id.strip_prefix("trash:") {
@@ -2037,6 +2057,40 @@ impl App {
                         ..Default::default()
                     })
                     .children(lnk_children),
+            );
+        }
+        if let Some(dlg) = &self.journal_dlg {
+            let r = crate::migration::modal_rect(w, h);
+            let mut jrnl_children: Vec<A11yNode> = Vec::new();
+            for (vis, (index, label)) in self.journal_a11y_rows().into_iter().enumerate() {
+                jrnl_children.push(
+                    b.node(Role::ListItem, label, Self::jrnl_row_rect(w, h, vis))
+                        .action_id(format!("jrnl:row:{index}"))
+                        .state(A11yState {
+                            selected: index == dlg.selected,
+                            focused: index == dlg.selected,
+                            ..Default::default()
+                        }),
+                );
+            }
+            for id in crate::journal_depth::JRNL_BUTTONS {
+                jrnl_children.push(
+                    b.node(
+                        Role::Button,
+                        self.journal_button_label(id),
+                        self.jrnl_button_rect(w, h, id),
+                    )
+                    .action_id(format!("jrnl:{id}")),
+                );
+            }
+            children.push(
+                b.node(Role::Dialog, i18n::t("a11y.journal"), r)
+                    .value(dlg.status.clone())
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(jrnl_children),
             );
         }
         if let Some(dlg) = &self.properties {

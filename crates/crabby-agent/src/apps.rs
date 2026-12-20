@@ -222,6 +222,10 @@ impl FilesApp {
                 path: path("path")?,
                 limit: opt_u64(args, "limit").map(|n| n as usize),
             },
+            "journal_status" => AgentRequest::JournalStatus {
+                path: path("path")?,
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
             "copy" => AgentRequest::Copy {
                 src: path("src")?,
                 dest: path("dest")?,
@@ -1924,6 +1928,82 @@ fn response_json(r: &AgentResponse) -> Json {
                 Json::s("read-only scan; nothing repointed or removed, credential-named links and targets excluded and counted, never named"),
             ),
         ]),
+        AgentResponse::JournalStatus {
+            path,
+            file_bytes,
+            dropped_lines,
+            summary,
+            recent,
+            excluded_transactions,
+            truncated,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("file_bytes", Json::Num(*file_bytes as f64)),
+            ("dropped_lines", Json::Num(*dropped_lines as f64)),
+            (
+                "summary",
+                Json::obj(vec![
+                    ("transactions", Json::Num(summary.transactions as f64)),
+                    ("steps", Json::Num(summary.steps as f64)),
+                    ("planned", Json::Num(summary.planned as f64)),
+                    ("in_progress", Json::Num(summary.in_progress as f64)),
+                    ("committed", Json::Num(summary.committed as f64)),
+                    (
+                        "partially_applied",
+                        Json::Num(summary.partially_applied as f64),
+                    ),
+                    ("undone", Json::Num(summary.undone as f64)),
+                    ("redone", Json::Num(summary.redone as f64)),
+                    ("aborted", Json::Num(summary.aborted as f64)),
+                    ("needs_recovery", Json::Num(summary.needs_recovery as f64)),
+                    ("failed_steps", Json::Num(summary.failed_steps as f64)),
+                    ("undoable", Json::Bool(summary.undoable)),
+                    ("redoable", Json::Bool(summary.redoable)),
+                    ("latest_id", Json::Num(summary.latest_id as f64)),
+                ]),
+            ),
+            (
+                "recent",
+                Json::Arr(
+                    recent
+                        .iter()
+                        .map(|txn| {
+                            Json::obj(vec![
+                                ("id", Json::Num(txn.id as f64)),
+                                ("created_unix", Json::Num(txn.created_unix as f64)),
+                                ("state", Json::s(txn.state.label())),
+                                ("steps", Json::Num(txn.steps as f64)),
+                                ("done_steps", Json::Num(txn.done_steps as f64)),
+                                ("failed_steps", Json::Num(txn.failed_steps as f64)),
+                                (
+                                    "kinds",
+                                    Json::Arr(
+                                        txn.kinds
+                                            .iter()
+                                            .map(|(kind, count)| {
+                                                Json::obj(vec![
+                                                    ("kind", Json::s(*kind)),
+                                                    ("count", Json::Num(*count as f64)),
+                                                ])
+                                            })
+                                            .collect(),
+                                    ),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "excluded_transactions",
+                Json::Num(*excluded_transactions as f64),
+            ),
+            ("truncated", Json::Bool(*truncated)),
+            (
+                "note",
+                Json::s("read-only journal status; recorded paths and labels never disclosed, credential-named transactions excluded and counted, recovery/undo execution stays with the host/GUI"),
+            ),
+        ]),
         AgentResponse::Trashed { original, trashed } => Json::obj(vec![
             ("original", Json::s(original.to_string_lossy())),
             ("trashed", Json::s(trashed.to_string_lossy())),
@@ -2204,6 +2284,14 @@ impl SemanticApp for FilesApp {
                 "files",
                 "link_scan",
                 "Scan a folder tree for broken or looping symbolic links (stored/final targets, chain hops); read-only, nothing repointed or removed, credential-named links and targets excluded and counted, never named",
+                false,
+                false,
+                p(&[("path", "string", true), ("limit", "integer", false)]),
+            ),
+            desc(
+                "files",
+                "journal_status",
+                "Report operation-journal status (transaction/state counts, recovery need, recent transaction metadata); read-only, recorded paths and labels never disclosed, credential-named transactions excluded and counted",
                 false,
                 false,
                 p(&[("path", "string", true), ("limit", "integer", false)]),
@@ -6009,5 +6097,5 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 728; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union + 2 Explorer index/saved-search reads = 693 + 4 Explorer properties/preview/trash-status/drop-plan reads = 697 expected, but measured 724: the 693 pin was already stale by 27 verbs landed in the base tree, pin corrected to the measured count) + 3 Explorer compare/sync-plan/name-audit reads = 727 + 1 Explorer link-scan read = 728
+    const CATALOG_PIN: usize = 729; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union + 2 Explorer index/saved-search reads = 693 + 4 Explorer properties/preview/trash-status/drop-plan reads = 697 expected, but measured 724: the 693 pin was already stale by 27 verbs landed in the base tree, pin corrected to the measured count) + 3 Explorer compare/sync-plan/name-audit reads = 727 + 1 Explorer link-scan read = 728 + 1 Explorer journal-status read = 729
 }

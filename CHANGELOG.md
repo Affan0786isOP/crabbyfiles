@@ -7,6 +7,46 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Explorer depth: operation journal + recovery (2026-12-19)
+- **Persistent operation journal**: the core `opjournal`
+  model is now wired end to end. The journal loads at startup
+  (recovery decode: torn tail dropped and counted, unreadable
+  file disables recording and is left untouched), is pruned to
+  the newest 200 transactions (interrupted ones never pruned),
+  and is saved atomically on every change. Every undoable GUI
+  action journals as a committed transaction through one
+  funnel: ops-queue copy/move/trash, inline/properties
+  renames, organize and name-audit rename batches;
+  duplicate-cleanup trash (per-file outcomes) and new-folder
+  creation journal directly. Chmod (no journal step kind), OS
+  Recycle Bin/Trash deletes, and sync-apply (counts-only
+  report) are not journaled rather than journaled dishonestly.
+- **Batch rename on the journal planner**: execution now runs
+  the explicit-mapping planner (chains/cycles ordered, temp
+  staging, no-overwrite) with a write-ahead transaction
+  persisted before the first rename, then Committed /
+  PartiallyApplied / Aborted with step states and the failure
+  recorded; a failed write-ahead aborts before touching disk.
+  The batch is one undo step.
+- **Journal browser/recovery dialog** (menu/palette):
+  All / Needs-recovery / Undoable filters, transaction rows
+  with state/date/step tallies, step detail with live
+  applied/not-applied/manual-review verdicts for interrupted
+  transactions, two-step-confirmed rollback and roll-forward
+  (ambiguous steps never guessed, copy/create undo goes to
+  trash), journal undo/redo, prune, reload, copyable report,
+  Enter opens the step location. Startup surfaces interrupted
+  transactions in the status bar; recovery is never automatic.
+  Ctrl+Z/Ctrl+Y fall through to the journal when the in-memory
+  stack is empty, so undo survives restart, and in-memory
+  undo/redo keep the matching journal transaction in step.
+- **Agent**: read-only `files.journal_status` (catalog
+  728 -> 729, measured pin); counts and recent transaction
+  metadata only, recorded paths/labels never disclosed,
+  credential-named transactions excluded and counted. 59 new
+  i18n keys x 7 languages; a11y rows/buttons/actions for the
+  journal dialog.
+
 ### Explorer depth: storage/links/organize/duplicates (2026-12-19)
 - **Storage analyzer dialog** (menu/palette): worker
   `scan_storage_with` with cancel/progress replacing the

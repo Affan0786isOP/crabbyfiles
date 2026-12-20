@@ -202,7 +202,7 @@ pub mod zstd;
 
 pub use agent::{
     validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentDuplicateGroup,
-    AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentPlan, AgentPolicy, AgentRequest,
+    AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentJournalTransaction, AgentPlan, AgentPolicy, AgentRequest,
     AgentResponse, AgentResult, AgentSavedSearch, AgentStorageFile, AuditEntry, AuditOutcome,
     RootGrant,
 };
@@ -294,11 +294,11 @@ pub use ntfs_acl::{
 };
 pub use opjournal::{
     assess_step, decode_journal, decode_journal_recover, encode_journal, execute_batch_rename_plan,
-    execute_recovery_actions, execute_redo, execute_undo, plan_batch_renames,
+    execute_recovery, execute_recovery_actions, execute_redo, execute_undo, plan_batch_renames,
     plan_batch_renames_fs, plan_recovery, plan_redo, plan_undo, probe_existence,
     requests_from_spec, BatchExecutionReport, BatchRenameOptions, BatchRenamePlan,
     BatchRenameSummary, CaseMode, CollisionPolicy, ExecutionStep, Existence, Journal, JournalError,
-    JournalStep, JournalStepKind, JournalStore, JournalTransaction, PlanError, PlannedRename,
+    JournalStep, JournalStepKind, JournalStore, JournalSummary, JournalTransaction, PlanError, PlannedRename,
     RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport, RenameIssue, RenameRequest,
     StepAssessment, StepKind, StepState, StepVerdict, TransactionState, UndoPlan,
     MAX_BATCH_RENAMES, MAX_JOURNAL_BYTES, MAX_JOURNAL_STEPS, MAX_JOURNAL_TRANSACTIONS,
