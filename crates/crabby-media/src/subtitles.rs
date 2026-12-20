@@ -855,20 +855,46 @@ fn parse_ass(text: &str) -> (Vec<Cue>, bool, usize) {
             continue;
         }
         if !in_events {
+            // A Dialogue outside [Events] is a cue we cannot
+            // place; dropping it must not read as a complete
+            // (or empty) sheet.
+            if strip_prefix_ci(line, "dialogue:").is_some() {
+                truncated = true;
+            }
             continue;
         }
         if let Some(rest) = strip_prefix_ci(line, "format:") {
-            fields = rest
+            let declared: Vec<String> = rest
                 .split(',')
-                .take(MAX_ASS_FIELDS)
                 .map(|f| f.trim().to_ascii_lowercase())
                 .collect();
+            // Past the field cap, or with a duplicated field,
+            // the split of every Dialogue line is ambiguous:
+            // signal it instead of silently first-wins.
+            if declared.len() > MAX_ASS_FIELDS
+                || declared
+                    .iter()
+                    .enumerate()
+                    .any(|(i, f)| declared[..i].contains(f))
+            {
+                truncated = true;
+            }
+            fields = declared.into_iter().take(MAX_ASS_FIELDS).collect();
             if fields.is_empty() {
                 fields.push("text".to_string());
             }
             continue;
         }
         let Some(rest) = strip_prefix_ci(line, "dialogue:") else {
+            // Comment lines (and ';' comments) are not cues;
+            // anything else in [Events] is a dropped line,
+            // signalled rather than silently complete.
+            if !line.is_empty()
+                && !line.starts_with(';')
+                && strip_prefix_ci(line, "comment:").is_none()
+            {
+                truncated = true;
+            }
             continue;
         };
         // Split into at most fields.len() parts; Text (wherever
@@ -1052,13 +1078,8 @@ impl SubtitleSelection {
         }
         // Rank: language tier first, then HI preference,
         // then non-forced, then original order.
-        let rank = |t: &SubtitleTrack| {
-            (
-                !matches_pref(t),
-                prefer_hi && !t.hearing_impaired,
-                t.forced,
-            )
-        };
+        let rank =
+            |t: &SubtitleTrack| (!matches_pref(t), prefer_hi && !t.hearing_impaired, t.forced);
         let pick = tracks
             .iter()
             .enumerate()
@@ -1861,5 +1882,42 @@ mod proof8_tests {
             dropped_cues: 0,
         };
         assert_eq!(sheet.cue_at(50.0).map(|c| c.text.as_str()), Some("long"));
+    }
+
+    #[test]
+    fn proof12_ass_dropped_lines_are_signalled() {
+        // Dialogue outside [Events] and unknown lines inside
+        // it were dropped with truncated=false: the sheet
+        // read as complete (or empty) while cues were lost.
+        let sheet = CueSheet::parse(
+            SubtitleFormat::Ass,
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Lost\n",
+        );
+        assert!(sheet.cues.is_empty());
+        assert!(sheet.truncated, "dialogue outside [Events] lost silently");
+        let sheet = CueSheet::parse(
+            SubtitleFormat::Ass,
+            "[Events]\nFormat: Layer, Start, End, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Kept\n\
+             Comment: 0,0:00:03.00,0:00:04.00,note\n\
+             ; a comment\n\
+             Dialog: 0,0:00:05.00,0:00:06.00,Typo line\n",
+        );
+        assert_eq!(sheet.cues.len(), 1, "{:?}", sheet.cues);
+        assert!(sheet.truncated, "unknown [Events] line lost silently");
+        // A Format declaring more fields than the cap (or a
+        // duplicated field) misaligns every Dialogue split;
+        // that ambiguity must be signalled, not first-wins.
+        let many = format!(
+            "[Events]\nFormat: {}\nDialogue: 0,0:00:01.00,0:00:02.00,Kept\n",
+            (0..40)
+                .map(|i| format!("F{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert!(CueSheet::parse(SubtitleFormat::Ass, &many).truncated);
+        let dup = "[Events]\nFormat: Layer, Start, Start, End, Text\n\
+                   Dialogue: 0,0:00:01.00,0:00:09.00,0:00:02.00,Kept\n";
+        assert!(CueSheet::parse(SubtitleFormat::Ass, dup).truncated);
     }
 }

@@ -635,6 +635,43 @@ def test_checker(rows, tmp):
     proc = dep_on_fixture()
     check(proc.returncode == 1 and "Traceback" not in proc.stderr,
           "dependency parity lists lockfile type confusion cleanly")
+    # A commented-out allowlist entry is not in the CI python
+    # set, however exactly it is spelled: counting it would
+    # report parity while CI rejects the crate. Junk tokens
+    # inside the block and a duplicated audit headline (a
+    # correct example masking a wrong real headline) likewise.
+    for rel in ("Cargo.lock", "crates/tls-rustls/Cargo.lock",
+                ".github/workflows/ci.yml", "docs/DEPENDENCY_AUDIT.md"):
+        dest = dep_fixture / rel
+        shutil.copy(ROOT / rel, dest)
+    ci_yml.write_text(ci_yml.read_text().replace(
+        '              ("aead", "0.6.1"),\n',
+        '              # ("aead", "0.6.1"),\n', 1))
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "aead" in proc.stdout,
+          "dependency parity fails on commented-out allowlist entry")
+    shutil.copy(ROOT / ".github/workflows/ci.yml", ci_yml)
+    ci_yml.write_text(ci_yml.read_text().replace(
+        '              ("aead", "0.6.1"),\n',
+        '              ("aead", "0.6.1"), GARBAGE\n', 1))
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "malformed" in proc.stdout
+          and "Traceback" not in proc.stderr,
+          "dependency parity fails on junk token in allow block")
+    shutil.copy(ROOT / ".github/workflows/ci.yml", ci_yml)
+    audit_doc = dep_fixture / "docs/DEPENDENCY_AUDIT.md"
+    audit_lines = audit_doc.read_text().splitlines()
+    headline_at = next(
+        i for i, line in enumerate(audit_lines)
+        if "external crates** in `Cargo.lock`" in line)
+    # The headline wraps two lines; append it whole so the
+    # duplicate really is a second headline match.
+    audit_doc.write_text(audit_doc.read_text() + "\n"
+                         + audit_lines[headline_at] + " "
+                         + audit_lines[headline_at + 1].strip() + "\n")
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "headline" in proc.stdout,
+          "dependency parity fails on duplicated audit headline")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
     # Distro validator reads are bounded regular-file reads: a fifo

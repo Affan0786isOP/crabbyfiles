@@ -140,6 +140,13 @@ pub struct FormField {
     pub alignment: u8,
     /// Widget rectangles with zero-based page, when resolvable.
     pub widgets: Vec<(usize, PageRect)>,
+    /// Widget annotations whose geometry could not be
+    /// resolved honestly: missing/non-numeric `/Rect`, no
+    /// page `/Annots` entry, or past the per-field cap.
+    /// They are counted here, never given fabricated
+    /// geometry in `widgets`; write-back refuses a field
+    /// whose widget `/Rect` is missing or non-numeric.
+    pub unresolved_widgets: usize,
 }
 
 impl FormField {
@@ -1236,8 +1243,7 @@ pub fn parse_form(data: &[u8]) -> Result<Form> {
             dict_value(&acro, "DA")
                 .and_then(parse_pdf_string)
                 .as_deref(),
-            dict_value(&acro, "Q")
-                .and_then(|v| v.split_whitespace().next()?.parse().ok()),
+            dict_value(&acro, "Q").and_then(|v| v.split_whitespace().next()?.parse().ok()),
             0,
             &mut visited,
             objects,
@@ -1252,6 +1258,91 @@ pub fn parse_form(data: &[u8]) -> Result<Form> {
         });
     }
     Ok(form)
+}
+
+/// One strict PDF number token (ISO 32000 §7.3.3: optional
+/// sign, digits, optional fraction — no exponent). Rust's
+/// float parser also accepts `NaN`/`inf`/`1e2`, which are
+/// not PDF numbers and must not become geometry. Finite,
+/// page-space-bounded magnitudes only.
+fn parse_pdf_number(token: &str) -> Option<f32> {
+    let digits = token.strip_prefix(['+', '-']).unwrap_or(token);
+    let (int, frac) = match digits.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (digits, None),
+    };
+    if int.is_empty() && frac.is_none_or(|f| f.is_empty()) {
+        return None;
+    }
+    if !int.bytes().all(|b| b.is_ascii_digit())
+        || frac.is_some_and(|f| !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let value: f32 = token.parse().ok()?;
+    (value.is_finite() && value.abs() <= 100_000.0).then_some(value)
+}
+
+/// A widget `/Rect` value: exactly four PDF numbers in an
+/// array, or an indirect reference to such an array;
+/// individual elements may be indirect number objects.
+/// Anything else — a non-numeric token, a missing/extra
+/// element, a name/string element, an unterminated array —
+/// is `None`, never a rectangle assembled from whichever
+/// tokens happened to parse.
+fn parse_rect_value(raw: &str, objects: &BTreeMap<u32, String>, depth: usize) -> Option<PageRect> {
+    if depth > 4 {
+        return None;
+    }
+    let raw = raw.trim();
+    // Indirect array object: `7 0 R` -> `[72 700 300 722]`.
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.len() == 3 && tokens[2] == "R" {
+        let num: u32 = tokens[0].parse().ok()?;
+        let _: u32 = tokens[1].parse().ok()?;
+        return parse_rect_value(objects.get(&num)?, objects, depth + 1);
+    }
+    let inner = raw.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.contains(['[', ']']) {
+        return None;
+    }
+    let tokens: Vec<&str> = inner.split_whitespace().collect();
+    let mut nums: Vec<f32> = Vec::with_capacity(4);
+    let mut i = 0;
+    while i < tokens.len() {
+        // Indirect element: `10 0 R` -> number object body.
+        if i + 2 < tokens.len()
+            && tokens[i + 2] == "R"
+            && tokens[i].bytes().all(|b| b.is_ascii_digit())
+            && tokens[i + 1].bytes().all(|b| b.is_ascii_digit())
+        {
+            let num: u32 = tokens[i].parse().ok()?;
+            let body = objects.get(&num)?;
+            nums.push(parse_pdf_number(body.trim())?);
+            i += 3;
+        } else {
+            nums.push(parse_pdf_number(tokens[i])?);
+            i += 1;
+        }
+        if nums.len() > 4 {
+            return None;
+        }
+    }
+    if nums.len() != 4 {
+        return None;
+    }
+    Some(PageRect::new(
+        nums[0].min(nums[2]),
+        nums[1].min(nums[3]),
+        (nums[2] - nums[0]).abs(),
+        (nums[3] - nums[1]).abs(),
+    ))
+}
+
+/// The honest widget rectangle of a widget/field dict, if
+/// its `/Rect` is present and strictly numeric.
+fn widget_rect(dict: &str, objects: &BTreeMap<u32, String>) -> Option<PageRect> {
+    parse_rect_value(dict_value(dict, "Rect")?, objects, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1318,6 +1409,8 @@ fn collect_field(
     // Kids with their own /T are sub-fields; kids without are
     // widget annotations of this field.
     let mut widgets: Vec<(usize, PageRect)> = Vec::new();
+    let mut unresolved_widgets = 0usize;
+    let mut widget_kids = 0usize;
     let mut subfields: Vec<u32> = Vec::new();
     for kid in &kids {
         match objects.get(kid) {
@@ -1327,50 +1420,34 @@ fn collect_field(
                 }
             }
             Some(kdict) => {
-                if let (Some(page), Some(rect)) = (
-                    widget_page.get(kid),
-                    dict_value(kdict, "Rect").and_then(|r| {
-                        let nums: Vec<f32> = r
-                            .trim_matches(['[', ']'])
-                            .split_whitespace()
-                            .filter_map(|n| n.parse().ok())
-                            .collect();
-                        (nums.len() == 4).then(|| {
-                            PageRect::new(
-                                nums[0].min(nums[2]),
-                                nums[1].min(nums[3]),
-                                (nums[2] - nums[0]).abs(),
-                                (nums[3] - nums[1]).abs(),
-                            )
-                        })
-                    }),
-                ) {
-                    if widgets.len() < MAX_WIDGETS_PER_FIELD {
+                widget_kids += 1;
+                match (widget_page.get(kid), widget_rect(kdict, objects)) {
+                    (Some(page), Some(rect)) if widgets.len() < MAX_WIDGETS_PER_FIELD => {
                         widgets.push((*page, rect));
                     }
+                    // Missing/non-numeric /Rect, no page, or
+                    // past the cap: counted, never fabricated.
+                    _ => unresolved_widgets += 1,
                 }
             }
-            None => {}
+            None => {
+                widget_kids += 1;
+                unresolved_widgets += 1;
+            }
         }
     }
     // This field itself may be its own widget (merged dict).
-    if widgets.is_empty() {
-        if let (Some(page), Some(rect_raw)) = (widget_page.get(&obj), dict_value(dict, "Rect")) {
-            let nums: Vec<f32> = rect_raw
-                .trim_matches(['[', ']'])
-                .split_whitespace()
-                .filter_map(|n| n.parse().ok())
-                .collect();
-            if nums.len() == 4 {
-                widgets.push((
-                    *page,
-                    PageRect::new(
-                        nums[0].min(nums[2]),
-                        nums[1].min(nums[3]),
-                        (nums[2] - nums[0]).abs(),
-                        (nums[3] - nums[1]).abs(),
-                    ),
-                ));
+    // Only when it has no widget kids: a field whose kids
+    // all failed to resolve must not fall through to its
+    // own (absent) /Rect and double-count.
+    if widget_kids == 0 {
+        let is_widget = dict_value(dict, "Subtype").is_some_and(|v| v.trim() == "/Widget")
+            || dict_value(dict, "Rect").is_some()
+            || widget_page.contains_key(&obj);
+        if is_widget {
+            match (widget_page.get(&obj), widget_rect(dict, objects)) {
+                (Some(page), Some(rect)) => widgets.push((*page, rect)),
+                _ => unresolved_widgets += 1,
             }
         }
     }
@@ -1423,8 +1500,13 @@ fn collect_field(
                 radio: flags & 32_768 != 0,
                 font_size: da.and_then(|d| parse_da(d).0),
                 text_color: da.and_then(|d| parse_da(d).1),
-                alignment: match q { Some(1) => 1, Some(2) => 2, _ => 0 },
+                alignment: match q {
+                    Some(1) => 1,
+                    Some(2) => 2,
+                    _ => 0,
+                },
                 widgets,
+                unresolved_widgets,
             });
         }
     }
@@ -1453,18 +1535,19 @@ fn collect_field(
 struct LocatedField {
     name: String,
     obj: u32,
-    /// (widget object, width, height, widget /DA override).
-    widgets: Vec<(u32, f32, f32, Option<String>)>,
+    /// (widget object, honest /Rect size, widget /DA
+    /// override). A `None` size is a widget whose /Rect is
+    /// missing or non-numeric: write-back refuses it rather
+    /// than regenerating an appearance at a fabricated size.
+    widgets: Vec<(u32, Option<(f32, f32)>, Option<String>)>,
     self_rect: Option<(f32, f32)>,
+    /// The field dict is itself a widget (or carries a
+    /// /Rect) but its /Rect did not resolve honestly.
+    self_rect_invalid: bool,
 }
 
-fn rect_size(dict: &str) -> Option<(f32, f32)> {
-    let nums: Vec<f32> = dict_value(dict, "Rect")?
-        .trim_matches(['[', ']'])
-        .split_whitespace()
-        .filter_map(|n| n.parse().ok())
-        .collect();
-    (nums.len() == 4).then(|| ((nums[2] - nums[0]).abs(), (nums[3] - nums[1]).abs()))
+fn rect_size(dict: &str, objects: &BTreeMap<u32, String>) -> Option<(f32, f32)> {
+    widget_rect(dict, objects).map(|r| (r.w, r.h))
 }
 
 fn locate_fields(
@@ -1499,19 +1582,29 @@ fn locate_fields(
             }
             Some(kdict) => {
                 if widgets.len() < MAX_WIDGETS_PER_FIELD {
-                    let (w, h) = rect_size(kdict).unwrap_or((0.0, 0.0));
                     let da = dict_value(kdict, "DA").and_then(parse_pdf_string);
-                    widgets.push((*kid, w, h, da));
+                    widgets.push((*kid, rect_size(kdict, objects), da));
                 }
             }
-            None => {}
+            // A widget kid that cannot be read at all is a
+            // widget with no honest geometry, not a field
+            // with no widget.
+            None => {
+                if widgets.len() < MAX_WIDGETS_PER_FIELD {
+                    widgets.push((*kid, None, None));
+                }
+            }
         }
     }
     if subfields.is_empty() && dict_value(dict, "FT").is_some() {
+        let self_rect = rect_size(dict, objects);
+        let self_is_widget = dict_value(dict, "Subtype").is_some_and(|v| v.trim() == "/Widget")
+            || dict_value(dict, "Rect").is_some();
         out.push(LocatedField {
             name: name.clone(),
             obj,
-            self_rect: rect_size(dict),
+            self_rect_invalid: widgets.is_empty() && self_is_widget && self_rect.is_none(),
+            self_rect,
             widgets,
         });
     }
@@ -1611,11 +1704,7 @@ fn parse_da(da: &str) -> (Option<f32>, Option<[f32; 3]>) {
                     num(tokens.get(i - 2)),
                     num(tokens.get(i - 1)),
                 ) {
-                    color = Some([
-                        r.clamp(0.0, 1.0),
-                        g.clamp(0.0, 1.0),
-                        b.clamp(0.0, 1.0),
-                    ]);
+                    color = Some([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]);
                 }
             }
             "g" if i >= 1 => {
@@ -1750,9 +1839,7 @@ fn widget_appearance(
                     // Past the cell cap, plain layout below
                     // shows more of the value than a comb
                     // truncated to the cap would.
-                    if let Some(cells) =
-                        field.max_len.filter(|&n| n > 0 && n <= 1024)
-                    {
+                    if let Some(cells) = field.max_len.filter(|&n| n > 0 && n <= 1024) {
                         let cell_w = w / cells as f32;
                         content.push_str("0.45 0.45 0.45 RG 0.5 w\n");
                         for i in 1..cells {
@@ -1774,8 +1861,7 @@ fn widget_appearance(
                             // (Helvetica average advance ~0.5em,
                             // the same approximation wrapping
                             // uses).
-                            let x = cell_w * i as f32
-                                + (cell_w - size * 0.5).max(0.0) / 2.0;
+                            let x = cell_w * i as f32 + (cell_w - size * 0.5).max(0.0) / 2.0;
                             content.push_str(&format!(
                                 "1 0 0 1 {} {} Tm {} Tj\n",
                                 crate::bake::fmt_num(x),
@@ -2037,24 +2123,49 @@ pub fn write_form_values(data: &[u8], form: &Form) -> Result<Vec<u8>> {
         // /AP+/AS on each kid; a merged field-widget carries
         // them itself.
         let mut self_entries = value_entry;
-        let targets: Vec<(u32, f32, f32, Option<String>)> =
-            if loc.widgets.is_empty() {
-                match loc.self_rect {
-                    Some((w, h)) => vec![(loc.obj, w, h, None)],
-                    None => Vec::new(),
-                }
-            } else {
-                loc.widgets.clone()
-            };
+        // Appearance geometry must be the document's own:
+        // a widget with a missing/non-numeric /Rect refuses
+        // the whole write instead of gaining a fabricated
+        // 1x1 appearance under a /NeedAppearances false.
+        let mut targets: Vec<(u32, f32, f32, Option<String>)> = Vec::new();
+        if loc.widgets.is_empty() {
+            if loc.self_rect_invalid {
+                return err(format!(
+                    "field {:?} widget /Rect is missing or non-numeric;                      refusing to fabricate appearance geometry",
+                    field.name
+                ));
+            }
+            if let Some((w, h)) = loc.self_rect {
+                targets.push((loc.obj, w, h, None));
+            }
+        } else {
+            for (target, size, da) in &loc.widgets {
+                let Some((w, h)) = size else {
+                    return err(format!(
+                        "field {:?} widget /Rect is missing or non-numeric;                          refusing to fabricate appearance geometry",
+                        field.name
+                    ));
+                };
+                targets.push((*target, *w, *h, da.clone()));
+            }
+        }
         for (target, w, h, widget_da) in targets {
             let ap_entry = if field.kind == FieldKind::Button {
                 let on_name = on_state.clone().unwrap_or_else(|| "Off".into());
                 let on_ap = next_obj;
                 next_obj += 1;
-                write_obj(&mut out, on_ap, &appearance_object(field, w, h, true, widget_da.as_deref()));
+                write_obj(
+                    &mut out,
+                    on_ap,
+                    &appearance_object(field, w, h, true, widget_da.as_deref()),
+                );
                 let off_ap = next_obj;
                 next_obj += 1;
-                write_obj(&mut out, off_ap, &appearance_object(field, w, h, false, widget_da.as_deref()));
+                write_obj(
+                    &mut out,
+                    off_ap,
+                    &appearance_object(field, w, h, false, widget_da.as_deref()),
+                );
                 // The on-state key must be the field's real
                 // on-state; when currently off we only know
                 // /Off, so key the checked appearance /Yes
@@ -2068,7 +2179,11 @@ pub fn write_form_values(data: &[u8], form: &Form) -> Result<Vec<u8>> {
             } else {
                 let ap = next_obj;
                 next_obj += 1;
-                write_obj(&mut out, ap, &appearance_object(field, w, h, false, widget_da.as_deref()));
+                write_obj(
+                    &mut out,
+                    ap,
+                    &appearance_object(field, w, h, false, widget_da.as_deref()),
+                );
                 format!("/AP << /N {ap} 0 R >>")
             };
             if target == loc.obj {
@@ -2188,7 +2303,6 @@ mod tests {
         ])
     }
 
-
     #[test]
     fn da_q_inheritance_comb_and_inline_acroform_writeback() {
         // AcroForm-level /DA + /Q defaults, a field overriding
@@ -2249,6 +2363,96 @@ mod tests {
     }
 
     #[test]
+    fn proof10_widget_rect_non_numeric_never_fabricates_geometry() {
+        // One field per Rect spelling. filter_map(parse) used
+        // to drop the non-numeric token and shift the rest
+        // into a fabricated rectangle; NaN/inf/exponent tokens
+        // parsed as floats. None of these may yield a widget.
+        let rects = [
+            "[72 /Foo 300 722 999]",
+            "[72 700 300 722 /Extra]",
+            "[72 700 300]",
+            "[72 700 300 722 5]",
+            "[NaN 700 300 722]",
+            "[72 700 inf 722]",
+            "[72 700 1e2 722]",
+            "[72 700 300 722",
+            "72 700 300 722",
+            "[(72) 700 300 722]",
+            "[72 700 300 999999999]",
+        ];
+        for rect in rects {
+            let pdf = make_pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>",
+                "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+                "<< /Fields [5 0 R] >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Annots [6 0 R] >>",
+                "<< /FT /Tx /T (f) /V (x) /Kids [6 0 R] >>",
+                &format!("<< /Type /Annot /Subtype /Widget /Rect {rect} /Parent 5 0 R >>"),
+            ]);
+            let form = parse_form(&pdf).unwrap();
+            let field = form.field("f").unwrap();
+            assert!(
+                field.widgets.is_empty(),
+                "Rect {rect} fabricated widget geometry {:?}",
+                field.widgets
+            );
+            assert_eq!(
+                field.unresolved_widgets, 1,
+                "Rect {rect} must be flagged unresolved"
+            );
+            // Write-back must refuse rather than regenerate a
+            // 1x1 appearance for geometry it does not have.
+            let err = write_form_values(&pdf, &form).unwrap_err();
+            assert!(
+                err.0.contains("Rect"),
+                "Rect {rect}: write-back refusal names Rect: {err}"
+            );
+        }
+        // Missing /Rect on a widget kid is the same refusal.
+        let pdf = make_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>",
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+            "<< /Fields [5 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Annots [6 0 R] >>",
+            "<< /FT /Tx /T (f) /V (x) /Kids [6 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /Parent 5 0 R >>",
+        ]);
+        let form = parse_form(&pdf).unwrap();
+        assert!(form.field("f").unwrap().widgets.is_empty());
+        assert_eq!(form.field("f").unwrap().unresolved_widgets, 1);
+        assert!(write_form_values(&pdf, &form).is_err());
+        // A legitimate indirect Rect (array object, and an
+        // indirect element) still resolves to real geometry.
+        let pdf = make_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>",
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+            "<< /Fields [5 0 R 8 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Annots [6 0 R 9 0 R] >>",
+            "<< /FT /Tx /T (f) /V (x) /Kids [6 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /Rect 7 0 R /Parent 5 0 R >>",
+            "[72 700 300 722]",
+            "<< /FT /Tx /T (g) /V (y) /Kids [9 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [72 660 300 10 0 R] \
+             /Parent 8 0 R >>",
+            "682",
+        ]);
+        let form = parse_form(&pdf).unwrap();
+        let f = form.field("f").unwrap();
+        assert_eq!(f.widgets.len(), 1, "indirect Rect array resolves");
+        assert_eq!(f.widgets[0].1.w, 228.0);
+        assert_eq!(f.widgets[0].1.h, 22.0);
+        let g = form.field("g").unwrap();
+        assert_eq!(g.widgets.len(), 1, "indirect Rect element resolves");
+        assert_eq!(g.widgets[0].1.h, 22.0);
+        assert_eq!(f.unresolved_widgets, 0);
+        assert_eq!(g.unresolved_widgets, 0);
+    }
+
+    #[test]
     fn parse_da_hostile_numbers_are_dropped() {
         assert_eq!(parse_da("/Helv 0 Tf 0 g"), (None, Some([0.0, 0.0, 0.0])));
         assert_eq!(
@@ -2289,6 +2493,7 @@ mod tests {
             text_color: None,
             alignment: 0,
             widgets: Vec::new(),
+            unresolved_widgets: 0,
         };
         let obj = appearance_object(&field, f32::INFINITY, 1.0e30, false, None);
         assert!(obj.contains("/BBox [0 0 1 10000]"), "{obj}");
@@ -2501,6 +2706,7 @@ mod tests {
             text_color: None,
             alignment: 0,
             widgets: Vec::new(),
+            unresolved_widgets: 0,
         });
         let e = write_form_values(&pdf, &form).unwrap_err();
         assert!(e.0.contains("ghost"), "{e}");
@@ -2570,6 +2776,7 @@ mod tests {
                 text_color: None,
                 alignment: 0,
                 widgets: Vec::new(),
+                unresolved_widgets: 0,
             }],
             has_xfa: false,
             need_appearances: false,
@@ -2634,6 +2841,7 @@ mod proof8_tests {
             text_color: None,
             alignment: 0,
             widgets: Vec::new(),
+            unresolved_widgets: 0,
         }
     }
 
@@ -2657,7 +2865,8 @@ mod proof8_tests {
     #[test]
     fn proof8_xfdf_pi_cdata_doctype_cannot_spoof_fields() {
         let mut form = form(&["note"]);
-        let xfdf = "<!DOCTYPE xfdf [ <!ENTITY x \"<field name='note'><value>evil</value></field>\"> ]>\n\
+        let xfdf =
+            "<!DOCTYPE xfdf [ <!ENTITY x \"<field name='note'><value>evil</value></field>\"> ]>\n\
                     <?pi <field name=\"note\"><value>evil</value></field> ?>\n\
                     <xfdf><fields>\
                     <![CDATA[<field name=\"note\"><value>evil</value></field>]]>\
@@ -2724,9 +2933,6 @@ mod proof8_tests {
                     </fields></xfdf>";
         let (applied, skipped) = form.import_xfdf(xfdf);
         assert_eq!(applied, 1, "skipped: {skipped:?}");
-        assert_eq!(
-            value(&form, "note"),
-            FieldValue::Text("a</value>b".into())
-        );
+        assert_eq!(value(&form, "note"), FieldValue::Text("a</value>b".into()));
     }
 }
