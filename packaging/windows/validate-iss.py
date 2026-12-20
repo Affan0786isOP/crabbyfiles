@@ -160,6 +160,40 @@ def unquote(value):
     return value
 
 
+def quote_problem(line):
+    """Why an entry line's double quotes break ISCC, or None.
+
+    Inno Setup has no backslash escape: a quote inside a quoted
+    value is written doubled (""Open with""), and \\" aborts
+    ISCC with "Mismatched or misplaced quotes" -- which broke
+    the Packaging workflow on main while this validator, whose
+    parser toggled on the stray quote and kept going, passed.
+    A backslash before a closing quote is a legitimate path
+    tail ("{app}\\"), so only \\" followed by value text is
+    the escape attempt. Unbalanced quotes (doubled pairs
+    excepted) are likewise an ISCC abort.
+    """
+    i = 0
+    while i < len(line):
+        if line[i:i + 2] == '\\"' and \
+                line[i + 2:i + 3] not in ("", ";", " ", "\t"):
+            return ('backslash-escaped quote; Inno doubles quotes '
+                    'inside a value (""...""), it does not '
+                    'backslash-escape them')
+        i += 1
+    in_quote, i = False, 0
+    while i < len(line):
+        if line[i] == '"':
+            if in_quote and line[i + 1:i + 2] == '"':
+                i += 2
+                continue
+            in_quote = not in_quote
+        i += 1
+    if in_quote:
+        return "unbalanced double quotes"
+    return None
+
+
 def parse_entry(line):
     """'Name: \"x\"; Flags: fixed' -> {'name': 'x', 'flags': 'fixed'}
 
@@ -227,6 +261,9 @@ class Validator:
                 continue
             if not stripped or stripped.startswith(";"):
                 continue
+            problem = quote_problem(stripped)
+            if problem:
+                self.err(f"line {lineno}: {problem}: {stripped!r}")
             if stripped.startswith(("#ifexist", "#ifndef",
                                      "#endif", "#error")):
                 # Inno preprocessor directives (stub-marker

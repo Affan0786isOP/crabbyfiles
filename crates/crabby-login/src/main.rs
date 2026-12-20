@@ -2343,6 +2343,12 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     if a.greetd && (a.demo || a.render.is_some()) {
         return Err("--greetd cannot be combined with --demo/--state/--render".into());
     }
+    if a.greetd && a.now.is_some() {
+        // A frozen clock would freeze family-gate evaluation,
+        // lockout timing, and power-confirm deadlines in the
+        // real greeter.
+        return Err("--now cannot be combined with --greetd".into());
+    }
     Ok(a)
 }
 
@@ -2888,5 +2894,22 @@ mod utf8_args_tests {
         use std::os::unix::ffi::OsStringExt;
         let bad = OsString::from_vec(vec![0xff, 0xfe]);
         assert!(utf8_args([OsString::from("ok"), bad].into_iter()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof5_args_tests {
+    use super::parse_args;
+    #[test]
+    fn proof5_greetd_refuses_frozen_clock() {
+        let args = vec![
+            "--greetd".to_string(),
+            "--now".to_string(),
+            "1000".to_string(),
+        ];
+        assert!(
+            parse_args(args).is_err(),
+            "frozen clock in real greeter mode"
+        );
     }
 }

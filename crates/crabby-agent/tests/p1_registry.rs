@@ -218,6 +218,11 @@ fn every_facade_action_registered_exactly_once() {
         "pdf.add_highlight",
         "backup.list_snapshots",
         "backup.history",
+        // Leap-26: backup facade methods omitted from its
+        // catalog, wired as extras like list_snapshots.
+        "backup.service_plan",
+        "backup.local_next_runs",
+        "backup.verify_signatures",
         // Browser Leap-4 reading list: adapter-held model, no
         // facade catalog verbs yet.
         "browser.list_reading_list",

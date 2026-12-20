@@ -195,6 +195,16 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
     if bytes[6] != 1 {
         return Err(ElfError::BadVersion); // EV_CURRENT
     }
+    // OSABI: SysV (0) or GNU (3) only -- a FreeBSD/standalone
+    // image expects a different syscall/ABI contract than this
+    // loader provides. ABI version and e_ident padding are
+    // zero for both, and e_flags must be 0 on x86-64.
+    if !matches!(bytes[7], 0 | 3) || bytes[8] != 0 || bytes[9..16].iter().any(|&b| b != 0) {
+        return Err(ElfError::BadVersion);
+    }
+    if rd32(bytes, 48) != 0 {
+        return Err(ElfError::BadVersion); // e_flags
+    }
     let e_type = rd16(bytes, 16);
     let is_dyn = match e_type {
         2 => false, // ET_EXEC
@@ -248,14 +258,46 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
     for i in 0..phnum as usize {
         let off = phoff as usize + i * phentsize as usize;
         let p_type = rd32(bytes, off);
-        match p_type {
-            pt::LOAD => {}
-            pt::DYNAMIC => return Err(ElfError::DynamicNotSupported),
-            pt::INTERP => return Err(ElfError::InterpNotSupported),
-            pt::TLS => return Err(ElfError::TlsNotSupported),
-            // NOTE/PHDR/GNU_* and unknown types carry no load
-            // semantics for us; ignoring them is the ELF contract.
-            _ => continue,
+        if p_type != pt::LOAD {
+            match p_type {
+                pt::DYNAMIC => return Err(ElfError::DynamicNotSupported),
+                pt::INTERP => return Err(ElfError::InterpNotSupported),
+                pt::TLS => return Err(ElfError::TlsNotSupported),
+                _ => {}
+            }
+            // Non-LOAD headers are not mapped, but the ones
+            // naming file bytes or stack semantics must not
+            // lie: a PT_PHDR disagreeing with the actual
+            // table, an executable-stack request our NX stack
+            // cannot honor, or a NOTE/EH_FRAME range outside
+            // the file are refused, not silently ignored.
+            let flags = rd32(bytes, off + 4);
+            let p_offset = rd64(bytes, off + 8);
+            let p_vaddr = rd64(bytes, off + 16);
+            let p_filesz = rd64(bytes, off + 32);
+            let p_memsz = rd64(bytes, off + 40);
+            if flags & !(pf::R | pf::W | pf::X) != 0 || p_filesz > p_memsz {
+                return Err(ElfError::UnknownFlags);
+            }
+            if p_type == pt::GNU_STACK && flags & pf::X != 0 {
+                return Err(ElfError::WriteExecute);
+            }
+            if p_filesz > 0
+                && p_offset
+                    .checked_add(p_filesz)
+                    .is_none_or(|end| end > bytes.len() as u64)
+            {
+                return Err(ElfError::SegmentOutOfBounds);
+            }
+            if p_type == pt::PHDR
+                && (p_offset != phoff
+                    || p_filesz != ph_bytes
+                    || p_memsz != ph_bytes
+                    || p_vaddr.checked_add(load_bias).is_none())
+            {
+                return Err(ElfError::ProgramHeadersOutOfBounds);
+            }
+            continue;
         }
         let flags = rd32(bytes, off + 4);
         let p_offset = rd64(bytes, off + 8);
@@ -397,6 +439,19 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
         if phoff >= seg.file_offset && ph_end <= seg.file_offset + seg.filesz {
             image.phdr_vaddr = seg.vaddr + (phoff - seg.file_offset);
             break;
+        }
+    }
+    // A PT_PHDR segment must name exactly that table at
+    // exactly that address (bias applied): AT_PHDR and the
+    // segment disagreeing sends self-relocating code to the
+    // wrong headers.
+    for i in 0..phnum as usize {
+        let off = phoff as usize + i * phentsize as usize;
+        if rd32(bytes, off) == pt::PHDR {
+            let claimed = rd64(bytes, off + 16).checked_add(load_bias);
+            if image.phdr_vaddr == 0 || claimed != Some(image.phdr_vaddr) {
+                return Err(ElfError::ProgramHeadersOutOfBounds);
+            }
         }
     }
     Ok(image)
@@ -850,6 +905,28 @@ mod tests {
         let s_off = buf.len() - (top - argv0) as usize;
         assert_eq!(&buf[s_off..s_off + 7], b"init-a\0");
     }
+    #[test]
+    fn proof7_osabi_padding_and_eflags_refused() {
+        // Foreign OSABI (FreeBSD=9), non-zero ABI version, dirty
+        // e_ident padding, and non-zero e_flags (must be 0 on
+        // x86-64) describe an image this loader does not run.
+        for (why, off, val) in [
+            ("osabi", 7usize, 9u8),
+            ("abiversion", 8, 1),
+            ("ident padding", 12, 1),
+        ] {
+            let mut b = make_elf();
+            b[off] = val;
+            assert!(parse(&b, 0).is_err(), "{why}");
+        }
+        let mut b = make_elf();
+        b[48..52].copy_from_slice(&1u32.to_le_bytes());
+        assert!(parse(&b, 0).is_err(), "e_flags");
+        // SysV (0) and GNU (3) remain accepted.
+        let mut b = make_elf();
+        b[7] = 3;
+        assert!(parse(&b, 0).is_ok(), "gnu osabi");
+    }
 }
 
 #[cfg(test)]
@@ -1122,5 +1199,42 @@ mod proof2_tests {
         // Stack buffer landing on the image page would overwrite it.
         let img = forged(&[seg], 0x400000, 0, 1);
         assert!(build_initial_stack(&mut buf, 0x401000, &img, b"init").is_err());
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_phdr_and_gnu_stack_and_nonload_ranges_walked() {
+        // PT_PHDR claiming a different table than the one
+        // AT_PHDR would name.
+        let mut elf = elf_with_second(0x401000, pf::R | pf::W);
+        elf[56..58].copy_from_slice(&3u16.to_le_bytes()); // phnum 3
+        let p = 64 + 2 * 56;
+        elf[p..p + 4].copy_from_slice(&pt::PHDR.to_le_bytes());
+        elf[p + 4..p + 8].copy_from_slice(&pf::R.to_le_bytes());
+        elf[p + 8..p + 16].copy_from_slice(&0x800u64.to_le_bytes()); // p_offset
+        elf[p + 16..p + 24].copy_from_slice(&0x400800u64.to_le_bytes()); // p_vaddr
+        elf[p + 32..p + 40].copy_from_slice(&(3 * 56u64).to_le_bytes());
+        elf[p + 40..p + 48].copy_from_slice(&(3 * 56u64).to_le_bytes());
+        assert!(parse(&elf, 0).is_err(), "inconsistent PT_PHDR");
+        // PT_GNU_STACK requesting an executable stack: our
+        // stack is always NX, so refuse rather than silently
+        // run with different semantics than the image asks.
+        let mut elf = elf_with_second(0x401000, pf::R | pf::W);
+        elf[56..58].copy_from_slice(&3u16.to_le_bytes());
+        let p = 64 + 2 * 56;
+        elf[p..p + 4].copy_from_slice(&pt::GNU_STACK.to_le_bytes());
+        elf[p + 4..p + 8].copy_from_slice(&(pf::R | pf::W | pf::X).to_le_bytes());
+        assert!(parse(&elf, 0).is_err(), "executable GNU_STACK");
+        // Non-LOAD segment whose file range is outside the
+        // image (NOTE/EH_FRAME the shell might later read).
+        let mut elf = elf_with_second(0x401000, pf::R | pf::W);
+        elf[56..58].copy_from_slice(&3u16.to_le_bytes());
+        let p = 64 + 2 * 56;
+        elf[p..p + 4].copy_from_slice(&pt::GNU_EH_FRAME.to_le_bytes());
+        elf[p + 4..p + 8].copy_from_slice(&pf::R.to_le_bytes());
+        elf[p + 8..p + 16].copy_from_slice(&0x9000u64.to_le_bytes());
+        elf[p + 16..p + 24].copy_from_slice(&0x400100u64.to_le_bytes());
+        elf[p + 32..p + 40].copy_from_slice(&0x100u64.to_le_bytes());
+        elf[p + 40..p + 48].copy_from_slice(&0x100u64.to_le_bytes());
+        assert!(parse(&elf, 0).is_err(), "EH_FRAME file range outside image");
     }
 }
