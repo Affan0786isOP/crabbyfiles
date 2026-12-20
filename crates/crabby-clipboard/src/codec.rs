@@ -1096,6 +1096,209 @@ mod tests {
         assert!(quoted_printable_encode(&big).is_err());
     }
 
+    /// Edge payloads every byte codec must round-trip:
+    /// multi-script Unicode, embedded line breaks and NULs,
+    /// every byte value, and a large body.
+    fn edge_payloads() -> Vec<Vec<u8>> {
+        vec![
+            Vec::new(),
+            b"\0".to_vec(),
+            b"\0\0\0\0\0".to_vec(),
+            "caf\u{e9} \u{65e5}\u{672c} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{1f980}"
+                .as_bytes()
+                .to_vec(),
+            b"line one\nline two\r\nthree\rfour\t\0end\n".to_vec(),
+            b"trailing space \ntrailing tab\t\n".to_vec(),
+            (0..=255u8).collect(),
+            (0..=255u8).rev().cycle().take(64 * 1024).collect(),
+        ]
+    }
+
+    #[test]
+    fn byte_codecs_roundtrip_edge_payloads() {
+        type Pair = (
+            &'static str,
+            fn(&[u8]) -> Result<String, String>,
+            fn(&str) -> Result<Vec<u8>, String>,
+        );
+        let codecs: [Pair; 4] = [
+            ("base32", base32_encode, base32_decode),
+            ("base32hex", base32hex_encode, base32hex_decode),
+            ("ascii85", ascii85_encode, ascii85_decode),
+            (
+                "quoted-printable",
+                quoted_printable_encode,
+                quoted_printable_decode,
+            ),
+        ];
+        for (name, encode, decode) in codecs {
+            for data in edge_payloads() {
+                let coded = encode(&data).unwrap_or_else(|e| panic!("{name} encode: {e}"));
+                let back = decode(&coded).unwrap_or_else(|e| panic!("{name} decode: {e}"));
+                // Quoted-printable is a text encoding: a bare
+                // LF comes back as CRLF (RFC 2045 line breaks),
+                // every other byte (a bare CR included) exactly.
+                let expected = if name == "quoted-printable" {
+                    crlf_normalised(&data)
+                } else {
+                    data.clone()
+                };
+                assert_eq!(back, expected, "{name} round-trip of {} bytes", data.len());
+            }
+        }
+        // base58 is quadratic, so its large case is smaller.
+        for data in edge_payloads().into_iter().filter(|d| d.len() <= 256) {
+            let back = base58_decode(&base58_encode(&data).unwrap()).unwrap();
+            assert_eq!(back, data, "base58 round-trip of {} bytes", data.len());
+        }
+    }
+
+    /// What quoted-printable gives back for `data`: a bare
+    /// LF as CRLF, everything else unchanged.
+    fn crlf_normalised(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        for (i, &b) in data.iter().enumerate() {
+            if b == b'\n' && (i == 0 || data[i - 1] != b'\r') {
+                out.push(b'\r');
+            }
+            out.push(b);
+        }
+        out
+    }
+
+    #[test]
+    fn text_codecs_roundtrip_edge_text() {
+        for text in [
+            "",
+            "\0",
+            "a\0b",
+            "line one\nline two\r\nthree\tfour",
+            "<caf\u{e9} & \"tea\"> \u{65e5}\u{672c} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{1f980} \u{200d}\u{fe0f}",
+            &"&lt;\u{e9}\n".repeat(10_000),
+        ] {
+            let coded = html_entities_encode(text).unwrap();
+            assert_eq!(html_entities_decode(&coded).unwrap(), text);
+        }
+        // Raw punycode round-trips labels with a non-ASCII
+        // character; an all-ASCII label is returned as is by
+        // the encoder, so its round trip goes through IDNA.
+        for label in [
+            "\u{e9}",
+            "\u{1f980}",
+            "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}",
+            "mixed-\u{65e5}\u{672c}",
+            "a\u{e9}b-c",
+        ] {
+            assert_eq!(
+                punycode_decode(&punycode_encode(label).unwrap()).unwrap(),
+                label
+            );
+        }
+        for label in [
+            "a",
+            "example",
+            "x-y",
+            "b\u{fc}cher",
+            "\u{65e5}\u{672c}\u{8a9e}",
+        ] {
+            let coded = idna_label_encode(label).unwrap();
+            assert_eq!(idna_label_decode(&coded).unwrap(), label);
+        }
+    }
+
+    /// Every decoder over every prefix of a valid encoding
+    /// and over every single-byte flip of it: an error or a
+    /// value, never a panic. Flips that break UTF-8 are fed
+    /// through the lossy conversion a host would use.
+    #[test]
+    fn decoders_never_panic_on_truncated_or_flipped_input() {
+        type Decode = fn(&str) -> Result<(), String>;
+        let sample: Vec<u8> = b"Hi\0 caf\xc3\xa9\r\n\xff\xfe tail ".to_vec();
+        let cases: Vec<(&str, String, Decode)> = vec![
+            ("base32", base32_encode(&sample).unwrap(), |t| {
+                base32_decode(t).map(drop)
+            }),
+            ("base32hex", base32hex_encode(&sample).unwrap(), |t| {
+                base32hex_decode(t).map(drop)
+            }),
+            ("base58", base58_encode(&sample).unwrap(), |t| {
+                base58_decode(t).map(drop)
+            }),
+            ("ascii85", ascii85_encode(&sample).unwrap(), |t| {
+                ascii85_decode(t).map(drop)
+            }),
+            (
+                "quoted-printable",
+                quoted_printable_encode(&sample).unwrap(),
+                |t| quoted_printable_decode(t).map(drop),
+            ),
+            (
+                "punycode",
+                punycode_encode("m\u{fc}nchen-\u{65e5}\u{672c}").unwrap(),
+                |t| punycode_decode(t).map(drop),
+            ),
+            ("idna", idna_label_encode("b\u{fc}cher").unwrap(), |t| {
+                idna_label_decode(t).map(drop)
+            }),
+            (
+                "html",
+                html_entities_encode("<caf\u{e9} & \u{1f980}>").unwrap(),
+                |t| html_entities_decode(t).map(drop),
+            ),
+        ];
+        for (name, coded, decode) in cases {
+            let bytes = coded.as_bytes();
+            for end in 0..=bytes.len() {
+                let _ = decode(&String::from_utf8_lossy(&bytes[..end]));
+            }
+            for i in 0..bytes.len() {
+                for mask in [0x01u8, 0x20, 0x80, 0xff] {
+                    let mut flipped = bytes.to_vec();
+                    flipped[i] ^= mask;
+                    let _ = decode(&String::from_utf8_lossy(&flipped));
+                }
+            }
+            assert!(
+                decode(&coded).is_ok(),
+                "{name}: the unflipped input decodes"
+            );
+        }
+    }
+
+    #[test]
+    fn caps_are_exact() {
+        // Input exactly at the cap is accepted where the
+        // output fits; one byte more is refused, both ways.
+        let at_cap = vec![b'a'; MAX_CODEC_INPUT_BYTES];
+        let over = vec![b'a'; MAX_CODEC_INPUT_BYTES + 1];
+        assert!(base32_encode(&at_cap).is_ok());
+        assert!(base32hex_encode(&at_cap).is_ok());
+        assert!(ascii85_encode(&at_cap).is_ok());
+        assert!(base32hex_encode(&over).is_err());
+        let text_over = "A".repeat(MAX_CODEC_INPUT_BYTES + 1);
+        assert!(base32_decode(&text_over).is_err());
+        assert!(base32hex_decode(&text_over).is_err());
+        assert!(base58_decode(&text_over).is_err());
+        assert!(ascii85_decode(&text_over).is_err());
+        assert!(quoted_printable_decode(&text_over).is_err());
+        assert!(html_entities_decode(&text_over).is_err());
+        assert!(html_entities_encode(&text_over).is_err());
+        // An input under the input cap whose encoding would
+        // pass the output cap is refused, not truncated.
+        let expands = vec![0xffu8; MAX_CODEC_OUTPUT_BYTES / 3 + 1];
+        assert!(quoted_printable_encode(&expands).is_err());
+        // Punycode labels stop at the DNS label limit: 62
+        // basic code points and the delimiter fit, one more
+        // byte does not.
+        let label = format!("{}-", "a".repeat(MAX_PUNYCODE_LABEL_BYTES - 1));
+        assert_eq!(label.len(), MAX_PUNYCODE_LABEL_BYTES);
+        assert_eq!(
+            punycode_decode(&label).unwrap(),
+            "a".repeat(MAX_PUNYCODE_LABEL_BYTES - 1)
+        );
+        assert!(punycode_decode(&format!("a{label}")).is_err());
+    }
+
     #[test]
     fn sensitive_decode_flagged() {
         assert!(decode_looks_sensitive(b"ghp_1234567890abcdefghij"));

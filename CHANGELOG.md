@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Community contributor: ezherulutas (2026-12-20)
+- **Three test-only PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, AI:R + AI:W + AI:X, human-reviewed) —
+  the first merges through the agent-ready issue funnel, claimed and
+  landed the day the issues opened: Task Manager history
+  boundary/retention/non-finite tests (PR #778, closes #773),
+  Clipboard codec and history-store round-trip/truncation/cap sweeps
+  (PR #779, closes #770; surfaced ASCII-only punycode round-trip and
+  quoted-printable cap findings, filed as follow-ups), and Image
+  Viewer hostile EXIF cases in both byte orders (PR #780, closes
+  #757). Verified locally on main before merge: fmt clean;
+  crabby-clipboard 939+16, crabby-image-viewer 263+22,
+  crabby-task-manager 148+12 tests passing. Credited in
+  `CONTRIBUTORS.md`.
+
 ### Chief 09:11 EST integrator landing: five resumed lanes (2026-12-19)
 - **All five chief lanes landed on main** (merge commits, one
   push): Task Manager refuses reused-pid inspection and
