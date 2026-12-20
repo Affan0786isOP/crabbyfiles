@@ -305,8 +305,36 @@ impl GateVerdict {
 impl FamilyGate {
     /// Consult the gate for `child` at local `date`
     /// (`YYYY-MM-DD`) and `hour` (0..=23).
+    /// Fields are public: a hand-built gate that could never
+    /// have come from `parse_family_gate` (impossible date,
+    /// hour past 23, remaining past a day, spoofed names,
+    /// incoherent decision payloads) must fail closed, not
+    /// evaluate as a fresh verdict.
+    fn coherent(&self) -> bool {
+        valid_name(&self.child)
+            && valid_date(&self.date)
+            && self.hour <= 23
+            && self.remaining_mins.is_none_or(|n| n <= 1440)
+            && (self.decision == GateDecision::Allowed || self.remaining_mins.is_none())
+            && self.category.as_deref().is_none_or(valid_name)
+            && (self.decision != GateDecision::CategoryBlocked || self.category.is_some())
+            && self
+                .app
+                .as_deref()
+                .is_none_or(|a| a != "none" && valid_app(a))
+            && (self.decision != GateDecision::AppNotAllowed || self.app.is_some())
+            && self.writer_pid.is_none_or(|pid| pid >= 1)
+            && self.writer_pid.is_some() == self.updated_epoch_secs.is_some()
+    }
+
     pub fn evaluate(&self, child: &str, date: &str, hour: u8) -> GateVerdict {
-        if child != self.child || self.decision == GateDecision::NoProfile {
+        if child != self.child {
+            return GateVerdict::NoProfile;
+        }
+        if !self.coherent() {
+            return GateVerdict::Stale { was_blocking: true };
+        }
+        if self.decision == GateDecision::NoProfile {
             return GateVerdict::NoProfile;
         }
         if date != self.date || hour != self.hour {
@@ -337,7 +365,13 @@ impl FamilyGate {
     /// (bedtime, screen time, category, corrupt state) refuse
     /// every app; another child's verdict never refuses.
     pub fn evaluate_launch(&self, child: &str, date: &str, hour: u8, app: &str) -> GateVerdict {
-        if child != self.child || self.decision == GateDecision::NoProfile {
+        if child != self.child {
+            return GateVerdict::NoProfile;
+        }
+        if !self.coherent() {
+            return GateVerdict::Stale { was_blocking: true };
+        }
+        if self.decision == GateDecision::NoProfile {
             return GateVerdict::NoProfile;
         }
         let checked_this_app = self.app.as_deref() == Some(app) && !app.is_empty() && app != "none";
@@ -548,6 +582,7 @@ impl std::error::Error for FamilyGateError {}
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
+        && name.trim() == name
         && name.len() <= MAX_GATE_NAME_BYTES
         && !name
             .chars()
@@ -560,6 +595,7 @@ fn valid_name(name: &str) -> bool {
 /// reserved `none` is handled by the caller, not here.
 fn valid_app(app: &str) -> bool {
     !app.is_empty()
+        && app.trim() == app
         && app.len() <= MAX_GATE_APP_BYTES
         && !app
             .chars()
@@ -695,7 +731,11 @@ pub fn parse_family_gate(text: &str) -> Result<FamilyGate, FamilyGateError> {
     let remaining_mins = if remaining == "none" {
         None
     } else {
-        Some(parse_canonical_u32(remaining).ok_or(FamilyGateError::BadRemainingMins)?)
+        Some(
+            parse_canonical_u32(remaining)
+                .filter(|n| *n <= 1440)
+                .ok_or(FamilyGateError::BadRemainingMins)?,
+        )
     };
     // A number only for `allowed` (where `none` means
     // unlimited); every other decision must say `none`.
@@ -1592,5 +1632,72 @@ mod tests {
             verdict.blocks_login(),
             "partial stamp must fail closed: {verdict:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_gate_names_and_remaining_are_writer_shaped() {
+        for (child, remaining, category) in [
+            (" roshan", "45", "none"),
+            ("roshan ", "45", "none"),
+            ("roshan\u{a0}", "45", "none"),
+            ("roshan\u{2800}", "45", "none"),
+            ("roshan", "1441", "none"),
+            ("roshan", "4294967295", "none"),
+            ("roshan", "45", " games"),
+        ] {
+            let text = format!("crabby-family-gate 1\nchild\t{child}\ndate\t2026-12-18\nhour\t21\ndecision\tallowed\nremaining-mins\t{remaining}\ncategory\t{category}\n");
+            assert!(
+                parse_family_gate(&text).is_err(),
+                "{child:?}/{remaining}/{category:?} must refuse"
+            );
+        }
+        let ok = "crabby-family-gate 1\nchild\troshan\ndate\t2026-12-18\nhour\t21\ndecision\tallowed\nremaining-mins\t1440\ncategory\tnone\n";
+        assert!(parse_family_gate(ok).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    fn gate() -> FamilyGate {
+        FamilyGate {
+            child: "kid".into(),
+            date: "2026-12-20".into(),
+            hour: 10,
+            decision: GateDecision::Allowed,
+            remaining_mins: Some(30),
+            category: None,
+            app: Some("app".into()),
+            writer_pid: Some(1),
+            updated_epoch_secs: Some(1000),
+        }
+    }
+    #[test]
+    fn proof70_handbuilt_incoherent_gate_fails_closed() {
+        for mut g in [gate(), gate(), gate(), gate()] {
+            g.remaining_mins = Some(9999);
+            assert!(g.evaluate("kid", "2026-12-20", 10).blocks_login());
+            g = gate();
+            g.hour = 99;
+            assert!(g.evaluate("kid", "2026-12-20", 99).blocks_login());
+            g = gate();
+            g.date = "2026-02-31".into();
+            assert!(g.evaluate("kid", "2026-02-31", 10).blocks_login());
+            g = gate();
+            g.app = Some("app\u{202e}".into());
+            assert!(g
+                .evaluate_launch("kid", "2026-12-20", 10, "app\u{202e}")
+                .blocks_launch());
+            break;
+        }
+        // Coherent gate still passes; another child never blocks.
+        assert!(!gate().evaluate("kid", "2026-12-20", 10).blocks_login());
+        let mut g = gate();
+        g.hour = 99;
+        assert!(!g.evaluate("other", "2026-12-20", 99).blocks_login());
     }
 }

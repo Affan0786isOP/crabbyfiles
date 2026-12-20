@@ -721,7 +721,9 @@ fn parse_timed_blocks(text: &str, is_vtt: bool) -> (Vec<Cue>, bool, usize) {
         // malformed cue, dropped and signalled, never a
         // silently complete sheet.
         if is_vtt
-            && (first.starts_with("WEBVTT")
+            && ((first == "WEBVTT"
+                || first.starts_with("WEBVTT ")
+                || first.starts_with("WEBVTT\t"))
                 || first == "NOTE"
                 || first.starts_with("NOTE ")
                 || first.starts_with("NOTE\t")
@@ -759,6 +761,11 @@ fn parse_timed_blocks(text: &str, is_vtt: bool) -> (Vec<Cue>, bool, usize) {
         let mut text = String::new();
         for line in lines {
             if text.len() > 65_536 {
+                // Remaining lines are dropped content, even
+                // when markup stripping would have shrunk the
+                // retained prefix under the cue-text cap:
+                // signal it, never present a prefix as whole.
+                truncated = true;
                 break;
             }
             if !text.is_empty() {
@@ -812,9 +819,21 @@ fn strip_markup(s: &str) -> String {
                 .next()
                 .is_some_and(|c| c.is_ascii_alphabetic() || c.is_ascii_digit());
             if plausible {
-                if let Some(gt) = rest.find('>') {
+                // Bounded scan: a tag inner is at most 512
+                // bytes, so a '>' past that window cannot
+                // close this tag. Searching to end-of-string
+                // per unclosed '<' was quadratic on a flood
+                // cue ("<a<a<a..." with no '>').
+                // Stop at the next '<' too: a tag inner
+                // cannot contain one, so "<a<a<a..." fails
+                // each candidate in O(1), not O(window).
+                let gt = rest.as_bytes()[..rest.len().min(513)]
+                    .iter()
+                    .position(|b| matches!(b, b'>' | b'<'))
+                    .filter(|&at| rest.as_bytes()[at] == b'>');
+                if let Some(gt) = gt {
                     let inner = &rest[..gt];
-                    if !inner.contains('<') && inner.len() <= 512 {
+                    if inner.len() <= 512 {
                         i += 1 + gt + 1;
                         continue;
                     }
@@ -992,8 +1011,19 @@ fn clean_ass_text(s: &str) -> String {
             '{' => {
                 // Override block: skip to closing brace. An
                 // unclosed block is literal text, not a
-                // licence to swallow the cue tail.
-                match chars[i + 1..].iter().position(|&c| c == '}') {
+                // licence to swallow the cue tail. The scan
+                // is windowed: rescanning to the end per
+                // unclosed '{' was quadratic on a brace
+                // flood, and real override blocks are short.
+                let end = (i + 1 + 4096).min(chars.len());
+                // Stop at a nested '{' too (override blocks
+                // do not nest): a brace flood then fails
+                // each candidate in O(1), not O(window).
+                let close = chars[i + 1..end]
+                    .iter()
+                    .position(|&c| matches!(c, '}' | '{'))
+                    .filter(|&rel| chars[i + 1 + rel] == '}');
+                match close {
                     Some(rel) => i += rel + 2,
                     None => {
                         out.push('{');
@@ -1051,8 +1081,9 @@ impl SubtitleSelection {
 
     /// [`Self::auto`] honouring the forced-only and
     /// prefer-hearing-impaired settings: forced-only picks
-    /// only a forced track (preferred language first, else
-    /// off); prefer-HI ranks hearing-impaired tracks ahead
+    /// only a forced track (preferred language; off when a
+    /// preference is set and no forced track matches it);
+    /// prefer-HI ranks hearing-impaired tracks ahead
     /// of plain ones within the same language tier.
     pub fn auto_with_prefs(
         tracks: &[SubtitleTrack],
@@ -1060,31 +1091,58 @@ impl SubtitleSelection {
         forced_only: bool,
         prefer_hi: bool,
     ) -> Self {
-        let pref = preferred_lang.to_ascii_lowercase();
-        let matches_pref = |t: &SubtitleTrack| {
-            !pref.is_empty()
-                && t.language
-                    .split('-')
-                    .next()
-                    .map(|p| p.eq_ignore_ascii_case(&pref))
-                    .unwrap_or(false)
-        };
+        // Primary subtag, ISO-639-2 aliases folded to -1:
+        // embedded tracks carry spa/eng, the setting carries
+        // es/en (possibly regional, en-US), and they must meet.
+        fn primary(code: &str) -> String {
+            let p = code
+                .split(['-', '_'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match p.as_str() {
+                "eng" => "en".into(),
+                "spa" => "es".into(),
+                "fra" | "fre" => "fr".into(),
+                "deu" | "ger" => "de".into(),
+                "por" => "pt".into(),
+                "ita" => "it".into(),
+                "hin" => "hi".into(),
+                "jpn" => "ja".into(),
+                "kor" => "ko".into(),
+                "zho" | "chi" => "zh".into(),
+                "ara" => "ar".into(),
+                "rus" => "ru".into(),
+                _ => p,
+            }
+        }
+        let pref = primary(preferred_lang);
+        let matches_pref = |t: &SubtitleTrack| !pref.is_empty() && primary(&t.language) == pref;
         if forced_only {
-            let pick = tracks
-                .iter()
-                .position(|t| t.forced && matches_pref(t))
-                .or_else(|| tracks.iter().position(|t| t.forced));
+            // Preferred-language forced, else off (any forced
+            // when no preference is set): a forced track in
+            // another language is not a substitute.
+            let pick = if pref.is_empty() {
+                tracks.iter().position(|t| t.forced)
+            } else {
+                tracks.iter().position(|t| t.forced && matches_pref(t))
+            };
             return Self { active: pick };
         }
-        // Rank: language tier first, then HI preference,
-        // then non-forced, then original order.
-        let rank =
-            |t: &SubtitleTrack| (!matches_pref(t), prefer_hi && !t.hearing_impaired, t.forced);
+        // Tier: preferred full, other full, preferred forced.
+        // A forced track never beats a full track, and a
+        // non-preferred forced track is never auto-picked.
+        let tier = |t: &SubtitleTrack| match (t.forced, matches_pref(t)) {
+            (false, true) => 0,
+            (false, false) => 1,
+            (true, true) => 2,
+            (true, false) => 3,
+        };
         let pick = tracks
             .iter()
             .enumerate()
-            .filter(|(_, t)| !t.forced || matches_pref(t))
-            .min_by_key(|(i, t)| (rank(t), *i))
+            .filter(|(_, t)| tier(t) < 3)
+            .min_by_key(|(i, t)| (tier(t), prefer_hi && !t.hearing_impaired, *i))
             .map(|(i, _)| i);
         Self { active: pick }
     }
@@ -1093,7 +1151,7 @@ impl SubtitleSelection {
     pub fn cycle(&mut self, track_count: usize) {
         self.active = match self.active {
             None if track_count > 0 => Some(0),
-            Some(i) if i + 1 < track_count => Some(i + 1),
+            Some(i) if i.saturating_add(1) < track_count => Some(i + 1),
             _ => None,
         };
     }
@@ -1919,5 +1977,110 @@ mod proof8_tests {
         let dup = "[Events]\nFormat: Layer, Start, Start, End, Text\n\
                    Dialogue: 0,0:00:01.00,0:00:09.00,0:00:02.00,Kept\n";
         assert!(CueSheet::parse(SubtitleFormat::Ass, dup).truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    fn track(lang: &str, forced: bool) -> SubtitleTrack {
+        SubtitleTrack {
+            language: lang.into(),
+            label: lang.into(),
+            format: SubtitleFormat::Srt,
+            path: None,
+            embedded_track: None,
+            forced,
+            hearing_impaired: false,
+        }
+    }
+    #[test]
+    fn proof15_auto_pick_language_aliases_and_forced_ranking() {
+        // Embedded MP4/Matroska codes are ISO-639-2 (spa/eng):
+        // a preferred "es"/"en-US" must still match them.
+        let tracks = vec![track("eng", false), track("spa", false)];
+        assert_eq!(SubtitleSelection::auto(&tracks, "es").active, Some(1));
+        assert_eq!(SubtitleSelection::auto(&tracks, "en-US").active, Some(0));
+        // A forced preferred-language track does not beat a
+        // full track in another language (doc: forced only
+        // when nothing else does).
+        let tracks = vec![track("es", false), track("en", true)];
+        assert_eq!(SubtitleSelection::auto(&tracks, "en").active, Some(0));
+        // Forced-only with a preference and no forced track in
+        // it is off, not a forced track in another language.
+        assert_eq!(
+            SubtitleSelection::auto_with_prefs(&tracks, "fr", true, false).active,
+            None
+        );
+        // Forged active index cannot overflow cycle.
+        let mut sel = SubtitleSelection {
+            active: Some(usize::MAX),
+        };
+        sel.cycle(3);
+        assert_eq!(sel.active, None);
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_unclosed_markup_and_ass_brace_floods_are_linear() {
+        // Each unclosed '<' rescanned to end-of-string for '>'
+        // (and each '{' for '}'): quadratic on a hostile cue.
+        let flood = "<a".repeat(200_000);
+        let t = std::time::Instant::now();
+        let out = strip_markup(&flood);
+        assert!(
+            t.elapsed().as_secs() < 2,
+            "strip_markup quadratic: {:?}",
+            t.elapsed()
+        );
+        assert!(out.starts_with("<a"));
+        let flood = "{".repeat(200_000);
+        let t = std::time::Instant::now();
+        let out = clean_ass_text(&flood);
+        assert!(
+            t.elapsed().as_secs() < 2,
+            "clean_ass_text quadratic: {:?}",
+            t.elapsed()
+        );
+        assert!(out.starts_with('{'));
+        // Real tags/overrides still strip.
+        assert_eq!(
+            strip_markup("<i>Hi</i> <font color=\"red\">there</font>"),
+            "Hi there"
+        );
+        assert_eq!(clean_ass_text("{\\an8}Hi"), "Hi");
+    }
+    #[test]
+    fn proof21_vtt_header_lookalike_is_not_silently_skipped() {
+        let sheet = CueSheet::parse(
+            SubtitleFormat::WebVtt,
+            "WEBVTTjunk\n\n00:01.000 --> 00:03.000\nHi\n",
+        );
+        assert_eq!(sheet.cues.len(), 1);
+        assert!(sheet.truncated, "lookalike header block silently dropped");
+        let ok = CueSheet::parse(
+            SubtitleFormat::WebVtt,
+            "WEBVTT - title\n\n00:01.000 --> 00:03.000\nHi\n",
+        );
+        assert_eq!(ok.cues.len(), 1);
+        assert!(!ok.truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_markup_heavy_cue_truncation_signalled() {
+        let mut text = String::from("1\n00:00:01,000 --> 00:00:04,000\nx");
+        for _ in 0..30_000 {
+            text.push_str("<i>");
+        }
+        text.push_str("\nreal tail\n");
+        let sheet = CueSheet::parse(SubtitleFormat::Srt, &text);
+        assert!(sheet.truncated, "tail silently dropped: {:?}", sheet.cues);
     }
 }

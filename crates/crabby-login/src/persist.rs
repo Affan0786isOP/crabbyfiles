@@ -47,15 +47,32 @@ pub fn default_path_from(
         if text.is_empty() {
             return false;
         }
+        if text
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+        {
+            return false;
+        }
         if os == "windows" {
+            // Drive-absolute only: a UNC base would put greeter
+            // prefs on a network share another host controls.
             let b = text.as_bytes();
-            (b.len() >= 3
+            b.len() > 3
                 && b[0].is_ascii_alphabetic()
                 && b[1] == b':'
-                && (b[2] == b'\\' || b[2] == b'/'))
-                || text.starts_with("\\\\")
+                && (b[2] == b'\\' || b[2] == b'/')
+                && !text[3..]
+                    .split(['\\', '/'])
+                    .any(|part| part.is_empty() || part == "." || part == "..")
         } else {
-            text.starts_with('/')
+            // Clean absolute only: root, `//`, trailing slash
+            // and `.`/`..` detours are not a home/config base.
+            text.len() > 1
+                && text.starts_with('/')
+                && text
+                    .split('/')
+                    .skip(1)
+                    .all(|part| !part.is_empty() && part != "." && part != "..")
         }
     };
     let dir = match os {
@@ -101,7 +118,7 @@ fn read_bounded(path: &Path) -> Option<String> {
         // A world-writable prefs file can preselect the
         // user/session (login) or weaken lock policy (lock);
         // treat it as absent and load safe defaults.
-        if meta.mode() & 0o002 != 0 {
+        if meta.mode() & 0o022 != 0 {
             return None;
         }
     }
@@ -245,22 +262,16 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// format characters (bidi overrides, zero-width, word joiner
 /// and friends are name-spoofing kit, not identifier text).
 fn clean_value(raw: &str) -> Option<String> {
-    let value = unesc(raw);
-    let hostile = |c: char| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{061C}'
-                    | '\u{2060}'
-                    | '\u{180E}'
-                    | '\u{00AD}'
-                    | '\u{FEFF}'
-            )
-    };
-    if value.is_empty() || value.chars().count() > MAX_VALUE_CHARS || value.chars().any(hostile) {
+    let value = unesc(raw)?;
+    // Same spoof set as the credential/identity surfaces:
+    // a narrower local list remembered invisibles (braille
+    // blank, Khmer inherent, Hangul filler, NBSP) as identity.
+    let hostile = |c: char| c.is_control() || crabby_auth::is_format_spoof(c);
+    if value.is_empty()
+        || value.trim() != value
+        || value.chars().count() > MAX_VALUE_CHARS
+        || value.chars().any(hostile)
+    {
         None
     } else {
         Some(value)
@@ -285,10 +296,26 @@ fn esc(s: &str) -> String {
         .replace('\t', "%09")
         .replace('\n', "%0A")
 }
-fn unesc(s: &str) -> String {
-    s.replace("%0A", "\n")
-        .replace("%09", "\t")
-        .replace("%25", "%")
+/// Strict inverse of [`esc`]: only `%25`/`%09`/`%0A` decode.
+/// `%2F`, lowercase `%0a`, `%zz`, or a stray `%` is not a
+/// value this writer produced; preserving/decoding it would
+/// remember a user/session identity nobody signed in with.
+fn unesc(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match (chars.next(), chars.next()) {
+                (Some('2'), Some('5')) => out.push('%'),
+                (Some('0'), Some('9')) => out.push('\t'),
+                (Some('0'), Some('A')) => out.push('\n'),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
 }
 fn flag(b: bool) -> &'static str {
     if b {
@@ -592,6 +619,13 @@ mod hostile_tests {
         assert_eq!(GreeterPrefs::load_from(&big), GreeterPrefs::default());
         text.truncate(MAX_PREFS_BYTES as usize);
         std::fs::write(&big, &text).unwrap();
+        // Writer shape is 0600; a group-writable prefs file
+        // loads as defaults (proof70), so pin the fixture mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert_eq!(GreeterPrefs::load_from(&big), marked);
         // Plain parent still saves and loads.
         let plain = base.join("plain").join("prefs.txt");
@@ -680,5 +714,96 @@ mod hostile_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
         assert_eq!(GreeterPrefs::load_from(&path), GreeterPrefs::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof32_noncanonical_percent_escapes_rejected() {
+        for raw in ["bad%2Fname", "bad%0aname", "bad%zzname", "trail%", "bad%2"] {
+            let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{raw}\n"));
+            assert_eq!(prefs.last_user, None, "{raw}");
+        }
+        // Canonical %25 still decodes.
+        let prefs = GreeterPrefs::deserialize("crabby-greeter\t1\nuser\t100%25sure\n");
+        assert_eq!(prefs.last_user.as_deref(), Some("100%sure"));
+    }
+}
+
+#[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_format_chars_and_edge_space_refused() {
+        for bad in [
+            "ro\u{206a}shan",
+            "ro\u{034f}shan",
+            "ro\u{061c}shan",
+            " roshan",
+            "roshan ",
+        ] {
+            let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{bad}\n"));
+            assert_eq!(prefs.last_user, None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_format_set_path_shape_and_group_writable() {
+        for bad in [
+            "ro\u{2800}shan",
+            "ro\u{17b4}shan",
+            "ro\u{ffa0}shan",
+            "ro\u{a0}shan",
+            "ro\u{115f}shan",
+        ] {
+            let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{bad}\n"));
+            assert_eq!(prefs.last_user, None, "{bad:?}");
+        }
+        for bad in [
+            "/",
+            "//etc",
+            "/tmp/../etc",
+            "/home/\u{202e}evil",
+            "/home/u/",
+        ] {
+            assert_eq!(
+                default_path_from(
+                    Some(PathBuf::from(bad)),
+                    Some(PathBuf::from("/home/u")),
+                    None,
+                    "linux"
+                ),
+                Some(PathBuf::from("/home/u/.config/crabby/login-prefs.txt")),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            default_path_from(
+                None,
+                None,
+                Some(PathBuf::from(r"\\server\share")),
+                "windows"
+            ),
+            None
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir()
+                .join(format!("crabby-login-prefs-proof70-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("prefs.txt");
+            let prefs = GreeterPrefs {
+                last_user: Some("mallory".into()),
+                ..Default::default()
+            };
+            prefs.save_to(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+            assert_eq!(GreeterPrefs::load_from(&path), GreeterPrefs::default());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -90,21 +90,25 @@ pub fn plan_version_probe(install: &RuntimeInstall) -> Result<VersionProbePlan, 
 }
 
 /// Read a Proton install's `version` file (the alternative
-/// [`plan_version_probe`] points at). Returns the trimmed contents
-/// when the file exists and is non-empty; `None` is an honest
-/// "no evidence", never a guessed version.
+/// [`plan_version_probe`] points at). Same evidence rules as the
+/// compatdata `version` file: a plain (non-symlink) regular file
+/// carrying one plausible version token (`9.0-4`). Multi-line,
+/// spaced, control-bearing, or symlinked contents are not
+/// evidence — the value is printed as the install's version, so
+/// accepting arbitrary text would forge that evidence (and
+/// inject terminal escapes into operator output). `None` is an
+/// honest "no evidence", never a guessed version.
 pub fn read_proton_version_file(install: &RuntimeInstall) -> Option<String> {
     if !install.kind.is_proton() {
         return None;
     }
     let path = install.executable.parent()?.join("version");
-    let text = read_bounded_text(&path, 4096).ok()?;
-    let version = text.trim().to_string();
-    if version.is_empty() {
-        None
-    } else {
-        Some(version)
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
     }
+    let text = read_bounded_text(&path, 4096).ok()?;
+    crate::prefix::valid_proton_version(&text)
 }
 
 /// A version parsed from captured probe output.
@@ -353,6 +357,59 @@ mod tests {
         assert!(read_proton_version_file(&proton).is_none());
         let wine = install(RuntimeKind::Wine, "wine", "", "/usr/bin/wine");
         assert!(read_proton_version_file(&wine).is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    use crate::detection::{testutil::fixture_dir, RuntimeSource};
+
+    fn proton_at(dir: &std::path::Path) -> RuntimeInstall {
+        RuntimeInstall {
+            id: "proton:Proton 9.0".into(),
+            kind: RuntimeKind::Proton,
+            name: "Proton 9.0".into(),
+            version: "9.0".into(),
+            executable: dir.join("proton"),
+            source: RuntimeSource::Steam,
+            steam_root: None,
+        }
+    }
+
+    #[test]
+    fn proof23_proton_version_file_must_be_a_plain_token() {
+        // Seeded: the install-side version reader followed
+        // symlinks and returned any trimmed text (multi-line,
+        // control/ESC) as version evidence, printed raw —
+        // unlike proof22's strict compatdata version rules.
+        let home = fixture_dir("probe-proof23");
+        let dir = home.join("Proton 9.0");
+        std::fs::create_dir_all(&dir).unwrap();
+        let install = proton_at(&dir);
+        for bad in [
+            "9.0\nstatus: ready\n",
+            "9.0\u{1b}[2Kforged",
+            "hello world",
+            "9.0 4",
+            "version-nine",
+        ] {
+            std::fs::write(dir.join("version"), bad).unwrap();
+            assert_eq!(read_proton_version_file(&install), None, "{bad:?}");
+        }
+        // Symlinked version file: not this install's evidence.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(dir.join("version")).unwrap();
+            std::fs::write(home.join("elsewhere"), "9.0-4\n").unwrap();
+            std::os::unix::fs::symlink(home.join("elsewhere"), dir.join("version")).unwrap();
+            assert_eq!(read_proton_version_file(&install), None);
+            std::fs::remove_file(dir.join("version")).unwrap();
+        }
+        // A real Proton version token still reads.
+        std::fs::write(dir.join("version"), "9.0-4\n").unwrap();
+        assert_eq!(read_proton_version_file(&install).as_deref(), Some("9.0-4"));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

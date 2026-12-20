@@ -178,8 +178,9 @@ pub use bundle::{
 };
 pub mod dedup;
 pub use dedup::{
-    chunk_path, chunk_ranges, chunk_refs, execute_gc, plan_gc, ChunkRef, GcChunk, GcPlan, GcReport,
-    CHUNK_MAX_LEN, CHUNK_MIN_LEN,
+    chunk_path, chunk_present, chunk_ranges, chunk_refs, decode_stored_chunk,
+    encode_chunk_for_store, execute_gc, plan_gc, read_chunk_plain, store_chunk_plain, ChunkRef,
+    GcChunk, GcPlan, GcReport, CHUNK_CONTAINER_MAGIC, CHUNK_MAX_LEN, CHUNK_MIN_LEN,
 };
 pub mod encryption;
 pub use encryption::{
@@ -261,17 +262,82 @@ pub use signing::{
     RotationReport, RotationRow, SignatureReport, SignatureVerdict, MAX_TRUSTED_KEYS,
     SIGNATURE_NAME,
 };
+pub mod backup_set;
+pub mod catalog_search;
+pub mod encryption_audit;
+pub mod hooks;
+pub mod job_deps;
+pub mod job_health;
+pub mod job_priority;
+pub mod job_templates;
+pub mod media_rotation;
+pub mod notification_rules;
+pub mod recovery_kit;
+pub mod restore_compare;
+pub mod restore_remap;
+pub mod restore_tags;
 pub mod shared_store;
+pub mod target_health;
 pub mod timeline;
+pub mod transfer_window;
 pub mod verify_plan;
+pub mod verify_schedule;
+pub mod zone_tick;
+pub use backup_set::{
+    backup_sets_path, load_backup_sets, save_backup_sets, BackupSet, BackupSets, ConflictStrategy,
+    SetJob,
+};
+pub use catalog_search::{
+    catalog_search_path, load_catalog_search, save_catalog_search, CatalogQuery, CatalogSearchBook,
+};
+pub use encryption_audit::{
+    encryption_audit_path, load_encryption_audit, save_encryption_audit, Algorithm, AuditEntry,
+    EncryptionAuditBook,
+};
+pub use hooks::{hooks_path, load_hooks, save_hooks, Hook, HookFailure, HookPhase, HooksBook};
+pub use job_deps::{
+    job_deps_path, load_job_deps, save_job_deps, JobDepsBook, JobNode as DepJobNode,
+};
+pub use job_health::{
+    job_health_path, load_job_health, save_job_health, JobHealthBook, JobHealthEntry,
+};
+pub use job_priority::{
+    job_priority_path, load_job_priority, save_job_priority, JobPriorityBook, PriorityJob,
+};
+pub use job_templates::{
+    job_templates_path, load_job_templates, save_job_templates, JobTemplate, JobTemplates,
+};
+pub use media_rotation::{
+    load_media_rotation, media_rotation_path, save_media_rotation, MediaItem, MediaKind,
+    MediaRotationBook, MediaState,
+};
+pub use notification_rules::{
+    load_notification_rules, notification_rules_path, save_notification_rules, NotificationRule,
+    NotificationRulesBook,
+};
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
     CatchUpPolicy, DueAssessment, DueState, GfsDecision, GfsPolicy,
 };
+pub use recovery_kit::{
+    kit_path, load_kit, save_kit, validate_fingerprint, EscrowChoice, RecoveryKitPlan,
+};
+pub use restore_compare::{
+    load_restore_compare, restore_compare_path, save_restore_compare, RestoreCompareBook,
+    RestoreComparePoint,
+};
+pub use restore_remap::{
+    load_restore_remap, restore_remap_path, save_restore_remap,
+    ConflictStrategy as RemapConflictStrategy, RemapRule, RestoreFile, RestoreRemapBook,
+    RestoreRemapPlan,
+};
+pub use restore_tags::{
+    load_restore_tags, restore_tags_path, save_restore_tags, RestorePoint, RestoreTagsBook,
+};
 pub use service::{
-    install_stop_signals, local_schedule_label, new_stop_flag, next_after_local, plan_service,
-    stop_signal_received, GapPolicy, OverlapPolicy, ServiceFile, ServiceKind, ServicePlan,
-    TimeZone,
+    assess_job_local, install_stop_signals, local_schedule_label, new_stop_flag, next_after_local,
+    plan_service, stop_signal_received, GapPolicy, OverlapPolicy, ServiceFile, ServiceKind,
+    ServicePlan, TimeZone,
 };
 pub use shared_store::{
     execute_shared_store_gc, execute_shared_store_migration, inventory_from_manifests,
@@ -281,10 +347,18 @@ pub use shared_store::{
     SharedStorePolicy, SharedStoreStep, SharedStoreVerdict, MAX_SHARED_CHUNK_REFS, MAX_SHARED_JOBS,
     MAX_SHARED_LISTED, SHARED_STORE_MARKER,
 };
+pub use target_health::{
+    load_target_health, parse_target_spec, save_target_health, target_health_path, Reachability,
+    TargetHealth, TargetHealthBook, TargetKind,
+};
 pub use timeline::{
     ChainHealth, Churn, ChurnEntry, ChurnKind, DeletedFile, FileVersion, QuotaForecast,
     SnapshotGrowth, Timeline, TimelineReportOptions, TimelineRestoreAction, TimelineRestoreKind,
     TimelineRestorePlan, MAX_TIMELINE_RESULTS, MAX_TIMELINE_SNAPSHOTS,
+};
+pub use transfer_window::{
+    clock_label, load_window, parse_clock, save_window, window_path, MeteredPolicy, TransferWindow,
+    WindowAssessment,
 };
 pub use verify_plan::{
     plan_verification, prune_guard, ChecksumTier, FindingKind, PruneGuardReport, PruneRefusal,
@@ -292,6 +366,14 @@ pub use verify_plan::{
     VerifyEntry, VerifyEntryKind, VerifyFinding, VerifyGate, VerifyPolicy, MAX_CHAIN_DEPTH,
     MAX_FINDINGS_PER_POINT, MAX_SAMPLE_PATHS_LISTED, MAX_VERIFY_ENTRIES, MAX_VERIFY_POINTS,
     MAX_VERIFY_POLICY_TEXT_BYTES,
+};
+pub use verify_schedule::{
+    load_verify_history, run_and_record_verification, save_verify_history,
+    set_verification_schedule, verify_schedule_path, IntegrityRecord, VerifyAssessment,
+    VerifyDueState, VerifyHistory, VerifySchedule, VerifyTier, MAX_VERIFY_RECORDS,
+};
+pub use zone_tick::{
+    plan_zone_tick, run_zone_tick, ZoneDecision, ZoneTickEntry, ZoneTickPlan, ZoneTickReport,
 };
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -1133,7 +1215,8 @@ impl SnapshotManifest {
                     }
                     m.version = parts
                         .get(1)
-                        .and_then(|v| v.parse().ok())
+                        .and_then(|v| parse_canonical_u64(v))
+                        .and_then(|v| u32::try_from(v).ok())
                         .ok_or_else(|| bad("bad version"))?;
                     if m.version != MANIFEST_VERSION {
                         return Err(bad(&format!("unsupported version {}", m.version)));
@@ -1143,14 +1226,17 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("snapshot needs exactly one id"));
                     }
-                    m.snapshot_id = unescape(parts[1])
+                    m.snapshot_id =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?
                 }
                 "job" => {
                     if !(2..=3).contains(&parts.len()) {
                         return Err(bad("job needs id and optional name"));
                     }
-                    m.job_id = unescape(parts[1]);
-                    m.job_name = unescape(parts.get(2).copied().unwrap_or(""));
+                    m.job_id =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                    m.job_name = unescape(parts.get(2).copied().unwrap_or(""))
+                        .ok_or_else(|| bad("non-canonical percent escape"))?;
                 }
                 "created" => {
                     if parts.len() != 2 {
@@ -1158,14 +1244,15 @@ impl SnapshotManifest {
                     }
                     m.created_unix = parts
                         .get(1)
-                        .and_then(|v| v.parse().ok())
+                        .and_then(|v| parse_canonical_u64(v))
                         .ok_or_else(|| bad("bad created"))?
                 }
                 "parent" => {
                     if parts.len() != 2 {
                         return Err(bad("parent needs exactly one id"));
                     }
-                    let v = unescape(parts[1]);
+                    let v =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     m.parent_id = if v == "-" { None } else { Some(v) };
                 }
                 "parent-manifest-sha256" => {
@@ -1182,13 +1269,16 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("source needs exactly one path"));
                     }
-                    m.sources.push(unescape(parts[1]))
+                    m.sources.push(
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?,
+                    )
                 }
                 "empty-dir" => {
                     if parts.len() != 2 {
                         return Err(bad("empty-dir needs exactly one rel path"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     if !seen_empty_dirs.insert(rel_path.clone()) {
                         return Err(bad(&format!("duplicate empty-dir record {rel_path:?}")));
@@ -1199,7 +1289,8 @@ impl SnapshotManifest {
                     if parts.len() != 5 {
                         return Err(bad("symlink needs rel, kind, stored, target"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     let target_kind = LinkTargetKind::from_code(parts[2])
                         .ok_or_else(|| bad("symlink kind is not file/dir/unknown"))?;
@@ -1208,7 +1299,8 @@ impl SnapshotManifest {
                         "0" => false,
                         _ => return Err(bad("symlink stored flag is not 0/1")),
                     };
-                    let target = unescape(parts[4]);
+                    let target =
+                        unescape(parts[4]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     if target.is_empty()
                         || target.len() > MAX_LINK_TARGET_LEN
                         || target.contains('\0')
@@ -1229,19 +1321,20 @@ impl SnapshotManifest {
                     if parts.len() != 4 {
                         return Err(bad("dir needs rel, mtime, mode"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
-                    let modified_unix: u64 = parts[2].parse().map_err(|_| bad("bad dir mtime"))?;
+                    let modified_unix: u64 =
+                        parse_canonical_u64(parts[2]).ok_or_else(|| bad("bad dir mtime"))?;
                     // Strict octal like `mode` records, or `-`
                     // for a platform with no mode to record.
                     let mode = if parts[3] == "-" {
                         None
                     } else {
-                        if parts[3].is_empty()
-                            || parts[3].len() > 4
+                        if parts[3].len() != 4
                             || !parts[3].bytes().all(|b| (b'0'..=b'7').contains(&b))
                         {
-                            return Err(bad("dir mode is not octal permission bits"));
+                            return Err(bad("dir mode is not canonical 4-digit octal"));
                         }
                         let mode = u32::from_str_radix(parts[3], 8)
                             .map_err(|_| bad("dir mode is not octal permission bits"))?;
@@ -1263,7 +1356,8 @@ impl SnapshotManifest {
                     if parts.len() != 5 {
                         return Err(bad("file needs rel, size, mtime, sha256"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     if !is_sha256_hex(parts[4]) {
                         return Err(bad("sha256 is not 64 hex digits"));
@@ -1273,8 +1367,9 @@ impl SnapshotManifest {
                     }
                     m.files.push(FileEntry {
                         rel_path,
-                        size: parts[2].parse().map_err(|_| bad("bad size"))?,
-                        modified_unix: parts[3].parse().map_err(|_| bad("bad mtime"))?,
+                        size: parse_canonical_u64(parts[2]).ok_or_else(|| bad("bad size"))?,
+                        modified_unix: parse_canonical_u64(parts[3])
+                            .ok_or_else(|| bad("bad mtime"))?,
                         sha256_hex: parts[4].to_ascii_lowercase(),
                         chunks: Vec::new(),
                         mode: None,
@@ -1285,13 +1380,18 @@ impl SnapshotManifest {
                     if parts.len() != 5 {
                         return Err(bad("chunk needs rel, index, sha256, len"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     if !is_sha256_hex(parts[3]) {
                         return Err(bad("chunk sha256 is not 64 hex digits"));
                     }
-                    let index: usize = parts[2].parse().map_err(|_| bad("bad chunk index"))?;
-                    let len: u32 = parts[4].parse().map_err(|_| bad("bad chunk len"))?;
+                    let index: usize = parse_canonical_u64(parts[2])
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(|| bad("bad chunk index"))?;
+                    let len: u32 = parse_canonical_u64(parts[4])
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| bad("bad chunk len"))?;
                     if len as usize > dedup::CHUNK_MAX_LEN {
                         return Err(bad("chunk len exceeds the format maximum"));
                     }
@@ -1313,15 +1413,14 @@ impl SnapshotManifest {
                     if parts.len() != 3 {
                         return Err(bad("mode needs rel and octal mode"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     // Strict octal, no sign/prefix, within the
                     // recorded range: anything else is splicing.
-                    if parts[2].is_empty()
-                        || parts[2].len() > 4
-                        || !parts[2].bytes().all(|b| (b'0'..=b'7').contains(&b))
+                    if parts[2].len() != 4 || !parts[2].bytes().all(|b| (b'0'..=b'7').contains(&b))
                     {
-                        return Err(bad("mode is not octal permission bits"));
+                        return Err(bad("mode is not canonical 4-digit octal"));
                     }
                     let mode = u32::from_str_radix(parts[2], 8)
                         .map_err(|_| bad("mode is not octal permission bits"))?;
@@ -1337,9 +1436,11 @@ impl SnapshotManifest {
                     if parts.len() != 3 {
                         return Err(bad("hardlink needs rel and primary rel"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
-                    let primary = unescape(parts[2]);
+                    let primary =
+                        unescape(parts[2]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&primary)?;
                     if !seen_hardlinks.insert(rel_path.clone()) {
                         return Err(bad(&format!("duplicate hardlink record {rel_path:?}")));
@@ -1369,8 +1470,9 @@ impl SnapshotManifest {
         // tab/newline/CR, and only job_name/sources may carry
         // those. Anything else is a spliced manifest.
         let bad_control = |s: &str, allow_ws: bool| {
-            s.chars()
-                .any(|c| c.is_control() && !(allow_ws && matches!(c, '\t' | '\n' | '\r')))
+            has_invisible_format(s)
+                || s.chars()
+                    .any(|c| c.is_control() && !(allow_ws && matches!(c, '\t' | '\n' | '\r')))
         };
         if bad_control(&m.snapshot_id, false)
             || bad_control(&m.job_id, false)
@@ -1677,6 +1779,34 @@ pub fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Canonical unsigned decimal as the writers emit it: digits
+/// only, no sign, no leading zero on a multi-digit value.
+/// `+1`/`001` spellings of a manifest number are a second
+/// identity for the same record, refused (proof54).
+pub(crate) fn parse_canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Invisible format characters (bidi controls, zero-width,
+/// word joiner, BOM) that spoof rendered identities.
+pub(crate) fn has_invisible_format(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}')
+    })
+}
+
+/// Lowercase-only SHA-256 hex, the only spelling writers emit.
+pub(crate) fn is_lower_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1691,29 +1821,27 @@ fn escape(s: &str) -> String {
     out
 }
 
-fn unescape(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        // Both escape bytes must be ASCII hex before slicing:
-        // `%a` + a multi-byte char otherwise slices across a
-        // char boundary and panics on a hostile manifest.
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-        {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
+fn unescape(s: &str) -> Option<String> {
+    // Strict inverse of escape(): only %25/%09/%0A/%0D decode.
+    // Any other %XX (%2F separator, %2e dot, %00, lowercase
+    // spellings) is a forged second spelling of a manifest
+    // path/identity the writer never emits; refuse the record
+    // instead of silently rewriting it.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        out.push(match rest[idx..].get(..3)? {
+            "%25" => '%',
+            "%09" => '\t',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => return None,
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out.push_str(rest);
+    Some(out)
 }
 
 // ---------------------------------------------------------------- hashing / scan
@@ -2505,12 +2633,12 @@ impl HistoryEntry {
         }
         Some(Self {
             unix: p[0].parse().ok()?,
-            job_id: unescape(p[1]),
+            job_id: unescape(p[1])?,
             event: HistoryEvent::from_code(p[2])?,
-            snapshot_id: unescape(p[3]),
+            snapshot_id: unescape(p[3])?,
             files: p[4].parse().ok()?,
             bytes: p[5].parse().ok()?,
-            message: unescape(p[6]),
+            message: unescape(p[6])?,
         })
     }
 }
@@ -2654,6 +2782,11 @@ pub struct RunReport {
     pub new_chunks: usize,
     pub reused_chunks: usize,
     pub new_chunk_bytes: u64,
+    /// Bytes actually written for new chunks (Leap-29
+    /// compression; <= `new_chunk_bytes`).
+    pub stored_chunk_bytes: u64,
+    /// What Leap-29 chunk compression saved on new chunks.
+    pub compression_saved_bytes: u64,
     /// Chunk bytes referenced but not rewritten because the store
     /// already held them: what deduplication saved this run.
     pub reused_chunk_bytes: u64,
@@ -2907,6 +3040,8 @@ pub fn run_backup_with_progress(
             stats.reused_chunks += file_stats.reused_chunks;
             stats.new_bytes += file_stats.new_bytes;
             stats.reused_bytes += file_stats.reused_bytes;
+            stats.stored_new_bytes += file_stats.stored_new_bytes;
+            stats.compression_saved_bytes += file_stats.compression_saved_bytes;
             if file_stats.new_chunks > 0 {
                 *copied_files += 1;
             } else {
@@ -3067,6 +3202,8 @@ pub fn run_backup_with_progress(
         new_chunks: stats.new_chunks,
         reused_chunks: stats.reused_chunks,
         new_chunk_bytes: stats.new_bytes,
+        stored_chunk_bytes: stats.stored_new_bytes,
+        compression_saved_bytes: stats.compression_saved_bytes,
         reused_chunk_bytes: stats.reused_bytes,
         empty_dirs: scan.empty_dirs.len(),
         symlinks: symlinks.len(),
@@ -5613,6 +5750,19 @@ pub fn demo_jobs() -> Vec<DemoJob> {
     );
     projects.schedule = Schedule::Hourly;
     projects.excludes = vec!["*.tmp".into(), "target".into()];
+    // Demo orchestration shape (Leap-30 GUI): Documents and
+    // Photos share the backup drive (exclusive group), and
+    // Projects runs after Documents. Estimates are labelled
+    // demo data like everything else here.
+    documents.orchestration.priority = 10;
+    documents.orchestration.est_secs = 240;
+    documents.orchestration.exclusive_group = Some("backup-drive".into());
+    photos.orchestration.est_secs = 900;
+    photos.orchestration.io_units = 2;
+    photos.orchestration.exclusive_group = Some("backup-drive".into());
+    projects.orchestration.priority = 5;
+    projects.orchestration.est_secs = 180;
+    projects.orchestration.depends_on = vec![documents.id.clone()];
     vec![
         DemoJob {
             job: documents,
@@ -5747,6 +5897,164 @@ pub struct Args {
     /// local-time run of e.g. `daily 02:00` in `us:-05:00`.
     pub tz_next: Option<String>,
     pub tz: Option<String>,
+    /// `--tz-due <jobs-file> --tz <zone>`: print each job's
+    /// due assessment with its schedule read as local
+    /// wall-clock in the stated zone (Leap-32). Runs nothing.
+    pub tz_due: Option<String>,
+    /// `--daemon-zone-plan <jobs-file> --tz <zone>` (Leap-36):
+    /// print the stated-zone daemon tick plan; runs nothing.
+    pub daemon_zone_plan: Option<String>,
+    /// `--daemon-zone-once <jobs-file> --tz <zone>` (Leap-36):
+    /// run one stated-zone daemon tick (schedules read as
+    /// local wall-clock in the stated zone, DST honoured).
+    pub daemon_zone_once: Option<String>,
+    /// `--target-health <dir>` (Leap-36): list recorded
+    /// backup targets + warnings; with `--target-record
+    /// <spec>` record one first, with `--target-check <id>`
+    /// probe + record reachability (local/removable only).
+    pub target_health: Option<String>,
+    pub target_record: Option<String>,
+    pub target_check: Option<String>,
+    /// `--job-templates <dir>` (Leap-37): list recorded job
+    /// templates; with `--template-clone <spec>` record one,
+    /// with `--template-instantiate <template>=<new job>`
+    /// print the instantiate plan (creates nothing).
+    pub job_templates: Option<String>,
+    pub template_clone: Option<String>,
+    pub template_instantiate: Option<String>,
+    /// `--backup-set <dir>` (Leap-38): list recorded backup
+    /// sets; with `--set-add <spec>` record one, with
+    /// `--set-export <name>` print portable JSON (secrets
+    /// excluded), with `--set-import <json>` print the
+    /// conflict plan and only `--set-confirm` records it
+    /// under `--set-strategy refuse|skip|rename`.
+    pub backup_set: Option<String>,
+    pub set_add: Option<String>,
+    pub set_export: Option<String>,
+    pub set_import: Option<String>,
+    pub set_strategy: Option<String>,
+    pub set_confirm: bool,
+    /// `--restore-remap <dir>` (Leap-39): list recorded
+    /// alternate-location restore plans; with
+    /// `--remap-add name|snapshot|rules|files` record one,
+    /// with `--remap-plan <name>` print the exact plan
+    /// (restores nothing).
+    pub restore_remap: Option<String>,
+    pub remap_add: Option<String>,
+    pub remap_plan: Option<String>,
+    /// `--job-deps <dir>` (Leap-39): print the dependency
+    /// order plan; with `--deps-add <node spec>` record a
+    /// job node, with `--deps-link <job>=<dependency>`
+    /// record one edge (cycles refuse). Runs nothing.
+    pub job_deps: Option<String>,
+    pub deps_add: Option<String>,
+    pub deps_link: Option<String>,
+    pub deps_order: bool,
+    /// `--job-hooks <dir>` (Leap-40): list recorded job
+    /// hooks; with `--hook-add <spec>` record one, with
+    /// `--hook-plan <phase>` print the run-order plan,
+    /// with `--hook-enable <id>=yes|no` flip one hook.
+    /// Plan only: nothing executes.
+    pub job_hooks: Option<String>,
+    pub hook_add: Option<String>,
+    pub hook_plan: Option<String>,
+    pub hook_enable: Option<String>,
+    /// `--media-rotation <dir>` (Leap-40): list the
+    /// recorded media pool; with `--media-add <spec>`
+    /// record one item, with `--media-next <day>` print
+    /// the next-media plan, with
+    /// `--media-transition <id>=<state>` move one item.
+    /// Recorded facts only: no drive is probed.
+    pub media_rotation: Option<String>,
+    pub media_add: Option<String>,
+    pub media_next: Option<String>,
+    pub media_transition: Option<String>,
+    /// `--encryption-audit <dir>` (Leap-41): list recorded
+    /// encryption posture + findings; with
+    /// `--audit-add <spec>` record one entry, with
+    /// `--audit-as-of <day>` include day checks and the
+    /// remediation plan. Recorded facts only: no key
+    /// material is accepted and nothing is re-encrypted.
+    pub encryption_audit: Option<String>,
+    pub audit_add: Option<String>,
+    pub audit_as_of: Option<String>,
+    /// `--restore-tags <dir>` (Leap-42): recorded restore
+    /// points with tags/pins + retention plan; with
+    /// `--tags-add <spec>` record one entry or pin/unpin/
+    /// tag step, with `--tags-as-of <day>` day checks.
+    /// Recorded points only: nothing is pinned or deleted
+    /// on any backend.
+    pub restore_tags: Option<String>,
+    pub tags_add: Option<String>,
+    pub tags_as_of: Option<String>,
+    /// `--job-priority <dir>` (Leap-42): recorded job
+    /// priorities/queue + run-order plan; with
+    /// `--priority-add <spec>` record one job or state
+    /// transition, with `--priority-as-of <day>` checks.
+    /// Queue model only: no scheduler is touched.
+    pub job_priority: Option<String>,
+    pub priority_add: Option<String>,
+    pub priority_as_of: Option<String>,
+    /// `--job-health <dir>` (Leap-44): recorded job
+    /// health facts + computed scores; with
+    /// `--health-add <spec>` record one job or outcome
+    /// step, with `--health-as-of <day>` checks.
+    /// Recorded facts only: nothing is run or repaired.
+    pub job_health: Option<String>,
+    pub health_add: Option<String>,
+    pub health_as_of: Option<String>,
+    /// `--restore-compare <dir>` (Leap-45): recorded
+    /// restore-point comparison; with
+    /// `--compare-add <spec>` record one point or
+    /// compare/pin/tag step. Recorded facts only: no
+    /// snapshot is read, restored or deleted.
+    pub restore_compare: Option<String>,
+    pub compare_add: Option<String>,
+    /// `--notification-rules <dir>` (Leap-46): recorded
+    /// notification rules; with
+    /// `--notification-add <spec>` record one rule or
+    /// enable/disable/throttle step. Recorded rules only:
+    /// nothing is sent.
+    pub notification_rules: Option<String>,
+    pub notification_add: Option<String>,
+    pub catalog_search: Option<String>,
+    pub catalog_add: Option<String>,
+    /// `--verify-schedule <job-id>`: print the job's
+    /// verification schedule + integrity history (Leap-33);
+    /// with `--verify-set <schedule>` set it first.
+    /// Read-only without `--verify-set`.
+    pub verify_schedule: Option<String>,
+    pub verify_set: Option<String>,
+    /// `--verify-record <job-id>`: run a real verification
+    /// (latest snapshot unless `--verify-snapshot`) and
+    /// append the result to the integrity history.
+    pub verify_record: Option<String>,
+    pub verify_snapshot: Option<String>,
+    /// `--verify-tier <manifest|full-hash>` (default full-hash).
+    pub verify_tier: Option<String>,
+    /// `--recovery-kit <job-id> --kit-fingerprint <hex>
+    /// [--kit-escrow print|trusted-person|institution|
+    /// split-shares] [--kit-record]`: printable recovery-kit
+    /// summary (Leap-34); fingerprint + escrow only, never
+    /// secret material. `--kit-record` also records the
+    /// plan in the job directory.
+    pub recovery_kit: Option<String>,
+    pub kit_fingerprint: Option<String>,
+    pub kit_escrow: Option<String>,
+    pub kit_record: bool,
+    /// `--transfer-window <job-id> [--window-spec <spec>]
+    /// [--window-at HH:MM] [--window-metered]
+    /// [--window-battery] [--window-bytes <n>]
+    /// [--window-record]`: bandwidth + schedule-window
+    /// assessment (Leap-35); --window-record records the
+    /// spec first. Assessment only; daemon enforcement owed.
+    pub transfer_window: Option<String>,
+    pub window_spec: Option<String>,
+    pub window_at: Option<String>,
+    pub window_metered: bool,
+    pub window_battery: bool,
+    pub window_bytes: Option<u64>,
+    pub window_record: bool,
     /// `--skip-missed`: overdue jobs wait for next occurrence.
     pub skip_missed: bool,
     /// `--jobs <path>`: jobs file for the GUI / `--once`
@@ -5974,6 +6282,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 );
             }
             "--once" => a.once = true,
+            "--set-confirm" => a.set_confirm = true,
+            "--deps-order" => a.deps_order = true,
             "--list-jobs" => a.list_jobs = true,
             "--skip-missed" => a.skip_missed = true,
             "--jobs" => {
@@ -6374,7 +6684,73 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 }
             }
             "--shared-retire" => a.shared_retire = true,
-            "--service-plan" | "--service-exe" | "--service-jobs" | "--tz-next" | "--tz" => {
+            "--kit-record" => a.kit_record = true,
+            "--window-metered" => a.window_metered = true,
+            "--window-battery" => a.window_battery = true,
+            "--window-record" => a.window_record = true,
+            "--service-plan"
+            | "--service-exe"
+            | "--service-jobs"
+            | "--tz-next"
+            | "--tz"
+            | "--tz-due"
+            | "--verify-schedule"
+            | "--verify-set"
+            | "--verify-record"
+            | "--verify-snapshot"
+            | "--verify-tier"
+            | "--recovery-kit"
+            | "--kit-fingerprint"
+            | "--kit-escrow"
+            | "--transfer-window"
+            | "--window-spec"
+            | "--window-at"
+            | "--window-bytes"
+            | "--daemon-zone-plan"
+            | "--daemon-zone-once"
+            | "--target-health"
+            | "--target-record"
+            | "--target-check"
+            | "--job-templates"
+            | "--template-clone"
+            | "--template-instantiate"
+            | "--backup-set"
+            | "--set-add"
+            | "--set-export"
+            | "--set-import"
+            | "--set-strategy"
+            | "--restore-remap"
+            | "--remap-add"
+            | "--remap-plan"
+            | "--job-deps"
+            | "--deps-add"
+            | "--deps-link"
+            | "--job-hooks"
+            | "--hook-add"
+            | "--hook-plan"
+            | "--hook-enable"
+            | "--media-rotation"
+            | "--media-add"
+            | "--media-next"
+            | "--media-transition"
+            | "--encryption-audit"
+            | "--audit-add"
+            | "--audit-as-of"
+            | "--restore-tags"
+            | "--tags-add"
+            | "--tags-as-of"
+            | "--job-priority"
+            | "--priority-add"
+            | "--priority-as-of"
+            | "--job-health"
+            | "--health-add"
+            | "--health-as-of"
+            | "--restore-compare"
+            | "--compare-add"
+            | "--notification-rules"
+            | "--notification-add"
+            | "--catalog-search"
+            | "--catalog-add" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6384,6 +6760,70 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--service-exe" => a.service_exe = Some(v),
                     "--service-jobs" => a.service_jobs = Some(v),
                     "--tz-next" => a.tz_next = Some(v),
+                    "--tz-due" => a.tz_due = Some(v),
+                    "--verify-schedule" => a.verify_schedule = Some(v),
+                    "--verify-set" => a.verify_set = Some(v),
+                    "--verify-record" => a.verify_record = Some(v),
+                    "--verify-snapshot" => a.verify_snapshot = Some(v),
+                    "--verify-tier" => a.verify_tier = Some(v),
+                    "--recovery-kit" => a.recovery_kit = Some(v),
+                    "--kit-fingerprint" => a.kit_fingerprint = Some(v),
+                    "--kit-escrow" => a.kit_escrow = Some(v),
+                    "--transfer-window" => a.transfer_window = Some(v),
+                    "--window-spec" => a.window_spec = Some(v),
+                    "--window-at" => a.window_at = Some(v),
+                    "--daemon-zone-plan" => a.daemon_zone_plan = Some(v),
+                    "--daemon-zone-once" => a.daemon_zone_once = Some(v),
+                    "--target-health" => a.target_health = Some(v),
+                    "--target-record" => a.target_record = Some(v),
+                    "--target-check" => a.target_check = Some(v),
+                    "--job-templates" => a.job_templates = Some(v),
+                    "--template-clone" => a.template_clone = Some(v),
+                    "--template-instantiate" => a.template_instantiate = Some(v),
+                    "--backup-set" => a.backup_set = Some(v),
+                    "--set-add" => a.set_add = Some(v),
+                    "--set-export" => a.set_export = Some(v),
+                    "--set-import" => a.set_import = Some(v),
+                    "--set-strategy" => a.set_strategy = Some(v),
+                    "--restore-remap" => a.restore_remap = Some(v),
+                    "--remap-add" => a.remap_add = Some(v),
+                    "--remap-plan" => a.remap_plan = Some(v),
+                    "--job-deps" => a.job_deps = Some(v),
+                    "--deps-add" => a.deps_add = Some(v),
+                    "--deps-link" => a.deps_link = Some(v),
+                    "--job-hooks" => a.job_hooks = Some(v),
+                    "--hook-add" => a.hook_add = Some(v),
+                    "--hook-plan" => a.hook_plan = Some(v),
+                    "--hook-enable" => a.hook_enable = Some(v),
+                    "--media-rotation" => a.media_rotation = Some(v),
+                    "--media-add" => a.media_add = Some(v),
+                    "--media-next" => a.media_next = Some(v),
+                    "--media-transition" => a.media_transition = Some(v),
+                    "--encryption-audit" => a.encryption_audit = Some(v),
+                    "--audit-add" => a.audit_add = Some(v),
+                    "--audit-as-of" => a.audit_as_of = Some(v),
+                    "--restore-tags" => a.restore_tags = Some(v),
+                    "--tags-add" => a.tags_add = Some(v),
+                    "--tags-as-of" => a.tags_as_of = Some(v),
+                    "--job-priority" => a.job_priority = Some(v),
+                    "--priority-add" => a.priority_add = Some(v),
+                    "--priority-as-of" => a.priority_as_of = Some(v),
+                    "--job-health" => a.job_health = Some(v),
+                    "--health-add" => a.health_add = Some(v),
+                    "--health-as-of" => a.health_as_of = Some(v),
+                    "--restore-compare" => a.restore_compare = Some(v),
+                    "--compare-add" => a.compare_add = Some(v),
+                    "--notification-rules" => a.notification_rules = Some(v),
+                    "--notification-add" => a.notification_add = Some(v),
+                    "--catalog-search" => a.catalog_search = Some(v),
+                    "--catalog-add" => a.catalog_add = Some(v),
+                    "--window-bytes" => {
+                        a.window_bytes = Some(v.parse().map_err(|_| {
+                            BackupError::Invalid(format!(
+                                "--window-bytes needs a byte count, got {v:?}"
+                            ))
+                        })?)
+                    }
                     _ => a.tz = Some(v),
                 }
             }
@@ -6500,11 +6940,250 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if let Some(kind) = &a.service_plan {
         crate::service::ServiceKind::parse(kind)?;
     }
-    if a.tz_next.is_some() != a.tz.is_some() {
-        return invalid("--tz-next <schedule> and --tz <zone> go together");
+    let tz_cmds = [
+        a.tz_next.is_some(),
+        a.tz_due.is_some(),
+        a.daemon_zone_plan.is_some(),
+        a.daemon_zone_once.is_some(),
+    ]
+    .iter()
+    .filter(|x| **x)
+    .count();
+    if tz_cmds > 1 {
+        return invalid(
+            "--tz-next/--tz-due/--daemon-zone-plan/--daemon-zone-once cannot be combined",
+        );
+    }
+    if (tz_cmds == 1) != a.tz.is_some() {
+        return invalid(
+            "--tz-next <schedule> / --tz-due <jobs-file> / --daemon-zone-plan <jobs-file> / --daemon-zone-once <jobs-file> and --tz <zone> go together",
+        );
+    }
+    if a.target_health.is_none() && (a.target_record.is_some() || a.target_check.is_some()) {
+        return invalid("--target-record/--target-check need --target-health <dir>");
+    }
+    if a.target_record.is_some() && a.target_check.is_some() {
+        return invalid("--target-record and --target-check cannot be combined");
+    }
+    if a.job_templates.is_none() && (a.template_clone.is_some() || a.template_instantiate.is_some())
+    {
+        return invalid("--template-clone/--template-instantiate need --job-templates <dir>");
+    }
+    if a.template_clone.is_some() && a.template_instantiate.is_some() {
+        return invalid("--template-clone and --template-instantiate cannot be combined");
+    }
+    if let Some(spec) = &a.template_clone {
+        crate::job_templates::JobTemplate::parse_spec(spec).map_err(BackupError::Invalid)?;
+    }
+    if let Some(spec) = &a.template_instantiate {
+        if spec.split_once('=').is_none() {
+            return invalid("--template-instantiate wants <template>=<new job name>");
+        }
+    }
+    if a.backup_set.is_none()
+        && (a.set_add.is_some()
+            || a.set_export.is_some()
+            || a.set_import.is_some()
+            || a.set_strategy.is_some()
+            || a.set_confirm)
+    {
+        return invalid(
+            "--set-add/--set-export/--set-import/--set-strategy/--set-confirm need --backup-set <dir>",
+        );
+    }
+    let set_actions = [
+        a.set_add.is_some(),
+        a.set_export.is_some(),
+        a.set_import.is_some(),
+    ]
+    .into_iter()
+    .filter(|given| *given)
+    .count();
+    if set_actions > 1 {
+        return invalid("--set-add, --set-export and --set-import cannot be combined");
+    }
+    if a.set_confirm && a.set_import.is_none() {
+        return invalid("--set-confirm needs --set-import <json>");
+    }
+    if let Some(spec) = &a.set_add {
+        crate::backup_set::BackupSet::parse_spec(spec).map_err(BackupError::Invalid)?;
+    }
+    if let Some(json) = &a.set_import {
+        crate::backup_set::BackupSet::import_json(json).map_err(BackupError::Invalid)?;
+    }
+    if let Some(strategy) = &a.set_strategy {
+        crate::backup_set::ConflictStrategy::parse(strategy).map_err(BackupError::Invalid)?;
+    }
+
+    if a.restore_remap.is_none() && (a.remap_add.is_some() || a.remap_plan.is_some()) {
+        return invalid("--remap-add/--remap-plan need --restore-remap <dir>");
+    }
+    if a.remap_add.is_some() && a.remap_plan.is_some() {
+        return invalid("--remap-add and --remap-plan cannot be combined");
+    }
+    if let Some(spec) = &a.remap_add {
+        let parts: Vec<&str> = spec.splitn(4, '|').collect();
+        if parts.len() != 4 {
+            return invalid("--remap-add wants name|snapshot|rules|files");
+        }
+        crate::restore_remap::RestoreRemapPlan::parse_spec(parts[0], parts[1], parts[2], parts[3])
+            .map_err(BackupError::Invalid)?;
+    }
+    if a.job_deps.is_none() && (a.deps_add.is_some() || a.deps_link.is_some() || a.deps_order) {
+        return invalid("--deps-add/--deps-link/--deps-order need --job-deps <dir>");
+    }
+    if let Some(spec) = &a.deps_add {
+        crate::job_deps::JobNode::parse_spec(spec).map_err(BackupError::Invalid)?;
+    }
+    if let Some(link) = &a.deps_link {
+        let Some((job, dependency)) = link.split_once('=') else {
+            return invalid("--deps-link wants <job>=<dependency>");
+        };
+        if job.trim().is_empty() || dependency.trim().is_empty() {
+            return invalid("--deps-link wants <job>=<dependency>");
+        }
+    }
+    if a.job_hooks.is_none()
+        && (a.hook_add.is_some() || a.hook_plan.is_some() || a.hook_enable.is_some())
+    {
+        return invalid("--hook-add/--hook-plan/--hook-enable need --job-hooks <dir>");
+    }
+    if let Some(spec) = &a.hook_add {
+        crate::hooks::Hook::parse_spec(spec).map_err(BackupError::Invalid)?;
+    }
+    if let Some(phase) = &a.hook_plan {
+        crate::hooks::HookPhase::parse(phase).map_err(BackupError::Invalid)?;
+    }
+    if let Some(enable) = &a.hook_enable {
+        let Some((id, flag)) = enable.split_once('=') else {
+            return invalid("--hook-enable wants <hook-id>=yes|no");
+        };
+        if id.trim().is_empty() || !matches!(flag.trim(), "yes" | "no") {
+            return invalid("--hook-enable wants <hook-id>=yes|no");
+        }
+    }
+    if a.media_rotation.is_none()
+        && (a.media_add.is_some() || a.media_next.is_some() || a.media_transition.is_some())
+    {
+        return invalid("--media-add/--media-next/--media-transition need --media-rotation <dir>");
+    }
+    if let Some(spec) = &a.media_add {
+        crate::media_rotation::MediaItem::parse_spec(spec).map_err(BackupError::Invalid)?;
+    }
+    if let Some(day) = &a.media_next {
+        day.parse::<u64>().map_err(|_| {
+            BackupError::Invalid(format!("--media-next wants a day number, got {day:?}"))
+        })?;
+    }
+    if let Some(transition) = &a.media_transition {
+        let Some((id, state)) = transition.split_once('=') else {
+            return invalid("--media-transition wants <media-id>=<state>");
+        };
+        if id.trim().is_empty() {
+            return invalid("--media-transition wants <media-id>=<state>");
+        }
+        crate::media_rotation::MediaState::parse(state).map_err(BackupError::Invalid)?;
+    }
+    if a.encryption_audit.is_none() && (a.audit_add.is_some() || a.audit_as_of.is_some()) {
+        return invalid("--audit-add/--audit-as-of need --encryption-audit <dir>");
+    }
+    if let Some(spec) = &a.audit_add {
+        crate::encryption_audit::AuditEntry::parse_spec(spec).map_err(BackupError::Invalid)?;
+    }
+    if let Some(day) = &a.audit_as_of {
+        day.parse::<u64>().map_err(|_| {
+            BackupError::Invalid(format!("--audit-as-of wants a day number, got {day:?}"))
+        })?;
+    }
+    if a.restore_tags.is_none() && (a.tags_add.is_some() || a.tags_as_of.is_some()) {
+        return invalid("--tags-add/--tags-as-of need --restore-tags <dir>");
+    }
+    if let Some(day) = &a.tags_as_of {
+        day.parse::<u64>().map_err(|_| {
+            BackupError::Invalid(format!("--tags-as-of wants a day number, got {day:?}"))
+        })?;
+    }
+    if a.job_priority.is_none() && (a.priority_add.is_some() || a.priority_as_of.is_some()) {
+        return invalid("--priority-add/--priority-as-of need --job-priority <dir>");
+    }
+    if let Some(day) = &a.priority_as_of {
+        day.parse::<u64>().map_err(|_| {
+            BackupError::Invalid(format!("--priority-as-of wants a day number, got {day:?}"))
+        })?;
+    }
+    if a.job_health.is_none() && (a.health_add.is_some() || a.health_as_of.is_some()) {
+        return invalid("--health-add/--health-as-of need --job-health <dir>");
+    }
+    if a.restore_compare.is_none() && a.compare_add.is_some() {
+        return invalid("--compare-add needs --restore-compare <dir>");
+    }
+    if a.notification_rules.is_none() && a.notification_add.is_some() {
+        return invalid("--notification-add needs --notification-rules <dir>");
+    }
+    if a.catalog_search.is_none() && a.catalog_add.is_some() {
+        return invalid("--catalog-add needs --catalog-search <dir>");
+    }
+    if let Some(day) = &a.health_as_of {
+        day.parse::<u64>().map_err(|_| {
+            BackupError::Invalid(format!("--health-as-of wants a day number, got {day:?}"))
+        })?;
+    }
+    if let Some(spec) = &a.target_record {
+        crate::target_health::parse_target_spec(spec).map_err(BackupError::Invalid)?;
     }
     if let Some(zone) = &a.tz {
         crate::service::TimeZone::parse(zone)?;
+    }
+    if a.verify_schedule.is_some() && a.verify_record.is_some() {
+        return invalid("--verify-schedule and --verify-record cannot be combined");
+    }
+    if a.verify_set.is_some() && a.verify_schedule.is_none() {
+        return invalid("--verify-set needs --verify-schedule <job-id>");
+    }
+    if (a.verify_snapshot.is_some() || a.verify_tier.is_some()) && a.verify_record.is_none() {
+        return invalid("--verify-snapshot/--verify-tier need --verify-record <job-id>");
+    }
+    if let Some(schedule) = &a.verify_set {
+        crate::verify_schedule::VerifySchedule::parse(schedule).map_err(BackupError::Invalid)?;
+    }
+    if let Some(tier) = &a.verify_tier {
+        crate::verify_schedule::VerifyTier::parse(tier).map_err(BackupError::Invalid)?;
+    }
+    if a.recovery_kit.is_none()
+        && (a.kit_fingerprint.is_some() || a.kit_escrow.is_some() || a.kit_record)
+    {
+        return invalid("--kit-fingerprint/--kit-escrow/--kit-record need --recovery-kit <job-id>");
+    }
+    if a.recovery_kit.is_some() && a.kit_fingerprint.is_none() {
+        return invalid("--recovery-kit needs --kit-fingerprint <hex groups>");
+    }
+    if let Some(fingerprint) = &a.kit_fingerprint {
+        crate::recovery_kit::validate_fingerprint(fingerprint).map_err(BackupError::Invalid)?;
+    }
+    if let Some(escrow) = &a.kit_escrow {
+        crate::recovery_kit::EscrowChoice::parse(escrow).map_err(BackupError::Invalid)?;
+    }
+    if a.transfer_window.is_none()
+        && (a.window_spec.is_some()
+            || a.window_at.is_some()
+            || a.window_metered
+            || a.window_battery
+            || a.window_bytes.is_some()
+            || a.window_record)
+    {
+        return invalid(
+            "--window-spec/--window-at/--window-metered/--window-battery/--window-bytes/--window-record need --transfer-window <job-id>",
+        );
+    }
+    if a.window_record && a.window_spec.is_none() {
+        return invalid("--window-record needs --window-spec <spec>");
+    }
+    if let (Some(job_id), Some(spec)) = (&a.transfer_window, &a.window_spec) {
+        crate::transfer_window::TransferWindow::parse_spec(job_id, spec, 0)
+            .map_err(BackupError::Invalid)?;
+    }
+    if let Some(at) = &a.window_at {
+        crate::transfer_window::parse_clock(at).map_err(BackupError::Invalid)?;
     }
     let shared_cmds = [
         a.shared_store_plan.is_some(),
@@ -6553,8 +7232,8 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
-                   editor-edit|editor-error|backup-progress
-                   picks the state)
+                   editor-edit|editor-error|backup-progress|
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation|encryption-audit|restore-tags|job-priority|job-health|restore-compare|notification-rules|catalog-search picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -6609,6 +7288,222 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    <1-31> HH:MM) read as local wall-clock in a
                    zone (utc, +05:30, us:-05:00, eu:+01:00),
                    with US/EU DST gap/overlap handling
+  --tz-due <jobs-file> --tz <zone>
+                   Print each job's due assessment (state,
+                   missed count, next run) with its schedule
+                   read as local wall-clock in the stated
+                   zone, from real history. Runs nothing
+                   (see --daemon-zone-once to run a tick)
+  --daemon-zone-plan <jobs-file> --tz <zone>
+                   Print the stated-zone daemon tick plan:
+                   exact jobs that would run, skipped and
+                   backed off, with local next runs. DST
+                   gap shifts forward, overlap takes the
+                   earlier occurrence. Runs nothing
+  --daemon-zone-once <jobs-file> --tz <zone>
+                   Run one stated-zone daemon tick: due
+                   jobs back up (per-job lock + failure
+                   backoff, as --daemon-once), schedules
+                   read as local wall-clock in the stated
+                   zone. --skip-missed applies. Retention
+                   is never run implicitly
+  --target-health <dir> [--target-record <spec>]
+                   [--target-check <id>]
+                   List recorded backup targets with
+                   stale/capacity/reachability warnings.
+                   Spec: id|label|kind|location|capacity|
+                   used|last-success|stale-days (kind
+                   local|removable|network, - = unknown).
+                   --target-check probes a local/removable
+                   path (metadata only, writes nothing)
+                   and records the verdict; network
+                   targets refuse (no probe backend,
+                   nothing is contacted)
+  --job-templates <dir> [--template-clone <spec>]
+                   [--template-instantiate <template>=<job>]
+                   List recorded job templates (Leap-37).
+                   Spec: name|source,source|destination|
+                   schedule|retention|exclusions.
+                   --template-clone records the template;
+                   --template-instantiate prints the exact
+                   instantiate plan only: no job is created,
+                   no jobs file is written, no backup runs
+  --backup-set <dir> [--set-add <spec>]
+                   [--set-export <name>]
+                   [--set-import <json>]
+                   [--set-strategy refuse|skip|rename]
+                   [--set-confirm]
+                   List recorded backup sets (Leap-38).
+                   Spec: set name;job|source,source|
+                   destination|schedule|retention|
+                   exclusions[;job...]. --set-add records
+                   the set; --set-export prints portable
+                   JSON (secrets excluded); --set-import
+                   validates strictly (secret/unknown
+                   fields refuse the whole import) and
+                   prints the conflict plan, recording
+                   only with --set-confirm. Importing
+                   creates no job and runs no backup
+  --restore-remap <dir> [--remap-add <spec>]
+                   [--remap-plan <name>]
+                   List recorded alternate-location
+                   restore plans (Leap-39). Spec:
+                   name|snapshot|from>to:conflict;...
+                   |path:bytes;... (conflict skip|
+                   rename|overwrite-plan). --remap-add
+                   records the plan; --remap-plan prints
+                   mapped/unmapped files and collisions.
+                   Plan only: nothing is restored, copied
+                   or overwritten and the alternate
+                   location is not probed
+  --job-deps <dir> [--deps-add <spec>]
+                   [--deps-link <job>=<dependency>]
+                   [--deps-order]
+                   Dependency order plan (Leap-39).
+                   Spec: name:dep,dep:group:minutes:
+                   enabled. --deps-add records a job
+                   node; --deps-link records one edge
+                   (cycles refuse, graph unchanged);
+                   prints waves, exclusive groups,
+                   critical path and blocked jobs.
+                   Plan only: nothing is scheduled or
+                   run and the daemon does not enforce
+                   these dependencies yet
+  --job-hooks <dir> [--hook-add <spec>]
+                   [--hook-plan pre|post|on-failure]
+                   [--hook-enable <hook-id>=yes|no]
+                   Recorded job hooks (Leap-40). Spec:
+                   id|phase|program|timeout|abort|
+                   continue|enabled|env-names (names
+                   only, values refuse; shell
+                   metacharacters refuse). --hook-add
+                   records one hook; --hook-plan prints
+                   the exact run-order plan. Plan only:
+                   nothing is executed and the daemon
+                   does not run hooks yet
+  --media-rotation <dir> [--media-add <spec>]
+                   [--media-next <day>]
+                   [--media-transition <id>=<state>]
+                   Recorded media pool (Leap-40). Spec:
+                   id|label|tape|disk|usb|capacity-gb|
+                   available|in-use|offsite|retired|
+                   last-used-day|writes. --media-add
+                   records one item; --media-next prints
+                   the next-media plan (oldest available
+                   first, offsite-due warnings). Recorded
+                   facts only: no drive is probed and
+                   nothing is mounted or ejected
+  --encryption-audit <dir> [--audit-add <spec>]
+                   [--audit-as-of <day>]
+                   Recorded encryption posture audit
+                   (Leap-41). Spec: job|algorithm|
+                   key-bits|key-age-days|coverage-pct|
+                   last-verified-day|enabled (algorithm
+                   none|aes-128|aes-256|chacha20-
+                   poly1305|xchacha20-poly1305|des|
+                   3des|rc4). --audit-add records one
+                   entry; --audit-as-of adds day checks
+                   plus the remediation plan. Recorded
+                   facts only: no key material is
+                   accepted and nothing is re-encrypted
+  --restore-tags <dir> [--tags-add <spec>]
+                   [--tags-as-of <day>]
+                   Recorded restore-point tags/pins
+                   (Leap-42). Spec: point|day|size-mb|
+                   tags|pinned|note, or pin:<point>,
+                   unpin:<point>, tag:<point>:<tag>.
+                   --tags-add records one step;
+                   --tags-as-of adds expiry checks plus
+                   the retention plan. Recorded points
+                   only: nothing is pinned or deleted
+  --job-priority <dir> [--priority-add <spec>]
+                   [--priority-as-of <day>]
+                   Recorded job priority/queue
+                   (Leap-42). Spec: job|priority|
+                   weight|queued-day|est-minutes|state
+                   or state:<job>:<state> (illegal
+                   transitions refuse). --priority-add
+                   records one step; --priority-as-of
+                   adds starvation checks. Queue model
+                   only: no scheduler is touched
+  --job-health <dir> [--health-add <spec>]
+                   [--health-as-of <day>]
+                   Recorded job health scoring
+                   (Leap-44). Spec: job|last-success|
+                   last-failure|ok-30d|fail-30d|
+                   verify-age|drill-age|free-pct or
+                   outcome:<job>:<success|failure>:<day>.
+                   --health-add records one step;
+                   --health-as-of adds staleness
+                   checks. Recorded facts only:
+                   nothing is run or repaired
+  --restore-compare <dir> [--compare-add <spec>]
+                   Recorded restore-point comparison
+                   (Leap-45). Spec: point|day|size-mb|
+                   files|added|removed|changed|tags|
+                   pinned or compare:<from>:<to> /
+                   pin:<point>:<yes|no> /
+                   tag:<point>:<tag>. --compare-add
+                   records one step. Recorded facts
+                   only: no snapshot is read,
+                   restored or deleted
+  --notification-rules <dir> [--notification-add <spec>]
+                   Recorded notification rules
+                   (Leap-46). Spec: name|event|
+                   severity|channel-label|
+                   quiet-start|quiet-end|
+                   throttle-min|enabled or
+                   enable:/disable:/throttle:
+                   steps. Recorded rules only:
+                   nothing is sent
+  --catalog-search <dir> [--catalog-add <spec>]
+                   Recorded catalog search queries
+                   (Leap-47). Spec: name|scope|
+                   pattern|matches|snapshot|state
+                   or state: step. Recorded only:
+                   no catalog is searched
+  --verify-schedule <job-id> [--jobs <path>]
+                   [--verify-set <daily|weekly|monthly|off|
+                   every:<days>d[:tier][@HH:MM+<mins>m]>]
+                   Print the job's verification schedule, due
+                   state and integrity report history;
+                   --verify-set sets the schedule first.
+                   Assessment only: nothing verifies itself
+                   in the background
+  --verify-record <job-id> [--jobs <path>]
+                   [--verify-snapshot <id>]
+                   [--verify-tier manifest|full-hash]
+                   Run a real verification (full-hash
+                   re-hashes every file; manifest tier only
+                   proves the manifest parses and says so)
+                   and append the result to the job's
+                   integrity history. Exit 1 when unhealthy
+  --recovery-kit <job-id> [--jobs <path>]
+                   --kit-fingerprint <hex groups>
+                   [--kit-escrow print|trusted-person|
+                   institution|split-shares] [--kit-record]
+                   Print the printable recovery-kit summary
+                   (job, target, key fingerprint, escrow
+                   choice, recovery steps). The passphrase
+                   and key material are never stored,
+                   printed or transmitted and no escrow
+                   service is contacted. --kit-record also
+                   records the plan in the job directory
+  --transfer-window <job-id> [--jobs <path>]
+                   [--window-spec rate=KiB/s,metered_rate=KiB/s,
+                   start=HH:MM,end=HH:MM,metered=allow|pause|
+                   throttle,battery=pause|run]
+                   [--window-at HH:MM] [--window-metered]
+                   [--window-battery] [--window-bytes <n>]
+                   [--window-record]
+                   Bandwidth + schedule-window assessment:
+                   throttle, allowed hours (may wrap
+                   midnight), metered/battery policy, ETA
+                   and next allowed hour. Without a spec
+                   the recorded policy is assessed;
+                   --window-record records the spec first.
+                   Assessment only: the daemon does not
+                   yet enforce throttling or windows
   --jobs <path>    Jobs file for the window / --once
                    (default: $CRABBY_BACKUP_JOBS or
                    ~/.config/crabby/backup-jobs.txt)
@@ -7171,10 +8066,10 @@ mod tests {
         assert!(SnapshotManifest::from_text(&evil).is_err());
         // A '%' followed by one ASCII byte and a multi-byte char
         // must not slice across the char boundary (panic on a
-        // hostile manifest); the escape is simply not valid hex.
+        // hostile manifest); proof31: it is also a non-canonical
+        // escape, so the manifest is refused, not preserved.
         let hostile = m.to_text().replace("My%09Documents %25100", "%a\u{e9}");
-        let parsed = SnapshotManifest::from_text(&hostile).unwrap();
-        assert_eq!(parsed.job_name, "%a\u{e9}");
+        assert!(SnapshotManifest::from_text(&hostile).is_err());
     }
 
     #[test]
@@ -9780,5 +10675,47 @@ mod hardlink_tests {
             crate::compare::estimate_plan(&plan, Vec::new()).bytes_to_write,
             u64::MAX
         );
+    }
+    #[test]
+    fn proof31_manifest_noncanonical_percent_escapes_refused() {
+        // escape() only emits %25/%09/%0A/%0D; %2F/%2e spellings
+        // forge path separators/dots the writer never emits.
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJ\ncreated\t1\nparent\t-\nsource\t/src\n";
+        let hash = "ab".repeat(32);
+        for bad in [
+            format!("{base}file\ta%2Fb.txt\t1\t0\t{hash}\n"),
+            format!("{base}file\t%2e%2e/escape.txt\t1\t0\t{hash}\n"),
+            format!("{base}empty-dir\ta%00b\n"),
+            "crabby-backup-manifest\t1\nsnapshot\ts%31\njob\tj\tJ\ncreated\t1\nparent\t-\n"
+                .to_string(),
+        ] {
+            assert!(SnapshotManifest::from_text(&bad).is_err(), "{bad:?}");
+        }
+        let ok = format!("{base}file\ta%25b.txt\t1\t0\t{hash}\n");
+        assert_eq!(
+            SnapshotManifest::from_text(&ok).unwrap().files[0].rel_path,
+            "a%b.txt"
+        );
+    }
+
+    #[test]
+    fn proof54_manifest_canonical_numbers_and_lowercase_hashes() {
+        let hash = "ab".repeat(32);
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJ\ncreated\t1\nparent\t-\nsource\t/src\n";
+        for bad in [
+            base.replace("\t1\nsnapshot", "\t01\nsnapshot"),
+            base.replace("\t1\nsnapshot", "\t+1\nsnapshot"),
+            base.replace("created\t1", "created\t001"),
+            base.replace("created\t1", "created\t+1"),
+            format!("{base}file\ta.txt\t01\t0\t{hash}\n"),
+            format!("{base}file\ta.txt\t1\t00\t{hash}\n"),
+            format!("{base}dir\td\t001\t0755\n"),
+            format!("{base}file\ta.txt\t1\t0\t{hash}\nchunk\ta.txt\t00\t{hash}\t1\n"),
+            format!("{base}file\ta.txt\t1\t0\t{hash}\nchunk\ta.txt\t0\t{hash}\t01\n"),
+            base.replace("snapshot\ts1", "snapshot\ts\u{202e}1"),
+        ] {
+            assert!(SnapshotManifest::from_text(&bad).is_err(), "{bad:?}");
+        }
+        assert!(SnapshotManifest::from_text(&format!("{base}file\ta.txt\t1\t0\t{hash}\n")).is_ok());
     }
 }

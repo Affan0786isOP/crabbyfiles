@@ -174,6 +174,11 @@ struct DiagSink<'a> {
     text: &'a str,
     out: Vec<Diagnostic>,
     truncated: bool,
+    /// (offset, line, col) of the last diagnostic: offsets
+    /// arrive mostly in increasing order, and recomputing
+    /// line/col from byte 0 per diagnostic made a report
+    /// with 200 diagnostics on a 1 MiB input scan 200 MiB.
+    line_col_cache: (usize, usize, usize),
 }
 
 impl<'a> DiagSink<'a> {
@@ -182,6 +187,7 @@ impl<'a> DiagSink<'a> {
             text,
             out: Vec::new(),
             truncated: false,
+            line_col_cache: (0, 0, 0),
         }
     }
     fn push(&mut self, kind: DiagKind, severity: Severity, offset: usize, msg: impl Into<String>) {
@@ -189,7 +195,38 @@ impl<'a> DiagSink<'a> {
             self.truncated = true;
             return;
         }
-        self.out.push(diag(self.text, kind, severity, offset, msg));
+        let offset = offset.min(self.text.len());
+        let (mut at, mut line, mut col) = self.line_col_cache;
+        if offset < at {
+            at = 0;
+            line = 0;
+            col = 0;
+        }
+        // Advance char by char from the cached position;
+        // `at`/`offset` may sit inside a scalar only if a
+        // caller passed such an offset, in which case we
+        // stop at the last boundary at or before it, as
+        // `line_col` did.
+        for (i, c) in self.text[at..].char_indices() {
+            if at + i >= offset {
+                break;
+            }
+            if c == '\n' {
+                line += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        self.line_col_cache = (offset, line, col);
+        self.out.push(Diagnostic {
+            kind,
+            severity,
+            message: msg.into(),
+            offset,
+            line,
+            col,
+        });
     }
     fn error(&mut self, kind: DiagKind, offset: usize, msg: impl Into<String>) {
         self.push(kind, Severity::Error, offset, msg);
@@ -214,6 +251,33 @@ pub enum JsonValue {
     String(String),
     Array(Vec<JsonValue>),
     Object(Vec<(String, JsonValue)>),
+}
+
+impl Drop for JsonValue {
+    /// Drain children iteratively: the derived drop recursed
+    /// once per nesting level, overflowing the stack on a
+    /// manually built deep tree (the parser caps its own).
+    fn drop(&mut self) {
+        let mut stack: Vec<JsonValue> = Vec::new();
+        match self {
+            JsonValue::Array(items) => stack.append(items),
+            JsonValue::Object(entries) => {
+                stack.extend(entries.drain(..).map(|(_, v)| v));
+            }
+            _ => {}
+        }
+        while let Some(mut child) = stack.pop() {
+            match &mut child {
+                JsonValue::Array(items) => stack.append(items),
+                JsonValue::Object(entries) => {
+                    stack.extend(entries.drain(..).map(|(_, v)| v));
+                }
+                _ => {}
+            }
+            // `child` now holds no nested values; its own
+            // drop is shallow.
+        }
+    }
 }
 
 impl JsonValue {
@@ -271,38 +335,48 @@ impl JsonValue {
 
     /// Nesting depth: scalars are 0, `[]` is 1, `[[]]` is 2.
     pub fn depth(&self) -> usize {
-        match self {
-            JsonValue::Array(items) => 1 + items.iter().map(|v| v.depth()).max().unwrap_or(0),
-            JsonValue::Object(entries) => {
-                1 + entries.iter().map(|(_, v)| v.depth()).max().unwrap_or(0)
+        // Iterative: the parser caps nesting, but JsonValue
+        // is a public enum a host can build arbitrarily deep;
+        // recursion here (and in sort/write/drop below) was
+        // a stack-overflow on such a tree.
+        let mut max = 0usize;
+        let mut stack: Vec<(&JsonValue, usize)> = vec![(self, 0)];
+        while let Some((v, d)) = stack.pop() {
+            match v {
+                JsonValue::Array(items) => {
+                    max = max.max(d + 1);
+                    stack.extend(items.iter().map(|item| (item, d + 1)));
+                }
+                JsonValue::Object(entries) => {
+                    max = max.max(d + 1);
+                    stack.extend(entries.iter().map(|(_, item)| (item, d + 1)));
+                }
+                _ => {}
             }
-            _ => 0,
         }
+        max
     }
 
     /// Paths of duplicate object keys, e.g. `$.a.b` (key
     /// repeated) — capped, deterministic order.
     pub fn duplicate_key_paths(&self) -> Vec<String> {
         let mut out = Vec::new();
-        collect_dupes(self, "$".to_string(), &mut out);
+        collect_dupes(self, &mut out);
         out
     }
 
     /// Recursively sort object keys (stable for duplicates).
     pub fn sort_keys(&mut self) {
-        match self {
-            JsonValue::Array(items) => {
-                for v in items {
-                    v.sort_keys();
+        let mut stack: Vec<&mut JsonValue> = vec![self];
+        while let Some(v) = stack.pop() {
+            match v {
+                JsonValue::Array(items) => stack.extend(items.iter_mut()),
+                JsonValue::Object(entries) => {
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    stack.extend(entries.iter_mut().map(|(_, item)| item));
                 }
+                _ => {}
             }
-            JsonValue::Object(entries) => {
-                entries.sort_by(|a, b| a.0.cmp(&b.0));
-                for (_, v) in entries {
-                    v.sort_keys();
-                }
-            }
-            _ => {}
         }
     }
 
@@ -321,88 +395,142 @@ impl JsonValue {
         out
     }
 
-    fn write(&self, out: &mut String, indent: Option<usize>, level: usize) {
-        match self {
-            JsonValue::Null => out.push_str("null"),
-            JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            JsonValue::Number(n) => out.push_str(n),
-            JsonValue::String(s) => write_json_string(out, s),
-            JsonValue::Array(items) => {
-                if items.is_empty() {
-                    out.push_str("[]");
-                    return;
-                }
-                out.push('[');
-                for (i, v) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    if let Some(ind) = indent {
-                        out.push('\n');
-                        out.push_str(&" ".repeat(ind * (level + 1)));
-                    }
-                    v.write(out, indent, level + 1);
-                }
-                if let Some(ind) = indent {
-                    out.push('\n');
-                    out.push_str(&" ".repeat(ind * level));
-                }
-                out.push(']');
-            }
-            JsonValue::Object(entries) => {
-                if entries.is_empty() {
-                    out.push_str("{}");
-                    return;
-                }
-                out.push('{');
-                for (i, (k, v)) in entries.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    if let Some(ind) = indent {
-                        out.push('\n');
-                        out.push_str(&" ".repeat(ind * (level + 1)));
-                    }
+    fn write(&self, out: &mut String, indent: Option<usize>, _level: usize) {
+        // Explicit stack of work items; recursion depth was
+        // the tree depth (see `depth`).
+        enum Work<'a> {
+            Value(&'a JsonValue, usize),
+            Close(char, usize),
+            Comma,
+            Key(&'a str),
+        }
+        let mut stack: Vec<Work> = vec![Work::Value(self, 0)];
+        while let Some(work) = stack.pop() {
+            match work {
+                Work::Comma => out.push(','),
+                Work::Key(k) => {
                     write_json_string(out, k);
                     out.push(':');
                     if indent.is_some() {
                         out.push(' ');
                     }
-                    v.write(out, indent, level + 1);
                 }
-                if let Some(ind) = indent {
-                    out.push('\n');
-                    out.push_str(&" ".repeat(ind * level));
+                Work::Close(ch, level) => {
+                    if let Some(ind) = indent {
+                        out.push('\n');
+                        out.extend(std::iter::repeat_n(' ', ind * level));
+                    }
+                    if ch != '\0' {
+                        out.push(ch);
+                    }
                 }
-                out.push('}');
+                Work::Value(v, level) => match v {
+                    JsonValue::Null => out.push_str("null"),
+                    JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                    JsonValue::Number(n) => out.push_str(n),
+                    JsonValue::String(s) => write_json_string(out, s),
+                    JsonValue::Array(items) => {
+                        if items.is_empty() {
+                            out.push_str("[]");
+                            continue;
+                        }
+                        out.push('[');
+                        stack.push(Work::Close(']', level));
+                        for (i, item) in items.iter().enumerate().rev() {
+                            stack.push(Work::Value(item, level + 1));
+                            if indent.is_some() {
+                                // '\0' sentinel: newline+indent
+                                // prefix, no closing bracket.
+                                stack.push(Work::Close('\0', level + 1));
+                            }
+                            if i > 0 {
+                                stack.push(Work::Comma);
+                            }
+                        }
+                    }
+                    JsonValue::Object(entries) => {
+                        if entries.is_empty() {
+                            out.push_str("{}");
+                            continue;
+                        }
+                        out.push('{');
+                        stack.push(Work::Close('}', level));
+                        for (i, (k, item)) in entries.iter().enumerate().rev() {
+                            stack.push(Work::Value(item, level + 1));
+                            stack.push(Work::Key(k));
+                            if indent.is_some() {
+                                stack.push(Work::Close('\0', level + 1));
+                            }
+                            if i > 0 {
+                                stack.push(Work::Comma);
+                            }
+                        }
+                    }
+                },
             }
         }
     }
 }
 
-fn collect_dupes(v: &JsonValue, path: String, out: &mut Vec<String>) {
-    if out.len() >= MAX_DIAGNOSTICS {
-        return;
+/// Returns the exact duplicate count; `out` holds at most
+/// MAX_DIAGNOSTICS paths (stats must not report the cap as
+/// the count).
+fn collect_dupes(root: &JsonValue, out: &mut Vec<String>) -> usize {
+    let mut total = 0usize;
+    // Iterative with a segment stack: formatting a fresh
+    // path String per node copied long keys once per
+    // descendant (quadratic under a long key), and the
+    // duplicate scan was a Vec::contains per key (quadratic
+    // in object size). Paths materialise only for dupes.
+    enum Work<'a> {
+        Visit(&'a JsonValue, Option<String>),
+        PopSegment,
     }
-    match v {
-        JsonValue::Array(items) => {
-            for (i, item) in items.iter().enumerate() {
-                collect_dupes(item, format!("{path}[{i}]"), out);
+    let mut segments: Vec<String> = Vec::new();
+    let mut stack: Vec<Work> = vec![Work::Visit(root, None)];
+    while let Some(work) = stack.pop() {
+        match work {
+            Work::PopSegment => {
+                segments.pop();
             }
-        }
-        JsonValue::Object(entries) => {
-            let mut seen: Vec<&str> = Vec::new();
-            for (k, val) in entries {
-                if seen.contains(&k.as_str()) {
-                    out.push(format!("{path}.{k}"));
-                } else {
-                    seen.push(k.as_str());
+            Work::Visit(v, segment) => {
+                if let Some(segment) = segment {
+                    segments.push(segment);
+                    stack.push(Work::PopSegment);
                 }
-                collect_dupes(val, format!("{path}.{k}"), out);
+                match v {
+                    JsonValue::Array(items) => {
+                        for (i, item) in items.iter().enumerate().rev() {
+                            stack.push(Work::Visit(item, Some(format!("[{i}]"))));
+                        }
+                    }
+                    JsonValue::Object(entries) => {
+                        let mut seen: std::collections::HashSet<&str> =
+                            std::collections::HashSet::new();
+                        for (k, _) in entries {
+                            if !seen.insert(k.as_str()) {
+                                total += 1;
+                                if out.len() < MAX_DIAGNOSTICS {
+                                    let mut path = String::from("$");
+                                    for seg in &segments {
+                                        path.push_str(seg);
+                                    }
+                                    path.push('.');
+                                    path.push_str(k);
+                                    out.push(path);
+                                }
+                            }
+                        }
+                        for (k, val) in entries.iter().rev() {
+                            stack.push(Work::Visit(val, Some(format!(".{k}"))));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
-        _ => {}
     }
+    total
 }
 
 fn write_json_string(out: &mut String, s: &str) {
@@ -784,8 +912,8 @@ pub fn validate_json(text: &str) -> StructuredReport {
             stats.nodes = value.node_count();
             stats.max_depth = value.depth();
             stats.keys = count_keys(&value);
-            let dupes = value.duplicate_key_paths();
-            stats.duplicate_keys = dupes.len();
+            let mut dupes = Vec::new();
+            stats.duplicate_keys = collect_dupes(&value, &mut dupes);
             for path in dupes {
                 sink.warn(
                     DiagKind::DuplicateKey,
