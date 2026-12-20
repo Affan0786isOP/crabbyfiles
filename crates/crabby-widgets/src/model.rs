@@ -270,13 +270,30 @@ pub const MAX_TODOS: usize = 24;
 fn is_forbidden_text_char(c: char) -> bool {
     matches!(c,
         '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}'
+        | '\u{2028}' | '\u{2029}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 fn clean_line(s: &str) -> String {
+    // Invisible format payload is stripped (joining the word it
+    // split); real separators (controls, line/paragraph breaks)
+    // become a word break.
     s.chars()
-        .map(|c| if is_forbidden_text_char(c) { ' ' } else { c })
+        .filter_map(|c| {
+            if matches!(c, '\u{2028}' | '\u{2029}') || c.is_control() {
+                Some(' ')
+            } else if is_forbidden_text_char(c) {
+                None
+            } else {
+                Some(c)
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -502,8 +519,17 @@ impl Board {
                 self.widgets.len()
             ));
         }
+        if self.next_id == 0 || self.next_id > MAX_WIDGET_ID + 1 {
+            return Err(format!("next_id {} is out of range", self.next_id));
+        }
         let mut seen: Vec<u64> = Vec::new();
         for w in &self.widgets {
+            // A config sanitised() would rewrite must not pass:
+            // saving it would silently change the board, and an
+            // over-cap todo list would not round-trip.
+            if w.config.clone().sanitised() != w.config {
+                return Err(format!("widget {} config is not sanitised", w.id));
+            }
             if w.id == 0 || w.id > MAX_WIDGET_ID {
                 return Err(format!("widget id {} is out of range", w.id));
             }
@@ -1012,6 +1038,67 @@ mod hardening_tests {
         state.mark_refreshed(i64::MAX - 1);
         assert_eq!(state.next_due_in(i64::MIN), Some(i64::MAX));
     }
+    #[test]
+    fn proof75_config_invisible_and_board_validate_coherence() {
+        let cfg = WidgetConfig {
+            title: "A\u{00ad}B\u{2065}C\u{2028}D\u{e0041}E".into(),
+            location: "Os\u{180b}lo\u{2800}".into(),
+            note: "x\u{3164}y\u{ffa0}z".into(),
+            todos: vec![
+                TodoItem {
+                    text: "\u{200b}\u{2060}".into(),
+                    done: false,
+                },
+                TodoItem {
+                    text: "real\u{17b4}".into(),
+                    done: false,
+                },
+            ],
+            ..WidgetConfig::default()
+        }
+        .sanitised();
+        assert_eq!(cfg.title, "ABC DE");
+        assert!(!cfg
+            .title
+            .chars()
+            .any(|c| matches!(c, '\u{00ad}' | '\u{2065}' | '\u{2028}' | '\u{e0041}')));
+        assert_eq!(cfg.location, "Oslo");
+        assert!(!cfg
+            .note
+            .chars()
+            .any(|c| matches!(c, '\u{3164}' | '\u{ffa0}')));
+        assert_eq!(
+            cfg.todos.len(),
+            1,
+            "invisible-only todo kept: {:?}",
+            cfg.todos
+        );
+        assert_eq!(cfg.todos[0].text, "real");
+        // validate(): next_id the loader would refuse, and
+        // unsanitised config the serializer would rewrite.
+        let mut board = Board::new();
+        board.next_id = 0;
+        assert!(board.validate().is_err(), "next_id 0 validates");
+        board.next_id = MAX_WIDGET_ID + 2;
+        assert!(
+            board.validate().is_err(),
+            "next_id past loader ceiling validates"
+        );
+        board.next_id = 1;
+        let id = board.add(WidgetKind::Notes).unwrap();
+        board.widgets[0].config.title = "x".repeat(500);
+        assert!(board.validate().is_err(), "oversized config validates");
+        board.widgets[0].config = WidgetConfig::default();
+        board.widgets[0].config.todos = (0..40)
+            .map(|i| TodoItem {
+                text: format!("t{i}"),
+                done: false,
+            })
+            .collect();
+        assert!(board.validate().is_err(), "over-cap todos validate");
+        let _ = id;
+    }
+
     #[test]
     fn proof63_refresh_future_timestamp_not_live() {
         let mut state = RefreshState::for_kind(WidgetKind::Battery);
