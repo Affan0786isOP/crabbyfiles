@@ -258,7 +258,11 @@ impl AgentApi {
         self.log(
             now,
             "export_playlist",
-            format!("{name}: {} tracks exported with paths", report.written),
+            format!(
+                "{name}: {} tracks exported with paths{}",
+                report.written,
+                report.loss_summary()
+            ),
             true,
             "paths were disclosed to the agent",
         );
