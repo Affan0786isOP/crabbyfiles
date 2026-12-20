@@ -4478,12 +4478,16 @@ fn main() {
         }
         if let Some(tab) = app.tabs.active_mut() {
             match tab.kind {
-                ProfileKind::Bash => tab.send_text(
+                ProfileKind::Bash => {
+                    tab.send_text(
                     "clear; printf '\\033[1;32mCrabby Terminal\\033[0m - standalone, own engine, real PTY\\n'; pwd; ls -1 | head -6\r",
-                ),
-                ProfileKind::PowerShell => tab.send_text(
+                    );
+                }
+                ProfileKind::PowerShell => {
+                    tab.send_text(
                     "Write-Host 'Crabby Terminal — standalone, own engine, real PTY' -ForegroundColor Green; Get-Location; Get-ChildItem | Select-Object -First 6 Name\r",
-                ),
+                    );
+                }
             }
         }
         let deadline = Instant::now() + Duration::from_millis(1500);
@@ -4510,12 +4514,16 @@ fn main() {
         }
         if let Some((_, session)) = &mut app.split {
             match session.kind {
-                ProfileKind::Bash => session.send_text(
+                ProfileKind::Bash => {
+                    session.send_text(
                     "clear; printf '\\033[1;36mpane 2\\033[0m - split session, own PTY\\n'; echo focus: Alt+arrows, resize: drag divider\r",
-                ),
-                ProfileKind::PowerShell => session.send_text(
+                    );
+                }
+                ProfileKind::PowerShell => {
+                    session.send_text(
                     "Write-Host 'pane 2 - split session, own PTY' -ForegroundColor Cyan; Write-Host 'focus: Alt+arrows, resize: drag divider'\r",
-                ),
+                    );
+                }
             }
         }
         let deadline = Instant::now() + Duration::from_millis(1500);

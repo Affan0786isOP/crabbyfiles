@@ -39,9 +39,12 @@
 /// program even when its bookkeeping is broken.
 pub const MAX_KITTY_STACK: usize = 16;
 /// Largest parameter value accepted in a kitty/modifyOtherKeys
-/// control sequence. Real flags are five bits; anything near
-/// this is hostile or corrupt and is refused outright.
-pub const MAX_CONTROL_PARAM: u32 = 1_000_000;
+/// control sequence: the largest Unicode scalar, because the
+/// codepoint parameter legitimately reaches it (a round
+/// 1_000_000 cap made `encode_report` emit reports for
+/// U+100000..=U+10FFFF that `decode_report` refused; proof
+/// round 6). Other parameters are range-checked downstream.
+pub const MAX_CONTROL_PARAM: u32 = 0x10_FFFF;
 /// Associated-text codepoints retained in one report.
 pub const MAX_TEXT_CODEPOINTS: usize = 32;
 /// Parameter groups (`;`-separated) accepted by [`decode_report`].

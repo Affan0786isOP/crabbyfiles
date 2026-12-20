@@ -858,6 +858,9 @@ pub mod osc3008_context {
     pub const MAX_NAME_CHARS: usize = 128;
     /// Longest cwd / commandline value, in chars.
     pub const MAX_VALUE_CHARS: usize = 1024;
+    /// Largest pid accepted (Linux pid_max ceiling); the
+    /// encoder applies the same cap as the parser.
+    pub const MAX_PID: u32 = 4_194_304;
 
     /// What a context brackets.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -936,7 +939,13 @@ pub mod osc3008_context {
         if value.is_empty() || !text_is_clean(value, MAX_NAME_CHARS) {
             return None;
         }
-        if value.chars().any(char::is_whitespace) {
+        // ';' and '=' are field syntax: a name carrying them
+        // would inject extra fields into an encoded sequence
+        // (and the parser refuses them in name fields too).
+        if value
+            .chars()
+            .any(|c| c.is_whitespace() || c == ';' || c == '=')
+        {
             return None;
         }
         Some(value.to_string())
@@ -1025,7 +1034,7 @@ pub mod osc3008_context {
                     ctx.boot_id = Some(value.to_ascii_lowercase());
                 }
                 "pid" => {
-                    let pid = parse_dec_capped(value.as_bytes(), 4_194_304)?;
+                    let pid = parse_dec_capped(value.as_bytes(), MAX_PID as u64)?;
                     if pid == 0 {
                         return None;
                     }
@@ -1092,10 +1101,21 @@ pub mod osc3008_context {
         }
         push(&mut out, "user", &ctx.user, true);
         push(&mut out, "hostname", &ctx.hostname, true);
-        push(&mut out, "machineid", &ctx.machine_id, true);
-        push(&mut out, "bootid", &ctx.boot_id, true);
+        // Typed fields are revalidated with the parser grammar:
+        // encoding a value parse() would refuse (or another
+        // parser would read differently) is a false-ready.
+        if let Some(id) = &ctx.machine_id {
+            if valid_hex_id(id) {
+                out.push_str(&format!(";machineid={id}"));
+            }
+        }
+        if let Some(id) = &ctx.boot_id {
+            if valid_hex_id(id) {
+                out.push_str(&format!(";bootid={id}"));
+            }
+        }
         if let Some(pid) = ctx.pid {
-            if pid != 0 {
+            if pid != 0 && pid <= MAX_PID {
                 out.push_str(&format!(";pid={pid}"));
             }
         }
@@ -1115,6 +1135,9 @@ pub mod osc3008_context {
         }
         let mut out = format!("\x1b]3008;end={}", end.id);
         if let Some(status) = end.exit_status {
+            if status.unsigned_abs() > 65_535 {
+                return None;
+            }
             out.push_str(&format!(";exit-status={status}"));
         }
         if let Some(signal) = &end.exit_signal {
@@ -3479,6 +3502,12 @@ pub mod tmux_format {
             depth: usize,
         ) -> Result<Option<String>, FormatError> {
             let bytes = inner.as_bytes();
+            // The delimiter must be one ASCII byte: taking a
+            // UTF-8 lead byte as a char and slicing inner[2..]
+            // panics inside a multibyte character.
+            if !bytes[1].is_ascii() {
+                return Ok(None);
+            }
             let delimiter = bytes[1] as char;
             if delimiter.is_ascii_alphanumeric() || delimiter == ':' {
                 return Ok(None);

@@ -125,7 +125,8 @@ impl Snippet {
     }
 
     pub fn is_multiline(&self) -> bool {
-        self.body.contains('\n')
+        // CR submits in a terminal exactly like LF.
+        self.body.contains(['\n', '\r'])
     }
 
     /// Frecency score at `now_ms`: uses decayed by age.
@@ -225,12 +226,20 @@ pub fn expand(
     quote_dialect: Option<ShellDialect>,
 ) -> Result<Expansion, String> {
     let placeholders = parse_placeholders(&snippet.body)?;
+    // Bound the expansion: 32 placeholders naming one huge
+    // value must not multiply it into an unbounded insert.
+    const MAX_EXPANSION_BYTES: usize = 256 * 1024;
     let mut out = String::new();
     let mut missing: Vec<String> = Vec::new();
     let mut quoted: Vec<String> = Vec::new();
     let mut cursor = 0usize;
     for ph in &placeholders {
-        out.push_str(&snippet.body[cursor..ph.span.0]);
+        // `$$` collapses only in template literals; a `$$`
+        // inside a supplied value or default is data.
+        out.push_str(&snippet.body[cursor..ph.span.0].replace("$$", "$"));
+        if out.len() > MAX_EXPANSION_BYTES {
+            return Err("snippet expansion exceeds size cap".to_string());
+        }
         match values.iter().find(|(k, _)| *k == ph.name) {
             Some((_, value)) => {
                 if value.contains('\0') {
@@ -257,11 +266,16 @@ pub fn expand(
             },
         }
         cursor = ph.span.1;
+        if out.len() > MAX_EXPANSION_BYTES {
+            return Err("snippet expansion exceeds size cap".to_string());
+        }
     }
-    // $$ -> $ in the literal segments.
-    out.push_str(&snippet.body[cursor..]);
-    let text = out.replace("$$", "$");
-    let multiline = text.contains('\n');
+    out.push_str(&snippet.body[cursor..].replace("$$", "$"));
+    if out.len() > MAX_EXPANSION_BYTES {
+        return Err("snippet expansion exceeds size cap".to_string());
+    }
+    let text = out;
+    let multiline = text.contains(['\n', '\r']);
     Ok(Expansion {
         text,
         missing,
