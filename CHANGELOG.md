@@ -32,7 +32,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   never scheduled for creation.
 
 ### Community contributor: ezherulutas (2026-12-20)
-- **Two fix PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+- **Three fix PRs merged from [ezherulutas](https://github.com/ezherulutas)**
   (with Claude / Claude Code, AI:R + AI:W + AI:X, human-reviewed),
   closing the follow-ups their earlier test PRs surfaced: Task
   Manager history span now measures latest minus earliest sample
@@ -41,7 +41,10 @@ version (currently 0.2.0, pre-release; packaging prep on
   (PR #784, closes #783), and Clipboard punycode now ends
   all-ASCII labels with the RFC 3492 delimiter so they round-trip
   instead of decoding as digits (PR #785, closes #781; IDNA
-  behaviour unchanged). Chief integrator verified on the merged
+  behaviour unchanged), and Clipboard quoted-printable encode now
+  refuses only when the real encoded length exceeds the output
+  cap instead of a worst-case estimate, with byte-identical
+  output for previously accepted inputs (PR #786, closes #782). Chief integrator verified on the merged
   tree: all touched crates compile offline, proof3/external
   targeted tests pass (history, codec/punycode). Credited in
   `CONTRIBUTORS.md`.
