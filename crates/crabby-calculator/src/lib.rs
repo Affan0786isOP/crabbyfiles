@@ -231,6 +231,8 @@ pub mod numeric;
 pub mod persist;
 #[cfg(test)]
 mod proof2;
+#[cfg(test)]
+mod proof3;
 pub mod strings;
 pub use crabby_suite_ui::png;
 

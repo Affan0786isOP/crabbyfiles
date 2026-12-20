@@ -1003,14 +1003,36 @@ impl BSpline {
         BSpline::new(degree, knots, control)
     }
 
-    /// Parameter domain `[t_degree, t_{n+1}]`.
+    /// Structural validity, re-checked by accessors: fields
+    /// are pub, so a struct literal can bypass `new` and
+    /// must not panic indexers. Mirrors the constructor.
+    fn is_valid(&self) -> bool {
+        self.degree >= 1
+            && self.degree <= MAX_BSPLINE_DEGREE
+            && self.control.len() >= self.degree + 1
+            && self.control.len() <= MAX_BSPLINE_CONTROL
+            && self.knots.len() == self.control.len() + self.degree + 1
+            && all_finite(&self.knots)
+            && self.control.iter().all(|p| finite(p.0) && finite(p.1))
+            && self.knots.windows(2).all(|w| w[1] >= w[0])
+            && self.knots[self.control.len()] > self.knots[self.degree]
+    }
+
+    /// Parameter domain `[t_degree, t_{n+1}]`; `(0, 0)` (empty)
+    /// for a structurally invalid spline.
     pub fn domain(&self) -> (f64, f64) {
+        if !self.is_valid() {
+            return (0.0, 0.0);
+        }
         (self.knots[self.degree], self.knots[self.control.len()])
     }
 
     /// True when both end knots have full multiplicity, so the
     /// curve interpolates its end control points.
     pub fn is_clamped(&self) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
         let d = self.degree;
         self.knots[..=d].iter().all(|&t| t == self.knots[0])
             && self.knots[self.control.len()..]
@@ -1022,6 +1044,9 @@ impl BSpline {
     /// span for `u` at the domain end). `None` outside the
     /// domain.
     pub fn find_span(&self, u: f64) -> Option<usize> {
+        if !self.is_valid() {
+            return None;
+        }
         let (lo, hi) = self.domain();
         if !finite(u) || u < lo || u > hi {
             return None;
@@ -1118,7 +1143,7 @@ impl BSpline {
     /// attempted; instead degree 1 returns `None` and callers
     /// use [`BSpline::eval_derivative`], which handles it.
     pub fn derivative_curve(&self) -> Option<BSpline> {
-        if self.degree < 2 {
+        if !self.is_valid() || self.degree < 2 {
             return None;
         }
         let d = self.degree;
@@ -1946,6 +1971,13 @@ impl GaussianProcess {
         }
         let noise_var = hyper.noise_sd * hyper.noise_sd;
         let signal_var = hyper.signal_sd * hyper.signal_sd;
+        // Both variances underflowed to zero (signal_sd ~
+        // 1e-200): the kernel diagonal is 0 and the jitter
+        // escalation below could never progress — it looped
+        // forever. Refuse instead.
+        if signal_var == 0.0 && noise_var == 0.0 {
+            return None;
+        }
         let mut jitter = 0.0;
         let chol = loop {
             let mut a = k.clone();

@@ -2272,7 +2272,19 @@ impl Matrix {
         if m < n {
             return None;
         }
-        let mut r = self.data.clone();
+        // Prescale by a power of two so the largest entry is
+        // O(1): unscaled, a column norm can overflow to inf,
+        // the reflector was skipped, and qr returned Q = I,
+        // R = A (not triangular) as a decomposition. Q is
+        // scale-invariant; R is scaled back at the end, and
+        // a true R entry past f64 range refuses honestly.
+        let max_abs = self.data.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let scale_exp = if max_abs > 0.0 { frexp(max_abs).1 } else { 0 };
+        let mut r: Vec<f64> = self
+            .data
+            .iter()
+            .map(|&x| scale_pow2(x, -scale_exp))
+            .collect();
         let mut q = vec![0.0; m * m];
         for i in 0..m {
             q[i * m + i] = 1.0;
@@ -2314,6 +2326,9 @@ impl Matrix {
             for i in k + 1..m {
                 r[i * n + k] = 0.0;
             }
+        }
+        for x in &mut r {
+            *x = scale_pow2(*x, scale_exp);
         }
         if r.iter().chain(&q).any(|v| !v.is_finite()) {
             return None;
@@ -2398,7 +2413,11 @@ impl Matrix {
         let mut a = self.data.clone();
         for r in 0..n {
             for c in r + 1..n {
-                let avg = (a[r * n + c] + a[c * n + r]) / 2.0;
+                // Halve before adding: (x + y) / 2 overflowed
+                // to inf for equal huge entries, which then
+                // made scale/tolerance inf and Jacobi
+                // "converged" on the diagonal.
+                let avg = a[r * n + c] / 2.0 + a[c * n + r] / 2.0;
                 a[r * n + c] = avg;
                 a[c * n + r] = avg;
             }
@@ -2418,6 +2437,16 @@ impl Matrix {
                 },
             });
         }
+        // Prescale by a power of two (exact): Jacobi's tau
+        // divides differences of diagonal entries, which
+        // overflow at extreme scale even though the
+        // eigenvalues are representable. Eigenvectors are
+        // unchanged; values are scaled back below.
+        let scale_exp = frexp(scale).1;
+        for x in &mut a {
+            *x = scale_pow2(*x, -scale_exp);
+        }
+        let scale = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
         let tol = scale * 1e-15;
         let mut converged = false;
         for _sweep in 0..100 {
@@ -2477,7 +2506,10 @@ impl Matrix {
                 .partial_cmp(&a[i * n + i])
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let values: Vec<f64> = order.iter().map(|&i| a[i * n + i]).collect();
+        let values: Vec<f64> = order
+            .iter()
+            .map(|&i| scale_pow2(a[i * n + i], scale_exp))
+            .collect();
         let mut vectors = vec![0.0; n * n];
         for (new_col, &old_col) in order.iter().enumerate() {
             // Sign-normalise: largest component positive.
