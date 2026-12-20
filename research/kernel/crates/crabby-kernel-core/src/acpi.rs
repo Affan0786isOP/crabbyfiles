@@ -87,7 +87,7 @@ pub fn parse_rsdp(bytes: &[u8]) -> Result<Rsdp, AcpiError> {
             return Err(AcpiError::BadChecksum);
         }
         let xsdt = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        if xsdt == 0 || xsdt % 4 != 0 || xsdt == rsdt_addr as u64 {
+        if xsdt == 0 || xsdt % 4 != 0 || xsdt >= (1 << 52) || xsdt == rsdt_addr as u64 {
             // RSDT and XSDT are different tables (4- vs 8-byte
             // entries); one address cannot be both.
             return Err(AcpiError::BadLength);
@@ -220,7 +220,9 @@ fn sdt_entry(bytes: &[u8], signature: &[u8; 4], entry_size: usize, i: usize) -> 
         8 => u64::from_le_bytes(bytes.get(off..end)?.try_into().unwrap()),
         _ => u32::from_le_bytes(bytes.get(off..end)?.try_into().unwrap()) as u64,
     };
-    if addr == 0 || addr % 4 != 0 {
+    if addr == 0 || addr % 4 != 0 || addr >= (1 << 52) {
+        // Past the 52-bit physical limit there is no table
+        // the paging code can map.
         return None;
     }
     // A table listed twice is not two tables: the second
@@ -301,8 +303,11 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
             && e.end_bus >= e.start_bus
             && e.base != 0
             && e.base.is_multiple_of(1 << 20)
-            // Window must not wrap the address space.
-            && e.base.checked_add(e.window_bytes()).is_some()
+            // Window must not wrap the address space or end
+            // past the 52-bit physical limit.
+            && e.base
+                .checked_add(e.window_bytes())
+                .is_some_and(|end| end <= (1 << 52))
     };
     let overlaps = |a: &McfgEntry, b: &McfgEntry| {
         (a.segment == b.segment && a.start_bus <= b.end_bus && b.start_bus <= a.end_bus)
@@ -2671,5 +2676,56 @@ mod proof28_tests {
         assert_eq!(decode_gas(&gas(1, 16, 2, 0xFFFF)), None);
         assert!(decode_gas(&gas(1, 16, 2, 0xFFFE)).is_some());
         assert!(decode_gas(&gas(1, 8, 1, 0xFFFF)).is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    fn fix(b: &mut [u8]) {
+        b[9] = 0;
+        let sum: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(sum);
+    }
+    #[test]
+    fn proof89_table_addresses_beyond_physical_limit_refused() {
+        // Table/ECAM addresses at/past 2^52 name no physical
+        // memory the paging code can map (paging::ADDR_MASK).
+        let mut xsdt = [0u8; 44];
+        xsdt[0..4].copy_from_slice(b"XSDT");
+        xsdt[4..8].copy_from_slice(&44u32.to_le_bytes());
+        xsdt[8] = 1;
+        xsdt[10..16].copy_from_slice(b"CRABBY");
+        xsdt[36..44].copy_from_slice(&(1u64 << 52).to_le_bytes());
+        fix(&mut xsdt);
+        assert_eq!(xsdt_entry(&xsdt, 0), None);
+
+        let mut mcfg = [0u8; 60];
+        mcfg[0..4].copy_from_slice(b"MCFG");
+        mcfg[4..8].copy_from_slice(&60u32.to_le_bytes());
+        mcfg[8] = 1;
+        mcfg[10..16].copy_from_slice(b"CRABBY");
+        mcfg[44..52].copy_from_slice(&(1u64 << 52).to_le_bytes());
+        fix(&mut mcfg);
+        let mut out = [McfgEntry {
+            base: 0,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 0,
+        }; 1];
+        assert_eq!(parse_mcfg(&mcfg, &mut out), Ok((0, 0)));
+
+        let mut rsdp = [0u8; 36];
+        rsdp[0..8].copy_from_slice(b"RSD PTR ");
+        rsdp[9..15].copy_from_slice(b"CRABBY");
+        rsdp[15] = 2;
+        rsdp[16..20].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
+        rsdp[24..32].copy_from_slice(&(1u64 << 52).to_le_bytes());
+        let sum: u8 = rsdp[..20].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        rsdp[8] = 0u8.wrapping_sub(sum);
+        let sum: u8 = rsdp.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        rsdp[32] = 0u8.wrapping_sub(sum);
+        assert!(parse_rsdp(&rsdp).is_err());
     }
 }

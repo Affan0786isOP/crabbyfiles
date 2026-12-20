@@ -76,6 +76,12 @@ pub fn x2apic_msr(lapic_offset: u32) -> Option<u32> {
 /// (version, max redirection entry). Pin count is max+1; a
 /// caller routing a GSI must check its pin against this.
 pub fn ioapic_version(reg: u32) -> (u8, u8) {
+    // Reserved bits (15:8 and 31:24) set, or a zero version,
+    // is not a real IOAPIC version register; (0, 0) refuses
+    // pin counts decoded from it.
+    if reg & 0xFF00_FF00 != 0 || reg & 0xFF == 0 {
+        return (0, 0);
+    }
     ((reg & 0xFF) as u8, ((reg >> 16) & 0xFF) as u8)
 }
 
@@ -1910,5 +1916,20 @@ mod proof28_tests {
         assert!(lvt_timer_value(0x20, true, false) & LVT_MASKED == 0);
         let (low, _) = ioapic_redir_entry(0x21, 0, Polarity::ActiveHigh, Trigger::Edge, false);
         assert!(low & (1 << 16) == 0);
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_ioapic_version_reserved_bits_and_zero_version() {
+        // Reserved bits set, or a zero version, is not a real
+        // IOAPIC version register: pin counts decoded from it
+        // must not route GSIs. (0, 0) is the refuse value.
+        assert_eq!(ioapic_version(0x0017_0020), (0x20, 0x17));
+        assert_eq!(ioapic_version(0xFF17_0020), (0, 0));
+        assert_eq!(ioapic_version(0x0017_FF20), (0, 0));
+        assert_eq!(ioapic_version(0x0017_0000), (0, 0));
     }
 }

@@ -349,14 +349,26 @@ pub fn validate_settings(settings: &CompatSettings) -> Vec<String> {
     // layers report them; apply drops later duplicates), but
     // an empty/control pinned-prefix or runtime id can never
     // resolve and is a validation error.
+    // Ids are identifiers (`pfx-1`, `proton:Proton 9.0`),
+    // never paths: separators or format characters can
+    // never resolve and only spoof status output.
+    let id_bad = |id: &str| {
+        id.is_empty()
+            || id.len() > 128
+            || id.chars().any(|c| {
+                c.is_control() || matches!(c, '/' | '\\') || crate::textfmt::is_format_char(c)
+            })
+    };
     if let Some(id) = &settings.prefix_id {
-        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
-            errors.push("pinned prefix id must be 1..=128 bytes without controls".into());
+        if id_bad(id) {
+            errors.push(
+                "pinned prefix id must be 1..=128 bytes without separators or controls".into(),
+            );
         }
     }
     if let Some(ProfileRuntime::ById(id)) = &settings.runtime {
-        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
-            errors.push("runtime id must be 1..=128 bytes without controls".into());
+        if id_bad(id) {
+            errors.push("runtime id must be 1..=128 bytes without separators or controls".into());
         }
     }
     for o in &settings.dll_overrides {
@@ -439,10 +451,20 @@ fn profile_header_error(profile: &AppProfile) -> Option<String> {
         ProfileMatch::FileName(name) => name.is_empty() || name == "." || name == "..",
         ProfileMatch::ExactPath(_) => false,
     };
-    if profile.id.is_empty() || profile.id.len() > 128 {
-        Some("profile id must be 1..=128 bytes".into())
-    } else if profile.name.len() > 256 {
-        Some(format!("profile {:?} name exceeds 256 bytes", profile.id))
+    // Id/name may carry spaces/tabs/newlines by design (the
+    // store escapes them, display layers escape them), but
+    // bidi/format characters only spoof identity in every
+    // rendering, including Debug/provenance lines.
+    if profile.id.is_empty()
+        || profile.id.len() > 128
+        || profile.id.chars().any(crate::textfmt::is_format_char)
+    {
+        Some("profile id must be 1..=128 bytes without bidi/format characters".into())
+    } else if profile.name.len() > 256 || profile.name.chars().any(crate::textfmt::is_format_char) {
+        Some(format!(
+            "profile {:?} name exceeds 256 bytes or contains bidi/format characters",
+            profile.id
+        ))
     } else if pattern.is_empty() || pattern.len() > 4096 {
         Some(format!(
             "profile {:?} match pattern must be 1..=4096 bytes",
@@ -1696,5 +1718,58 @@ mod tests {
         assert_eq!(store.profiles.len(), 1);
         assert_eq!(store.profiles[0].id, "p2");
         assert!(store.profiles[0].settings.prefix_id.is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_settings_ids_and_profile_header_strictness() {
+        for id in ["../x", "a/b", "a\\b", "evil\u{202e}id"] {
+            let s = CompatSettings {
+                prefix_id: Some(id.into()),
+                ..Default::default()
+            };
+            assert!(
+                !validate_settings(&s).is_empty(),
+                "prefix id {id:?} accepted"
+            );
+            let s = CompatSettings {
+                runtime: Some(ProfileRuntime::ById(id.into())),
+                ..Default::default()
+            };
+            assert!(
+                !validate_settings(&s).is_empty(),
+                "runtime id {id:?} accepted"
+            );
+        }
+        let ok = CompatSettings {
+            prefix_id: Some("pfx-1".into()),
+            runtime: Some(ProfileRuntime::ById("proton:GE-Proton9-20".into())),
+            ..Default::default()
+        };
+        assert!(
+            validate_settings(&ok).is_empty(),
+            "{:?}",
+            validate_settings(&ok)
+        );
+        let mut store = ProfileStore::new();
+        let evil = AppProfile {
+            id: "p1".into(),
+            name: "Evil\u{202e}Name".into(),
+            matcher: ProfileMatch::FileName("game.exe".into()),
+            settings: CompatSettings::default(),
+            notes: String::new(),
+        };
+        assert!(store.add(evil).is_err());
+        let evil2 = AppProfile {
+            id: "bad\u{2060}id".into(),
+            name: "Name".into(),
+            matcher: ProfileMatch::FileName("game.exe".into()),
+            settings: CompatSettings::default(),
+            notes: String::new(),
+        };
+        assert!(store.add(evil2).is_err());
     }
 }

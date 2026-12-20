@@ -21,7 +21,7 @@
 //!   reported as a mismatch and does **not** silently overwrite the
 //!   detected label; only a missing label is filled in.
 
-use crate::detection::{parse_version_key, read_bounded_text, RuntimeInstall, RuntimeKind};
+use crate::detection::{read_bounded_text, RuntimeInstall, RuntimeKind};
 use std::path::PathBuf;
 
 /// A dry-run plan for asking a runtime its version. Argv is a
@@ -130,15 +130,25 @@ pub struct ProbedVersion {
 pub fn parse_version_output(stdout: &str) -> Option<ProbedVersion> {
     let raw = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
     let rest = raw.strip_prefix("wine-")?;
-    let (version, tail) = match rest.split_once(char::is_whitespace) {
-        Some((v, t)) => (v, t.trim()),
+    // ASCII space/tab only: a NBSP or line-separator before
+    // `(Staging)` is not output wine prints.
+    let (version, tail) = match rest.split_once([' ', '\t']) {
+        Some((v, t)) => (v, t.trim_matches([' ', '\t'])),
         None => (rest, ""),
     };
     // Dotted numeric only: 9, 9.0, 8.0.2. No suffix guessing.
-    if version.is_empty()
-        || !version
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    // Components are canonical (no leading zeros) and bounded
+    // in count and width: real wine versions have at most
+    // three short components, and an unbounded one would
+    // saturate the numeric version key into collisions.
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() > 3
+        || !parts.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 4
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+        })
     {
         return None;
     }
@@ -173,6 +183,24 @@ pub enum VersionReconcile {
     },
 }
 
+/// Exact numeric components of a dotted version label, as
+/// zero-stripped digit strings: unlike the saturating sort
+/// key, two different huge components never compare equal.
+fn exact_version_key(version: &str) -> Vec<String> {
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let stripped = part.trim_start_matches('0');
+            if stripped.is_empty() {
+                "0".to_string()
+            } else {
+                stripped.to_string()
+            }
+        })
+        .collect()
+}
+
 /// Compare a probed version against a detected install without
 /// mutating it.
 pub fn reconcile_version(install: &RuntimeInstall, probed: &ProbedVersion) -> VersionReconcile {
@@ -191,7 +219,7 @@ pub fn reconcile_version(install: &RuntimeInstall, probed: &ProbedVersion) -> Ve
             version: probed.version.clone(),
         };
     }
-    if parse_version_key(&install.version) == parse_version_key(&probed.version) {
+    if exact_version_key(&install.version) == exact_version_key(&probed.version) {
         VersionReconcile::Match
     } else {
         VersionReconcile::Mismatch {
@@ -411,5 +439,46 @@ mod proof23_tests {
         std::fs::write(dir.join("version"), "9.0-4\n").unwrap();
         assert_eq!(read_proton_version_file(&install).as_deref(), Some("9.0-4"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_version_output_canonical_components() {
+        for bad in [
+            "wine-09.0",
+            "wine-9.0\u{a0}(Staging)",
+            "wine-9.0\u{2028}(Staging)",
+            "wine-99999999999.0",
+            "wine-1.2.3.4.5",
+            "wine-9.00",
+        ] {
+            assert!(parse_version_output(bad).is_none(), "{bad:?} accepted");
+        }
+        assert!(parse_version_output("wine-9.0 (Staging)").is_some());
+        assert!(parse_version_output("wine-10.0").is_some());
+    }
+    #[test]
+    fn proof89_reconcile_no_saturation_collision() {
+        let install = RuntimeInstall {
+            id: "wine:wine".into(),
+            kind: RuntimeKind::Wine,
+            name: "wine".into(),
+            version: "99999999999".into(),
+            executable: PathBuf::from("/usr/bin/wine"),
+            source: crate::detection::RuntimeSource::SystemPath,
+            steam_root: None,
+        };
+        let probed = ProbedVersion {
+            raw: "wine-4294967295".into(),
+            version: "4294967295".into(),
+            staging: false,
+        };
+        assert!(matches!(
+            reconcile_version(&install, &probed),
+            VersionReconcile::Mismatch { .. }
+        ));
     }
 }

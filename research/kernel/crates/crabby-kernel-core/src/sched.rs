@@ -198,7 +198,7 @@ impl<const N: usize> Scheduler<N> {
             .tasks
             .iter()
             .flatten()
-            .any(|t| t.state != TaskState::Exited && t.name == name)
+            .any(|t| t.state != TaskState::Exited && t.name.eq_ignore_ascii_case(name))
         {
             return Err(SchedError::InvalidTask);
         }
@@ -959,5 +959,19 @@ mod proof28_tests {
         s.set_current(idle).unwrap();
         s.exit_current().unwrap();
         assert!(s.spawn("idle", PRIORITY_IDLE).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_duplicate_live_task_name_case_insensitive() {
+        // Task names are the log/shell identity; "Idle" and
+        // "idle" live at once make fault logs ambiguous
+        // (driver registry already treats names this way).
+        let mut s = Scheduler::<4>::new();
+        s.spawn("Idle", PRIORITY_IDLE).unwrap();
+        assert_eq!(s.spawn("idle", 3), Err(SchedError::InvalidTask));
     }
 }
