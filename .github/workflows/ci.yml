@@ -48,7 +48,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      - uses: Swatinem/rust-cache@v2
       - name: Format check
         run: cargo fmt --check
       - name: i18n catalog parity
@@ -359,7 +358,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Test workspace (Windows)
         run: cargo test --workspace --no-fail-fast
       - name: Build release binary + shell DLL
@@ -388,16 +386,10 @@ jobs:
   test-macos:
     name: Test + GUI smoke (macOS)
     runs-on: macos-latest
-    # 120, not 60: the full workspace test suite plus the
-    # release build/smoke does not fit an hour on a cold
-    # hosted macOS runner (run 50588841445 was cancelled at
-    # 60m). The hang that run also hit is fixed in code;
-    # this is headroom, not a substitute for that fix.
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Test workspace (macOS)
         run: cargo test --workspace --no-fail-fast
       - name: Build release binary
@@ -421,10 +413,7 @@ jobs:
   nix:
     name: Nix flake build
     runs-on: ubuntu-latest
-    # 120, not 60: no binary cache is configured, so the
-    # flake build (workspace tests in checkPhase included)
-    # compiles everything from scratch and timed out at 60m.
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v27
