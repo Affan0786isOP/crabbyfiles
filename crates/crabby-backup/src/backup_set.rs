@@ -816,7 +816,11 @@ impl Json {
                                 Some('f') => out.push('\u{000c}'),
                                 Some('u') => {
                                     let hex: String = chars.iter().skip(*pos + 1).take(4).collect();
-                                    if hex.len() != 4 {
+                                    // Hex digits only: from_str_radix
+                                    // accepts a leading `+`, a spelling
+                                    // JSON never emits (proof100).
+                                    if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                                    {
                                         return Err(
                                             "backup set import has a bad unicode escape".into()
                                         );

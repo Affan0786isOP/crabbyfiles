@@ -755,6 +755,27 @@ impl BackupJob {
         if self.name.trim().is_empty() {
             return invalid("job name is empty");
         }
+        // Name and paths are recorded/rendered identities
+        // (manifest header, jobs file): control or invisible
+        // format characters spoof them, and the manifest
+        // reader already refuses them in sources (proof100).
+        if self.name.chars().any(|c| c.is_control()) || has_invisible_format(&self.name) {
+            return invalid("job name contains control or invisible format characters");
+        }
+        for path in self
+            .sources
+            .iter()
+            .chain(std::iter::once(&self.destination))
+            .chain(self.signing_key_file.iter())
+        {
+            if let Some(text) = path.to_str() {
+                if text.chars().any(|c| c.is_control()) || has_invisible_format(text) {
+                    return invalid(format!(
+                        "job path {text:?} contains control or invisible format characters"
+                    ));
+                }
+            }
+        }
         if self.name.chars().count() > MAX_JOB_NAME_CHARS {
             return invalid(format!(
                 "job name is longer than {MAX_JOB_NAME_CHARS} characters"
@@ -1698,6 +1719,7 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
     if rel.is_empty()
         || rel.len() > 8192
         || rel.chars().any(char::is_control)
+        || has_invisible_format(rel)
         || rel.starts_with('/')
         || rel.contains('\\')
         || rel.contains(':')
@@ -1798,6 +1820,21 @@ pub(crate) fn parse_canonical<T: TryFrom<u64>>(s: &str) -> Option<T> {
     parse_canonical_u64(s).and_then(|v| T::try_from(v).ok())
 }
 
+/// Canonical signed decimal: optional `-`, digits, no `+`,
+/// no leading zero, `-0` refused (proof100: shared by the
+/// jobs file and the editor orchestration field).
+pub(crate) fn parse_canonical_i32(s: &str) -> Option<i32> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 /// Invisible format characters (bidi controls, zero-width,
 /// word joiner, BOM) that spoof rendered identities.
 pub(crate) fn has_invisible_format(s: &str) -> bool {
@@ -1811,8 +1848,13 @@ pub(crate) fn has_invisible_format(s: &str) -> bool {
     // and musical format chars, tag characters and the
     // variation-selector supplement. The proof79 list missed
     // the last groups, spoofing identities past this check.
-    s.chars().any(|c| {
-        matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+    s.chars().any(is_invisible_format_char)
+}
+
+/// Single-character form of [`has_invisible_format`] for
+/// sanitizers that walk char by char (proof100).
+pub(crate) fn is_invisible_format_char(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
             | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
@@ -1820,7 +1862,6 @@ pub(crate) fn has_invisible_format(s: &str) -> bool {
             | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
             | '\u{e0100}'..='\u{e01ef}')
-    })
 }
 
 /// Add `O_NOFOLLOW` (where the value is known) so a symlink
@@ -6476,7 +6517,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it.next().ok_or_else(|| {
                     BackupError::Invalid("--timeline-at needs epoch seconds".into())
                 })?;
-                a.timeline_at = Some(v.parse().map_err(|_| {
+                a.timeline_at = Some(parse_canonical_u64(&v).ok_or_else(|| {
                     BackupError::Invalid(format!("--timeline-at needs epoch seconds, got {v:?}"))
                 })?);
             }
@@ -6484,7 +6525,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it.next().ok_or_else(|| {
                     BackupError::Invalid("--timeline-quota needs a byte count".into())
                 })?;
-                a.timeline_quota = Some(v.parse().map_err(|_| {
+                a.timeline_quota = Some(parse_canonical_u64(&v).ok_or_else(|| {
                     BackupError::Invalid(format!("--timeline-quota needs a byte count, got {v:?}"))
                 })?);
             }
@@ -6492,7 +6533,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it.next().ok_or_else(|| {
                     BackupError::Invalid("--timeline-limit needs a row count".into())
                 })?;
-                a.timeline_limit = Some(v.parse().map_err(|_| {
+                a.timeline_limit = Some(parse_canonical::<usize>(&v).ok_or_else(|| {
                     BackupError::Invalid(format!("--timeline-limit needs a row count, got {v:?}"))
                 })?);
             }
@@ -6517,7 +6558,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it
                     .next()
                     .ok_or_else(|| BackupError::Invalid("--diff-limit needs a row count".into()))?;
-                a.diff_limit = Some(v.parse().map_err(|_| {
+                a.diff_limit = Some(parse_canonical::<usize>(&v).ok_or_else(|| {
                     BackupError::Invalid(format!("--diff-limit needs a row count, got {v:?}"))
                 })?);
             }
@@ -6637,7 +6678,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it.next().ok_or_else(|| {
                     BackupError::Invalid(format!("{flag} needs a non-negative integer"))
                 })?;
-                let n: u64 = v.parse().map_err(|_| {
+                let n: u64 = parse_canonical_u64(&v).ok_or_else(|| {
                     BackupError::Invalid(format!("{flag} needs a non-negative integer, got {v:?}"))
                 })?;
                 match flag.as_str() {
@@ -6683,7 +6724,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it.next().ok_or_else(|| {
                     BackupError::Invalid(format!("{flag} needs a positive integer"))
                 })?;
-                let n: u64 = v.parse().map_err(|_| {
+                let n: u64 = parse_canonical_u64(&v).ok_or_else(|| {
                     BackupError::Invalid(format!("{flag} needs a positive integer, got {v:?}"))
                 })?;
                 if flag == "--daemon-ticks" {
@@ -6703,9 +6744,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it
                     .next()
                     .ok_or_else(|| BackupError::Invalid("--orch-parallel needs a number".into()))?;
-                let n: usize = v
-                    .parse()
-                    .map_err(|_| BackupError::Invalid(format!("bad --orch-parallel {v:?}")))?;
+                let n: usize = parse_canonical(&v)
+                    .ok_or_else(|| BackupError::Invalid(format!("bad --orch-parallel {v:?}")))?;
                 if n == 0 || n > 64 {
                     return invalid("--orch-parallel must be 1..=64");
                 }
@@ -6715,9 +6755,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it
                     .next()
                     .ok_or_else(|| BackupError::Invalid(format!("{arg} needs a number")))?;
-                let n: u32 = v
-                    .parse()
-                    .map_err(|_| BackupError::Invalid(format!("bad {arg} {v:?}")))?;
+                let n: u32 = parse_canonical(&v)
+                    .ok_or_else(|| BackupError::Invalid(format!("bad {arg} {v:?}")))?;
                 if n == 0 || n > 1024 {
                     return invalid(format!("{arg} must be 1..=1024"));
                 }
@@ -6731,9 +6770,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it
                     .next()
                     .ok_or_else(|| BackupError::Invalid(format!("{arg} needs a number")))?;
-                let n: u64 = v
-                    .parse()
-                    .map_err(|_| BackupError::Invalid(format!("bad {arg} {v:?}")))?;
+                let n: u64 = parse_canonical_u64(&v)
+                    .ok_or_else(|| BackupError::Invalid(format!("bad {arg} {v:?}")))?;
                 if arg == "--orch-byte-budget" {
                     a.orch_byte_budget = Some(n);
                 } else {
@@ -6897,7 +6935,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--catalog-search" => a.catalog_search = Some(v),
                     "--catalog-add" => a.catalog_add = Some(v),
                     "--window-bytes" => {
-                        a.window_bytes = Some(v.parse().map_err(|_| {
+                        a.window_bytes = Some(parse_canonical_u64(&v).ok_or_else(|| {
                             BackupError::Invalid(format!(
                                 "--window-bytes needs a byte count, got {v:?}"
                             ))
@@ -6910,7 +6948,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 let v = it.next().ok_or_else(|| {
                     BackupError::Invalid("--service-interval-secs needs a positive integer".into())
                 })?;
-                a.service_interval_secs = Some(v.parse().map_err(|_| {
+                a.service_interval_secs = Some(parse_canonical_u64(&v).ok_or_else(|| {
                     BackupError::Invalid(format!(
                         "--service-interval-secs needs a positive integer, got {v:?}"
                     ))
@@ -7150,7 +7188,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         crate::media_rotation::MediaItem::parse_spec(spec).map_err(BackupError::Invalid)?;
     }
     if let Some(day) = &a.media_next {
-        day.parse::<u64>().map_err(|_| {
+        parse_canonical_u64(day).ok_or_else(|| {
             BackupError::Invalid(format!("--media-next wants a day number, got {day:?}"))
         })?;
     }
@@ -7170,7 +7208,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         crate::encryption_audit::AuditEntry::parse_spec(spec).map_err(BackupError::Invalid)?;
     }
     if let Some(day) = &a.audit_as_of {
-        day.parse::<u64>().map_err(|_| {
+        parse_canonical_u64(day).ok_or_else(|| {
             BackupError::Invalid(format!("--audit-as-of wants a day number, got {day:?}"))
         })?;
     }
@@ -7178,7 +7216,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         return invalid("--tags-add/--tags-as-of need --restore-tags <dir>");
     }
     if let Some(day) = &a.tags_as_of {
-        day.parse::<u64>().map_err(|_| {
+        parse_canonical_u64(day).ok_or_else(|| {
             BackupError::Invalid(format!("--tags-as-of wants a day number, got {day:?}"))
         })?;
     }
@@ -7186,7 +7224,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         return invalid("--priority-add/--priority-as-of need --job-priority <dir>");
     }
     if let Some(day) = &a.priority_as_of {
-        day.parse::<u64>().map_err(|_| {
+        parse_canonical_u64(day).ok_or_else(|| {
             BackupError::Invalid(format!("--priority-as-of wants a day number, got {day:?}"))
         })?;
     }
@@ -7203,7 +7241,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         return invalid("--catalog-add needs --catalog-search <dir>");
     }
     if let Some(day) = &a.health_as_of {
-        day.parse::<u64>().map_err(|_| {
+        parse_canonical_u64(day).ok_or_else(|| {
             BackupError::Invalid(format!("--health-as-of wants a day number, got {day:?}"))
         })?;
     }
@@ -11032,5 +11070,245 @@ mod proof98_tests {
         assert!(crate::backup_set::BackupSet::import_json(&json("1", "0")).is_ok());
         assert!(crate::backup_set::BackupSet::import_json(&json("01", "0")).is_err());
         assert!(crate::backup_set::BackupSet::import_json(&json("1", "001")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof100_tests {
+    use super::*;
+
+    #[test]
+    fn proof100_format_spoof_outside_sidecar_books_refused() {
+        // is_control-only validators outside the sidecar books:
+        // snapshot rel paths, exclude patterns/check paths, job
+        // name/source/destination and jobs-file fields accepted
+        // invisible-format spoofs (extended canonical set).
+        for c in [
+            '\u{034f}',
+            '\u{180b}',
+            '\u{2028}',
+            '\u{2800}',
+            '\u{fe0f}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0100}',
+        ] {
+            assert!(check_rel_path(&format!("dir/a{c}b.txt")).is_err(), "{c:?}");
+            assert!(
+                crate::excludes::parse_check_path(&format!("a{c}b.txt")).is_err(),
+                "{c:?}"
+            );
+            assert!(
+                ExcludeSet::parse_all(&[format!("a{c}b.tmp")]).is_err(),
+                "{c:?}"
+            );
+        }
+        assert!(check_rel_path("dir/plain.txt").is_ok());
+        // Job model: name and paths are rendered/recorded
+        // identities; format spoofs must not validate, and a
+        // jobs file carrying them must not load only to fail
+        // (or worse, succeed) on save.
+        let mut job = BackupJob::new("Docs", vec![PathBuf::from("/src")], PathBuf::from("/dst"));
+        job.name = "Do\u{e0100}cs".into();
+        assert!(job.validate().is_err());
+        let mut job = BackupJob::new(
+            "Docs",
+            vec![PathBuf::from("/sr\u{202e}c")],
+            PathBuf::from("/dst"),
+        );
+        assert!(job.validate().is_err());
+        job.sources = vec![PathBuf::from("/src")];
+        job.destination = PathBuf::from("/ds\u{2800}t");
+        assert!(job.validate().is_err());
+        assert!(serialize_jobs_file(&[job]).is_err());
+        for bad in [
+            "job a\nname A\u{0007}B\nsource /x\ndestination /y\n",
+            "job a\nsource /x\u{fe0f}\ndestination /y\n",
+            "job a\nsource /x\ndestination /y\u{180b}\n",
+            "job a\nsource /x\ndestination /y\nsigning-key-file /k\u{fffc}\n",
+            "job a\nsource /x\ndestination /y\nexclude a\u{e0000}.tmp\n",
+        ] {
+            assert!(parse_jobs_file(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_jobs_file("job a\nsource /x\ndestination /y\n").is_ok());
+    }
+
+    #[test]
+    fn proof100_cli_arg_numerics_canonical_only() {
+        // CLI numbers used raw .parse(): +1/001 spellings of a
+        // count were a second identity for the same command.
+        let parse = |args: &[&str]| parse_args(args.iter().map(|a| a.to_string()));
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["--timeline-at"],
+            vec!["--timeline-quota"],
+            vec!["--timeline-limit"],
+            vec!["--diff-limit"],
+            vec!["--drill-record", "docs:snap-1", "--drill-mismatches"],
+            vec!["--drill-record", "docs:snap-1", "--drill-finished"],
+            vec!["--daemon-loop", "jobs.txt", "--daemon-ticks"],
+            vec![
+                "--daemon-loop",
+                "jobs.txt",
+                "--daemon-ticks",
+                "3",
+                "--daemon-interval-secs",
+            ],
+            vec!["--orch-parallel"],
+            vec!["--orch-cpu"],
+            vec!["--orch-io"],
+            vec!["--orch-byte-budget"],
+            vec!["--orch-window-secs"],
+            vec!["--transfer-window", "docs", "--window-bytes"],
+            vec![
+                "--service-plan",
+                "systemd",
+                "--service-exe",
+                "/bin/x",
+                "--service-jobs",
+                "jobs.txt",
+                "--service-interval-secs",
+            ],
+            vec!["--media-rotation", "media", "--media-next"],
+            vec!["--encryption-audit", "audit", "--audit-as-of"],
+            vec!["--restore-tags", "tags", "--tags-as-of"],
+            vec!["--job-priority", "prio", "--priority-as-of"],
+            vec!["--job-health", "health", "--health-as-of"],
+        ];
+        for base in &cases {
+            for good in ["0", "1", "42"] {
+                // --daemon-ticks/--orch-*/--service-interval
+                // refuse 0 by range, not by spelling.
+                let mut args = base.clone();
+                args.push(good);
+                if good == "0"
+                    && base.iter().any(|a| {
+                        matches!(
+                            *a,
+                            "--daemon-ticks" | "--orch-parallel" | "--orch-cpu" | "--orch-io"
+                        )
+                    })
+                {
+                    continue;
+                }
+                assert!(parse(&args).is_ok(), "{args:?}");
+            }
+            for bad in ["+1", "001", "01", "1_000", "0x10", "010x", "1x", " 1", "1 "] {
+                let mut args = base.clone();
+                args.push(bad);
+                assert!(parse(&args).is_err(), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn proof100_editor_and_offset_numerics_canonical_only() {
+        for bad in [
+            "daily 1:05",
+            "daily 01:5",
+            "daily +01:05",
+            "weekly 01 01:05",
+            "weekly +1 01:05",
+            "monthly 01 01:05",
+            "monthly +1 01:05",
+        ] {
+            assert!(parse_schedule_text(bad).is_err(), "{bad}");
+        }
+        assert!(parse_schedule_text("daily 01:05").is_ok());
+        assert!(parse_schedule_text("weekly 1 01:05").is_ok());
+        for bad in ["+7", "07", "7/+30", "7/030", "7x", "0x7"] {
+            assert!(parse_retention_text(bad).is_err(), "{bad}");
+        }
+        assert!(parse_retention_text("7/30").is_ok());
+        assert!(parse_retention_text("7, 30").is_ok());
+        for bad in [
+            "cpu:+2",
+            "cpu:02",
+            "io:01",
+            "est-bytes:+9",
+            "est-secs:060",
+            "priority:+5",
+            "priority:05",
+            "priority:-0",
+        ] {
+            assert!(parse_orchestration_text(bad).is_err(), "{bad}");
+        }
+        assert!(parse_orchestration_text("cpu:2 priority:-5").is_ok());
+        // UTC offset: a second sign inside HH/MM aliased a
+        // different offset (--1:00 read as +01:00).
+        for bad in ["--1:00", "++1:00", "+01:+0", "+01:-0", "-01:+0"] {
+            assert!(crate::service::TimeZone::parse(bad).is_err(), "{bad}");
+        }
+        assert!(crate::service::TimeZone::parse("+05:30").is_ok());
+        assert!(crate::service::TimeZone::parse("-04:00").is_ok());
+    }
+
+    #[test]
+    fn proof100_case_fold_and_format_plan_blockers() {
+        // Shared-store planner: format-spoofed and case-fold
+        // duplicate job ids planned as ready.
+        let inv = |id: &str| crate::shared_store::JobChunkInventory {
+            job_id: id.to_string(),
+            ..Default::default()
+        };
+        let policy = crate::shared_store::SharedStorePolicy::default();
+        for ids in [
+            vec!["job\u{e0100}", "other"],
+            vec!["Job", "job"],
+            vec!["JOB", "job"],
+        ] {
+            let plan = crate::shared_store::plan_shared_store(
+                &ids.iter().map(|id| inv(id)).collect::<Vec<_>>(),
+                &policy,
+            );
+            assert_eq!(
+                plan.verdict,
+                crate::shared_store::SharedStoreVerdict::Blocked,
+                "{ids:?}: {:?}",
+                plan.blockers
+            );
+        }
+        // Orchestration planner: case-fold duplicate ids and
+        // case-fold exclusive groups (same disk spelled twice
+        // must never share a wave).
+        let policy = OrchestrationPolicy {
+            now_unix: 0,
+            max_parallel: 4,
+            cpu_budget: 8,
+            io_budget: 8,
+            byte_budget: None,
+            window_secs: None,
+            aging_secs_per_point: 0,
+            failure_policy: FailurePolicy::SkipDependents,
+        };
+        let plan = plan_orchestration(&[JobNode::new("Job"), JobNode::new("job")], &policy);
+        assert!(!plan.can_run(), "{:?}", plan.blockers);
+        let mut a = JobNode::new("a");
+        a.exclusive_group = Some("Disk1".into());
+        let mut b = JobNode::new("b");
+        b.exclusive_group = Some("disk1".into());
+        let plan = plan_orchestration(&[a, b], &policy);
+        assert!(plan.can_run(), "{:?}", plan.blockers);
+        assert_eq!(
+            plan.waves.len(),
+            2,
+            "case-fold group shared a wave: {:?}",
+            plan.waves
+        );
+    }
+
+    #[test]
+    fn proof100_backup_set_json_unicode_escape_canonical() {
+        // \u+123: from_str_radix accepts a leading +, a
+        // spelling JSON never emits.
+        let json = |name: &str| {
+            format!(
+                "{{\"format\":\"crabby-backup-set\",\"version\":1,\"name\":\"{name}\",\"jobs\":[{{\"name\":\"j\",\"sources\":[\"~/Documents\"],\"destination\":\"/media/x\",\"schedule\":\"daily\",\"retention\":\"gfs\",\"exclusions\":0}}]}}"
+            )
+        };
+        assert!(crate::backup_set::BackupSet::import_json(&json("S")).is_ok());
+        assert!(crate::backup_set::BackupSet::import_json(&json("\\u0053")).is_ok());
+        assert!(crate::backup_set::BackupSet::import_json(&json("\\u+053")).is_err());
     }
 }

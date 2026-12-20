@@ -265,7 +265,7 @@ fn save_daemon_state(job: &BackupJob, state: &DaemonJobState) -> Result<()> {
     let error: String = state
         .last_error
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::is_invisible_format_char(*c))
         .take(512)
         .collect();
     let mut text = format!(
@@ -1085,7 +1085,7 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
             }
             "priority" => {
                 job.orchestration.priority =
-                    parse_canonical_i32(value).ok_or_else(|| err("bad priority"))?;
+                    crate::parse_canonical_i32(value).ok_or_else(|| err("bad priority"))?;
             }
             "depends" => {
                 if value.is_empty() || value.contains(char::is_whitespace) {
@@ -1138,20 +1138,6 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
         }
     }
     Ok(jobs)
-}
-
-/// Canonical signed decimal: optional `-`, digits, no `+`,
-/// no leading zero, `-0` refused.
-fn parse_canonical_i32(s: &str) -> Option<i32> {
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || s == "-0"
-    {
-        return None;
-    }
-    s.parse().ok()
 }
 
 fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
@@ -1237,7 +1223,7 @@ pub fn load_jobs_file(path: &Path) -> Result<Vec<BackupJob>> {
 /// than a silently corrupted config.
 pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
     fn clean(what: &str, value: &str) -> Result<()> {
-        if value.chars().any(|c| c.is_control()) {
+        if value.chars().any(|c| c.is_control()) || crate::has_invisible_format(value) {
             return crate::invalid(format!("{what} contains a control character"));
         }
         Ok(())
@@ -2185,5 +2171,31 @@ enabled false
             "{ok}schedule daily 01:05\nretention 7 30\npriority -1\n"
         ))
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof100_tests {
+    use super::*;
+
+    #[test]
+    fn proof100_daemon_state_error_sanitizer_strips_format() {
+        // save_daemon_state filtered only is_control, so a
+        // format-spoofed error was written into a state file
+        // load_daemon_state then refused: false-ready save.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof100-daemon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let job = BackupJob::new("Docs", vec![dir.join("src")], dir.join("dst"));
+        let state = DaemonJobState {
+            consecutive_failures: 1,
+            last_failure_unix: Some(10),
+            next_retry_unix: Some(20),
+            last_error: "fail\u{202e}ed\u{e0100} now".into(),
+        };
+        save_daemon_state(&job, &state).unwrap();
+        let loaded = load_daemon_state(&job).unwrap();
+        assert_eq!(loaded.last_error, "failed now");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

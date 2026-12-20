@@ -158,7 +158,7 @@ fn sanitize_field(raw: &str) -> String {
         .trim()
         .chars()
         .map(|c| {
-            if c.is_control() || c.is_whitespace() {
+            if c.is_control() || c.is_whitespace() || crate::is_invisible_format_char(c) {
                 '-'
             } else {
                 c
@@ -712,5 +712,19 @@ mod tests {
         assert!(matches!(err, BackupError::Locked(_)), "{err}");
         assert!(err.to_string().contains("unreadable"), "{err}");
         assert!(job_dir.join(JOB_LOCK_NAME).exists());
+    }
+}
+
+#[cfg(test)]
+mod proof100_tests {
+    use super::*;
+
+    #[test]
+    fn proof100_lock_sanitize_field_strips_format() {
+        // sanitize_field mapped only control/whitespace, so a
+        // format-spoofed host/operation was written into a
+        // lock file from_text then refused as unreadable.
+        assert_eq!(sanitize_field("ho\u{202e}st\u{e0100}"), "ho-st-");
+        assert_eq!(sanitize_field("plain-host"), "plain-host");
     }
 }
