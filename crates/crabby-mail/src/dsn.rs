@@ -323,8 +323,15 @@ fn check_input(raw: &str) -> DsnResult<()> {
     }
     if raw.chars().any(|c| {
         (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-            || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+            || matches!(c,
+                '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}')
     }) {
         return Err(DsnError::ControlCharacter);
     }
@@ -841,6 +848,35 @@ mod tests {
             "Disposition: manual-action/MDN-sent-manually/extra; displayed\n",
         ] {
             assert!(parse_disposition_notification(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn proof101_dsn_canonical_extended_format_set() {
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{2028}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e0100}',
+        ] {
+            let raw = format!(
+                "Final-Recipient: rfc822; a{c}@example.com\nAction: failed\nStatus: 5.1.1\n"
+            );
+            assert!(parse_delivery_status(&raw).is_err(), "U+{:04X}", c as u32);
         }
     }
 }

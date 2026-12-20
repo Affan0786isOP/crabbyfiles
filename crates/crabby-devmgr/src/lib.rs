@@ -1885,7 +1885,7 @@ pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
                         | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
                         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                        | '\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
                         | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
                         | '\u{e0100}'..='\u{e01ef}'
                 )
@@ -2984,5 +2984,21 @@ mod proof90_tests {
         assert!(problem::DriverVersion::parse(&format!("1.2.3{}", "a".repeat(100))).is_none());
         assert!(problem::DriverVersion::parse(&format!("1.2+{}", "b".repeat(200))).is_none());
         assert!(!problem::DriverVersion::parse("0.0a").unwrap().is_zero());
+    }
+}
+
+#[cfg(test)]
+mod proof103_tests {
+    use super::*;
+    #[test]
+    fn proof103_sanitize_untrusted_interlinear_anchors() {
+        for c in ['\u{fff9}', '\u{fffa}', '\u{fffb}'] {
+            assert_eq!(
+                sanitize_untrusted(&format!("a{c}b"), 64),
+                "ab",
+                "U+{:04X}",
+                c as u32
+            );
+        }
     }
 }
