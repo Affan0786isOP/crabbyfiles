@@ -1826,7 +1826,7 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
                 match inline {
                     // Inline form matches separate form: a
                     // flag-shaped value is not a value.
-                    Some(v) if v.starts_with("--") => Err(format!("{flag} needs a value, got {v}")),
+                    Some(v) if v.starts_with('-') => Err(format!("{flag} needs a value, got {v}")),
                     Some(v) if !v.is_empty() => Ok(v),
                     Some(_) => Err(format!("{flag} needs a non-empty value")),
                     None => {
@@ -1835,7 +1835,7 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
                             .get(*i)
                             .cloned()
                             .ok_or_else(|| format!("{flag} needs a value"))?;
-                        if v.starts_with("--") {
+                        if v.starts_with('-') {
                             return Err(format!("{flag} needs a value, got {v}"));
                         }
                         Ok(v)
@@ -1872,6 +1872,9 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
             }
         }
         i += 1;
+    }
+    if out.help && (seen.len() > 1 || !out.host_args.is_empty()) {
+        return Err("--help takes no other options".into());
     }
     // Fail closed on combinations that would silently ignore
     // operator intent: demo/render seed their own state, so host
@@ -1951,7 +1954,11 @@ fn main() {
                     std::process::exit(2);
                 }
             },
-            Err(_) => ThemeKind::Light,
+            Err(std::env::VarError::NotPresent) => ThemeKind::Light,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                eprintln!("crabby-agent-host: CRABBY_AGENT_HOST_THEME must be valid UTF-8");
+                std::process::exit(2);
+            }
         },
     };
     let demo = gui.demo || gui.render.is_some();
@@ -2327,5 +2334,21 @@ mod proof66_tests {
         assert!(parse_gui_args(&args(&["--render", "out.png", "--no-live"])).is_err());
         assert!(parse_gui_args(&args(&["--render", "out.png"])).is_ok());
         assert!(parse_gui_args(&args(&["--no-live"])).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof86_tests {
+    use super::*;
+
+    #[test]
+    fn proof86_gui_args_help_and_flag_shaped_values() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parse_gui_args(&args(&["--help", "--demo"])).is_err());
+        assert!(parse_gui_args(&args(&["--help", "--grant", "*"])).is_err());
+        assert!(parse_gui_args(&args(&["--help"])).is_ok());
+        assert!(parse_gui_args(&args(&["--render", "-x.png"])).is_err());
+        assert!(parse_gui_args(&args(&["--view", "-audit"])).is_err());
+        assert!(parse_gui_args(&args(&["--render", "out.png"])).is_ok());
     }
 }
