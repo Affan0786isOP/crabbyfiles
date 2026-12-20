@@ -281,6 +281,17 @@ pub fn parse_windows_feed(text: &str) -> Result<Vec<GuestWindow>, String> {
         if parts.next().is_some() {
             return Err(format!("feed line {}: too many fields", index + 1));
         }
+        // Canonical decimal only: `+1`/`001` spellings are not
+        // what any producer emits and alias the same window.
+        if id_part.is_empty()
+            || !id_part.bytes().all(|b| b.is_ascii_digit())
+            || (id_part.len() > 1 && id_part.starts_with('0'))
+        {
+            return Err(format!(
+                "feed line {}: bad window id {id_part:?}",
+                index + 1
+            ));
+        }
         let id: u32 = id_part
             .parse()
             .map_err(|_| format!("feed line {}: bad window id {id_part:?}", index + 1))?;
@@ -290,8 +301,21 @@ pub fn parse_windows_feed(text: &str) -> Result<Vec<GuestWindow>, String> {
                 index + 1
             ));
         }
-        if title.is_empty() {
+        if title.trim().is_empty() {
             return Err(format!("feed line {}: empty window title", index + 1));
+        }
+        // Titles the wire protocol would refuse (control,
+        // bidi/format) are feed errors here, as documented —
+        // announcing one would fail at encode or spoof the
+        // host's window list.
+        if title
+            .chars()
+            .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
+        {
+            return Err(format!(
+                "feed line {}: title contains control or bidi/format characters",
+                index + 1
+            ));
         }
         if title.len() > MAX_TITLE_BYTES {
             return Err(format!(
@@ -3372,5 +3396,30 @@ mod tests {
         assert_eq!(report.window_control_errors, 1);
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_windows_feed_title_and_id_strictness() {
+        for bad in [
+            "1\tEvil\u{1b}[2Ktitle\n",
+            "1\tEvil\u{202e}title\n",
+            "1\tEvil\u{2028}forged\n",
+            "1\t   \n",
+            "+1\tTitle\n",
+            "001\tTitle\n",
+            "1\tTitle\u{2060}\n",
+        ] {
+            assert!(parse_windows_feed(bad).is_err(), "{bad:?} accepted");
+        }
+        assert_eq!(
+            parse_windows_feed("1\tReal Title\tfocused\n")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

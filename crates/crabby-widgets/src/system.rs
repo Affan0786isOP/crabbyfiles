@@ -28,19 +28,36 @@ pub struct CpuTimes {
     pub steal: u64,
 }
 
+fn canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty()
+        || s.len() > 20
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 impl CpuTimes {
     pub fn total(&self) -> u64 {
-        self.user
-            + self.nice
-            + self.system
-            + self.idle
-            + self.iowait
-            + self.irq
-            + self.softirq
-            + self.steal
+        // Saturating: hostile counters near u64::MAX must
+        // not panic (debug) or wrap (release).
+        [
+            self.user,
+            self.nice,
+            self.system,
+            self.idle,
+            self.iowait,
+            self.irq,
+            self.softirq,
+            self.steal,
+        ]
+        .iter()
+        .fold(0u64, |a, v| a.saturating_add(*v))
     }
     pub fn idle_all(&self) -> u64 {
-        self.idle + self.iowait
+        self.idle.saturating_add(self.iowait)
     }
 }
 
@@ -51,8 +68,10 @@ pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
         if parts.next() != Some("cpu") {
             continue;
         }
-        let nums: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
-        if nums.len() < 8 {
+        // Every field must parse canonically: dropping a bad
+        // token would shift all later counters into wrong slots.
+        let nums: Vec<u64> = parts.map(canonical_u64).collect::<Option<Vec<u64>>>()?;
+        if !(8..=10).contains(&nums.len()) {
             return None;
         }
         return Some(CpuTimes {
@@ -71,14 +90,23 @@ pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
 
 /// Count `cpuN` lines in `/proc/stat`.
 pub fn parse_cpu_count(stat: &str) -> usize {
-    stat.lines()
-        .filter(|line| {
-            let name = line.split_whitespace().next().unwrap_or("");
-            name.len() > 3
-                && name.starts_with("cpu")
-                && name[3..].bytes().all(|b| b.is_ascii_digit())
-        })
-        .count()
+    let mut seen: Vec<u64> = Vec::new();
+    for line in stat.lines().take(8192) {
+        let mut parts = line.split_whitespace();
+        let name = parts.next().unwrap_or("");
+        if let Some(n) = name.strip_prefix("cpu").and_then(canonical_u64) {
+            // A bare `cpu0` with no counters is not a CPU line.
+            let counters: Vec<u64> = match parts.map(canonical_u64).collect::<Option<Vec<u64>>>() {
+                Some(c) if (8..=10).contains(&c.len()) => c,
+                _ => continue,
+            };
+            let _ = counters;
+            if !seen.contains(&n) {
+                seen.push(n);
+            }
+        }
+    }
+    seen.len()
 }
 
 /// Busy percentage between two samples. `None` when the
@@ -89,8 +117,22 @@ pub fn cpu_busy_percent(prev: &CpuTimes, now: &CpuTimes) -> Option<f32> {
     if total_delta == 0 {
         return None;
     }
+    // Every counter is monotonic; one going backwards (or idle
+    // outgrowing total) is an inconsistent pair, not 0% busy.
+    for (p, n) in [
+        (prev.user, now.user),
+        (prev.nice, now.nice),
+        (prev.system, now.system),
+        (prev.idle, now.idle),
+        (prev.iowait, now.iowait),
+        (prev.irq, now.irq),
+        (prev.softirq, now.softirq),
+        (prev.steal, now.steal),
+    ] {
+        n.checked_sub(p)?;
+    }
     let idle_delta = now.idle_all().checked_sub(prev.idle_all())?;
-    let busy = total_delta.saturating_sub(idle_delta);
+    let busy = total_delta.checked_sub(idle_delta)?;
     Some((busy as f64 / total_delta as f64 * 100.0) as f32)
 }
 
@@ -115,35 +157,100 @@ impl MemoryInfo {
 pub fn parse_meminfo(text: &str) -> Option<MemoryInfo> {
     let mut total: Option<u64> = None;
     let mut available: Option<u64> = None;
-    for line in text.lines() {
+    for line in text.lines().take(512) {
         let mut parts = line.split_whitespace();
+        // First wins; unit must be exactly kB (a `100 MB` line is
+        // not 100 kB); malformed first occurrence poisons the field.
         match parts.next() {
-            Some("MemTotal:") => total = parts.next().and_then(|v| v.parse().ok()),
-            Some("MemAvailable:") => available = parts.next().and_then(|v| v.parse().ok()),
+            Some("MemTotal:") if total.is_none() => {
+                total = Some(
+                    match (
+                        parts.next().and_then(canonical_u64),
+                        parts.next(),
+                        parts.next(),
+                    ) {
+                        (Some(v), Some("kB"), None) => v,
+                        _ => return None,
+                    },
+                );
+            }
+            Some("MemAvailable:") if available.is_none() => {
+                available = Some(
+                    match (
+                        parts.next().and_then(canonical_u64),
+                        parts.next(),
+                        parts.next(),
+                    ) {
+                        (Some(v), Some("kB"), None) => v,
+                        _ => return None,
+                    },
+                );
+            }
             _ => {}
         }
     }
     match (total, available) {
-        (Some(total_kb), Some(available_kb)) if total_kb > 0 => Some(MemoryInfo {
-            total_kb,
-            available_kb: available_kb.min(total_kb),
-        }),
+        (Some(total_kb), Some(available_kb)) if total_kb > 0 && available_kb <= total_kb => {
+            Some(MemoryInfo {
+                total_kb,
+                available_kb,
+            })
+        }
         _ => None,
     }
 }
 
 /// `(1 min, 5 min, 15 min)` load averages.
+fn canonical_decimal(s: &str) -> Option<f64> {
+    // Kernel decimal: digits with optional fraction, no sign,
+    // exponent, NaN or inf.
+    let (int, frac) = match s.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (s, None),
+    };
+    if int.is_empty()
+        || int.len() > 15
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || (int.len() > 1 && int.starts_with('0'))
+        || frac
+            .is_some_and(|f| f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
 pub fn parse_loadavg(text: &str) -> Option<(f32, f32, f32)> {
     let mut parts = text.split_whitespace();
-    let a: f32 = parts.next()?.parse().ok()?;
-    let b: f32 = parts.next()?.parse().ok()?;
-    let c: f32 = parts.next()?.parse().ok()?;
+    let a = canonical_decimal(parts.next()?)? as f32;
+    let b = canonical_decimal(parts.next()?)? as f32;
+    let c = canonical_decimal(parts.next()?)? as f32;
+    // Remaining fields are running/total and last pid.
+    let run_total = parts.next()?;
+    let (run, total) = run_total.split_once('/')?;
+    let run = canonical_u64(run)?;
+    let total = canonical_u64(total)?;
+    if total == 0 || run > total {
+        return None;
+    }
+    if canonical_u64(parts.next()?)? == 0 {
+        return None;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
     Some((a, b, c))
 }
 
 /// Uptime seconds (first field of `/proc/uptime`).
 pub fn parse_uptime(text: &str) -> Option<f64> {
-    text.split_whitespace().next()?.parse().ok()
+    let mut parts = text.split_whitespace();
+    let up = canonical_decimal(parts.next()?)?;
+    canonical_decimal(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(up)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,22 +265,31 @@ pub struct NetInterface {
 /// Parse `/proc/net/dev`. Header lines are skipped by shape:
 /// data lines carry a `name:` prefix and 16 counters.
 pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
-    let mut out = Vec::new();
-    for line in text.lines() {
+    let mut out: Vec<NetInterface> = Vec::new();
+    for line in text.lines().take(4096) {
         let Some((name, rest)) = line.split_once(':') else {
             continue;
         };
         let name = name.trim();
-        if name.is_empty() || name.contains(char::is_whitespace) {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.len() > 64
+            || name.contains(['/', '\\'])
+            || name.chars().any(|c| c.is_control() || c.is_whitespace()
+                || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+            || out.iter().any(|i| i.name == name)
+        {
             continue;
         }
-        let nums: Vec<u64> = rest
+        let nums: Vec<u64> = match rest
             .split_whitespace()
-            .filter_map(|p| p.parse().ok())
-            .collect();
-        if nums.len() < 16 {
-            continue;
-        }
+            .map(canonical_u64)
+            .collect::<Option<Vec<u64>>>()
+        {
+            Some(n) if n.len() == 16 => n,
+            _ => continue,
+        };
         out.push(NetInterface {
             name: name.to_string(),
             rx_bytes: nums[0],
@@ -196,7 +312,7 @@ pub fn primary_interface(ifaces: &[NetInterface]) -> Option<&NetInterface> {
     ifaces
         .iter()
         .filter(|i| !i.is_loopback())
-        .max_by_key(|i| i.rx_bytes + i.tx_bytes)
+        .max_by_key(|i| i.rx_bytes.saturating_add(i.tx_bytes))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,21 +335,43 @@ impl BatteryInfo {
 
 /// Parse one battery from its sysfs file contents. `type` must
 /// be `Battery` (mains adapters report `Mains` and are not
-/// batteries); capacity is clamped to 0..=100.
+/// batteries); capacity must be canonical 0..=100 (no clamping).
 pub fn parse_battery(
     name: &str,
     type_text: &str,
     capacity_text: &str,
     status_text: &str,
 ) -> Option<BatteryInfo> {
-    if !type_text.trim().eq_ignore_ascii_case("battery") {
+    if type_text.trim() != "Battery"
+        || name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > 64
+        || name.contains(['/', '\\'])
+        || name.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+    {
         return None;
     }
-    let percent: i64 = capacity_text.trim().parse().ok()?;
+    // No clamping: 250% / -5% is a broken source, not 100/0.
+    let percent =
+        canonical_u64(capacity_text.trim_end_matches(['\n', '\r'])).filter(|v| *v <= 100)? as u8;
+    let status = status_text.trim();
+    if status.is_empty() || status.len() > 64
+        || status.chars().any(|c| c.is_control()
+            || (c.is_whitespace() && c != ' ')
+            || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+    {
+        return None;
+    }
     Some(BatteryInfo {
         name: name.to_string(),
-        percent: percent.clamp(0, 100) as u8,
-        status: status_text.trim().to_string(),
+        percent,
+        status: status.to_string(),
     })
 }
 
@@ -396,15 +534,9 @@ Inter-|   Receive                                                |  Transmit
         let b = parse_battery("BAT0", "Battery\n", "87\n", "Discharging\n").unwrap();
         assert_eq!(b.percent, 87);
         assert!(!b.is_charging() && !b.is_full());
-        assert!(parse_battery("BAT0", "Battery", "101", "Charging")
-            .unwrap()
-            .is_charging());
-        assert_eq!(
-            parse_battery("BAT0", "Battery", "101", "Full")
-                .unwrap()
-                .percent,
-            100
-        );
+        // Out-of-range capacity is a broken source, not clamped
+        // to a plausible-looking 100 (proof39).
+        assert_eq!(parse_battery("BAT0", "Battery", "101", "Full"), None);
         // Mains adapters are not batteries; junk capacity is absent.
         assert_eq!(parse_battery("AC", "Mains", "100", "Full"), None);
         assert_eq!(parse_battery("BAT0", "Battery", "?", "Full"), None);
@@ -430,5 +562,144 @@ Inter-|   Receive                                                |  Transmit
         assert!(snap.load.is_some());
         assert!(snap.uptime_secs.is_some());
         assert!(!snap.interfaces.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof39_tests {
+    use super::*;
+    #[test]
+    fn proof39_system_parsers_strict() {
+        // Bad token must not shift fields.
+        assert_eq!(parse_cpu_times("cpu 1 x 3 4 5 6 7 8\n"), None);
+        assert_eq!(parse_cpu_times("cpu +1 2 3 4 5 6 7 8\n"), None);
+        assert_eq!(parse_cpu_count("cpu0 1 2 3 4 5 6 7 8\ncpu0 1 2 3 4 5 6 7 8\ncpu001 1 2 3 4 5 6 7 8\ncpu1 1 2 3 4 5 6 7 8\n"), 2);
+        assert_eq!(
+            parse_meminfo("MemTotal: 100 MB\nMemAvailable: 50 kB\n"),
+            None
+        );
+        assert_eq!(
+            parse_meminfo("MemTotal: 100 kB\nMemTotal: 200 kB\nMemAvailable: 50 kB\n")
+                .map(|m| m.total_kb),
+            Some(100)
+        );
+        assert_eq!(
+            parse_meminfo("MemTotal: 100 kB\nMemAvailable: 150 kB\n"),
+            None
+        );
+        assert_eq!(parse_loadavg("NaN 0 0"), None);
+        assert_eq!(parse_loadavg("-1 0 0"), None);
+        assert_eq!(parse_loadavg("1e3 0 0"), None);
+        assert_eq!(parse_uptime("-5 1"), None);
+        assert_eq!(parse_uptime("inf 1"), None);
+        let dev = "eth0: 1 2 0 0 0 0 0 0 3 4 0 0 0 0 0 0\n";
+        assert_eq!(parse_net_dev(dev).len(), 1);
+        assert!(parse_net_dev("eth0: 1 x 0 0 0 0 0 0 3 4 0 0 0 0 0 0\n").is_empty());
+        assert_eq!(parse_net_dev(&format!("{dev}{dev}")).len(), 1);
+        assert_eq!(parse_battery("BAT0", "Battery", "250", "Charging"), None);
+        assert_eq!(parse_battery("BAT0", "Battery", "-5", "Charging"), None);
+        assert_eq!(parse_battery("BAT0", "Battery", "+50", "Charging"), None);
+        assert_eq!(parse_battery("../evil", "Battery", "50", "Charging"), None);
+        let big = CpuTimes {
+            user: u64::MAX,
+            nice: 1,
+            system: 0,
+            idle: 0,
+            iowait: 0,
+            irq: 0,
+            softirq: 0,
+            steal: 0,
+        };
+        assert_eq!(big.total(), u64::MAX);
+        let ifaces = vec![NetInterface {
+            name: "eth0".into(),
+            rx_bytes: u64::MAX,
+            tx_bytes: 1,
+            rx_packets: 0,
+            tx_packets: 0,
+        }];
+        assert!(primary_interface(&ifaces).is_some());
+    }
+
+    #[test]
+    fn proof53_system_coherence() {
+        assert_eq!(parse_cpu_count("cpu0 1 2 3\ncpu1 1 2 3 4 5 6 7 8\n"), 1);
+        let prev = CpuTimes {
+            user: 100,
+            nice: 0,
+            system: 0,
+            idle: 100,
+            iowait: 0,
+            irq: 0,
+            softirq: 0,
+            steal: 0,
+        };
+        // Idle grew more than total: inconsistent counters, not 0%.
+        let now = CpuTimes {
+            user: 0,
+            nice: 0,
+            system: 0,
+            idle: 250,
+            iowait: 0,
+            irq: 0,
+            softirq: 0,
+            steal: 0,
+        };
+        assert_eq!(cpu_busy_percent(&prev, &now), None);
+        // A single counter going backwards is also inconsistent.
+        let now2 = CpuTimes {
+            user: 50,
+            nice: 0,
+            system: 0,
+            idle: 300,
+            iowait: 0,
+            irq: 0,
+            softirq: 0,
+            steal: 0,
+        };
+        assert_eq!(cpu_busy_percent(&prev, &now2), None);
+        for bad in [
+            "0.1 0.2 0.3 5/2 123",
+            "0.1 0.2 0.3 0/0 123",
+            "0.1 0.2 0.3 1/2 0",
+        ] {
+            assert_eq!(parse_loadavg(bad), None, "{bad}");
+        }
+        assert_eq!(parse_battery("BAT\u{200b}0", "Battery", "50", "Full"), None);
+        assert_eq!(
+            parse_battery("BAT0", "Battery", "50", "Not\u{a0}charging"),
+            None
+        );
+        let dev = ".: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n\
+                   eth0: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n";
+        let ifaces = parse_net_dev(dev);
+        assert_eq!(ifaces.len(), 1);
+        assert_eq!(ifaces[0].name, "eth0");
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn hostile_proc_fixtures_never_panic_or_shift() {
+        let max = CpuTimes {
+            user: u64::MAX,
+            nice: 1,
+            system: 1,
+            idle: u64::MAX,
+            iowait: 1,
+            irq: 0,
+            softirq: 0,
+            steal: 0,
+        };
+        assert_eq!(max.total(), u64::MAX);
+        assert_eq!(max.idle_all(), u64::MAX);
+        assert!(parse_cpu_times("cpu 1 garbage 2 3 4 5 6 7 8\n").is_none());
+        assert!(parse_loadavg("nan inf -1 1/2 3").is_none());
+        assert!(parse_uptime("inf 1").is_none());
+        assert!(parse_uptime("-5 1").is_none());
+        let dev = "  eth0: 1 garbage 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n";
+        assert!(parse_net_dev(dev).is_empty());
     }
 }

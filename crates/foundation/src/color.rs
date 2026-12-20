@@ -46,7 +46,9 @@ impl Color {
     /// The leading `#` is optional; surrounding whitespace is ignored.
     /// Returns `None` on malformed input.
     pub fn from_hex(s: &str) -> Option<Color> {
-        let s = s.trim();
+        // ASCII whitespace only: a NBSP-wrapped spelling is not
+        // the same token a reviewer sees.
+        let s = s.trim_matches(|c: char| c.is_ascii_whitespace());
         let hex = s.strip_prefix('#').unwrap_or(s);
         let digit = |c: u8| -> Option<u8> {
             match c {
@@ -208,7 +210,7 @@ impl Color {
     /// be percentages in `rgb()`. Returns `None` on malformed input;
     /// out-of-range numbers clamp, as CSS requires.
     pub fn from_css(s: &str) -> Option<Color> {
-        let s = s.trim();
+        let s = s.trim_matches(|c: char| c.is_ascii_whitespace());
         if let Some(c) = Color::from_hex(s) {
             return Some(c);
         }
@@ -291,7 +293,15 @@ impl Color {
                     return None;
                 }
                 // Hue angle units: deg (default), grad, rad, turn.
+                // Hue is an angle, never a percentage: `num`
+                // strips a trailing '%', so refuse it here rather
+                // than reading `120%` as 120 degrees.
                 let hue_raw = parts[0].trim();
+                // A CSS dimension has no space before its unit
+                // ("120 deg" is two tokens, not an angle).
+                if hue_raw.contains('%') || hue_raw.chars().any(|c| c.is_whitespace()) {
+                    return None;
+                }
                 let h = if let Some(v) = hue_raw.strip_suffix("turn") {
                     num(v)? * 360.0
                 } else if let Some(v) = hue_raw.strip_suffix("grad") {
@@ -301,6 +311,12 @@ impl Color {
                 } else {
                     num(hue_raw.strip_suffix("deg").unwrap_or(hue_raw))?
                 };
+                // A finite angle whose unit conversion overflows
+                // must refuse, not fall through from_hsl's
+                // non-finite fallback to hue 0 (red).
+                if !h.is_finite() {
+                    return None;
+                }
                 // Saturation/lightness are percentages in CSS.
                 if !parts[1].trim().ends_with('%') || !parts[2].trim().ends_with('%') {
                     return None;

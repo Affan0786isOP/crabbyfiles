@@ -683,8 +683,43 @@ pub struct History {
     pub entries: HashMap<String, HistoryEntry>,
 }
 
+pub(crate) fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 fn valid_history_id(id: &str) -> bool {
-    !id.is_empty() && id.chars().count() <= MAX_ITEM_ID_CHARS && !id.chars().any(|c| c.is_control())
+    !id.is_empty()
+        && id.trim() == id
+        && id.chars().count() <= MAX_ITEM_ID_CHARS
+        && !id.chars().any(|c| c.is_control() || is_format_char(c))
+}
+
+pub(crate) fn canonical_i64(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+pub(crate) fn canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 
 impl History {
@@ -753,7 +788,11 @@ impl History {
         let mut ids: Vec<&String> = self
             .entries
             .keys()
-            .filter(|id| valid_history_id(id))
+            .filter(|id| {
+                valid_history_id(id)
+                    && self.entries[*id].uses >= 1
+                    && self.entries[*id].last_used_unix >= 0
+            })
             .collect();
         ids.sort();
         let mut out = String::from("# crabby-search history v1\n");
@@ -771,18 +810,29 @@ impl History {
     /// hostile history file cannot stall startup.
     pub fn deserialize(text: &str) -> History {
         let mut h = History::default();
-        for line in text.lines().take(MAX_HISTORY_ENTRIES * 2) {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+        let mut lines = text.lines();
+        // Exact v1 header: a foreign/legacy file's lines are
+        // not history evidence, however well-formed they look.
+        if lines.next() != Some("# crabby-search history v1") {
+            return h;
+        }
+        for line in lines.take(MAX_HISTORY_ENTRIES * 2) {
+            if line.is_empty() {
                 continue;
             }
-            let mut parts = line.split('\t');
-            if let (Some(id), Some(uses), Some(last)) = (parts.next(), parts.next(), parts.next()) {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if let [id, uses, last] = parts.as_slice() {
                 if !valid_history_id(id) {
                     continue;
                 }
-                if let (Ok(uses), Ok(last)) = (uses.parse::<u32>(), last.parse::<i64>()) {
-                    if let Some(e) = h.entries.get_mut(id) {
+                // Canonical numerics only, a recorded use means
+                // uses >= 1, and last-used is a real timestamp.
+                let parsed = canonical_u64(uses)
+                    .and_then(|u| u32::try_from(u).ok())
+                    .filter(|u| *u >= 1)
+                    .zip(canonical_i64(last).filter(|t| *t >= 0));
+                if let Some((uses, last)) = parsed {
+                    if let Some(e) = h.entries.get_mut(*id) {
                         e.uses = e.uses.max(uses);
                         e.last_used_unix = e.last_used_unix.max(last);
                     } else if h.entries.len() < MAX_HISTORY_ENTRIES {
@@ -838,12 +888,21 @@ const SCOPE_PREFIXES: &[(&str, Category)] = &[
 ];
 
 pub fn parse_query(raw: &str) -> ParsedQuery {
-    let q = raw.trim();
+    // Bounded like the engine path: direct callers (explain,
+    // suggestions) must not hand back unbounded text, and the
+    // escape below is deliberately non-recursive — a query of
+    // 100k backslashes used to recurse once per backslash and
+    // overflow the stack.
+    let bounded: String = raw.chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+    parse_query_bounded(bounded.trim())
+}
+
+fn parse_query_bounded(q: &str) -> ParsedQuery {
     // `\app:term` searches for the literal text: the escape
     // exists for files actually named like a scope prefix.
+    // Exactly one backslash escapes; `\\app:term` is literal.
     if let Some(rest) = q.strip_prefix('\\') {
-        let unescaped = parse_query(rest);
-        if unescaped.scope.is_some() {
+        if !rest.starts_with('\\') && parse_query_bounded(rest).scope.is_some() {
             return ParsedQuery {
                 text: rest.to_string(),
                 scope: None,
@@ -945,9 +1004,12 @@ impl Engine {
                     break;
                 }
                 if scope.is_some_and(|s| s != item.category)
-                    || item.id.is_empty()
-                    || item.id.chars().count() > MAX_ITEM_ID_CHARS
+                    || !valid_history_id(&item.id)
                     || item.title.chars().count() > MAX_ITEM_TITLE_CHARS
+                    || !item
+                        .title
+                        .chars()
+                        .any(|c| !c.is_whitespace() && !c.is_control() && !is_format_char(c))
                 {
                     continue;
                 }
@@ -1408,5 +1470,123 @@ mod tests {
         assert_eq!(relative_time(1_000, 1_030), "just now");
         assert!(relative_time(i64::MIN, i64::MAX).starts_with("in "));
         assert_eq!(human_size(1_500_000_000_000_000), "1.3 PB");
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_history_strict_store() {
+        let text = "# crabby-search history v1\n\
+            apps:ok\t1\t2\n\
+            apps:extra\t1\t2\t3\n\
+            apps:lead\t01\t2\n\
+            apps:plus\t+1\t2\n\
+            apps:zero\t0\t2\n\
+            apps:negative\t1\t-2\n\
+            apps:format\u{2061}\t1\t2\n";
+        let h = History::deserialize(text);
+        assert_eq!(
+            h.entries.len(),
+            1,
+            "{:?}",
+            h.entries.keys().collect::<Vec<_>>()
+        );
+        assert!(h.get("apps:ok").is_some());
+        assert_eq!(History::deserialize("apps:ok\t1\t2\n").entries.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_parse_query_bounded_and_engine_rejects_spoof_items() {
+        // Backslash-escape recursion + unbounded text: a hostile
+        // query must stay bounded, never recurse per backslash.
+        let q = format!("{}app:term", "\\".repeat(100_000));
+        let parsed = parse_query(&q);
+        assert!(parsed.text.chars().count() <= MAX_SEARCH_QUERY_CHARS);
+        assert_eq!(parse_query("\\app:term").text, "app:term");
+        assert_eq!(parse_query("\\app:term").scope, None);
+        // Blank/format-only titles and control/format ids are not
+        // usable results, however a provider labels them.
+        let mk = |id: &str, title: &str| SearchItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            category: Category::App,
+            keywords: Vec::new(),
+            provider: "T".into(),
+            status: SourceStatus::Live,
+            action: ItemAction::Info,
+            preview: Preview {
+                heading: String::new(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive: false,
+            rank_hint: None,
+        };
+        struct P(Vec<SearchItem>);
+        impl Provider for P {
+            fn id(&self) -> &'static str {
+                "p"
+            }
+            fn label(&self) -> &'static str {
+                "P"
+            }
+            fn category(&self) -> Category {
+                Category::App
+            }
+            fn status(&self) -> SourceStatus {
+                SourceStatus::Live
+            }
+            fn note(&self) -> String {
+                String::new()
+            }
+            fn items(&self, _q: &str) -> Vec<SearchItem> {
+                self.0.clone()
+            }
+        }
+        let engine = Engine::new(vec![Box::new(P(vec![
+            mk("apps:ok", "Terminal"),
+            mk("apps:blank", "  \u{200b} "),
+            mk("apps:bad\u{202e}id", "Terminal Two"),
+            mk("apps:ctl\tid", "Terminal Three"),
+        ]))]);
+        let ids: Vec<String> = engine
+            .search("terminal", None, 10, 0)
+            .into_iter()
+            .map(|r| r.item.id)
+            .collect();
+        assert_eq!(ids, vec!["apps:ok".to_string()]);
+        // History serialize must not emit entries deserialize drops.
+        let mut h = History::default();
+        h.entries.insert(
+            "apps:zero".into(),
+            HistoryEntry {
+                uses: 0,
+                last_used_unix: 5,
+            },
+        );
+        h.entries.insert(
+            "apps:neg".into(),
+            HistoryEntry {
+                uses: 1,
+                last_used_unix: -5,
+            },
+        );
+        h.entries.insert(
+            "apps:ok".into(),
+            HistoryEntry {
+                uses: 1,
+                last_used_unix: 5,
+            },
+        );
+        assert_eq!(History::deserialize(&h.serialize()).entries.len(), 1);
+        assert!(!h.serialize().contains("apps:zero"));
+        assert!(!h.serialize().contains("apps:neg"));
     }
 }

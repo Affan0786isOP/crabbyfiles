@@ -345,6 +345,15 @@ impl PolicySet {
                     "enabled" => PolicyState::Enabled(None),
                     _ => PolicyState::Enabled(Some(value.strip_prefix("enabled:")?.to_string())),
                 };
+                // A duplicate scope+id line is corrupt, not
+                // last-wins: an appended `=enabled` must not
+                // silently flip an earlier `=disabled` past
+                // the gate's fail-closed-on-corrupt check.
+                // The first line stands; the duplicate counts
+                // as skipped.
+                if set.get(scope, id).is_configured() {
+                    return None;
+                }
                 set.set(scope, id, state).ok()?;
                 Some(())
             })();
@@ -397,12 +406,18 @@ impl PolicySettings {
         }
         let mut s = PolicySettings::default();
         let mut skipped = 0usize;
+        let mut seen_open_scope = false;
         let mut rest = Vec::new();
         for line in text.lines() {
             match line.trim().split_once('=') {
                 Some(("policy.open_scope", v)) => match PolicyScope::from_slug(v.trim()) {
-                    Some(scope) => s.open_scope = scope,
-                    None => skipped += 1,
+                    // Duplicate open_scope is corrupt like any
+                    // duplicate policy line: first stands.
+                    Some(scope) if !seen_open_scope => {
+                        seen_open_scope = true;
+                        s.open_scope = scope;
+                    }
+                    _ => skipped += 1,
                 },
                 _ => rest.push(line),
             }
@@ -594,5 +609,30 @@ mod integrity_tests {
             PolicySettings::from_text_counted("policy.computer.agent.access=disabled\n").unwrap();
         assert_eq!(skipped, 0);
         assert_eq!(s.set.effective("agent.access").0, PolicyState::Disabled);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn duplicate_policy_lines_are_corrupt_not_last_wins() {
+        let text = "policy.computer.agent.access=disabled\npolicy.computer.agent.access=enabled\n";
+        let (set, skipped) = PolicySet::from_text(text).unwrap();
+        assert!(
+            skipped >= 1,
+            "duplicate must count as skipped, got {skipped}"
+        );
+        assert_eq!(
+            set.effective("agent.access").0,
+            PolicyState::Disabled,
+            "first (denying) line must stand"
+        );
+        let (settings, skipped) = PolicySettings::from_text_counted(
+            "policy.open_scope=user\npolicy.open_scope=computer\n",
+        )
+        .unwrap();
+        assert!(skipped >= 1);
+        assert_eq!(settings.open_scope, PolicyScope::User);
     }
 }

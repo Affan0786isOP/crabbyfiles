@@ -4101,14 +4101,17 @@ fn draw_password_prompt(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         }
         note_y = d.y() + 272.0;
     }
-    text.draw(
-        p,
-        crabby_pdf::tr_chrome(app.locale, "password_never_stored"),
-        d.x() + 24.0,
-        note_y,
-        11.5,
-        pal.faint,
-    );
+    // Dropped input (controls / over the cap) is said out
+    // loud: the submitted password is not what was pasted.
+    let note = if prompt.dropped_input() > 0 {
+        format!(
+            "{} character(s) were dropped (control characters or over the length limit).",
+            prompt.dropped_input()
+        )
+    } else {
+        crabby_pdf::tr_chrome(app.locale, "password_never_stored").to_string()
+    };
+    text.draw(p, &note, d.x() + 24.0, note_y, 11.5, pal.faint);
     button(
         p,
         text,
@@ -6572,16 +6575,23 @@ fn print_dialog_click(app: &mut App, pt: Point, w: f32, h: f32) {
     } else if Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0).contains(pt) {
         app.dialog = Dialog::None;
     } else if Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0).contains(pt) {
-        match app.print.pages_to_print(app.doc.page_count()) {
-            Ok(pages) => {
-                app.status = format!(
-                    "Print setup ready: {} ({} page(s) queued in model; OS spooler lands in a later slice)",
-                    app.print.summary(app.doc.page_count()),
-                    pages.len()
-                );
-                app.dialog = Dialog::None;
+        // Ready means validate() agrees, not just that
+        // pages expand: booklet one-sided / bad N-up /
+        // over-cap jobs must not read as print-ready.
+        if let Some(problem) = app.print.validate(app.doc.page_count()).into_iter().next() {
+            app.status = problem;
+        } else {
+            match app.print.pages_to_print(app.doc.page_count()) {
+                Ok(pages) => {
+                    app.status = format!(
+                        "Print setup ready: {} ({} page(s) queued in model; OS spooler lands in a later slice)",
+                        app.print.summary(app.doc.page_count()),
+                        pages.len()
+                    );
+                    app.dialog = Dialog::None;
+                }
+                Err(e) => app.status = e,
             }
-            Err(e) => app.status = e,
         }
     }
 }

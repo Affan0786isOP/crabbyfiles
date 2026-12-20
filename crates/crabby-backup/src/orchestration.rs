@@ -337,6 +337,82 @@ impl OrchestrationPlan {
     }
 }
 
+impl OrchestrationPlan {
+    /// Bounded display lines for GUI/agent surfaces
+    /// (Leap-30): summary, one line per wave, deferred and
+    /// blockers with reasons, critical path. Exact counts
+    /// stay in the summary even when rows are bounded.
+    pub fn report_lines(&self, max_rows: usize) -> Vec<String> {
+        let mut lines = vec![format!(
+            "{} job(s) in {} wave(s), {} deferred, {} blocker(s); makespan {}s, critical path {}s",
+            self.planned_count(),
+            self.waves.len(),
+            self.deferred.len(),
+            self.blockers.len(),
+            self.makespan_secs,
+            self.critical_path_secs
+        )];
+        if !self.critical_path.is_empty() {
+            lines.push(format!(
+                "critical path: {}",
+                self.critical_path.join(" -> ")
+            ));
+        }
+        for wave in &self.waves {
+            if lines.len() >= max_rows {
+                break;
+            }
+            lines.push(format!(
+                "wave {}: {} (cpu {}, io {}, est {}s)",
+                wave.index + 1,
+                wave.jobs
+                    .iter()
+                    .map(|j| j.job_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                wave.cpu_units,
+                wave.io_units,
+                wave.est_secs
+            ));
+        }
+        for d in &self.deferred {
+            if lines.len() >= max_rows {
+                break;
+            }
+            lines.push(format!("deferred {}: {}", d.job_id, d.reason));
+        }
+        for b in &self.blockers {
+            if lines.len() >= max_rows {
+                break;
+            }
+            lines.push(format!("blocker: {b}"));
+        }
+        lines.push(format!("plan fingerprint {}", self.fingerprint()));
+        lines
+    }
+}
+
+impl OutcomeSimulation {
+    /// Display lines for a what-if failure simulation
+    /// (Leap-30 GUI/agent): who succeeds, who is skipped
+    /// with root cause, and the exact rerun set.
+    pub fn report_lines(&self, failed_job: &str) -> Vec<String> {
+        let mut lines = vec![format!(
+            "if {failed_job} fails: {} succeed, {} skipped, rerun {} job(s)",
+            self.succeeded.len(),
+            self.skipped.len(),
+            self.rerun.len()
+        )];
+        for s in &self.skipped {
+            lines.push(format!("skipped {}: {}", s.job_id, s.reason));
+        }
+        if !self.rerun.is_empty() {
+            lines.push(format!("rerun set: {}", self.rerun.join(", ")));
+        }
+        lines
+    }
+}
+
 fn id_ok(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -1070,5 +1146,22 @@ mod tests {
         // priority takes big first, then small (cpu 1) fits.
         assert_eq!(wave_ids(&plan, 0), vec!["big", "small"]);
         assert_eq!(wave_ids(&plan, 1), vec!["med"]);
+    }
+    #[test]
+    fn report_lines_bounded_with_exact_summary() {
+        let mut b = node("b");
+        b.depends_on = vec!["a".into()];
+        let nodes = vec![node("a"), b, node("side")];
+        let p = policy();
+        let plan = plan_orchestration(&nodes, &p);
+        let lines = plan.report_lines(3);
+        assert!(lines[0].contains("3 job(s)"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("wave 1:")));
+        assert!(lines.last().unwrap().contains("fingerprint"));
+        let outcomes = BTreeMap::from([("a".to_string(), SimulatedOutcome::Failed)]);
+        let sim = simulate_outcomes(&plan, &nodes, &outcomes, &p);
+        let lines = sim.report_lines("a");
+        assert!(lines[0].contains("if a fails"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("rerun set: a, b")));
     }
 }

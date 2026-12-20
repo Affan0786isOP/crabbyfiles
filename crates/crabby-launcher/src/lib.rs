@@ -28,16 +28,16 @@ pub use crabby_suite_ui::png;
 pub mod registry;
 pub mod start;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, MAX_AUDIT_ENTRIES};
 pub use discover::{
     demo_discovered_fixtures, discover_desktop_apps, discover_desktop_in_dirs,
     discover_start_menu_apps, discover_start_menu_in_dirs, exec_argv, lnk_placeholder,
     parse_desktop_entry, parse_lnk_shortcut, parse_shortcut_fixture, parse_url_shortcut,
-    split_windows_args,
+    split_windows_args, MAX_DISCOVERED_ENTRIES, MAX_DISCOVER_BYTES,
 };
 pub use launch::{
     execute, live_process_names, plan_for, program_basename, running_ids_from_process_names,
-    LaunchOutcome, LaunchPlan,
+    LaunchOutcome, LaunchPlan, MAX_PLAN_ARGS, MAX_PLAN_ARG_CHARS,
 };
 pub use lnk::{parse_lnk, LnkShortcut, MAX_LNK_BYTES};
 pub use persist::{
