@@ -728,6 +728,27 @@ impl BackupJob {
                 ));
             }
         }
+        // The auto-sign seed must never be inside a source (it
+        // would be ingested and exported as plaintext chunk
+        // content) or inside the destination (snapshot readers
+        // would hold the signing key). Lexical check, matching
+        // the source/destination rule above; a symlinked parent
+        // aliasing a source is not resolved here.
+        if let Some(seed) = &self.signing_key_file {
+            let seed_abs = absolute_lexical(seed);
+            if seed_abs.starts_with(&dest) {
+                return invalid(
+                    "signing key file is inside the destination; keep the seed outside the backup",
+                );
+            }
+            for src in &self.sources {
+                if seed_abs.starts_with(absolute_lexical(src)) {
+                    return invalid(
+                        "signing key file is inside a source; it would be backed up in plaintext",
+                    );
+                }
+            }
+        }
         // Overlapping sources would back the same files up twice
         // under two rel-path prefixes and make restore land them
         // twice; a duplicate is the same mistake spelled twice.
@@ -1675,7 +1696,14 @@ fn unescape(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        // Both escape bytes must be ASCII hex before slicing:
+        // `%a` + a multi-byte char otherwise slices across a
+        // char boundary and panics on a hostile manifest.
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
             if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                 out.push(v);
                 i += 3;
@@ -3619,8 +3647,9 @@ impl RestorePlan {
             // content bytes; one whose primary was filtered
             // out of a selective plan copies, and counts.
             .filter(|a| self.hardlink_primary(a).is_none())
-            .map(|a| a.size)
-            .sum()
+            // Hostile legacy sizes near u64::MAX must saturate,
+            // not panic (debug) or wrap to a tiny total (release).
+            .fold(0u64, |acc, a| acc.saturating_add(a.size))
     }
     pub fn summary(&self) -> String {
         let count = |k: RestoreActionKind| self.actions.iter().filter(|a| a.kind == k).count();
@@ -4328,8 +4357,11 @@ fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    create_unique_temp(&parent, "crabby-restore")
-        .map_err(|_| BackupError::Invalid("restore refused: cannot create a temp file beside the destination".into()))
+    create_unique_temp(&parent, "crabby-restore").map_err(|_| {
+        BackupError::Invalid(
+            "restore refused: cannot create a temp file beside the destination".into(),
+        )
+    })
 }
 
 /// Land a hash-verified, fsynced staging temp at its destination
@@ -7137,6 +7169,12 @@ mod tests {
         assert!(check_rel_path("a/b.txt").is_ok());
         let evil = m.to_text().replace("0-documents/a b.txt", "../escape");
         assert!(SnapshotManifest::from_text(&evil).is_err());
+        // A '%' followed by one ASCII byte and a multi-byte char
+        // must not slice across the char boundary (panic on a
+        // hostile manifest); the escape is simply not valid hex.
+        let hostile = m.to_text().replace("My%09Documents %25100", "%a\u{e9}");
+        let parsed = SnapshotManifest::from_text(&hostile).unwrap();
+        assert_eq!(parsed.job_name, "%a\u{e9}");
     }
 
     #[test]
@@ -9696,5 +9734,51 @@ mod hardlink_tests {
         ] {
             assert!(SnapshotManifest::from_text(&evil).is_err(), "{evil:?}");
         }
+    }
+
+    #[test]
+    fn proof5_signing_seed_outside_sources_and_destination() {
+        let mut job = BackupJob::new(
+            "Docs",
+            vec![PathBuf::from("/data/docs")],
+            PathBuf::from("/backups"),
+        );
+        job.signing_key_file = Some(PathBuf::from("/data/docs/seed.txt"));
+        assert!(job.validate().is_err(), "seed inside source accepted");
+        job.signing_key_file = Some(PathBuf::from("/backups/seed.txt"));
+        assert!(job.validate().is_err(), "seed inside destination accepted");
+        job.signing_key_file = Some(PathBuf::from("/keys/seed.txt"));
+        assert!(job.validate().is_ok());
+    }
+
+    #[test]
+    fn proof5_writable_bytes_saturates() {
+        let action = |rel: &str, size: u64| RestoreAction {
+            rel_path: rel.into(),
+            source: PathBuf::from("/snap/files/x"),
+            destination: PathBuf::from("/target/x"),
+            kind: RestoreActionKind::Copy,
+            size,
+            sha256_hex: String::new(),
+            chunks: Vec::new(),
+            modified_unix: 0,
+            mode: None,
+            hardlink_of: None,
+        };
+        let plan = RestorePlan {
+            snapshot_id: "s".into(),
+            snapshot_dir: PathBuf::from("/snap"),
+            target_root: PathBuf::from("/target"),
+            policy: ConflictPolicy::SkipExisting,
+            actions: vec![action("a", u64::MAX / 2 + 1), action("b", u64::MAX / 2 + 1)],
+            empty_dirs: Vec::new(),
+            links: Vec::new(),
+            dir_meta: Vec::new(),
+        };
+        assert_eq!(plan.writable_bytes(), u64::MAX);
+        assert_eq!(
+            crate::compare::estimate_plan(&plan, Vec::new()).bytes_to_write,
+            u64::MAX
+        );
     }
 }

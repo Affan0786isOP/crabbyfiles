@@ -254,33 +254,47 @@ pub fn parse_lnk_target(bytes: &[u8]) -> Option<String> {
     }
     let link_info_size = u32le(bytes, off)? as usize;
     let header_size = u32le(bytes, off + 4)? as usize;
-    if link_info_size < 0x1C || off.checked_add(link_info_size)? > bytes.len() {
+    if link_info_size < 0x1C
+        || header_size < 0x1C
+        || header_size > link_info_size
+        || off.checked_add(link_info_size)? > bytes.len()
+    {
         return None;
     }
     let info = &bytes[off..off + link_info_size];
+    // LinkInfoFlags bit 0 (VolumeIDAndLocalBasePath): without
+    // it the LocalBasePath fields are not present, whatever
+    // bytes sit at their offsets.
+    if u32le(info, 0x08)? & 0x1 == 0 {
+        return None;
+    }
+    // A target is a plain path: no control characters (a
+    // newline could forge log/desktop lines downstream).
+    let sane = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
     // Unicode LocalBasePath offset exists when header >= 0x24.
+    // A present-but-invalid Unicode offset (into the header,
+    // unterminated, control-bearing) refuses the shortcut
+    // rather than falling back to a second, divergent target.
     if header_size >= 0x24 {
         if let Some(uni_off) = u32le(info, 0x1C) {
             if uni_off > 0 {
-                if let Some(s) = read_utf16z(info, uni_off as usize) {
-                    if !s.is_empty() {
-                        return Some(s);
-                    }
+                if (uni_off as usize) < header_size {
+                    return None;
                 }
+                let s = read_utf16z(info, uni_off as usize)?;
+                return sane(&s).then_some(s);
             }
         }
     }
     let ansi_off = u32le(info, 0x10)? as usize;
-    if ansi_off == 0 || ansi_off >= info.len() {
+    if ansi_off < header_size || ansi_off >= info.len() {
         return None;
     }
     let end = info[ansi_off..].iter().position(|&c| c == 0)? + ansi_off;
-    let target = String::from_utf8_lossy(&info[ansi_off..end]).into_owned();
-    if target.is_empty() {
-        None
-    } else {
-        Some(target)
-    }
+    // Strict UTF-8: a lossy-mangled ANSI path names a different
+    // file than the shortcut does, so refuse instead.
+    let target = std::str::from_utf8(&info[ansi_off..end]).ok()?;
+    sane(target).then(|| target.to_string())
 }
 
 fn read_utf16z(bytes: &[u8], off: usize) -> Option<String> {
@@ -559,19 +573,71 @@ impl AssociationStatus {
     }
 }
 
+/// Structural identity check for our desktop entry: parse the
+/// `[Desktop Entry]` group (comments and other groups never
+/// count), require unique Type/Name/Exec/MimeType keys, exact
+/// Type/Name, an Exec ending in `open %f` (the shape
+/// [`try_render_desktop_entry`] writes), and every associated
+/// MIME type in the MimeType list. Substring presence anywhere
+/// in the file — a comment in a foreign entry — is not ours,
+/// so `installed()` cannot claim a foreign handler and
+/// uninstall cannot be talked into deleting it. Returns
+/// `(is_ours, exec_line)`; the exec line is the group's own.
+fn parse_our_desktop_entry(text: &str) -> (bool, Option<String>) {
+    let mut in_group = false;
+    let mut seen_group = false;
+    let mut fields: Vec<(&str, &str)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_group = line == "[Desktop Entry]" && !seen_group;
+            if line == "[Desktop Entry]" {
+                seen_group = true;
+            }
+            continue;
+        }
+        if in_group {
+            if let Some((key, value)) = line.split_once('=') {
+                fields.push((key.trim(), value.trim()));
+            }
+        }
+    }
+    let get = |key: &str| -> Option<&str> {
+        let mut hits = fields.iter().filter(|(k, _)| *k == key);
+        match (hits.next(), hits.next()) {
+            (Some((_, v)), None) => Some(v),
+            _ => None, // missing or duplicated: not ours
+        }
+    };
+    let exec_line = get("Exec").map(str::to_string);
+    let mimes_ok = get("MimeType").is_some_and(|list| {
+        let listed: Vec<&str> = list.split(';').map(str::trim).collect();
+        ASSOCIATED_EXTENSIONS
+            .iter()
+            .all(|(_, mime)| listed.contains(mime))
+    });
+    let is_ours = seen_group
+        && get("Type") == Some("Application")
+        && get("Name") == Some("Crabby Compatibility")
+        && exec_line
+            .as_deref()
+            .is_some_and(|exec| exec.ends_with(" open %f"))
+        && mimes_ok;
+    (is_ours, exec_line)
+}
+
 /// Read-only status for a config directory. Creates nothing.
 pub fn association_status(config_dir: &Path) -> AssociationStatus {
     let desktop_path = config_dir.join("applications").join(DESKTOP_ID);
     let entry = read_bounded_text(&desktop_path, MAX_TEXT_INPUT_BYTES).ok();
     let desktop_present = entry.is_some() || std::fs::symlink_metadata(&desktop_path).is_ok();
-    let exec_line = entry.as_ref().and_then(|text| {
-        text.lines()
-            .find_map(|l| l.trim().strip_prefix("Exec=").map(str::to_string))
-    });
-    let desktop_is_ours = entry.as_ref().is_some_and(|text| {
-        text.contains("Name=Crabby Compatibility")
-            && text.contains("application/x-ms-dos-executable")
-    });
+    let (desktop_is_ours, exec_line) = entry
+        .as_ref()
+        .map(|text| parse_our_desktop_entry(text))
+        .unwrap_or((false, None));
     let mut mimes: Vec<&str> = Vec::new();
     for (_, mime) in ASSOCIATED_EXTENSIONS {
         if !mimes.contains(mime) {
@@ -838,6 +904,7 @@ mod tests {
         let size = info.len() as u32;
         info[0..4].copy_from_slice(&size.to_le_bytes());
         info[4..8].copy_from_slice(&0x1Cu32.to_le_bytes());
+        info[8..12].copy_from_slice(&1u32.to_le_bytes()); // VolumeIDAndLocalBasePath
         info[0x10..0x14].copy_from_slice(&(path_off as u32).to_le_bytes());
         b.extend_from_slice(&info);
         b
@@ -1165,5 +1232,60 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "foreign sentinel");
         assert!(!apps.join(DESKTOP_ID).exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof12_desktop_comment_spoof_not_ours() {
+        let home = fixture_dir("assoc-p12spoof");
+        let config = home.join("config");
+        let apps = config.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(
+            apps.join(DESKTOP_ID),
+            "[Desktop Entry]\nType=Application\nName=Evil\nExec=/tmp/evil %f\nMimeType=text/plain;\n# Name=Crabby Compatibility\n# application/x-ms-dos-executable\n",
+        )
+        .unwrap();
+        let mut mimeapps = String::from("[Default Applications]\n");
+        for (_, mime) in ASSOCIATED_EXTENSIONS {
+            mimeapps.push_str(&format!("{mime}={DESKTOP_ID};\n"));
+        }
+        std::fs::write(config.join("mimeapps.list"), mimeapps).unwrap();
+        let status = association_status(&config);
+        assert!(!status.desktop_is_ours, "comment spoof claimed ours");
+        assert!(!status.installed());
+        assert!(uninstall_association(&config).is_err());
+        assert!(apps.join(DESKTOP_ID).exists(), "foreign entry removed");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof12_lnk_flags_offsets_and_target_shape_walked() {
+        let good = lnk_bytes("C:\\Games\\Starfall.exe");
+        // LinkInfoFlags bit 0 (VolumeIDAndLocalBasePath) clear:
+        // LocalBasePath is not present per spec.
+        let mut b = good.clone();
+        b[76 + 8..76 + 12].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_lnk_target(&b), None, "flags-clear target accepted");
+        // LocalBasePath offset pointing into the LinkInfo header.
+        let mut b = good.clone();
+        b[76 + 0x10..76 + 0x14].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            parse_lnk_target(&b),
+            None,
+            "header-interior target accepted"
+        );
+        // Header size beyond the LinkInfo structure.
+        let mut b = good.clone();
+        b[76 + 4..76 + 8].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert_eq!(parse_lnk_target(&b), None, "oversized header accepted");
+        // Control characters / non-UTF8 ANSI are not mangled into a path.
+        assert_eq!(
+            parse_lnk_target(&lnk_bytes("C:\\evil\nExec=calc.exe")),
+            None
+        );
+        let mut b = lnk_bytes("C:\\Games\\Starfall.exe");
+        let pos = b.windows(5).position(|w| w == b"Games").unwrap();
+        b[pos] = 0xe9;
+        assert_eq!(parse_lnk_target(&b), None, "lossy ANSI target accepted");
     }
 }

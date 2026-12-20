@@ -151,6 +151,20 @@ pub fn validate_instance(instance: &str) -> Result<(), String> {
     {
         return Err(format!("refusing suspicious instance name {instance:?}"));
     }
+    // The %I form is the \xHH-decoded instance: escapes must not
+    // smuggle whitespace, '=', '/', quotes or other metacharacters
+    // past the check above into generated unit text.
+    let unescaped = unescape_instance(instance);
+    if unescaped.is_empty()
+        || unescaped.contains("..")
+        || !unescaped
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+    {
+        return Err(format!(
+            "refusing instance name {instance:?}: decoded form {unescaped:?} is not a plain instance"
+        ));
+    }
     Ok(())
 }
 
@@ -374,8 +388,18 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             }
         }
         for c in &u.conflicts {
-            if present.contains(c.as_str()) && u.id.as_str() <= c.as_str() {
-                report.conflicts.push((u.id.clone(), c.clone()));
+            if present.contains(c.as_str()) {
+                // Conflicts= is asymmetric in unit files; report
+                // the normalised pair whichever side declares it
+                // (the old u.id <= c guard dropped b->a pairs).
+                let pair = if u.id.as_str() < c.as_str() {
+                    (u.id.clone(), c.clone())
+                } else {
+                    (c.clone(), u.id.clone())
+                };
+                if !report.conflicts.contains(&pair) {
+                    report.conflicts.push(pair);
+                }
             }
         }
     }
@@ -728,6 +752,11 @@ pub fn parse_on_calendar(spec: &str) -> Result<CalendarSpec, String> {
         return Err("calendar spec is too long".into());
     }
     let spec = spec.trim();
+    if spec.is_empty() {
+        // An empty spec defaulted to daily midnight: a truncated
+        // timer would silently gain a schedule.
+        return Err("calendar spec is empty".into());
+    }
     let alias = match spec {
         "minutely" => Some("*-*-* *:*:00"),
         "hourly" => Some("*-*-* *:00:00"),
@@ -1288,12 +1317,62 @@ mod hostile_tests {
 
 #[cfg(test)]
 mod chunk3_epoch_tests {
-    use super::{format_epoch_utc, next_elapse_utc};
+    use super::{
+        analyse_graph, format_epoch_utc, instantiate_template, next_elapse_utc, parse_on_calendar,
+    };
+    use crate::unitfiles::UnitFile;
     #[test]
     fn epoch_clamp_and_next_elapse_overflow() {
         assert!(format_epoch_utc(i64::MAX).starts_with("9999-12-31"));
         assert!(format_epoch_utc(i64::MIN).starts_with("0000-01-01"));
         assert_eq!(next_elapse_utc("daily", i64::MAX).unwrap(), None);
         assert_eq!(next_elapse_utc("daily", i64::MIN).unwrap(), None);
+    }
+
+    #[test]
+    fn proof5_template_escape_and_calendar_and_conflicts() {
+        // \xHH escapes must not smuggle argument injection into %I.
+        assert!(instantiate_template(
+            "foo@.service",
+            r"a\x20--config\x3d\x2fetc\x2fevil",
+            "[Service]\nExecStart=/bin/app --name=%I\n"
+        )
+        .is_err());
+        assert!(instantiate_template(
+            "foo@.service",
+            "tty1",
+            "[Service]\nExecStart=/bin/app --name=%I\n"
+        )
+        .is_ok());
+        // Empty calendar spec is not a daily-midnight schedule.
+        assert!(parse_on_calendar("").is_err());
+        assert!(parse_on_calendar("   ").is_err());
+        // Asymmetric Conflicts= is still a conflict pair.
+        let a = UnitFile {
+            id: "a.service".into(),
+            ..Default::default()
+        };
+        let mut b = UnitFile {
+            id: "b.service".into(),
+            ..Default::default()
+        };
+        b.conflicts = vec!["a.service".into()];
+        let report = analyse_graph(&[a.clone(), b.clone()]);
+        assert_eq!(
+            report.conflicts,
+            vec![("a.service".to_string(), "b.service".to_string())]
+        );
+        // Mutual declaration is one pair, not two; a self-conflict
+        // is reported as its own (a, a) pair.
+        let mut a2 = a;
+        a2.conflicts = vec!["b.service".into(), "a.service".into()];
+        let report = analyse_graph(&[a2, b]);
+        assert_eq!(
+            report.conflicts,
+            vec![
+                ("a.service".to_string(), "a.service".to_string()),
+                ("a.service".to_string(), "b.service".to_string())
+            ]
+        );
     }
 }

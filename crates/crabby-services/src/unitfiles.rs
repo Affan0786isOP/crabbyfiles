@@ -187,8 +187,14 @@ pub(crate) fn redact_exec(exec: &str) -> String {
     let mut redact_next = false;
     for arg in exec.split_whitespace() {
         if redact_next {
-            out.push("[redacted]".into());
-            redact_next = false;
+            // `Authorization: Bearer <token>`: the scheme word is
+            // not the credential; keep waiting for the token.
+            if arg.eq_ignore_ascii_case("bearer") || arg.eq_ignore_ascii_case("basic") {
+                out.push(arg.to_string());
+            } else {
+                out.push("[redacted]".into());
+                redact_next = false;
+            }
             continue;
         }
         // `Authorization: Bearer <token>` and URL userinfo
@@ -208,19 +214,45 @@ pub(crate) fn redact_exec(exec: &str) -> String {
             }
         }
         let lower = arg.to_ascii_lowercase();
-        let key = lower.trim_start_matches('-');
-        if let Some((k, _)) = key.split_once('=') {
-            if KEYS.iter().any(|s| k.contains(s)) {
+        // Normalise the key side: strip option dashes and JSON /
+        // quoting punctuation so `{"password":`, `--client_secret`
+        // and `X-Api-Key:` are recognised, not just `--password=`.
+        let norm = |k: &str| {
+            k.trim_start_matches(['-', '{', '"', '\''])
+                .trim_end_matches(['"', '\''])
+                .to_string()
+        };
+        let is_cred = |k: &str| {
+            let k = norm(k);
+            !k.is_empty()
+                && k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                && KEYS.iter().any(|s| k.contains(s))
+        };
+        if let Some((k, _)) = lower.split_once('=') {
+            if is_cred(k) {
                 out.push(format!(
                     "{}=[redacted]",
                     &arg[..arg.len() - arg.split_once('=').unwrap().1.len() - 1]
                 ));
                 continue;
             }
-        } else if KEYS
-            .iter()
-            .any(|s| key == *s || key.ends_with(&format!("-{s}")))
-        {
+        } else if let Some((k, v)) = lower.split_once(':') {
+            // Colon forms: `Password: value`, `--password:value`,
+            // `X-Api-Key:value`, JSON `"password": "value"`.
+            if is_cred(k) {
+                if v.is_empty() {
+                    redact_next = true;
+                    out.push(arg.to_string());
+                } else {
+                    let cut = arg.len() - arg.split_once(':').unwrap().1.len();
+                    out.push(format!("{}[redacted]", &arg[..cut]));
+                }
+                continue;
+            }
+        } else if is_cred(&lower) {
+            // Space form, including underscore-suffixed keys such
+            // as --client_secret / --access_token.
             redact_next = true;
         }
         out.push(arg.to_string());
@@ -887,5 +919,20 @@ mod tests {
     fn proc_cmdline_parse() {
         assert_eq!(parse_proc_cmdline(b"/bin/x\0-a\0\0"), vec!["/bin/x", "-a"]);
         assert!(parse_proc_cmdline(b"").is_empty());
+    }
+
+    #[test]
+    fn proof5_redact_credential_forms() {
+        for exec in [
+            "/bin/app --client_secret sekrit1",
+            "/bin/app --access_token sekrit2",
+            "/bin/app --header X-Api-Key:sekrit3",
+            "/bin/app Password: sekrit4",
+            "/bin/app --password:sekrit5",
+            r#"/bin/app {"password": "sekrit6"}"#,
+        ] {
+            let red = redact_exec(exec);
+            assert!(!red.contains("sekrit"), "{exec} -> {red}");
+        }
     }
 }
