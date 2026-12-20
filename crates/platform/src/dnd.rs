@@ -194,6 +194,11 @@ pub fn negotiate_action(suggested: Option<DropAction>, ctrl: bool, shift: bool) 
 /// and decoded NUL/control characters reject the whole path
 /// instead of lossily inventing a different one (a path with an
 /// embedded NUL or newline must never reach file operations).
+fn is_format_char(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
 fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -209,7 +214,7 @@ fn percent_decode(s: &str) -> Option<String> {
         }
     }
     let decoded = String::from_utf8(out).ok()?;
-    if decoded.chars().any(|c| c.is_control()) {
+    if decoded.chars().any(|c| c.is_control() || is_format_char(c)) {
         return None;
     }
     Some(decoded)
@@ -239,7 +244,11 @@ pub fn parse_uri_list(data: &str) -> Vec<PathBuf> {
         if out.len() >= MAX_DROP_PATHS {
             break;
         }
-        let line = line.trim_end_matches('\r').trim();
+        let line = line.trim_end_matches('\r');
+        // Padded lines are not canonical uri-list entries.
+        if line != line.trim() {
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') || line.len() > MAX_DROP_PATH_BYTES {
             continue;
         }
@@ -309,7 +318,7 @@ pub fn parse_uri_list(data: &str) -> Vec<PathBuf> {
                         && line.as_bytes()[0].is_ascii_alphabetic()
                         && line.as_bytes()[1] == b':'
                         && matches!(line.as_bytes()[2], b'\\' | b'/')))))
-            && !line.chars().any(|c| c.is_control())
+            && !line.chars().any(|c| c.is_control() || is_format_char(c))
         {
             out.push(PathBuf::from(line)); // plain path fallback (text/plain)
         }
@@ -934,5 +943,20 @@ mod tests {
         assert!(drag.on_drop_performed());
         assert_eq!(drag.on_finished(), Some(true));
         assert_eq!(drag.on_cancelled(), None); // verdict given once
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    #[test]
+    fn proof40_uri_list_format_chars_and_padding_refused() {
+        assert!(parse_uri_list("file:///tmp/%E2%80%AEevil\r\n").is_empty());
+        assert!(parse_uri_list("/tmp/\u{202e}evil\n").is_empty());
+        assert!(parse_uri_list("  file:///tmp/a  \n").is_empty());
+        assert_eq!(
+            parse_uri_list("file:///tmp/a\r\n"),
+            vec![PathBuf::from("/tmp/a")]
+        );
     }
 }

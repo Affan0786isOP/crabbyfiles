@@ -137,25 +137,39 @@ pub fn decode_cf_hdrop_paths(data: &[u8]) -> Vec<PathBuf> {
         return out;
     }
     let offset = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    if offset < 20 {
+        return out; // body must not reinterpret the header
+    }
     let wide = i32::from_le_bytes(data[16..20].try_into().unwrap()) != 0;
     let Some(body) = data.get(offset..) else {
         return out;
     };
     if wide {
         let mut current: Vec<u16> = Vec::new();
+        let mut oversize = false;
         for pair in body.chunks_exact(2) {
             let unit = u16::from_le_bytes([pair[0], pair[1]]);
             if unit == 0 {
-                if current.is_empty() {
+                if current.is_empty() && !oversize {
                     break;
                 }
-                out.push(PathBuf::from(String::from_utf16_lossy(&current)));
+                // Oversize paths are dropped whole (truncation
+                // would name a different file); lone surrogates
+                // are dropped, not lossily rewritten with FFFD.
+                if !oversize {
+                    if let Ok(text) = String::from_utf16(&current) {
+                        out.push(PathBuf::from(text));
+                    }
+                }
                 current.clear();
+                oversize = false;
                 if out.len() >= crate::dnd::MAX_DROP_PATHS {
                     break;
                 }
-            } else if current.len() <= 32_768 {
+            } else if current.len() < 32_768 {
                 current.push(unit);
+            } else {
+                oversize = true;
             }
         }
     } else {
@@ -164,7 +178,9 @@ pub fn decode_cf_hdrop_paths(data: &[u8]) -> Vec<PathBuf> {
                 break;
             }
             if chunk.len() <= 32_768 {
-                out.push(PathBuf::from(String::from_utf8_lossy(chunk).into_owned()));
+                if let Ok(text) = std::str::from_utf8(chunk) {
+                    out.push(PathBuf::from(text));
+                }
             }
         }
     }
@@ -602,5 +618,39 @@ mod tests {
         assert_eq!(decode_cf_hdrop_paths(&bytes), paths);
         assert!(decode_cf_hdrop_paths(&[0; 4]).is_empty());
         assert!(decode_cf_hdrop_paths(&bytes[..24]).len() <= 1);
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    fn hdrop(offset: u32, wide: bool, body: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&offset.to_le_bytes());
+        v.extend_from_slice(&[0; 12]);
+        v.extend_from_slice(&(wide as i32).to_le_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+    #[test]
+    fn proof40_hdrop_header_offset_truncation_and_lossy_refused() {
+        // Offset inside the 20-byte header reinterprets header as paths.
+        assert!(decode_cf_hdrop_paths(&hdrop(4, false, b"/etc/passwd\0\0")).is_empty());
+        // Oversize wide path dropped whole, never truncated to a
+        // different (existing) file identity.
+        let mut body = Vec::new();
+        for _ in 0..40_000 {
+            body.extend_from_slice(&('a' as u16).to_le_bytes());
+        }
+        body.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(decode_cf_hdrop_paths(&hdrop(20, true, &body)).is_empty());
+        // Lone surrogate / invalid UTF-8 identities dropped, not FFFD.
+        let body = [0x00, 0xD8, 0, 0, 0, 0];
+        assert!(decode_cf_hdrop_paths(&hdrop(20, true, &body)).is_empty());
+        assert!(decode_cf_hdrop_paths(&hdrop(20, false, b"/tmp/\xff\0\0")).is_empty());
+        assert_eq!(
+            decode_cf_hdrop_paths(&hdrop(20, false, b"/tmp/a\0\0")),
+            vec![PathBuf::from("/tmp/a")]
+        );
     }
 }

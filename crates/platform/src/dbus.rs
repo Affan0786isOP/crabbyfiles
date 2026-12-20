@@ -1473,21 +1473,26 @@ pub fn parse_auth_reply(line: &[u8]) -> Result<AuthReply> {
                 .ok_or_else(|| Error::InvalidAuth("OK without a valid GUID".into()))?;
             AuthReply::Ok(guid.to_string())
         }
-        "REJECTED" => AuthReply::Rejected(
-            rest.map(|r| {
-                r.split(' ')
-                    .filter(|m| {
-                        !m.is_empty()
-                            && m.len() <= 64
-                            && m.bytes()
-                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                    })
-                    .take(32)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        ),
+        "REJECTED" => {
+            // Every listed mechanism must be well-formed; silently
+            // filtering junk would report a false mechanism set.
+            let mut mechanisms = Vec::new();
+            if let Some(r) = rest {
+                for m in r.split(' ') {
+                    if m.is_empty()
+                        || m.len() > 64
+                        || mechanisms.len() >= 32
+                        || !m
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    {
+                        return Err(Error::InvalidAuth("malformed mechanism in REJECTED".into()));
+                    }
+                    mechanisms.push(m.to_string());
+                }
+            }
+            AuthReply::Rejected(mechanisms)
+        }
         "DATA" => AuthReply::Data(match rest {
             Some(hex) => hex_decode(hex)?,
             None => Vec::new(),
@@ -2014,5 +2019,19 @@ mod tests {
         body.extend_from_slice(&(2_000_000u32).to_le_bytes());
         body.resize(4 + 2_000_000, 7);
         assert!(decode_values("ay", &body, Endian::Little).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    #[test]
+    fn proof40_auth_rejected_invalid_mechanism_refused() {
+        assert!(parse_auth_reply(b"REJECTED EXTERNAL bogus-mech").is_err());
+        assert!(parse_auth_reply(b"REJECTED EXTERNAL  ").is_err());
+        assert_eq!(
+            parse_auth_reply(b"REJECTED EXTERNAL DBUS_COOKIE_SHA1").unwrap(),
+            AuthReply::Rejected(vec!["EXTERNAL".into(), "DBUS_COOKIE_SHA1".into()])
+        );
     }
 }

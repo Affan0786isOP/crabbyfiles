@@ -81,6 +81,9 @@ fn u16_at(data: &[u8], at: usize) -> Result<u16> {
 fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
     let mut entries = Vec::new();
     let mut stack: Vec<f32> = Vec::new();
+    // A malformed operand poisons its entry: the operator drops it
+    // instead of recording a false-ready 0.0 value.
+    let mut poisoned = false;
     // Hostile DICTs: cap entries/operands (real DICTs have dozens).
     let mut budget = 4096usize;
     let mut i = 0usize;
@@ -92,14 +95,20 @@ fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
         let b = data[i];
         match b {
             0..=21 => {
+                let operands = std::mem::take(&mut stack);
                 if b == 12 {
                     let Some(&b2) = data.get(i + 1) else { break };
-                    entries.push((1200 + b2 as u16, std::mem::take(&mut stack)));
+                    if !poisoned {
+                        entries.push((1200 + b2 as u16, operands));
+                    }
                     i += 2;
                 } else {
-                    entries.push((b as u16, std::mem::take(&mut stack)));
+                    if !poisoned {
+                        entries.push((b as u16, operands));
+                    }
                     i += 1;
                 }
+                poisoned = false;
             }
             28 => {
                 let Some(bytes) = data.get(i + 1..i + 3) else {
@@ -118,6 +127,8 @@ fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
             30 => {
                 // Real number, nibble encoded.
                 let mut text = String::new();
+                let mut valid = true;
+                let mut terminated = false;
                 i += 1;
                 // Real-number nibble string is capped below.
                 'real: while i < data.len() {
@@ -125,6 +136,7 @@ fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
                     i += 1;
                     for nibble in [byte >> 4, byte & 0xF] {
                         if text.len() > 64 {
+                            valid = false;
                             break 'real;
                         }
                         match nibble {
@@ -133,13 +145,18 @@ fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
                             11 => text.push('E'),
                             12 => text.push_str("E-"),
                             14 => text.push('-'),
-                            15 => break 'real,
-                            _ => {}
+                            15 => {
+                                terminated = true;
+                                break 'real;
+                            }
+                            _ => valid = false, // 13 is reserved
                         }
                     }
                 }
-                let v: f32 = text.parse().unwrap_or(0.0);
-                stack.push(if v.is_finite() { v } else { 0.0 });
+                match text.parse::<f32>() {
+                    Ok(v) if valid && terminated && v.is_finite() => stack.push(v),
+                    _ => poisoned = true,
+                }
             }
             32..=246 => {
                 stack.push(b as f32 - 139.0);
@@ -166,7 +183,7 @@ fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
 /// previously saturated silently to 0 / usize::MAX).
 fn dict_offset(dict: &[(u16, Vec<f32>)], op: u16, len: usize) -> Option<usize> {
     let v = *dict_get(dict, op)?.first()?;
-    if !v.is_finite() || v < 0.0 || v > len as f32 {
+    if !v.is_finite() || v < 0.0 || v > len as f32 || v.fract() != 0.0 {
         return None;
     }
     Some(v as usize)
@@ -1007,5 +1024,25 @@ mod tests {
         // Unbounded DICT operand stack is capped.
         let dict = parse_dict(&vec![32u8; 100_000]);
         assert!(dict.iter().all(|(_, v)| v.len() <= 257));
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    #[test]
+    fn proof40_dict_fractional_offset_and_malformed_real_refused() {
+        assert_eq!(dict_offset(&[(17, vec![1.9])], 17, 100), None);
+        assert_eq!(dict_offset(&[(17, vec![2.0])], 17, 100), Some(2));
+        // Real "1E" (nibbles 1,B,F) then operator 17: malformed operand
+        // must not become a false-ready 0.0 entry.
+        let entries = parse_dict(&[30, 0x1B, 0xFF, 17]);
+        assert!(entries.iter().all(|(op, _)| *op != 17), "{entries:?}");
+        // Reserved nibble 13 inside a real poisons it too.
+        let entries = parse_dict(&[30, 0x1D, 0x2F, 17]);
+        assert!(entries.iter().all(|(op, _)| *op != 17), "{entries:?}");
+        // Well-formed real 1.5 still parses.
+        let entries = parse_dict(&[30, 0x1A, 0x5F, 17]);
+        assert_eq!(entries, vec![(17, vec![1.5])]);
     }
 }
