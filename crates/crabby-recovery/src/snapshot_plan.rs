@@ -219,13 +219,10 @@ pub fn manifest_path_ok(path: &str) -> bool {
     if path.starts_with('/') || path.starts_with('\\') || path.contains(':') {
         return false;
     }
-    if path.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}'
-                | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206f}' | '\u{feff}')
-    }) {
+    if path
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return false;
     }
     // No empty, `.` or `..` components, no trailing dot/space
@@ -370,6 +367,26 @@ pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
     diff.changed.sort();
     let mut duplicates = older.duplicate_paths();
     duplicates.extend(newer.duplicate_paths());
+    // Alias collisions across the two manifests: 'Docs/A.txt'
+    // vs 'docs/a.txt' write the same file on a case-insensitive
+    // restore target, however clean each side looks alone.
+    {
+        let mut by_alias: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for e in older.entries.iter().chain(newer.entries.iter()) {
+            by_alias
+                .entry(path_alias_key(&e.path))
+                .or_default()
+                .push(e.path.clone());
+        }
+        for paths in by_alias.values() {
+            let mut distinct: Vec<&String> = paths.iter().collect();
+            distinct.sort();
+            distinct.dedup();
+            if distinct.len() > 1 {
+                duplicates.extend(distinct.into_iter().cloned());
+            }
+        }
+    }
     duplicates.sort();
     duplicates.dedup();
     diff.duplicates = duplicates;
@@ -766,6 +783,14 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
         ));
     }
     if let Some(current) = current {
+        if current.snapshot_id.trim().is_empty()
+            || !sane_point_time(current.created_unix, now_unix())
+        {
+            blockers.push(
+                "Current-state manifest has an empty snapshot id or insane creation time; which state the diff describes cannot be verified"
+                    .to_string(),
+            );
+        }
         if !current.invalid_paths().is_empty() || !current.duplicate_paths().is_empty() {
             blockers.push(
                 "Current-state manifest has escaping or duplicate paths; diff cannot be trusted"
@@ -1267,5 +1292,41 @@ mod proof49_tests {
             .blockers
             .iter()
             .any(|b| b.contains("creation time")));
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    fn one(id: &str, created: i64, path: &str) -> Manifest {
+        Manifest {
+            snapshot_id: id.into(),
+            created_unix: created,
+            entries: vec![ManifestEntry::from_contents(path, b"x", 1)],
+        }
+    }
+    #[test]
+    fn proof65_snapshot_format_alias_and_current_identity() {
+        for bad in [
+            "a\u{2061}b",
+            "a\u{fff9}b",
+            "a\u{3164}b",
+            "a\u{ffa0}b",
+            "a\u{2800}b",
+            "a\u{17b4}b",
+        ] {
+            assert!(!manifest_path_ok(bad), "{bad:?}");
+        }
+        let older = one("old", 1_700_000_000, "Docs/A.txt");
+        let newer = one("new", 1_700_000_100, "docs/a.txt");
+        let diff = diff_manifests(&older, &newer);
+        assert!(!diff.duplicates.is_empty(), "{diff:?}");
+        let current = one("", 0, "Docs/A.txt");
+        let plan = plan_restore(&older, Some(&current));
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("Current-state")),
+            "{:?}",
+            plan.blockers
+        );
     }
 }

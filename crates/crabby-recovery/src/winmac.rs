@@ -443,7 +443,9 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
                 || lower.starts_with("\\\\?\\volume{");
             let parsed = if absolute
                 && v.len() <= 512
-                && !v.chars().any(|c| c.is_control())
+                && !v
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
                 && !v.split(['\\', '/']).any(|part| part == ".." || part == ".")
                 && (lower.ends_with("\\recovery\\windowsre")
                     || lower.ends_with("/recovery/windowsre"))
@@ -528,7 +530,12 @@ fn parse_tm_destination_block(lines: &[&str]) -> TmDestination {
             continue;
         };
         let value = value.trim();
-        if value.is_empty() || value.len() > 512 || value.chars().any(|c| c.is_control()) {
+        if value.is_empty()
+            || value.len() > 512
+            || value
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_char(c))
+        {
             continue;
         }
         let slot = match key.trim() {
@@ -596,7 +603,9 @@ pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
         // timestamped .backup tree elsewhere (e.g. /tmp) is not
         // a backup, however well-formed its leaf looks.
         if !path.starts_with("/Volumes/")
-            || path.chars().any(|c| c.is_control())
+            || path
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_char(c))
             || path
                 .split('/')
                 .skip(1)
@@ -688,16 +697,19 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
     for line in text.lines().take(4096) {
         let line = line.trim().trim_end_matches(';');
         if let Some((key, value)) = line.split_once('=') {
-            let value = value.trim();
-            let value = value
+            let raw_value = value.trim();
+            let quoted = raw_value
                 .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .unwrap_or(value);
+                .and_then(|v| v.strip_suffix('"'));
+            // Old-style plist shapes tmutil prints: Running is
+            // a bare integer, Percent a quoted string. The
+            // opposite spelling is not tmutil evidence.
+            let value = quoted.unwrap_or(raw_value);
             match key.trim() {
                 "Running" => {
-                    let parsed = match value {
-                        "1" => Some(true),
-                        "0" => Some(false),
+                    let parsed = match (quoted.is_none(), value) {
+                        (true, "1") => Some(true),
+                        (true, "0") => Some(false),
                         _ => None,
                     };
                     if seen_running && status.running != parsed {
@@ -711,7 +723,7 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                 // exponents, signs and out-of-range values are
                 // not percents (never clamped into plausibility).
                 "Percent" => {
-                    let parsed = parse_percent_fraction(value);
+                    let parsed = quoted.and_then(parse_percent_fraction);
                     if seen_percent && status.percent != parsed {
                         status.percent = None;
                     } else if !seen_percent {
@@ -733,6 +745,7 @@ fn parse_percent_fraction(value: &str) -> Option<f64> {
     };
     if int.is_empty()
         || int.len() > 2
+        || (int.len() > 1 && int.starts_with('0'))
         || !int.bytes().all(|b| b.is_ascii_digit())
         || frac
             .map(|f| f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()))
@@ -1258,5 +1271,30 @@ mod proof49_tests {
         // by default: NFC and NFD spellings are the same backup.
         let text = "/Volumes/caf\u{e9}/2026-12-15-101500.backup\n/Volumes/cafe\u{301}/2026-12-15-101500.backup\n";
         assert_eq!(parse_tmutil_listbackups(text).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_winmac_format_and_canonical_shapes() {
+        let dest = "Name : Back\u{2061}up\nKind : Local\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n";
+        assert!(!parse_tmutil_destinationinfo(dest).configured);
+        assert!(
+            parse_tmutil_listbackups("/Volumes/Back\u{fff9}up/2026-12-15-101500.backup\n")
+                .is_empty()
+        );
+        assert_eq!(parse_tmutil_status("Running = \"1\";\n").running, None);
+        assert_eq!(parse_tmutil_status("Percent = 0.42;\n").percent, None);
+        assert_eq!(parse_tmutil_status("Percent = \"00.42\";\n").percent, None);
+        assert_eq!(
+            parse_tmutil_status("Percent = \"0.42\";\n").percent,
+            Some(0.42)
+        );
+        let loc = parse_reagentc_info(
+            "Windows RE location: C:\\\\evil\u{2061}\\\\Recovery\\\\WindowsRE\n",
+        );
+        assert_eq!(loc.winre_location, None);
     }
 }
