@@ -79,7 +79,11 @@ impl Biquad {
         } else {
             0.0
         };
-        let q = if q.is_finite() { q.clamp(0.1, 18.0) } else { 1.0 };
+        let q = if q.is_finite() {
+            q.clamp(0.1, 18.0)
+        } else {
+            1.0
+        };
         let a = 10f32.powf(gain_db / 40.0);
         let w = 2.0 * std::f32::consts::PI * f / sr;
         let alpha = w.sin() / (2.0 * q);
@@ -97,6 +101,10 @@ impl Biquad {
         }
     }
     pub fn process(&mut self, x: f32) -> f32 {
+        // Non-finite input is silence, and must not enter the
+        // delay line: a stored NaN poisoned the next two
+        // outputs even though each returned 0.
+        let x = if x.is_finite() { x } else { 0.0 };
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
             - self.a1 * self.y1
             - self.a2 * self.y2;
@@ -179,8 +187,7 @@ pub fn crossfade_mix(
         return;
     }
     for (i, s) in outgoing.iter_mut().enumerate() {
-        let t = start_t
-            + offset_samples.saturating_add(i) as f32 / total_samples as f32;
+        let t = start_t + offset_samples.saturating_add(i) as f32 / total_samples as f32;
         let (g_out, g_in) = crossfade_gains(t);
         let inc = incoming.get(i).copied().unwrap_or(0.0);
         let inc = if inc.is_finite() { inc } else { 0.0 };
@@ -225,8 +232,12 @@ pub fn sleep_fade_gain(remaining_secs: f64, fade_secs: f64) -> f32 {
 /// time-stretch). Speed 1.0 returns a copy unchanged.
 pub fn varispeed(pcm: &[f32], channels: usize, speed: f32) -> Vec<f32> {
     let ch = channels.max(1);
+    // Non-finite samples are silence on every path, including
+    // the speed-1 copy: interpolating NaN/inf spread it over
+    // neighbouring output frames.
+    let clean = |s: f32| if s.is_finite() { s } else { 0.0 };
     if !speed.is_finite() || pcm.len() < ch {
-        return pcm.to_vec();
+        return pcm.iter().map(|s| clean(*s)).collect();
     }
     // Clamp once and use the clamped value everywhere:
     // sizing with the clamp but stepping with the raw speed
@@ -234,20 +245,17 @@ pub fn varispeed(pcm: &[f32], channels: usize, speed: f32) -> Vec<f32> {
     // truncated / amplified for speed <= 0.
     let speed = speed.clamp(0.25, 3.0);
     if (speed - 1.0).abs() < 1e-6 {
-        return pcm.to_vec();
+        return pcm.iter().map(|s| clean(*s)).collect();
     }
     let frames = pcm.len() / ch;
     let out_frames = ((frames as f32) / speed).floor() as usize;
     let mut out = Vec::with_capacity(out_frames * ch);
     for i in 0..out_frames {
         let pos = i as f32 * speed;
-        let (a, frac) = (
-            (pos.floor() as usize).min(frames - 1),
-            pos.fract(),
-        );
+        let (a, frac) = ((pos.floor() as usize).min(frames - 1), pos.fract());
         let b = (a + 1).min(frames - 1);
         for c in 0..ch {
-            out.push(pcm[a * ch + c] * (1.0 - frac) + pcm[b * ch + c] * frac);
+            out.push(clean(pcm[a * ch + c]) * (1.0 - frac) + clean(pcm[b * ch + c]) * frac);
         }
     }
     out
@@ -301,10 +309,16 @@ mod tests {
         // consistent clamped resample, finite bounded output.
         for speed in [100.0f32, 3.5, -1.0, 0.0, 0.1, f32::NAN, f32::INFINITY] {
             let out = varispeed(&pcm, 1, speed);
-            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0), "speed {speed}");
+            assert!(
+                out.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
+                "speed {speed}"
+            );
             assert!(out.len() <= 400, "speed {speed} len {}", out.len());
         }
-        assert_eq!(varispeed(&pcm, 1, 100.0).len(), varispeed(&pcm, 1, 3.0).len());
+        assert_eq!(
+            varispeed(&pcm, 1, 100.0).len(),
+            varispeed(&pcm, 1, 3.0).len()
+        );
         assert_eq!(varispeed(&pcm, 1, 0.1).len(), 400);
         // Low/zero sample rate and hostile gains: no clamp
         // panic, no NaN coefficients poisoning the chain.
@@ -336,5 +350,28 @@ mod tests {
         assert_eq!(varispeed(&pcm, 1, 1.0), pcm);
         assert_eq!(varispeed(&pcm, 1, 2.0).len(), 2);
         assert_eq!(varispeed(&pcm, 2, 0.5).len(), 8);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_nonfinite_pcm_never_leaves_dsp_chain() {
+        let mut pcm = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, -0.5, 0.25];
+        Equalizer::new(48000, 1, [12.0, 0.0, 0.0, 0.0, 0.0], true).process_interleaved(&mut pcm);
+        assert!(pcm.iter().all(|s| s.is_finite()), "EQ emitted {pcm:?}");
+        for speed in [0.5f32, 1.0, 2.0] {
+            let out = varispeed(&[f32::NAN, 0.5, f32::INFINITY, -0.5], 1, speed);
+            assert!(
+                out.iter().all(|s| s.is_finite()),
+                "varispeed {speed}: {out:?}"
+            );
+        }
+        // A single biquad recovers immediately after a NaN.
+        let mut b = Biquad::peaking(48000.0, 1000.0, 6.0, 1.0);
+        assert!(b.process(f32::NAN).is_finite());
+        assert!(b.process(0.5).is_finite());
+        assert!(b.process(0.5).is_finite());
     }
 }

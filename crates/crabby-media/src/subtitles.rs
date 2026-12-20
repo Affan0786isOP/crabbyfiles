@@ -1051,8 +1051,9 @@ impl SubtitleSelection {
 
     /// [`Self::auto`] honouring the forced-only and
     /// prefer-hearing-impaired settings: forced-only picks
-    /// only a forced track (preferred language first, else
-    /// off); prefer-HI ranks hearing-impaired tracks ahead
+    /// only a forced track (preferred language; off when a
+    /// preference is set and no forced track matches it);
+    /// prefer-HI ranks hearing-impaired tracks ahead
     /// of plain ones within the same language tier.
     pub fn auto_with_prefs(
         tracks: &[SubtitleTrack],
@@ -1060,31 +1061,58 @@ impl SubtitleSelection {
         forced_only: bool,
         prefer_hi: bool,
     ) -> Self {
-        let pref = preferred_lang.to_ascii_lowercase();
-        let matches_pref = |t: &SubtitleTrack| {
-            !pref.is_empty()
-                && t.language
-                    .split('-')
-                    .next()
-                    .map(|p| p.eq_ignore_ascii_case(&pref))
-                    .unwrap_or(false)
-        };
+        // Primary subtag, ISO-639-2 aliases folded to -1:
+        // embedded tracks carry spa/eng, the setting carries
+        // es/en (possibly regional, en-US), and they must meet.
+        fn primary(code: &str) -> String {
+            let p = code
+                .split(['-', '_'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match p.as_str() {
+                "eng" => "en".into(),
+                "spa" => "es".into(),
+                "fra" | "fre" => "fr".into(),
+                "deu" | "ger" => "de".into(),
+                "por" => "pt".into(),
+                "ita" => "it".into(),
+                "hin" => "hi".into(),
+                "jpn" => "ja".into(),
+                "kor" => "ko".into(),
+                "zho" | "chi" => "zh".into(),
+                "ara" => "ar".into(),
+                "rus" => "ru".into(),
+                _ => p,
+            }
+        }
+        let pref = primary(preferred_lang);
+        let matches_pref = |t: &SubtitleTrack| !pref.is_empty() && primary(&t.language) == pref;
         if forced_only {
-            let pick = tracks
-                .iter()
-                .position(|t| t.forced && matches_pref(t))
-                .or_else(|| tracks.iter().position(|t| t.forced));
+            // Preferred-language forced, else off (any forced
+            // when no preference is set): a forced track in
+            // another language is not a substitute.
+            let pick = if pref.is_empty() {
+                tracks.iter().position(|t| t.forced)
+            } else {
+                tracks.iter().position(|t| t.forced && matches_pref(t))
+            };
             return Self { active: pick };
         }
-        // Rank: language tier first, then HI preference,
-        // then non-forced, then original order.
-        let rank =
-            |t: &SubtitleTrack| (!matches_pref(t), prefer_hi && !t.hearing_impaired, t.forced);
+        // Tier: preferred full, other full, preferred forced.
+        // A forced track never beats a full track, and a
+        // non-preferred forced track is never auto-picked.
+        let tier = |t: &SubtitleTrack| match (t.forced, matches_pref(t)) {
+            (false, true) => 0,
+            (false, false) => 1,
+            (true, true) => 2,
+            (true, false) => 3,
+        };
         let pick = tracks
             .iter()
             .enumerate()
-            .filter(|(_, t)| !t.forced || matches_pref(t))
-            .min_by_key(|(i, t)| (rank(t), *i))
+            .filter(|(_, t)| tier(t) < 3)
+            .min_by_key(|(i, t)| (tier(t), prefer_hi && !t.hearing_impaired, *i))
             .map(|(i, _)| i);
         Self { active: pick }
     }
@@ -1093,7 +1121,7 @@ impl SubtitleSelection {
     pub fn cycle(&mut self, track_count: usize) {
         self.active = match self.active {
             None if track_count > 0 => Some(0),
-            Some(i) if i + 1 < track_count => Some(i + 1),
+            Some(i) if i.saturating_add(1) < track_count => Some(i + 1),
             _ => None,
         };
     }
@@ -1919,5 +1947,46 @@ mod proof8_tests {
         let dup = "[Events]\nFormat: Layer, Start, Start, End, Text\n\
                    Dialogue: 0,0:00:01.00,0:00:09.00,0:00:02.00,Kept\n";
         assert!(CueSheet::parse(SubtitleFormat::Ass, dup).truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    fn track(lang: &str, forced: bool) -> SubtitleTrack {
+        SubtitleTrack {
+            language: lang.into(),
+            label: lang.into(),
+            format: SubtitleFormat::Srt,
+            path: None,
+            embedded_track: None,
+            forced,
+            hearing_impaired: false,
+        }
+    }
+    #[test]
+    fn proof15_auto_pick_language_aliases_and_forced_ranking() {
+        // Embedded MP4/Matroska codes are ISO-639-2 (spa/eng):
+        // a preferred "es"/"en-US" must still match them.
+        let tracks = vec![track("eng", false), track("spa", false)];
+        assert_eq!(SubtitleSelection::auto(&tracks, "es").active, Some(1));
+        assert_eq!(SubtitleSelection::auto(&tracks, "en-US").active, Some(0));
+        // A forced preferred-language track does not beat a
+        // full track in another language (doc: forced only
+        // when nothing else does).
+        let tracks = vec![track("es", false), track("en", true)];
+        assert_eq!(SubtitleSelection::auto(&tracks, "en").active, Some(0));
+        // Forced-only with a preference and no forced track in
+        // it is off, not a forced track in another language.
+        assert_eq!(
+            SubtitleSelection::auto_with_prefs(&tracks, "fr", true, false).active,
+            None
+        );
+        // Forged active index cannot overflow cycle.
+        let mut sel = SubtitleSelection {
+            active: Some(usize::MAX),
+        };
+        sel.cycle(3);
+        assert_eq!(sel.active, None);
     }
 }

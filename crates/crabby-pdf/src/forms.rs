@@ -103,8 +103,13 @@ impl FieldValue {
     pub fn is_empty(&self) -> bool {
         match self {
             FieldValue::Empty | FieldValue::Signed(false) | FieldValue::Button(None) => true,
+            // A forged/planted Some("Off") (or empty state)
+            // is the off state, not a filled required field.
+            FieldValue::Button(Some(state)) => {
+                state.is_empty() || state.eq_ignore_ascii_case("off")
+            }
             FieldValue::Text(t) => t.is_empty(),
-            FieldValue::Choice(v) => v.is_empty(),
+            FieldValue::Choice(v) => v.iter().all(|s| s.is_empty()),
             _ => false,
         }
     }
@@ -276,7 +281,13 @@ impl Form {
         if field.read_only {
             return err(format!("field {name:?} is read-only"));
         }
-        for v in values {
+        for (i, v) in values.iter().enumerate() {
+            // Duplicate selections write duplicate /I
+            // indices and export duplicated values; refuse
+            // instead of reporting a clean fill.
+            if values[..i].contains(v) {
+                return err(format!("duplicate choice {v:?} for {name:?}"));
+            }
             if !field.editable_choice && !field.options.iter().any(|o| o == v) {
                 return err(format!("{v:?} is not an option for {name:?}"));
             }
@@ -2934,5 +2945,38 @@ mod proof8_tests {
         let (applied, skipped) = form.import_xfdf(xfdf);
         assert_eq!(applied, 1, "skipped: {skipped:?}");
         assert_eq!(value(&form, "note"), FieldValue::Text("a</value>b".into()));
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    #[test]
+    fn proof17_off_and_empty_choice_are_empty() {
+        assert!(FieldValue::Button(Some("Off".into())).is_empty());
+        assert!(FieldValue::Button(Some("off".into())).is_empty());
+        assert!(FieldValue::Button(Some(String::new())).is_empty());
+        assert!(FieldValue::Choice(vec![String::new()]).is_empty());
+        assert!(!FieldValue::Choice(vec![String::new(), "red".into()]).is_empty());
+        assert!(!FieldValue::Button(Some("Yes".into())).is_empty());
+    }
+    #[test]
+    fn proof17_set_choice_rejects_duplicates() {
+        let base = parse_form(&crate::sample::compressed_sample_pdf()).unwrap();
+        let mut field = base.fields[0].clone();
+        field.name = "color".into();
+        field.kind = FieldKind::Choice;
+        field.options = vec!["red".into(), "green".into()];
+        field.editable_choice = false;
+        field.read_only = false;
+        field.value = FieldValue::Empty;
+        let mut form = Form {
+            fields: vec![field],
+            has_xfa: false,
+            need_appearances: false,
+        };
+        assert!(form.set_choice("color", &["red", "red"]).is_err());
+        assert_eq!(form.field("color").unwrap().value, FieldValue::Empty);
+        assert!(form.set_choice("color", &["red", "green"]).is_ok());
     }
 }

@@ -208,9 +208,9 @@ pub use vmimage::{
     parse_image_size, parse_qcow2_header, parse_qemu_snapshot_list, plan_clone_image,
     plan_create_image, plan_resize_image, plan_snapshot_create, plan_snapshot_delete,
     plan_snapshot_revert, reconcile_internal_snapshots, register_image_path,
-    save_image_registry_file, valid_snapshot_name, validate_backing_chain, ImageFormat,
-    ImageInspection, ImagePlan, ParsedSnapshot, Snapshot, SnapshotKind, SnapshotReconcileReport,
-    VmImage, VmImageRegistry,
+    save_image_registry_file, valid_snapshot_name, validate_backing_chain,
+    validate_backing_chain_detailed, ImageFormat, ImageInspection, ImagePlan, ParsedSnapshot,
+    Snapshot, SnapshotKind, SnapshotReconcileReport, VmImage, VmImageRegistry,
 };
 pub use vmstore::{
     load_vm_registry_file, save_vm_registry_file, VmRegistry, MAX_REGISTERED_VMS,

@@ -370,7 +370,7 @@ impl LayoutWindowState {
             Self::Fullscreen => "Fullscreen",
         }
     }
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Normal => "normal",
             Self::Minimized => "minimized",
@@ -378,7 +378,7 @@ impl LayoutWindowState {
             Self::Fullscreen => "fullscreen",
         }
     }
-    fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "normal" => Some(Self::Normal),
             "minimized" => Some(Self::Minimized),

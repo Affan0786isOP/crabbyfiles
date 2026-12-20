@@ -63,26 +63,40 @@ pub fn outline_rows(outline: &[OutlineItem], page_count: usize) -> Vec<OutlineRo
     }
     let mut rows = Vec::new();
     walk(outline, &mut Vec::new(), &mut rows);
+    // Section ends in one pass (scanning forward from
+    // every row is quadratic on a deeply nested outline):
+    // a resolved row closes every still-open section at
+    // its depth or deeper, since it is the first resolved
+    // peer/ancestor for each of them. Unresolved rows
+    // close nothing. Ends clamp to the document's last
+    // page: a next destination outside the document must
+    // not stretch a section past the end.
+    let last_page = page_count.saturating_sub(1);
+    let mut open: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
     for i in 0..rows.len() {
-        let Some(start) = rows[i].page else { continue };
-        if start >= page_count {
-            // Destination outside the document: no span to
-            // claim (end_page stays None, like unresolved).
-            continue;
-        }
+        let Some(page) = rows[i].page else { continue };
         let depth = rows[i].depth;
-        let mut end = page_count.saturating_sub(1);
-        for next in &rows[i + 1..] {
-            if next.depth <= depth {
-                // Unresolved destinations do not end a section;
-                // keep looking for the next resolved peer/ancestor.
-                if let Some(next_page) = next.page {
-                    end = next_page.saturating_sub(1).max(start);
-                    break;
+        let closing: Vec<usize> = open.range(depth..).map(|(d, _)| *d).collect();
+        for d in closing {
+            if let Some(indices) = open.remove(&d) {
+                for idx in indices {
+                    let start = rows[idx].page.unwrap_or(0);
+                    rows[idx].end_page =
+                        Some(page.saturating_sub(1).clamp(start, last_page.max(start)));
                 }
             }
         }
-        rows[i].end_page = Some(end.max(start));
+        if page < page_count {
+            open.entry(depth).or_default().push(i);
+        }
+        // Destination outside the document: no span to
+        // claim (end_page stays None, like unresolved),
+        // but it still closes earlier sections above.
+    }
+    for indices in open.into_values() {
+        for idx in indices {
+            rows[idx].end_page = Some(last_page);
+        }
     }
     rows
 }
@@ -92,21 +106,34 @@ pub fn outline_rows(outline: &[OutlineItem], page_count: usize) -> Vec<OutlineRo
 /// preferring greater depth on ties. `None` before the first
 /// bookmark or when the outline is empty/unresolved.
 pub fn active_row<'a>(rows: &'a [OutlineRow], page: usize) -> Option<&'a OutlineRow> {
+    // Prefer a section that actually contains the page: a
+    // child section that already ended must not shadow its
+    // still-open parent in the breadcrumb. Rows with no
+    // known end count as containing; if no row contains
+    // the page (forged ends), fall back to the last row
+    // starting at or before it.
     let mut best: Option<&OutlineRow> = None;
+    let mut best_containing = false;
     for row in rows {
         let Some(start) = row.page else { continue };
         if start > page {
             continue;
         }
+        let containing = row.end_page.is_none_or(|end| end >= page);
         let better = match best {
             None => true,
             Some(b) => {
-                let b_start = b.page.unwrap_or(0);
-                start > b_start || (start == b_start && row.depth >= b.depth)
+                if containing != best_containing {
+                    containing
+                } else {
+                    let b_start = b.page.unwrap_or(0);
+                    start > b_start || (start == b_start && row.depth >= b.depth)
+                }
             }
         };
         if better {
             best = Some(row);
+            best_containing = containing;
         }
     }
     best
@@ -237,28 +264,63 @@ pub fn highlight_segments(
     if query.is_empty() {
         return (snippet.to_string(), String::new(), String::new());
     }
-    let hay: Vec<char> = snippet.chars().collect();
-    let needle: Vec<char> = query.chars().collect();
-    let eq = |a: char, b: char| {
+    // Normalise both sides char by char (lowercase can
+    // expand a char: İ -> i + combining dot) and KMP-scan
+    // the normalised sequence, mapping the match back to
+    // whole original chars. This matches find_all's
+    // semantics (query "i" matches inside İ) and stays
+    // linear where the old per-position rescan was
+    // quadratic on a cap-length query over its snippet.
+    let orig: Vec<char> = snippet.chars().collect();
+    let mut hay: Vec<char> = Vec::new();
+    let mut map: Vec<usize> = Vec::new();
+    for (i, c) in orig.iter().enumerate() {
         if case_sensitive {
-            a == b
+            hay.push(*c);
+            map.push(i);
         } else {
-            a.to_lowercase().eq(b.to_lowercase())
-        }
-    };
-    if needle.len() <= hay.len() {
-        for i in 0..=hay.len() - needle.len() {
-            if hay[i..i + needle.len()]
-                .iter()
-                .zip(&needle)
-                .all(|(a, b)| eq(*a, *b))
-            {
-                return (
-                    hay[..i].iter().collect(),
-                    hay[i..i + needle.len()].iter().collect(),
-                    hay[i + needle.len()..].iter().collect(),
-                );
+            for lc in c.to_lowercase() {
+                hay.push(lc);
+                map.push(i);
             }
+        }
+    }
+    let needle: Vec<char> = if case_sensitive {
+        query.chars().collect()
+    } else {
+        query.chars().flat_map(char::to_lowercase).collect()
+    };
+    if needle.is_empty() || needle.len() > hay.len() {
+        return (snippet.to_string(), String::new(), String::new());
+    }
+    // KMP failure table.
+    let mut fail = vec![0usize; needle.len()];
+    let mut k = 0usize;
+    for i in 1..needle.len() {
+        while k > 0 && needle[i] != needle[k] {
+            k = fail[k - 1];
+        }
+        if needle[i] == needle[k] {
+            k += 1;
+        }
+        fail[i] = k;
+    }
+    let mut k = 0usize;
+    for (i, c) in hay.iter().enumerate() {
+        while k > 0 && *c != needle[k] {
+            k = fail[k - 1];
+        }
+        if *c == needle[k] {
+            k += 1;
+        }
+        if k == needle.len() {
+            let start = map[i + 1 - needle.len()];
+            let end = map[i] + 1;
+            return (
+                orig[..start].iter().collect(),
+                orig[start..end].iter().collect(),
+                orig[end..].iter().collect(),
+            );
         }
     }
     (snippet.to_string(), String::new(), String::new())
@@ -420,5 +482,85 @@ mod proof2_tests {
         assert_eq!(groups.len(), 5000);
         assert_eq!(groups[0].page, 0);
         assert_eq!(groups[4999].page, 4999);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    fn item(title: &str, page: Option<usize>, depth: usize) -> OutlineItem {
+        OutlineItem {
+            title: title.into(),
+            page,
+            depth,
+            children: Vec::new(),
+        }
+    }
+    #[test]
+    fn proof14_section_end_never_past_document_end() {
+        // Next section destination outside the document
+        // must not stretch this section past the last page.
+        let rows = outline_rows(&[item("A", Some(0), 0), item("B", Some(50), 0)], 10);
+        assert_eq!(rows[0].end_page, Some(9));
+        assert_eq!(rows[0].page_span_label().as_deref(), Some("pp. 1–10"));
+        // Unresolved peer does not end a section; the
+        // resolved ancestor after it does.
+        let rows = outline_rows(
+            &[
+                item("A", Some(0), 1),
+                item("B", None, 1),
+                item("C", Some(4), 0),
+            ],
+            10,
+        );
+        assert_eq!(rows[0].end_page, Some(3));
+        // Deeply nested rows all end before the closing peer.
+        let mut outline: Vec<OutlineItem> = (0..2000).map(|i| item("N", Some(0), i)).collect();
+        outline.push(item("End", Some(5), 0));
+        let rows = outline_rows(&outline, 10);
+        assert!(rows[..2000].iter().all(|r| r.end_page == Some(4)));
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    fn row(title: &str, page: usize, depth: usize, end: Option<usize>) -> OutlineRow {
+        OutlineRow {
+            title: title.into(),
+            page: Some(page),
+            depth,
+            path: vec![title.into()],
+            has_children: false,
+            end_page: end,
+        }
+    }
+    #[test]
+    fn proof17_active_row_prefers_containing_section() {
+        // Child section ended at p.3; p.5 is inside the
+        // parent, so the breadcrumb must not claim the child.
+        let rows = vec![row("Parent", 0, 0, Some(9)), row("Child", 2, 1, Some(3))];
+        assert_eq!(
+            active_row(&rows, 5).map(|r| r.title.as_str()),
+            Some("Parent")
+        );
+        assert_eq!(
+            active_row(&rows, 3).map(|r| r.title.as_str()),
+            Some("Child")
+        );
+        assert_eq!(section_progress(&rows, 5), Some((6, 10)));
+    }
+    #[test]
+    fn proof17_highlight_lowercase_expansion_matches_search() {
+        // Search matches "i" inside İ (lowercase expansion);
+        // highlight must segment the same character, not
+        // report no verbatim match.
+        let (before, matched, after) = highlight_segments("xİy", "i", false);
+        assert_eq!(
+            (before.as_str(), matched.as_str(), after.as_str()),
+            ("x", "İ", "y")
+        );
+        let (_, matched, _) = highlight_segments("xİy", "i\u{307}", false);
+        assert_eq!(matched, "İ");
     }
 }
