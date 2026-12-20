@@ -9,7 +9,8 @@ fn config_rejects_redefinition_and_silent_numeric_change() {
         "x=+0x10\n",
         "x=0x_FF\n",
         "x=1_e3\n",
-        "x=-0x8000000000000000\n", // magnitude not representable as written; must not saturate
+        "x=-0x8000000000000001\n", // past i64::MIN; must not saturate/wrap
+        "x=0x8000000000000000\n",  // past i64::MAX
     ] {
         assert!(
             Config::parse(bad).is_err(),
@@ -17,6 +18,14 @@ fn config_rejects_redefinition_and_silent_numeric_change() {
             Config::parse(bad)
         );
     }
+    // Exactly i64::MIN in signed radix is representable (as in
+    // decimal) and parses exactly, never saturates.
+    assert_eq!(
+        Config::parse("x=-0x8000000000000000\n")
+            .unwrap()
+            .get_int("x"),
+        Some(i64::MIN)
+    );
     // Error must not reflect an unbounded hostile token.
     let big = format!("x={}", "z".repeat(100_000));
     let e = Config::parse(&big).unwrap_err();
