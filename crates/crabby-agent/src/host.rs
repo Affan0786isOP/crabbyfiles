@@ -182,7 +182,7 @@ impl ApprovalStatus {
 /// `token` is the handle for a deferred decision: an approver
 /// returning [`ApprovalDecision::Defer`] (async GUI prompt)
 /// keeps it and later calls [`Host::approve`]/[`Host::deny`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ApprovalRequest {
     pub token: ConfirmationToken,
     pub session_id: SessionId,
@@ -193,6 +193,25 @@ pub struct ApprovalRequest {
     pub plan_hash: String,
     pub arguments: Json,
     pub expires_at: i64,
+}
+
+impl std::fmt::Debug for ApprovalRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Arguments may carry bodies/argv the approver must see
+        // in the prompt, but Debug output ends up in logs: keep
+        // the values out of it (as PendingSummary already does).
+        f.debug_struct("ApprovalRequest")
+            .field("token", &self.token)
+            .field("session_id", &self.session_id)
+            .field("actor", &self.actor)
+            .field("action_id", &self.action_id)
+            .field("description", &self.description)
+            .field("plan", &self.plan)
+            .field("plan_hash", &self.plan_hash)
+            .field("arguments", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Largest arguments rendering an approver prompt will show
@@ -215,7 +234,9 @@ fn escape_for_prompt(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+            // C0, DEL and C1 controls (U+0080..=U+009F: U+009B
+            // is CSI, a terminal escape introducer).
+            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
                 out.push_str(&format!("\\u{{{:04x}}}", c as u32));
             }
             // Bidi overrides/isolates, zero-width and BOM:
@@ -295,7 +316,10 @@ pub fn approval_prompt_text(request: &ApprovalRequest) -> String {
         truncate_for_prompt(&escape_for_prompt(&request.plan), 4096),
         arguments,
         warning,
-        request.plan_hash,
+        // Host-derived in practice, but the field is public:
+        // escape it like every other prompt field so a forged
+        // value cannot forge prompt lines.
+        truncate_for_prompt(&escape_for_prompt(&request.plan_hash), 512),
         request.expires_at,
     )
 }

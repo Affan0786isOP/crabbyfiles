@@ -39,7 +39,7 @@ fn json_serializer_handles_deep_constructed_value() {
     }
     let s = v.to_string_compact();
     assert!(s.len() > 40_000);
-    std::mem::forget(v); // Drop is recursive in std; serializer must not be.
+    drop(v); // Drop is iterative now (proof24), as is the serializer.
 }
 
 struct App {

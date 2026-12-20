@@ -248,10 +248,34 @@ pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
     // an all-padding string) must not silently decode.
     let trimmed = text.trim();
     let body = trimmed.trim_end_matches('=');
-    if body.contains('=') || (!body.is_empty() && trimmed.len() - body.len() > 6) {
+    if body.contains('=') {
         return Err(TotpError::InvalidSecret(
             "base32 padding is not canonical".into(),
         ));
+    }
+    // Padding, when present, must be exactly the canonical
+    // count for the body length (mod 8: 2->6, 4->4, 5->3, 7->1,
+    // 0->0); "MY=" is not an encoding of anything. Spaces and
+    // hyphens in the body do not count toward its length.
+    let pad_len = trimmed.len() - body.len();
+    if pad_len > 0 {
+        let body_len = body
+            .bytes()
+            .filter(|b| !matches!(b, b' ' | b'-' | b'\t'))
+            .count();
+        let expected = match body_len % 8 {
+            0 => 0,
+            2 => 6,
+            4 => 4,
+            5 => 3,
+            7 => 1,
+            _ => usize::MAX,
+        };
+        if pad_len != expected {
+            return Err(TotpError::InvalidSecret(
+                "base32 padding is not canonical".into(),
+            ));
+        }
     }
     let cleaned: Vec<u8> = body
         .bytes()
@@ -483,6 +507,10 @@ impl TotpAccount {
         if label.starts_with(':') {
             return Err(TotpError::InvalidUri("label issuer is empty".into()));
         }
+        // A label issuer that is only whitespace decodes to an
+        // empty issuer below; that is the same empty-issuer
+        // forgery with padding, so refuse it here too (the
+        // decoded check after parsing covers %20 shapes).
         let (label_issuer, account) = match label.split_once(':') {
             Some((issuer, account)) => (
                 Some(percent_decode_plus(issuer, false)?.trim().to_string()),
@@ -552,8 +580,17 @@ impl TotpAccount {
         // Label issuer and issuer parameter must agree when both
         // are present (Key URI Format): a mismatch is how a QR
         // code shows one service while enrolling another.
+        // An issuer that is present but empty/whitespace (label
+        // or parameter) must not blank out or bypass the other:
+        // "Bank:alice&issuer=" previously enrolled with issuer
+        // "" while the QR label showed Bank.
+        if label_issuer.as_deref().is_some_and(|i| i.trim().is_empty())
+            || issuer.as_deref().is_some_and(|i| i.trim().is_empty())
+        {
+            return Err(TotpError::InvalidUri("issuer is empty".into()));
+        }
         if let (Some(label_iss), Some(param_iss)) = (&label_issuer, &issuer) {
-            if !label_iss.is_empty() && label_iss != param_iss {
+            if label_iss != param_iss {
                 return Err(TotpError::InvalidUri(
                     "label issuer and issuer parameter disagree".into(),
                 ));
@@ -1435,5 +1472,29 @@ mod tests {
         account.restore_last_accepted_counter(Some(5)).unwrap();
         account.restore_last_accepted_counter(Some(6)).unwrap();
         assert_eq!(account.last_accepted_counter(), Some(6));
+    }
+
+    #[test]
+    fn proof25_base32_padding_and_otpauth_issuer_exact() {
+        assert_eq!(base32_decode("MY======").unwrap(), b"f");
+        assert_eq!(base32_decode("MZXW6===").unwrap(), b"foo");
+        assert_eq!(base32_decode("MZXW6YQ=").unwrap(), b"foob");
+        for bad in ["MY=", "MY====", "MY=======", "MZXW6YQ======", "MZXW6YQ=="] {
+            assert!(base32_decode(bad).is_err(), "{bad:?}");
+        }
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        for uri in [
+            format!("otpauth://totp/Bank:alice?secret={secret}&issuer="),
+            format!("otpauth://totp/Bank:alice?secret={secret}&issuer=%20"),
+            format!("otpauth://totp/%20:alice?secret={secret}"),
+            format!("otpauth://totp/Bank:alice?secret={secret}&issuer=Other"),
+        ] {
+            assert!(TotpAccount::from_otpauth_uri(&uri).is_err(), "{uri}");
+        }
+        let ok = TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/Bank:alice?secret={secret}&issuer=Bank"
+        ))
+        .unwrap();
+        assert_eq!(ok.issuer, "Bank");
     }
 }
