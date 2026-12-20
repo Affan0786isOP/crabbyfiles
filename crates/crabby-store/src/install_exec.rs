@@ -97,7 +97,12 @@ pub struct InstallBatchTxn {
 
 impl InstallBatchTxn {
     pub fn fingerprint(&self) -> String {
-        let mut canonical = String::new();
+        // Bind started-unix as well as the item set (parity
+        // with the uninstall journal): editing any journal
+        // field must break the fingerprint. A journal written
+        // before this binding fails recovery as tampered and
+        // is kept for a human decision, never leniently read.
+        let mut canonical = format!("started-unix\t{}\n", self.started_unix);
         for item in &self.items {
             canonical.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\n",
@@ -135,43 +140,59 @@ impl InstallBatchTxn {
         out
     }
     pub fn decode(text: &str) -> Result<Self, String> {
-        let mut lines = text.lines();
+        // Canonical shape only, exactly as encode() writes it
+        // (parity with the uninstall journal): LF endings, a
+        // trailing newline, no blank lines, and header /
+        // started-unix / fingerprint / installs in order.
+        // Anything else is torn or tampered, never a lenient
+        // re-parse of a journal that places and deletes files
+        // on recovery.
+        if !text.ends_with('\n') || text.contains('\r') {
+            return Err("install batch journal is not canonical LF text".into());
+        }
+        let mut lines = text[..text.len() - 1].split('\n');
         if lines.next() != Some(HEADER) {
             return Err("install batch journal header is not v1".into());
         }
-        let (mut started, mut fingerprint) = (None, None);
+        let started_field = lines
+            .next()
+            .and_then(|l| l.strip_prefix("started-unix\t"))
+            .ok_or("install batch journal missing started-unix")?;
+        let started_unix: i64 = started_field
+            .parse()
+            .map_err(|_| "install batch journal started-unix is not a number")?;
+        if started_unix < 0 || started_unix.to_string() != started_field {
+            return Err("install batch journal started-unix is not canonical".into());
+        }
+        let fingerprint = lines
+            .next()
+            .and_then(|l| l.strip_prefix("fingerprint\t"))
+            .ok_or("install batch journal missing fingerprint")?
+            .to_string();
         let mut items: Vec<BatchInstallItem> = Vec::new();
         for line in lines {
-            if line.is_empty() {
-                continue;
-            }
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
-                ["started-unix", v] if started.is_none() => {
-                    started = Some(
-                        v.parse::<i64>()
-                            .map_err(|_| "install batch journal started-unix is not a number")?,
-                    );
-                }
-                ["fingerprint", v] if fingerprint.is_none() => {
-                    fingerprint = Some(v.to_string());
-                }
                 ["install", app, from, to, sha, size] => {
                     if !valid_app_id(app) {
                         return Err(format!("install batch journal bad app id {app:?}"));
                     }
-                    if items.iter().any(|i| i.app_id == *app) {
+                    // Case-insensitive: app ids become directory
+                    // names, and case variants are one app on
+                    // case-insensitive filesystems.
+                    if items.iter().any(|i| i.app_id.eq_ignore_ascii_case(app)) {
                         return Err(format!("install batch journal repeats {app:?}"));
                     }
                     let from_version =
                         if *from == "-" {
                             None
                         } else {
-                            Some(Version::parse(from).ok_or_else(|| {
-                                format!("install batch journal bad version {from:?}")
-                            })?)
+                            Some(Version::parse(from).filter(|v| v.raw == *from).ok_or_else(
+                                || format!("install batch journal bad version {from:?}"),
+                            )?)
                         };
                     let to_version = Version::parse(to)
+                        .filter(|v| v.raw == *to)
                         .ok_or_else(|| format!("install batch journal bad version {to:?}"))?;
                     if from_version.as_ref() == Some(&to_version) {
                         return Err("install batch journal from == to".into());
@@ -188,6 +209,9 @@ impl InstallBatchTxn {
                     let size_bytes: u64 = size
                         .parse()
                         .map_err(|_| "install batch journal size is not a number")?;
+                    if size_bytes.to_string() != *size {
+                        return Err("install batch journal size is not canonical".into());
+                    }
                     if size_bytes > MAX_ARTIFACT_BYTES {
                         return Err("install batch journal size over cap".into());
                     }
@@ -203,13 +227,13 @@ impl InstallBatchTxn {
             }
         }
         let txn = Self {
-            started_unix: started.ok_or("install batch journal missing started-unix")?,
+            started_unix,
             items,
         };
         if txn.items.is_empty() || txn.items.len() > MAX_INSTALL_BATCH {
             return Err("install batch journal item count out of range".into());
         }
-        if fingerprint.as_deref() != Some(txn.fingerprint().as_str()) {
+        if fingerprint != txn.fingerprint() {
             return Err("install batch journal fingerprint mismatch (tampered or torn)".into());
         }
         Ok(txn)
@@ -852,6 +876,63 @@ mod tests {
             &artifacts,
             200,
         )
+    }
+
+    #[test]
+    fn proof60_install_journal_decode_parity_with_uninstall() {
+        // The uninstall journal is canonical-only; the install
+        // journal (which also drives file placement/deletion on
+        // recovery) must not leniently re-parse torn/tampered
+        // spellings, and its fingerprint must bind every field.
+        let txn = InstallBatchTxn {
+            started_unix: 200,
+            items: vec![BatchInstallItem {
+                app_id: "app.a".into(),
+                from_version: None,
+                to_version: Version::parse("1.0.0").unwrap(),
+                sha256_hex: "a".repeat(64),
+                size_bytes: 7,
+            }],
+        };
+        let good = txn.encode();
+        assert_eq!(InstallBatchTxn::decode(&good).unwrap(), txn);
+        let cases: Vec<String> = vec![
+            good.replace('\n', "\r\n"),
+            good.trim_end_matches('\n').to_string(),
+            good.replace("fingerprint\t", "\nfingerprint\t"),
+            // started-unix tampered: fingerprint must bind it.
+            good.replace("started-unix\t200", "started-unix\t201"),
+            good.replace("started-unix\t200", "started-unix\t-1"),
+            good.replace("started-unix\t200", "started-unix\t+200"),
+            good.replace("started-unix\t200", "started-unix\t0200"),
+            // Non-canonical size / version spellings.
+            good.replace("\t7\n", "\t+7\n"),
+            good.replace("\t7\n", "\t07\n"),
+            good.replace("\t1.0.0\t", "\tv1.0.0\t"),
+            good.replace("\t1.0.0\t", "\t 1.0.0\t"),
+            // Reordered header fields.
+            {
+                let mut lines: Vec<&str> = good.lines().collect();
+                lines.swap(1, 2);
+                format!("{}\n", lines.join("\n"))
+            },
+            // Case-variant duplicate app id (one dir on
+            // case-insensitive filesystems).
+            {
+                let mut dup = txn.clone();
+                dup.items.push(BatchInstallItem {
+                    app_id: "APP.A".into(),
+                    ..txn.items[0].clone()
+                });
+                dup.encode()
+            },
+        ];
+        for (i, case) in cases.iter().enumerate() {
+            assert!(
+                InstallBatchTxn::decode(case).is_err(),
+                "case {i} must refuse: {case:?}"
+            );
+        }
     }
 
     #[test]

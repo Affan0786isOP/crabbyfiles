@@ -315,6 +315,101 @@ fn redact_credential_shapes(text: &str) -> String {
     out
 }
 
+/// Replace PEM private-key blocks whole: the base64 body
+/// carries no sensitive key name for [`redact_key_values`]
+/// to key off, and a torn block (no END line, truncated
+/// detail) still redacts to end of text. Certificates are
+/// public material and survive.
+fn redact_pem_private_keys(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(begin) = rest.find("-----BEGIN ") else {
+            out.push_str(rest);
+            break;
+        };
+        // Header is `-----BEGIN <label>-----`: the closing
+        // dashes are the next `-----` after the prefix.
+        let Some(rel) = rest[begin + 11..].find("-----") else {
+            out.push_str(rest);
+            break;
+        };
+        let header_end = begin + 11 + rel + 5;
+        let header = &rest[begin..header_end];
+        if !header.contains("PRIVATE KEY") {
+            out.push_str(&rest[..header_end]);
+            rest = &rest[header_end..];
+            continue;
+        }
+        out.push_str(&rest[..begin]);
+        out.push_str("[redacted]");
+        // Consume through the matching END line if present;
+        // an unterminated block consumes the rest (the body
+        // is the secret either way).
+        match rest[header_end..].find("-----END ") {
+            Some(rel) => {
+                let end_start = header_end + rel;
+                match rest[end_start + 9..].find("-----") {
+                    Some(rel2) => rest = &rest[end_start + 9 + rel2 + 5..],
+                    None => rest = "",
+                }
+            }
+            None => rest = "",
+        }
+    }
+    out
+}
+
+/// Replace provider token shapes that carry no key name:
+/// GitHub (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`/`github_pat_`),
+/// Slack (`xoxb-` etc.), GitLab (`glpat-`), OpenAI project
+/// keys (`sk-proj-`). A minimum body length keeps ordinary
+/// words sharing a prefix intact.
+fn redact_provider_tokens(text: &str) -> String {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("github_pat_", 20),
+        ("ghp_", 20),
+        ("gho_", 20),
+        ("ghu_", 20),
+        ("ghs_", 20),
+        ("ghr_", 20),
+        ("glpat-", 20),
+        ("sk-proj-", 20),
+        ("xoxb-", 10),
+        ("xoxa-", 10),
+        ("xoxp-", 10),
+        ("xoxr-", 10),
+        ("xoxs-", 10),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let hit = PREFIXES.iter().find(|(prefix, min_body)| {
+            rest.starts_with(prefix)
+                && rest[prefix.len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    .count()
+                    >= *min_body
+        });
+        if let Some((prefix, _)) = hit {
+            let body_len: usize = rest[prefix.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .map(char::len_utf8)
+                .sum();
+            out.push_str("[redacted]");
+            i += prefix.len() + body_len;
+            continue;
+        }
+        let c = rest.chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
 /// Replace `ct_<hex…>` / `sess_<hex…>` token strings.
 fn redact_prefixed_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -528,6 +623,8 @@ fn redact_home_paths(text: &str) -> String {
 pub fn redact_text(text: &str, options: &ExportOptions) -> String {
     let mut out = text.to_string();
     if options.redact_secrets {
+        out = redact_pem_private_keys(&out);
+        out = redact_provider_tokens(&out);
         out = redact_prefixed_tokens(&out);
         out = redact_url_userinfo(&out);
         out = redact_credential_shapes(&out);
@@ -1317,6 +1414,36 @@ mod tests {
         assert!(!out.contains("p@ss"), "{out}");
         assert!(!out.contains("word#1"), "{out}");
         assert!(out.ends_with("done"), "{out}");
+    }
+
+    #[test]
+    fn proof60_redacts_pem_blocks_and_provider_tokens() {
+        // A PEM private-key block carries no sensitive key
+        // name; its base64 body must not survive export.
+        let pem = "key -----BEGIN PRIVATE KEY-----\nMIIBVAIBADANBgkqhkiG9w0BAQEFAA==\n-----END PRIVATE KEY----- done";
+        let out = redacted(pem);
+        assert!(!out.contains("MIIBVAIBADAN"), "{out}");
+        assert!(out.contains("[redacted]"), "{out}");
+        assert!(out.ends_with("done"), "{out}");
+        // Unterminated PEM (torn detail) still redacts the body.
+        let torn = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAsecretbody";
+        assert!(!redacted(torn).contains("AAAAsecretbody"));
+        // Provider token shapes with no key name.
+        for (input, leaked) in [
+            ("tok ghp_0123456789abcdefghijABCDEFGHIJ end", "ghp_0123"),
+            (
+                "tok github_pat_11ABCDEFG0aBcDeFgHiJkLmNoPqRsTuV end",
+                "github_pat_11",
+            ),
+            ("tok xoxb-1234567890-abcdefghijkl end", "xoxb-1234"),
+            ("tok glpat-0123456789abcdefghij end", "glpat-0123"),
+        ] {
+            let out = redacted(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+            assert!(out.ends_with("end"), "{input} -> {out}");
+        }
+        // Ordinary words sharing a prefix survive.
+        assert_eq!(redacted("ghp_short word"), "ghp_short word");
     }
 
     #[test]
