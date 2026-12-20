@@ -337,6 +337,12 @@ pub struct Cam16 {
 impl Cam16 {
     /// Re-validate a (possibly forged) appearance value.
     pub fn validate(&self) -> bool {
+        // Cross-field consistency, not just ranges: hue
+        // quadrature is a function of h, M vanishes exactly
+        // when C does (M = C * FL^1/4, FL > 0), and black
+        // (J = 0) has no chroma/brightness/colourfulness.
+        // A forged value otherwise scores delta-E 0 against
+        // a genuinely different colour.
         finite_in(self.j, 0.0, 400.0)
             && finite_in(self.c, 0.0, 200.0)
             && finite_in(self.h, 0.0, 360.0)
@@ -344,6 +350,9 @@ impl Cam16 {
             && finite_in(self.m, 0.0, 1_000.0)
             && finite_in(self.s, 0.0, 1_000.0)
             && finite_in(self.hue_quadrature, 0.0, 400.0)
+            && hue_quadrature(self.h).is_some_and(|hq| (hq - self.hue_quadrature).abs() <= 1.0e-6)
+            && (self.c == 0.0) == (self.m == 0.0)
+            && (self.j != 0.0 || (self.c == 0.0 && self.q == 0.0 && self.s == 0.0))
     }
 }
 
@@ -988,6 +997,7 @@ pub fn fit_yule_nielsen_n(
     let step = 0.025;
     let mut best_n = MIN_YULE_NIELSEN_N;
     let mut best_err = rmse(best_n);
+    let mut worst_err = best_err;
     let mut n = MIN_YULE_NIELSEN_N + step;
     while n <= MAX_YULE_NIELSEN_N + 1e-12 {
         let err = rmse(n);
@@ -995,7 +1005,15 @@ pub fn fit_yule_nielsen_n(
             best_err = err;
             best_n = n;
         }
+        worst_err = worst_err.max(err);
         n += step;
+    }
+    // Flat objective: the samples identify nothing about n
+    // (e.g. zero coverage predicts the paper primary for
+    // every n). Returning an arbitrary n with ~0 RMSE is a
+    // false calibration.
+    if worst_err - best_err <= 1.0e-12 {
+        return None;
     }
     // Golden-section refinement on the bracketing interval.
     let mut lo = (best_n - step).max(MIN_YULE_NIELSEN_N);
