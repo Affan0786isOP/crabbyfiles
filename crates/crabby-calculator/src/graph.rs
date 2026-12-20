@@ -20,6 +20,7 @@
 //! roots (it is coincident with the axis, not a list of points).
 
 use crate::engine::{evaluate_with_x, AngleMode};
+use crate::numeric::{secant_intercept, ScaledFloat};
 
 fn f(expr: &str, x: f64) -> Option<f64> {
     evaluate_with_x(expr, AngleMode::Rad, x)
@@ -420,22 +421,43 @@ pub fn derivative(expr: &str, x: f64) -> Option<f64> {
     }
 }
 
+/// Simpson estimate over one segment, scaled: the width
+/// `(b - a)` and the weighted integrand sum can each
+/// overflow f64 (huge range with a tiny integrand, or a
+/// huge integrand over a narrow range) although their
+/// product is finite.
+fn simpson_segment(a: f64, b: f64, fa: f64, fm: f64, fb: f64) -> ScaledFloat {
+    let width = ScaledFloat::from_f64(b).sub(ScaledFloat::from_f64(a));
+    let sum = ScaledFloat::from_f64(fa)
+        .add(ScaledFloat::from_f64(fm).mul_f64(4.0))
+        .add(ScaledFloat::from_f64(fb));
+    width.mul(sum).div_f64(6.0)
+}
+
 /// Definite integral over `[lo, hi]` by adaptive Simpson's
 /// rule, with the tolerance scaled to the integral's
 /// magnitude and a hard evaluation budget. `None` for
 /// non-finite bounds, if the function is undefined at a
-/// sample the rule needs (e.g. `1/x` across 0), on overflow,
-/// or when the budget runs out (wildly oscillatory
-/// integrands) rather than a fake number or a hang.
+/// sample the rule needs (e.g. `1/x` across 0), on overflow
+/// of the true integral, or when the budget runs out
+/// (wildly oscillatory integrands) rather than a fake
+/// number or a hang.
 pub fn integrate(expr: &str, lo: f64, hi: f64) -> Option<f64> {
+    integrate_scaled(expr, lo, hi)?.to_f64()
+}
+
+/// [`integrate`] keeping the scaled result, so callers
+/// like [`average_value`] can divide by a width that
+/// itself overflows f64.
+fn integrate_scaled(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
     if !lo.is_finite() || !hi.is_finite() {
         return None;
     }
     if lo == hi {
-        return Some(0.0);
+        return Some(ScaledFloat::zero());
     }
     if hi < lo {
-        return integrate(expr, hi, lo).map(|v| -v);
+        return integrate_scaled(expr, hi, lo).map(|v| v.neg());
     }
     let (fa, fb, fm) = match (f(expr, lo), f(expr, hi), f(expr, lerp(lo, hi, 0.5))) {
         (Some(a), Some(b), Some(m)) => (a, b, m),
@@ -446,17 +468,21 @@ pub fn integrate(expr: &str, lo: f64, hi: f64) -> Option<f64> {
         (_, _, Some(_)) => return integrate_tanh_sinh(expr, lo, hi),
         _ => return None,
     };
-    let whole = (hi - lo) / 6.0 * (fa + 4.0 * fm + fb);
-    if !whole.is_finite() {
-        return None;
-    }
+    let whole = simpson_segment(lo, hi, fa, fm, fb);
     // Absolute 1e-10 would subdivide a large integral to the
     // depth cap everywhere; scale with the integrand size so
     // the accuracy asked for is relative.
-    let scale = whole
-        .abs()
-        .max((hi - lo) * fa.abs().max(fm.abs()).max(fb.abs()));
-    let eps = 1e-10 * scale.max(1.0);
+    let width = ScaledFloat::from_f64(hi).sub(ScaledFloat::from_f64(lo));
+    let max_f = fa.abs().max(fm.abs()).max(fb.abs());
+    let scale = [
+        whole.abs(),
+        width.mul_f64(max_f),
+        ScaledFloat::from_f64(1.0),
+    ]
+    .into_iter()
+    .max_by(|a, b| a.cmp_abs(*b))
+    .unwrap_or_else(|| ScaledFloat::from_f64(1.0));
+    let eps = scale.mul_f64(1e-10);
     let mut budget = 100_000usize;
     adapt(expr, lo, hi, fa, fm, fb, whole, eps, 20, &mut budget)
 }
@@ -468,14 +494,14 @@ pub fn integrate(expr: &str, lo: f64, hi: f64) -> Option<f64> {
 /// divergent integral (1/x on [0,1]) never agrees, so it is
 /// refused rather than reported. Any undefined interior node
 /// refuses the whole integral.
-fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<f64> {
+fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
     let mid = lerp(lo, hi, 0.5);
     let half = hi / 2.0 - lo / 2.0;
-    let mut prev: Option<f64> = None;
-    let mut prev_diff: Option<f64> = None;
+    let mut prev: Option<ScaledFloat> = None;
+    let mut prev_diff: Option<ScaledFloat> = None;
     for level in 0..11 {
         let h = 0.5 / (1u32 << level) as f64;
-        let mut sum = 0.0;
+        let mut sum = ScaledFloat::zero();
         let mut k = 0i32;
         loop {
             // Symmetric nodes t = +/- k*h, |t| <= 3.5.
@@ -495,33 +521,40 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<f64> {
                 if x <= lo || x >= hi {
                     continue;
                 }
-                // dx/dt = half * (pi/2 cosh t) / cosh^2(pi/2 sinh t)
+                // dx/dt = half * (pi/2 cosh t) / cosh^2(pi/2 sinh t);
+                // the half-width factor stays scaled so a huge
+                // range with a tiny integrand does not overflow
+                // through dx/dt alone.
                 let cosh_term = (std::f64::consts::FRAC_PI_2 * sinh_t).cosh();
-                let dxdt = half * std::f64::consts::FRAC_PI_2 * t.cosh() / (cosh_term * cosh_term);
-                if dxdt == 0.0 {
+                let factor = std::f64::consts::FRAC_PI_2 * t.cosh() / (cosh_term * cosh_term);
+                if factor == 0.0 {
                     continue;
                 }
-                sum += f(expr, x)? * dxdt;
+                let term = ScaledFloat::from_f64(f(expr, x)?)
+                    .mul(ScaledFloat::from_f64(half))
+                    .mul_f64(factor);
+                sum = sum.add(term);
             }
             k += 1;
         }
-        let est = sum * h;
-        if !est.is_finite() {
-            return None;
-        }
+        let est = sum.mul_f64(h);
         if let Some(p) = prev {
-            let diff = est - p;
-            if diff.abs() <= 1e-12 * (1.0 + est.abs()) {
+            let diff = est.sub(p);
+            let tol = |rel: f64| ScaledFloat::from_f64(1.0).add(est.abs()).mul_f64(rel);
+            if diff.cmp_abs(tol(1e-12)) != std::cmp::Ordering::Greater {
                 return Some(est);
             }
             // Geometric error decay: Richardson-extrapolate
             // once successive diffs shrink by a stable ratio,
             // instead of refining until rounding noise.
             if let Some(pd) = prev_diff {
-                if pd != 0.0 {
-                    let ratio = diff / pd;
-                    if (0.0..0.9).contains(&ratio) && diff.abs() <= 1e-7 * (1.0 + est.abs()) {
-                        return Some(est + diff * ratio / (1.0 - ratio));
+                if !pd.is_zero() {
+                    if let Some(ratio) = diff.div(pd).to_f64() {
+                        if (0.0..0.9).contains(&ratio)
+                            && diff.cmp_abs(tol(1e-7)) != std::cmp::Ordering::Greater
+                        {
+                            return Some(est.add(diff.mul_f64(ratio / (1.0 - ratio))));
+                        }
                     }
                 }
             }
@@ -540,11 +573,11 @@ fn adapt(
     fa: f64,
     fm: f64,
     fb: f64,
-    whole: f64,
-    eps: f64,
+    whole: ScaledFloat,
+    eps: ScaledFloat,
     depth: u32,
     budget: &mut usize,
-) -> Option<f64> {
+) -> Option<ScaledFloat> {
     if *budget == 0 {
         return None;
     }
@@ -552,19 +585,37 @@ fn adapt(
     let m = lerp(a, b, 0.5);
     let (lm, rm) = (lerp(a, m, 0.5), lerp(m, b, 0.5));
     let (flm, frm) = (f(expr, lm)?, f(expr, rm)?);
-    let left = (m - a) / 6.0 * (fa + 4.0 * flm + fm);
-    let right = (b - m) / 6.0 * (fm + 4.0 * frm + fb);
-    let delta = left + right - whole;
-    if !delta.is_finite() {
-        return None;
-    }
-    if depth == 0 || delta.abs() <= 15.0 * eps {
-        let est = left + right + delta / 15.0;
-        return est.is_finite().then_some(est);
+    let left = simpson_segment(a, m, fa, flm, fm);
+    let right = simpson_segment(m, b, fm, frm, fb);
+    let delta = left.add(right).sub(whole);
+    if depth == 0 || delta.cmp_abs(eps.mul_f64(15.0)) != std::cmp::Ordering::Greater {
+        return Some(left.add(right).add(delta.div_f64(15.0)));
     }
     Some(
-        adapt(expr, a, m, fa, flm, fm, left, eps / 2.0, depth - 1, budget)?
-            + adapt(expr, m, b, fm, frm, fb, right, eps / 2.0, depth - 1, budget)?,
+        adapt(
+            expr,
+            a,
+            m,
+            fa,
+            flm,
+            fm,
+            left,
+            eps.mul_f64(0.5),
+            depth - 1,
+            budget,
+        )?
+        .add(adapt(
+            expr,
+            m,
+            b,
+            fm,
+            frm,
+            fb,
+            right,
+            eps.mul_f64(0.5),
+            depth - 1,
+            budget,
+        )?),
     )
 }
 
@@ -604,18 +655,133 @@ pub fn second_derivative(expr: &str, x: f64) -> Option<f64> {
 /// Tangent line at `x` as (slope, intercept), from
 /// [`derivative`]. `None` exactly where the derivative is:
 /// undefined points, kinks and jumps have no tangent line
-/// here, rather than a fabricated one.
+/// here, rather than a fabricated one. The intercept is
+/// formed in scaled arithmetic, and when `slope * x`
+/// itself overflows (or `f(x)` cannot even be evaluated
+/// because the expression overflows at the point, as in
+/// `2*x - 3e307` at `x = 1e308`) the line is recovered
+/// from secant pairs approaching `x` from toward zero,
+/// extrapolated to the point.
 pub fn tangent_line(expr: &str, x: f64) -> Option<(f64, f64)> {
-    let slope = derivative(expr, x)?;
-    let y = f(expr, x)?;
-    let intercept = y - slope * x;
-    intercept.is_finite().then_some((slope, intercept))
+    if !x.is_finite() {
+        return None;
+    }
+    let slope = derivative(expr, x);
+    let y = f(expr, x);
+    if let (Some(slope), Some(y)) = (slope, y) {
+        let intercept = ScaledFloat::from_f64(y)
+            .sub(ScaledFloat::from_f64(slope).mul(ScaledFloat::from_f64(x)));
+        if (slope * x).is_finite() {
+            return Some((slope, intercept.to_f64()?));
+        }
+        // slope * x overflows: the derivative's rounding
+        // error, amplified by x, would swamp the intercept,
+        // so prefer the secant extrapolation when it works.
+        if let Some(line) = tangent_via_secants(expr, x) {
+            return Some(line);
+        }
+        return Some((slope, intercept.to_f64()?));
+    }
+    // f(x) itself unavailable (expression overflow at the
+    // point) at a large |x|: secant pairs between x/2 and
+    // x may still determine the tangent. When f(x) is
+    // available but the derivative refused, that is a kink
+    // or jump and stays refused.
+    if y.is_none() && x.abs() > 1.0 {
+        return tangent_via_secants(expr, x);
+    }
+    None
+}
+
+/// Tangent line from secant pairs `(x(1-d), x(1-d/2))` for
+/// `d = 1/2, 1/4, 1/8`, extrapolated to `d = 0`. Secant
+/// slope and intercept are smooth functions of `d` for a
+/// smooth `f`, so polynomial extrapolation recovers the
+/// tangent even though neither `f(x)` nor `slope * x` is
+/// representable. When successive estimates already agree
+/// to rounding level, the closest pair is used directly:
+/// extrapolation would only amplify rounding there.
+fn tangent_via_secants(expr: &str, x: f64) -> Option<(f64, f64)> {
+    let mut slopes: Vec<(f64, ScaledFloat)> = Vec::new();
+    let mut intercepts: Vec<(f64, ScaledFloat)> = Vec::new();
+    for k in 1..=3 {
+        let d = 0.5f64.powi(k);
+        let (a, b) = (x * (1.0 - d), x * (1.0 - d / 2.0));
+        if a == b || b == x {
+            continue;
+        }
+        let (fa, fb) = match (f(expr, a), f(expr, b)) {
+            (Some(fa), Some(fb)) => (fa, fb),
+            _ => continue,
+        };
+        let (sa, sb) = (ScaledFloat::from_f64(a), ScaledFloat::from_f64(b));
+        let (sfa, sfb) = (ScaledFloat::from_f64(fa), ScaledFloat::from_f64(fb));
+        let run = sb.sub(sa);
+        slopes.push((d, sfb.sub(sfa).div(run)));
+        // Secant intercept (b*fa - a*fb) / (b - a): both
+        // products overflow f64 at these magnitudes, and
+        // their rounding would swamp the cancellation, so
+        // it is formed exactly in integer mantissas.
+        intercepts.push((d, secant_intercept(a, b, fa, fb)));
+    }
+    if slopes.len() < 2 {
+        return None;
+    }
+    // Guard against a pole at x: secant estimates there
+    // diverge as the pairs close in instead of converging.
+    for estimates in [&slopes, &intercepts] {
+        if estimates.len() == 3 {
+            let d1 = estimates[1].1.sub(estimates[0].1).abs();
+            let d2 = estimates[2].1.sub(estimates[1].1).abs();
+            let allowance = d1.mul_f64(2.0).add(
+                ScaledFloat::from_f64(1.0)
+                    .add(estimates[2].1.abs())
+                    .mul_f64(1e-9),
+            );
+            if d2.cmp_abs(allowance) == std::cmp::Ordering::Greater {
+                return None;
+            }
+        }
+    }
+    let extrapolate = |estimates: &[(f64, ScaledFloat)]| -> ScaledFloat {
+        let last = estimates[estimates.len() - 1].1;
+        let prev = estimates[estimates.len() - 2].1;
+        // Already converged to rounding level: the error of
+        // the closest secant is about the last step change,
+        // and extrapolation would amplify rounding instead.
+        let scale = if last.cmp_abs(prev) == std::cmp::Ordering::Less {
+            prev.abs()
+        } else {
+            last.abs()
+        };
+        if last.sub(prev).cmp_abs(scale.mul_f64(1e-13)) != std::cmp::Ordering::Greater {
+            return last;
+        }
+        // Lagrange extrapolation to d = 0.
+        let mut total = ScaledFloat::zero();
+        for (i, (di, value)) in estimates.iter().enumerate() {
+            let mut weight = 1.0;
+            for (j, (dj, _)) in estimates.iter().enumerate() {
+                if i != j {
+                    weight *= -dj / (di - dj);
+                }
+            }
+            total = total.add(value.mul_f64(weight));
+        }
+        total
+    };
+    Some((
+        extrapolate(&slopes).to_f64()?,
+        extrapolate(&intercepts).to_f64()?,
+    ))
 }
 
 /// Average (mean) value of the function over `[lo, hi]`:
 /// the definite integral divided by the width. A zero-width
 /// interval averages to the point value. `None` exactly
-/// where [`integrate`] refuses, or when the width overflows.
+/// where [`integrate`] refuses. The division is scaled, so
+/// a width that overflows f64 (opposite-signed huge bounds)
+/// still averages correctly.
 pub fn average_value(expr: &str, lo: f64, hi: f64) -> Option<f64> {
     if !lo.is_finite() || !hi.is_finite() {
         return None;
@@ -623,12 +789,8 @@ pub fn average_value(expr: &str, lo: f64, hi: f64) -> Option<f64> {
     if lo == hi {
         return f(expr, lo);
     }
-    let width = hi - lo;
-    if !width.is_finite() {
-        return None;
-    }
-    let avg = integrate(expr, lo, hi)? / width;
-    avg.is_finite().then_some(avg)
+    let width = ScaledFloat::from_f64(hi).sub(ScaledFloat::from_f64(lo));
+    integrate_scaled(expr, lo, hi)?.div(width).to_f64()
 }
 
 /// Arc length of the graph over `[lo, hi]` by adaptive

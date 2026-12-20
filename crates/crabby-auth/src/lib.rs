@@ -40,6 +40,7 @@
 pub mod family_gate;
 #[cfg(feature = "greetd-ipc")]
 pub mod greetd;
+pub mod lock_policy;
 pub mod passkey;
 pub mod session_lock;
 pub mod time;

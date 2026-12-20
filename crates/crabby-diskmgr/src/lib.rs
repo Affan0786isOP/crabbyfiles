@@ -994,12 +994,8 @@ pub fn devices_from_proc_partitions(parts: &[ProcPartition]) -> Vec<RawDevice> {
 #[cfg(target_os = "linux")]
 fn read_sysfs_device(name: &str) -> RawDevice {
     let base = format!("/sys/block/{name}");
-    let read = |rel: &str| {
-        read_bounded_text(
-            std::path::Path::new(&format!("{base}/{rel}")),
-            64 * 1024,
-        )
-    };
+    let read =
+        |rel: &str| read_bounded_text(std::path::Path::new(&format!("{base}/{rel}")), 64 * 1024);
     let mut partitions = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&base) {
         for entry in rd.flatten().take(8192) {
@@ -1012,10 +1008,7 @@ fn read_sysfs_device(name: &str) -> RawDevice {
                 continue;
             }
             let pread = |rel: &str| {
-                read_bounded_text(
-                    std::path::Path::new(&format!("{pbase}/{rel}")),
-                    64 * 1024,
-                )
+                read_bounded_text(std::path::Path::new(&format!("{pbase}/{rel}")), 64 * 1024)
             };
             partitions.push(RawPartition {
                 name: pname,
@@ -1678,7 +1671,10 @@ pub fn validate_label(filesystem: Option<&str>, label: &str) -> Result<String, S
     if label.is_empty() {
         return Err("label must not be empty".into());
     }
-    if label.chars().any(|c| c.is_control() || c == '/' || c == '\\') {
+    if label
+        .chars()
+        .any(|c| c.is_control() || c == '/' || c == '\\')
+    {
         return Err("label contains control or path characters".into());
     }
     let max_bytes = match filesystem.map(|f| f.to_ascii_lowercase()).as_deref() {
@@ -1767,7 +1763,6 @@ fn run_udisks_filesystem_call(
         "UDisks2 {method} is Linux-only in this build"
     )))
 }
-
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuditEntry {
@@ -2031,9 +2026,8 @@ impl DiskManager {
                 let object_path = udisks_block_object_path(&device_name).ok_or_else(|| {
                     ActionError::Denied(format!("implausible device name {device_name:?}"))
                 })?;
-                let summary = format!(
-                    "UDisks2 Filesystem.Check on {object_path} ({device}, read-only)"
-                );
+                let summary =
+                    format!("UDisks2 Filesystem.Check on {object_path} ({device}, read-only)");
                 (
                     Vec::new(),
                     PlanTransport::UdisksCheck { object_path },
@@ -2048,17 +2042,17 @@ impl DiskManager {
                         self.get_disk(&req.target_id)
                             .and_then(|d| d.filesystem.clone())
                     });
-                let raw = req.new_label.as_deref().ok_or_else(|| {
-                    ActionError::Denied("change_label needs a new_label".into())
-                })?;
-                let label = validate_label(filesystem.as_deref(), raw)
-                    .map_err(ActionError::Denied)?;
+                let raw = req
+                    .new_label
+                    .as_deref()
+                    .ok_or_else(|| ActionError::Denied("change_label needs a new_label".into()))?;
+                let label =
+                    validate_label(filesystem.as_deref(), raw).map_err(ActionError::Denied)?;
                 let object_path = udisks_block_object_path(&device_name).ok_or_else(|| {
                     ActionError::Denied(format!("implausible device name {device_name:?}"))
                 })?;
-                let summary = format!(
-                    "UDisks2 Filesystem.SetLabel({label:?}) on {object_path} ({device})"
-                );
+                let summary =
+                    format!("UDisks2 Filesystem.SetLabel({label:?}) on {object_path} ({device})");
                 (
                     Vec::new(),
                     PlanTransport::UdisksSetLabel { object_path, label },
@@ -2358,7 +2352,6 @@ pub enum ThemeChoice {
     Glass,
 }
 
-
 // ---------- chunk3 hardening helpers (argv/render/audit/subprocess) ----------
 
 /// Collect argv as UTF-8 strings. `std::env::args()` panics on a
@@ -2513,7 +2506,14 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -2644,12 +2644,8 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
             }
         }
     };
-    let (stdout, t1) = out_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
-    let (stderr, t2) = err_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
+    let (stdout, t1) = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let (stderr, t2) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
     Ok(BoundedOutput {
         stdout,
         stderr,
@@ -2689,8 +2685,7 @@ mod chunk3_guard_tests {
             std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
             assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
             assert!(
-                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil")
-                    .is_err()
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil").is_err()
             );
             assert_eq!(
                 std::fs::read(base.join("real/victim.png")).unwrap(),
@@ -2741,12 +2736,17 @@ mod chunk3_guard_tests {
     }
 }
 
-
 #[cfg(test)]
 mod chunk3_args_tests {
     #[test]
     fn duplicate_and_boolean_value_flags_refused() {
-        for bad in [vec!["--once","--once"], vec!["--fstab=x"], vec!["--render","a.png","--render=b.png"], vec!["--render","--once"], vec!["--render="]] {
+        for bad in [
+            vec!["--once", "--once"],
+            vec!["--fstab=x"],
+            vec!["--render", "a.png", "--render=b.png"],
+            vec!["--render", "--once"],
+            vec!["--render="],
+        ] {
             let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
             assert!(super::parse_args(v.into_iter()).is_err(), "{bad:?}");
         }
@@ -2767,7 +2767,6 @@ pub struct Args {
 }
 
 pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
-
     fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
             Some(v) => Err(format!("{name} takes no value, got {v:?}")),
@@ -2822,10 +2821,22 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
             seen.push(canon);
         }
         match key.as_str() {
-            "--help" | "-h" => { no_value(&inline, "--help")?; a.help = true; }
-            "--once" => { no_value(&inline, "--once")?; a.once = true; }
-            "--json" => { no_value(&inline, "--json")?; a.json = true; }
-            "--fstab" => { no_value(&inline, "--fstab")?; a.fstab = true; }
+            "--help" | "-h" => {
+                no_value(&inline, "--help")?;
+                a.help = true;
+            }
+            "--once" => {
+                no_value(&inline, "--once")?;
+                a.once = true;
+            }
+            "--json" => {
+                no_value(&inline, "--json")?;
+                a.json = true;
+            }
+            "--fstab" => {
+                no_value(&inline, "--fstab")?;
+                a.fstab = true;
+            }
             "--theme" => {
                 let v = take_value(inline, &mut it, "--theme")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
@@ -3385,7 +3396,7 @@ mod tests {
         assert!(mgr.audit.to_json().contains("\"outcome\":\"refused\""));
     }
 
-#[test]
+    #[test]
     fn check_and_label_plans_via_udisks2() {
         let mut mgr = DiskManager::with_snapshot(fixture());
         // Mounted partition: check denied; unmounted: UDisks2 plan.
@@ -3610,18 +3621,29 @@ mod chunk3_defect_tests {
     #[test]
     fn capacity_sums_saturate() {
         let mk = |name: &str, size: u64| Disk {
-            name: name.into(), kind: DiskKind::Physical, model: None, vendor: None,
-            mapper_name: None, size_bytes: size, removable: false, read_only: false,
-            rotational: None, partitions: vec![], mount_points: vec![],
-            filesystem: None, usage: None, health: Health::Unknown("x".into()),
+            name: name.into(),
+            kind: DiskKind::Physical,
+            model: None,
+            vendor: None,
+            mapper_name: None,
+            size_bytes: size,
+            removable: false,
+            read_only: false,
+            rotational: None,
+            partitions: vec![],
+            mount_points: vec![],
+            filesystem: None,
+            usage: None,
+            health: Health::Unknown("x".into()),
         };
         let snap = DiskSnapshot {
-            captured_at: 100, disks: vec![mk("sda", u64::MAX), mk("sdb", u64::MAX)],
-            volumes: vec![], note: String::new(), warnings: vec![],
+            captured_at: 100,
+            disks: vec![mk("sda", u64::MAX), mk("sdb", u64::MAX)],
+            volumes: vec![],
+            note: String::new(),
+            warnings: vec![],
         };
         assert_eq!(snap.total_capacity_bytes(), u64::MAX);
         assert!(snap.freshness_label(105, 30).contains("5s"));
     }
-
-
 }

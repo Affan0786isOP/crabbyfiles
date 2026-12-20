@@ -147,12 +147,23 @@ pub fn handle_request(
     let Some(action) = request.get("action").and_then(Json::as_str) else {
         return invalid(host, "<none>", "action must be a string");
     };
-    if action.is_empty()
-        || action.len() > 128
-        || !action
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_'))
-    {
+    // Action ids are exactly `app.name` in the grant grammar
+    // (segments of [a-z0-9_], 1-64 chars). Anything else --
+    // clock..add, .clock.add, clock., clock.add.extra, a bare
+    // app -- is a malformed envelope refused before dispatch,
+    // not an unknown action charged against quota and audited
+    // as a real attempt.
+    let segment = |seg: &str| {
+        !seg.is_empty()
+            && seg.len() <= 64
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    let action_ok = action
+        .split_once('.')
+        .is_some_and(|(app, name)| segment(app) && segment(name));
+    if !action_ok {
         return invalid(host, action, "action id is malformed");
     }
     let action = action.to_string();
@@ -264,10 +275,33 @@ pub fn read_token(dir: &std::path::Path) -> std::io::Result<String> {
             "token path is not a small regular file; refusing",
         ));
     }
+    // Open without following a swapped-in symlink, then judge
+    // the opened handle (not the path): a group/world-readable
+    // credential is false-ready and refused.
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(target_os = "macos"))]
+        const O_NOFOLLOW: i32 = 0o400_000;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(&path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() || opened.len() > 4096 || opened.mode() & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "token file is not a private (0600) small regular file; refusing",
+            ));
+        }
+        file
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(&path)?;
     let mut text = String::new();
-    std::fs::File::open(&path)?
-        .take(4097)
-        .read_to_string(&mut text)?;
+    file.take(4097).read_to_string(&mut text)?;
     // Re-check after the read (the file may have grown past
     // the metadata check; a truncated prefix is not a token),
     // and refuse empty/whitespace-bearing content instead of
@@ -301,6 +335,11 @@ mod unix {
         socket_path: PathBuf,
         token_path: PathBuf,
         token: String,
+        /// (dev, ino) of the socket/token files we created, so
+        /// Drop never deletes a successor server's files if the
+        /// paths were replaced underneath us.
+        socket_id: Option<(u64, u64)>,
+        token_id: Option<(u64, u64)>,
     }
 
     impl IpcServer {
@@ -365,11 +404,19 @@ mod unix {
                     return Err(e);
                 }
             }
+            let file_id = |path: &Path| {
+                use std::os::unix::fs::MetadataExt as _;
+                std::fs::symlink_metadata(path)
+                    .ok()
+                    .map(|m| (m.dev(), m.ino()))
+            };
             Ok(IpcServer {
                 listener,
                 socket_path: socket_path.to_path_buf(),
                 token_path: token_path.to_path_buf(),
                 token,
+                socket_id: file_id(socket_path),
+                token_id: file_id(token_path),
             })
         }
 
@@ -394,6 +441,9 @@ mod unix {
             now: &dyn Fn() -> i64,
         ) -> std::io::Result<()> {
             let mut handled = 0usize;
+            if max_requests == Some(0) {
+                return Ok(());
+            }
             for stream in self.listener.incoming() {
                 // A broken/hostile connection (invalid UTF-8,
                 // timeout, vanished before the reply) must not
@@ -501,8 +551,19 @@ mod unix {
 
     impl Drop for IpcServer {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.socket_path);
-            let _ = std::fs::remove_file(&self.token_path);
+            use std::os::unix::fs::MetadataExt as _;
+            let remove_if_ours = |path: &Path, id: Option<(u64, u64)>| {
+                let ours = match (id, std::fs::symlink_metadata(path)) {
+                    (Some((dev, ino)), Ok(meta)) => meta.dev() == dev && meta.ino() == ino,
+                    (None, Ok(_)) => true,
+                    _ => false,
+                };
+                if ours {
+                    let _ = std::fs::remove_file(path);
+                }
+            };
+            remove_if_ours(&self.socket_path, self.socket_id);
+            remove_if_ours(&self.token_path, self.token_id);
         }
     }
 
@@ -514,7 +575,10 @@ mod unix {
         {
             use std::os::unix::fs::FileTypeExt as _;
             let meta = std::fs::symlink_metadata(socket_path)?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_socket()
+                || meta.permissions().mode() & 0o077 != 0
+            {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "IPC endpoint is not a socket; refusing to send the token",
@@ -586,8 +650,11 @@ mod unix {
             if n == 0 {
                 break;
             }
+            // Scan only the new chunk: rescanning the whole
+            // buffer per chunk is quadratic up to the frame cap.
+            let found_newline = chunk[..n].contains(&b'\n');
             buf.extend_from_slice(&chunk[..n]);
-            if buf.contains(&b'\n') || buf.len() > MAX_JSON_BYTES {
+            if found_newline || buf.len() > MAX_JSON_BYTES {
                 break;
             }
         }
@@ -779,11 +846,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn read_token_refuses_symlink_and_oversize() {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir =
             std::env::temp_dir().join(format!("crabby-ipc-token-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("crabby-agent.token"), "abc123\n").unwrap();
+        // A group/world-readable credential is refused; the
+        // server writes 0600, and so must this fixture.
+        assert!(read_token(&dir).is_err(), "0644 token must refuse");
+        std::fs::set_permissions(
+            dir.join("crabby-agent.token"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         assert_eq!(read_token(&dir).unwrap(), "abc123");
         std::fs::remove_file(dir.join("crabby-agent.token")).unwrap();
         std::os::unix::fs::symlink("/etc/hostname", dir.join("crabby-agent.token")).unwrap();

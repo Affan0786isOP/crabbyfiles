@@ -715,7 +715,13 @@ pub fn format_compact(locale: &Locale, value: f64) -> String {
     }
     let abs = value.abs();
     const UNITS: [(f64, &str); 4] = [(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")];
-    let Some(mut idx) = UNITS.iter().position(|(unit, _)| abs >= *unit) else {
+    // 999.9 rounds to "1,000" at zero decimals: promote it to
+    // the K unit ("1.0K") like the in-loop promotion below.
+    let Some(mut idx) = UNITS
+        .iter()
+        .position(|(unit, _)| abs >= *unit)
+        .or_else(|| (abs.round() >= 1000.0).then_some(UNITS.len() - 1))
+    else {
         return format_number(locale, value, 0);
     };
     loop {

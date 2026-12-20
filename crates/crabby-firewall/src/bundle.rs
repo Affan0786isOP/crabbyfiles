@@ -29,7 +29,14 @@ pub fn read_text_bounded(path: &Path, cap: u64) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let f = opts.open(path).map_err(|e| e.to_string())?;
     if !f.metadata().map_err(|e| e.to_string())?.is_file() {
@@ -266,14 +273,15 @@ impl Prefs {
     pub fn from_text(s: &str) -> Prefs {
         let mut p = Prefs::default();
         // First occurrence wins: a duplicated key later in the file
-        // must not silently override the earlier value.
-        let mut seen: Vec<String> = Vec::new();
-        for line in s.lines() {
+        // must not silently override the earlier value. Bounded
+        // scan with a set: a Vec scan per line is quadratic on a
+        // hostile prefs text full of junk keys.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for line in s.lines().take(1024) {
             if let Some((k, v)) = line.split_once('=') {
-                if seen.iter().any(|x| x == k.trim()) {
+                if !seen.insert(k.trim()) {
                     continue;
                 }
-                seen.push(k.trim().to_string());
                 match (k.trim(), v.trim()) {
                     ("theme", v @ ("light" | "dark" | "glass")) => p.theme = v.into(),
                     ("profile", "home") => p.profile = Profile::Home,
@@ -424,9 +432,7 @@ pub fn audit_to_text_checkpoint(
     }
 }
 
-pub fn audit_from_text_checkpoint(
-    s: &str,
-) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
+pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
     let mut dropped = 0u64;
     let mut anchor_seq = 0u64;
     let mut anchor_hash = "genesis".to_string();
@@ -516,9 +522,7 @@ pub fn load_audit(path: &Path) -> Result<Vec<AuditEntry>, String> {
 /// Load + verify, returning (entries, dropped, anchor_seq, anchor_hash).
 /// Verification starts from the checkpoint anchor, so a capped log
 /// verifies without its dropped prefix.
-pub fn load_audit_checkpoint(
-    path: &Path,
-) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
+pub fn load_audit_checkpoint(path: &Path) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
     let (entries, dropped, anchor_seq, anchor_hash) =
         audit_from_text_checkpoint(&read_text_bounded(path, 16 * 1024 * 1024)?)?;
     let mut prev = anchor_hash.clone();
@@ -564,27 +568,55 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         if out.len() >= MAX_LOG_EVENTS {
             break;
         }
+        // One hostile line must not be uppercased/scanned whole.
+        if line.len() > 16 * 1024 {
+            continue;
+        }
         let up = line.to_ascii_uppercase();
-        let action = ["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"].iter().find(|a| {
-            up.contains(&format!("[UFW {a}]")) || up.split_whitespace().any(|w| w == **a)
-        });
+        // A bracketed `[UFW X]` verdict is authoritative; a stray
+        // action word elsewhere in the line must not outrank it.
+        // Without a bracket, the first action word decides.
+        let bracket = ["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"]
+            .iter()
+            .find(|a| up.contains(&format!("[UFW {a}]")));
+        let action = match bracket {
+            Some(a) => Some(*a),
+            None => up
+                .split_whitespace()
+                .find(|w| ["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"].contains(w)),
+        };
         let Some(action) = action else { continue };
         if !up.contains("SRC=") && !up.contains("[UFW") && !up.contains("DPT=") {
             continue;
         }
-        let field = |k: &str| {
-            line.split_whitespace()
-                .find_map(|w| w.strip_prefix(k))
-                // Cap copied field length: one hostile token must not
-                // become a multi-megabyte "address".
-                .map(|v| v.chars().take(128).collect::<String>())
+        // Duplicate fields with different values are conflicting
+        // evidence: the field is unknown, never first-wins.
+        let field = |k: &str| -> Option<String> {
+            let mut found: Option<String> = None;
+            for w in line.split_whitespace() {
+                if let Some(v) = w.strip_prefix(k) {
+                    // Cap copied field length: one hostile token
+                    // must not become a multi-megabyte "address".
+                    let v: String = v.chars().take(128).collect();
+                    match &found {
+                        None => found = Some(v),
+                        Some(prev) if *prev != v => return None,
+                        _ => {}
+                    }
+                }
+            }
+            found
         };
         // ufw lines carry both IN= and OUT= (one empty): direction is
-        // whichever interface field is non-empty, not mere presence.
+        // whichever interface field is non-empty. Both non-empty is
+        // conflicting evidence, reported unknown.
         let nonempty = |k: &str| field(k).map(|v| !v.is_empty()).unwrap_or(false);
-        let direction = if nonempty("IN=") || up.contains(" IN ") {
+        let (in_nonempty, out_nonempty) = (nonempty("IN="), nonempty("OUT="));
+        let direction = if in_nonempty && out_nonempty {
+            "unknown"
+        } else if in_nonempty || up.contains(" IN ") {
             "inbound"
-        } else if nonempty("OUT=") || up.contains(" OUT ") {
+        } else if out_nonempty || up.contains(" OUT ") {
             "outbound"
         } else {
             "unknown"
@@ -717,6 +749,15 @@ pub fn health_json(snap: &Snapshot) -> String {
 /// Exposure warnings across the whole set (pure analysis).
 pub fn analyze(snap: &Snapshot) -> Vec<String> {
     let mut out = Vec::new();
+    // Parser warnings and unknown enabled state are findings, not
+    // a clean bill: a partial/conflicting ruleset must not analyse
+    // as empty.
+    for w in &snap.warnings {
+        out.push(w.clone());
+    }
+    if snap.status.available && snap.status.enabled.is_none() {
+        out.push("firewall enabled state is unknown; rules may not be enforced".into());
+    }
     if snap.status.available && snap.status.enabled == Some(false) {
         out.push("firewall is OFF while rules exist; rules are not being enforced".into());
     }
@@ -870,13 +911,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("real.txt"), "hello").unwrap();
-        assert_eq!(read_text_bounded(&dir.join("real.txt"), u64::MAX).unwrap(), "hello");
+        assert_eq!(
+            read_text_bounded(&dir.join("real.txt"), u64::MAX).unwrap(),
+            "hello"
+        );
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(dir.join("real.txt"), dir.join("link.txt")).unwrap();
             assert!(read_text_bounded(&dir.join("link.txt"), 1024).is_err());
             let fifo = dir.join("fifo");
-            if std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false) {
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
                 assert!(read_text_bounded(&fifo, 1024).is_err());
             }
         }
@@ -884,7 +933,10 @@ mod tests {
     }
     #[test]
     fn prefs_to_text_cannot_inject_lines() {
-        let p = Prefs { theme: "glass\nprofile=public\nlocale=fr".into(), ..Prefs::default() };
+        let p = Prefs {
+            theme: "glass\nprofile=public\nlocale=fr".into(),
+            ..Prefs::default()
+        };
         let text = p.to_text();
         assert_eq!(text.lines().count(), 3, "{text}");
         assert_eq!(Prefs::from_text(&text).profile, Profile::All);
@@ -896,24 +948,39 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("audit.txt");
         let mut e = AuditEntry {
-            seq: 10, unix: 42, actor: "a".into(), action: "firewall.status".into(),
-            target: "-".into(), outcome: "read".into(), detail: "x".into(),
-            prev_hash: "anchorhash".into(), hash: String::new(),
+            seq: 10,
+            unix: 42,
+            actor: "a".into(),
+            action: "firewall.status".into(),
+            target: "-".into(),
+            outcome: "read".into(),
+            detail: "x".into(),
+            prev_hash: "anchorhash".into(),
+            hash: String::new(),
         };
         e.hash = crate::audit_hash(&e);
         save_audit_checkpoint(&path, &[e.clone()], 9, 9, "anchorhash").unwrap();
         let (entries, dropped, anchor_seq, anchor_hash) = load_audit_checkpoint(&path).unwrap();
         assert_eq!(entries, vec![e]);
-        assert_eq!((dropped, anchor_seq, anchor_hash.as_str()), (9, 9, "anchorhash"));
+        assert_eq!(
+            (dropped, anchor_seq, anchor_hash.as_str()),
+            (9, 9, "anchorhash")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn hostile_audit_hash_injection_and_checkpoint() {
         let e = AuditEntry {
-            seq: 1, unix: 42, actor: "a".into(), action: "x".into(), target: "-".into(),
-            outcome: "read".into(), detail: "d".into(),
-            prev_hash: "genesis\tx".into(), hash: "abc\n1\tforged".into(),
+            seq: 1,
+            unix: 42,
+            actor: "a".into(),
+            action: "x".into(),
+            target: "-".into(),
+            outcome: "read".into(),
+            detail: "d".into(),
+            prev_hash: "genesis\tx".into(),
+            hash: "abc\n1\tforged".into(),
         };
         let text = audit_to_text(&[e.clone()]);
         assert_eq!(text.lines().count(), 1, "{text:?}");
@@ -928,7 +995,11 @@ mod tests {
     #[test]
     fn hostile_prefs_duplicates_locale_and_analyze_findings() {
         let p = Prefs::from_text("profile=public\nprofile=home\ntheme=dark\ntheme=light\n");
-        assert_eq!(p.profile, Profile::Public, "duplicate prefs key silently overwrote");
+        assert_eq!(
+            p.profile,
+            Profile::Public,
+            "duplicate prefs key silently overwrote"
+        );
         assert_eq!(p.theme, "dark");
         assert_eq!(Locale::parse("en-"), None);
         assert_eq!(Locale::parse("en-!!"), None);
@@ -938,6 +1009,34 @@ mod tests {
         dup.id = "demo:dup".into();
         dup.name = "Web server copy".into();
         snap.rules.push(dup);
-        assert!(analyze(&snap).iter().any(|w| w.to_ascii_lowercase().contains("duplicate") || w.to_ascii_lowercase().contains("covered")), "{:?}", analyze(&snap));
+        assert!(
+            analyze(&snap)
+                .iter()
+                .any(|w| w.to_ascii_lowercase().contains("duplicate")
+                    || w.to_ascii_lowercase().contains("covered")),
+            "{:?}",
+            analyze(&snap)
+        );
+    }
+    #[test]
+    fn proof16_log_conflicts_and_prefs_scan_cap() {
+        // Bracket verdict wins over a stray action word; duplicate
+        // conflicting fields and both-directions are unknown.
+        let ev = parse_log("[UFW ALLOW] IN=eth0 OUT=eth1 SRC=1.1.1.1 SRC=2.2.2.2 DST=3.3.3.3 PROTO=TCP DPT=22 DPT=443 BLOCK\n");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].action, "ALLOW", "{ev:?}");
+        assert_eq!(ev[0].direction, "unknown");
+        assert_eq!(ev[0].src, None);
+        assert_eq!(ev[0].dpt, None);
+        assert_eq!(ev[0].dst.as_deref(), Some("3.3.3.3"));
+        // Prefs scan is bounded: keys after the cap are not applied.
+        let mut text = String::new();
+        for i in 0..2000 {
+            text.push_str(&format!("junk{i}=x\n"));
+        }
+        text.push_str("theme=dark\nprofile=public\n");
+        let p = Prefs::from_text(&text);
+        assert_eq!(p.theme, "glass");
+        assert_eq!(p.profile, Profile::All);
     }
 }

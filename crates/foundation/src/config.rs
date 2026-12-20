@@ -10,10 +10,16 @@
 //! files, with deterministic serialization so round-tripping a parsed
 //! config is stable.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-#[derive(Clone, Debug, PartialEq)]
+/// Clone, Debug, PartialEq and Drop are hand-written iterative
+/// below: the parser caps nesting at [`MAX_DEPTH`], but `Value`
+/// is a public enum and a programmatically built value can nest
+/// arbitrarily deep (settings merge/flatten/export paths clone,
+/// compare, Debug-format and drop such values, and
+/// [`Config::set`] drops a refused over-deep value). Derived
+/// impls recursed and stack-overflowed (abort) on deep values.
 pub enum Value {
     String(String),
     Integer(i64),
@@ -21,6 +27,139 @@ pub enum Value {
     Bool(bool),
     Array(Vec<Value>),
     Table(BTreeMap<String, Value>),
+}
+
+impl Clone for Value {
+    fn clone(&self) -> Value {
+        enum Task<'a> {
+            Visit(&'a Value),
+            Array(usize),
+            Table(Vec<String>),
+        }
+        let mut tasks = vec![Task::Visit(self)];
+        let mut done: Vec<Value> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Visit(Value::String(s)) => done.push(Value::String(s.clone())),
+                Task::Visit(Value::Integer(i)) => done.push(Value::Integer(*i)),
+                Task::Visit(Value::Float(f)) => done.push(Value::Float(*f)),
+                Task::Visit(Value::Bool(b)) => done.push(Value::Bool(*b)),
+                Task::Visit(Value::Array(items)) => {
+                    tasks.push(Task::Array(items.len()));
+                    tasks.extend(items.iter().rev().map(Task::Visit));
+                }
+                Task::Visit(Value::Table(map)) => {
+                    tasks.push(Task::Table(map.keys().cloned().collect()));
+                    tasks.extend(map.values().rev().map(Task::Visit));
+                }
+                Task::Array(n) => {
+                    let items = done.split_off(done.len() - n);
+                    done.push(Value::Array(items));
+                }
+                Task::Table(keys) => {
+                    let values = done.split_off(done.len() - keys.len());
+                    done.push(Value::Table(keys.into_iter().zip(values).collect()));
+                }
+            }
+        }
+        done.pop().unwrap_or(Value::Bool(false))
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Value) -> bool {
+        // Derived semantics exactly (Float NaN != NaN, -0.0 ==
+        // 0.0), with an explicit stack instead of recursion.
+        let mut pairs: Vec<(&Value, &Value)> = vec![(self, other)];
+        while let Some((a, b)) = pairs.pop() {
+            match (a, b) {
+                (Value::String(x), Value::String(y)) if x == y => {}
+                (Value::Integer(x), Value::Integer(y)) if x == y => {}
+                (Value::Float(x), Value::Float(y)) if x == y => {}
+                (Value::Bool(x), Value::Bool(y)) if x == y => {}
+                (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+                    pairs.extend(x.iter().zip(y.iter()));
+                }
+                (Value::Table(x), Value::Table(y)) if x.len() == y.len() => {
+                    for (k, v) in x {
+                        match y.get(k) {
+                            Some(w) => pairs.push((v, w)),
+                            None => return false,
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Same rendering as the derived impl (compact form;
+        // alternate/pretty also renders compact rather than
+        // recursing), produced with an explicit stack.
+        enum Act<'a> {
+            Val(&'a Value),
+            Key(&'a str),
+            Text(&'static str),
+        }
+        let mut stack = vec![Act::Val(self)];
+        while let Some(act) = stack.pop() {
+            match act {
+                Act::Text(t) => f.write_str(t)?,
+                Act::Key(k) => write!(f, "{k:?}: ")?,
+                Act::Val(Value::String(s)) => write!(f, "String({s:?})")?,
+                Act::Val(Value::Integer(i)) => write!(f, "Integer({i})")?,
+                Act::Val(Value::Float(v)) => write!(f, "Float({v:?})")?,
+                Act::Val(Value::Bool(b)) => write!(f, "Bool({b})")?,
+                Act::Val(Value::Array(items)) => {
+                    f.write_str("Array([")?;
+                    stack.push(Act::Text("])"));
+                    for (rev_idx, item) in items.iter().rev().enumerate() {
+                        stack.push(Act::Val(item));
+                        if rev_idx + 1 < items.len() {
+                            stack.push(Act::Text(", "));
+                        }
+                    }
+                }
+                Act::Val(Value::Table(map)) => {
+                    f.write_str("Table({")?;
+                    stack.push(Act::Text("})"));
+                    for (rev_idx, (k, v)) in map.iter().rev().enumerate() {
+                        stack.push(Act::Val(v));
+                        stack.push(Act::Key(k));
+                        if rev_idx + 1 < map.len() {
+                            stack.push(Act::Text(", "));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        // Drain children into a worklist so dropping a deep
+        // value is a loop, not recursion: each popped value has
+        // its own children extracted before it drops, so its
+        // container is empty and its drop is shallow.
+        fn take_children(value: &mut Value, work: &mut Vec<Value>) {
+            match value {
+                Value::Array(items) => work.append(&mut std::mem::take(items)),
+                Value::Table(map) => work.extend(std::mem::take(map).into_values()),
+                _ => {}
+            }
+        }
+        let mut work: Vec<Value> = Vec::new();
+        take_children(self, &mut work);
+        while let Some(mut value) = work.pop() {
+            take_children(&mut value, &mut work);
+        }
+    }
 }
 
 impl Value {
@@ -90,6 +229,30 @@ impl Value {
         }
         max
     }
+    /// Consume into the array items, if this is an array.
+    /// (`Value` implements Drop for iterative deep-drop, so
+    /// callers cannot move fields out by pattern matching;
+    /// these are the sanctioned extractions.)
+    pub fn into_array(mut self) -> Option<Vec<Value>> {
+        match &mut self {
+            Value::Array(items) => Some(std::mem::take(items)),
+            _ => None,
+        }
+    }
+    /// Consume into the table map, if this is a table.
+    pub fn into_table(mut self) -> Option<BTreeMap<String, Value>> {
+        match &mut self {
+            Value::Table(map) => Some(std::mem::take(map)),
+            _ => None,
+        }
+    }
+    /// Consume into the string, if this is a string.
+    pub fn into_string(mut self) -> Option<String> {
+        match &mut self {
+            Value::String(s) => Some(std::mem::take(s)),
+            _ => None,
+        }
+    }
 }
 
 /// Maximum nesting for arrays/inline tables/key paths. Settings files
@@ -129,29 +292,42 @@ impl Config {
         // lines (TOML allows it); join while brackets are unbalanced
         // outside strings. Line numbers report the starting line.
         let mut logical: Vec<(usize, String)> = Vec::new();
-        let mut pending: Option<(usize, String)> = None;
+        let mut pending: Option<(usize, String, i32)> = None;
         for (idx, raw_line) in text.lines().enumerate() {
             let stripped = strip_comment(raw_line);
             match &mut pending {
                 None => {
-                    if bracket_depth(stripped) > 0 {
-                        pending = Some((idx + 1, stripped.to_string()));
+                    let d = bracket_depth(stripped);
+                    if d > 0 {
+                        pending = Some((idx + 1, stripped.to_string(), d));
                     } else {
                         logical.push((idx + 1, stripped.to_string()));
                     }
                 }
-                Some((_, buf)) => {
+                Some((_, buf, depth)) => {
+                    // Incremental: rescanning the whole accumulated
+                    // buffer per line made a long multi-line array
+                    // quadratic.
+                    *depth += bracket_depth(stripped);
                     buf.push('\n');
                     buf.push_str(stripped);
-                    if bracket_depth(buf) <= 0 {
-                        logical.push(pending.take().unwrap());
+                    if *depth <= 0 {
+                        let (line_no, buf, _) = pending.take().unwrap();
+                        logical.push((line_no, buf));
                     }
                 }
             }
         }
-        if let Some((line_no, _)) = pending {
+        if let Some((line_no, _, _)) = pending {
             return Err(err(line_no, "unterminated array or inline table"));
         }
+        // Tables defined by a header, by dotted keys, or sealed as
+        // inline tables: TOML forbids redefining/extending any of
+        // them later. Implicit parents ([a.b] before [a]) are in
+        // none of these sets, so defining them later stays legal.
+        let mut explicit_sections: HashSet<Vec<String>> = HashSet::new();
+        let mut dotted_tables: HashSet<Vec<String>> = HashSet::new();
+        let mut sealed_tables: HashSet<Vec<String>> = HashSet::new();
         for (line_no, raw_line) in &logical {
             let line_no = *line_no;
             let line = raw_line.trim().to_string();
@@ -167,6 +343,13 @@ impl Config {
                 }
                 current_path = parse_key_path(inner.trim())
                     .ok_or_else(|| err(line_no, "invalid section name"))?;
+                if explicit_sections.contains(&current_path)
+                    || dotted_tables.contains(&current_path)
+                    || (1..=current_path.len()).any(|n| sealed_tables.contains(&current_path[..n]))
+                {
+                    return Err(err(line_no, "section redefines an existing table"));
+                }
+                explicit_sections.insert(current_path.clone());
                 // Ensure the section table exists; a scalar already
                 // sitting where the section belongs is a conflict,
                 // not something to silently overwrite.
@@ -200,8 +383,33 @@ impl Config {
             if full_path.len() > MAX_DEPTH {
                 return Err(err(line_no, "key path nested too deeply"));
             }
-            if !config.insert_checked(&full_path, value) {
+            if (1..full_path.len()).any(|n| sealed_tables.contains(&full_path[..n])) {
+                return Err(err(
+                    line_no,
+                    "key extends an inline table (inline tables are sealed)",
+                ));
+            }
+            for n in (current_path.len() + 1)..full_path.len() {
+                dotted_tables.insert(full_path[..n].to_vec());
+            }
+            // Seal inline-table values (and nested tables inside
+            // them) against later extension.
+            fn seal(base: &[String], value: &Value, sealed: &mut HashSet<Vec<String>>) {
+                if let Value::Table(inner) = value {
+                    sealed.insert(base.to_vec());
+                    for (k, v) in inner {
+                        let mut child = base.to_vec();
+                        child.push(k.clone());
+                        seal(&child, v, sealed);
+                    }
+                }
+            }
+            let is_table = matches!(value, Value::Table(_));
+            if !config.insert_checked(&full_path, value.clone()) {
                 return Err(err(line_no, "duplicate or conflicting key"));
+            }
+            if is_table {
+                seal(&full_path, &value, &mut sealed_tables);
             }
         }
         Ok(config)
@@ -209,17 +417,19 @@ impl Config {
 
     /// Look up by dotted path, e.g. `config.get("ui.theme")`.
     pub fn get(&self, path: &str) -> Option<&Value> {
-        let mut current: Option<&Value> = None;
-        let mut table = &self.root;
-        for (i, part) in path.split('.').enumerate() {
-            let value = table.get(part)?;
-            if i == path.split('.').count() - 1 {
-                current = Some(value);
-            } else {
-                table = value.as_table()?;
-            }
+        let parts: Vec<&str> = path.split('.').collect();
+        if parts.iter().any(|p| p.is_empty()) {
+            return None;
         }
-        current
+        let mut table = &self.root;
+        for (i, part) in parts.iter().enumerate() {
+            let value = table.get(*part)?;
+            if i + 1 == parts.len() {
+                return Some(value);
+            }
+            table = value.as_table()?;
+        }
+        None
     }
 
     pub fn get_string(&self, path: &str) -> Option<&str> {
@@ -254,8 +464,13 @@ impl Config {
             return;
         }
         let keys: Vec<String> = path.split('.').map(|s| s.to_string()).collect();
-        if keys.len() > MAX_DEPTH {
-            return; // never silently set a truncated (wrong) key
+        if keys.iter().any(|k| k.is_empty()) {
+            return; // empty segment would create an unreachable "" key
+        }
+        if keys.len() > MAX_DEPTH || keys.len() + value.depth() > MAX_DEPTH {
+            // Never silently set a truncated (wrong) key, nor a
+            // value so deep it would serialize truncated to []/{}.
+            return;
         }
         self.set_path(&keys, value);
     }
@@ -341,7 +556,9 @@ impl Config {
                         merge_into(dst_inner, src_inner, depth + 1);
                     }
                     _ => {
-                        dst.insert(key.clone(), value.clone());
+                        if depth + value.depth() <= MAX_DEPTH {
+                            dst.insert(key.clone(), value.clone());
+                        }
                     }
                 }
             }
@@ -400,7 +617,7 @@ impl Config {
             removed
         }
         let parts: Vec<&str> = path.split('.').collect();
-        !parts.is_empty() && remove_from(&mut self.root, &parts)
+        !parts.iter().any(|p| p.is_empty()) && remove_from(&mut self.root, &parts)
     }
 
     /// Deterministic serialization: root scalars first, then sections
@@ -465,9 +682,7 @@ fn format_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\u{:04X}", c as u32))
-            }
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
             c => out.push(c),
         }
     }
@@ -674,6 +889,20 @@ fn parse_key_path(text: &str) -> Option<Vec<String>> {
     Some(keys)
 }
 
+/// Error messages must not reflect an unbounded hostile token
+/// into logs/terminals.
+fn bounded_token(token: &str) -> String {
+    if token.len() <= 32 {
+        token.to_string()
+    } else {
+        let mut cut = 32;
+        while !token.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}...[{} bytes]", &token[..cut], token.len())
+    }
+}
+
 fn is_toml_float(s: &str) -> bool {
     let s = s.strip_prefix(['+', '-']).unwrap_or(s);
     let (mantissa, exponent) = match s.split_once(['e', 'E']) {
@@ -845,6 +1074,7 @@ impl ValueParser {
     fn parse_inline_table_inner(&mut self) -> Result<Value, ConfigError> {
         self.pos += 1; // {
         let mut table = BTreeMap::new();
+        let mut sealed: HashSet<Vec<String>> = HashSet::new();
         let mut after_comma = false;
         loop {
             self.skip_ws();
@@ -903,11 +1133,31 @@ impl ValueParser {
                     _ => false,
                 }
             }
-            if keys.len() > MAX_DEPTH || !insert(&mut table, &keys, value) {
+            if (1..keys.len()).any(|n| sealed.contains(&keys[..n])) {
+                return Err(err(
+                    self.line,
+                    "key extends an inline table in inline table",
+                ));
+            }
+            fn seal_inline(base: &[String], value: &Value, sealed: &mut HashSet<Vec<String>>) {
+                if let Value::Table(inner) = value {
+                    sealed.insert(base.to_vec());
+                    for (k, v) in inner {
+                        let mut child = base.to_vec();
+                        child.push(k.clone());
+                        seal_inline(&child, v, sealed);
+                    }
+                }
+            }
+            let is_table = matches!(value, Value::Table(_));
+            if keys.len() > MAX_DEPTH || !insert(&mut table, &keys, value.clone()) {
                 return Err(err(
                     self.line,
                     "duplicate or conflicting key in inline table",
                 ));
+            }
+            if is_table {
+                seal_inline(&keys, &value, &mut sealed);
             }
             self.skip_ws();
             match self.peek() {
@@ -946,14 +1196,25 @@ impl ValueParser {
         // Underscores only between digits (TOML rule): reject
         // `_1`, `1_`, `1__2`, `0x_FF`.
         let bytes = token.as_bytes();
+        let hex = token.starts_with("0x") || token.starts_with("-0x");
+        let digit_ok = |b: u8| {
+            if hex {
+                (b as char).is_ascii_hexdigit()
+            } else {
+                b.is_ascii_digit()
+            }
+        };
         for (i, &b) in bytes.iter().enumerate() {
             if b == b'_' {
-                let prev_ok = i > 0 && (bytes[i - 1] as char).is_ascii_alphanumeric();
-                let next_ok = bytes
-                    .get(i + 1)
-                    .map_or(false, |n| (*n as char).is_ascii_alphanumeric());
+                // Between digits only: 0x_FF (prev is 'x') and
+                // 1_e3 (next is 'e', not a decimal digit) refuse.
+                let prev_ok = i > 0 && digit_ok(bytes[i - 1]);
+                let next_ok = bytes.get(i + 1).map_or(false, |n| digit_ok(*n));
                 if !prev_ok || !next_ok {
-                    return Err(err(self.line, &format!("invalid value `{token}`")));
+                    return Err(err(
+                        self.line,
+                        &format!("invalid value `{}`", bounded_token(&token)),
+                    ));
                 }
             }
         }
@@ -964,10 +1225,21 @@ impl ValueParser {
             && unsigned.starts_with('0')
             && unsigned.as_bytes()[1].is_ascii_digit()
         {
-            return Err(err(self.line, &format!("invalid value `{token}`")));
+            return Err(err(
+                self.line,
+                &format!("invalid value `{}`", bounded_token(&token)),
+            ));
         }
         if let Ok(i) = cleaned.parse::<i64>() {
             return Ok(Value::Integer(i));
+        }
+        if let Some(r) = cleaned.strip_prefix('+') {
+            if r.starts_with("0x") || r.starts_with("0o") || r.starts_with("0b") {
+                return Err(err(
+                    self.line,
+                    &format!("invalid value `{}`", bounded_token(&token)),
+                ));
+            }
         }
         let (sign, rest) = match cleaned.strip_prefix('-') {
             Some(r) => (-1i64, r),
@@ -981,7 +1253,10 @@ impl ValueParser {
                 if let Ok(i) = i64::from_str_radix(digits, radix) {
                     return Ok(Value::Integer(sign.saturating_mul(i)));
                 }
-                return Err(err(self.line, &format!("invalid value `{token}`")));
+                return Err(err(
+                    self.line,
+                    &format!("invalid value `{}`", bounded_token(&token)),
+                ));
             }
         }
         // Floats need digits on both sides of '.' and after the
@@ -990,12 +1265,17 @@ impl ValueParser {
         // to infinity (write `inf` explicitly for that).
         if is_toml_float(&cleaned) {
             if let Ok(f) = cleaned.parse::<f64>() {
-                if f.is_finite() {
+                let mantissa = cleaned.split(['e', 'E']).next().unwrap_or(&cleaned);
+                let underflow = f == 0.0 && mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b));
+                if f.is_finite() && !underflow {
                     return Ok(Value::Float(f));
                 }
             }
         }
-        Err(err(self.line, &format!("invalid value `{token}`")))
+        Err(err(
+            self.line,
+            &format!("invalid value `{}`", bounded_token(&token)),
+        ))
     }
 }
 

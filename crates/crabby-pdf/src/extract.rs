@@ -816,16 +816,36 @@ fn extract_into(
                         state.line_x = 0.0;
                         state.line_y = 0.0;
                     }
+                    // Missing operands are malformed, not a
+                    // reset to defaults: fabricating leading
+                    // 0 / spacing 0 / scale 100 / no font
+                    // silently moves every following run.
                     "Tf" => {
-                        state.current_font = names.last().cloned();
-                        if let Some(size) = nums.last() {
+                        if let (Some(name), Some(size)) = (names.last(), nums.last()) {
+                            state.current_font = Some(name.clone());
                             state.font_size = *size;
                         }
                     }
-                    "TL" => state.leading = nums.last().copied().unwrap_or(0.0),
-                    "Tc" => state.char_spacing = nums.last().copied().unwrap_or(0.0),
-                    "Tw" => state.word_spacing = nums.last().copied().unwrap_or(0.0),
-                    "Tz" => state.h_scale = nums.last().copied().unwrap_or(100.0),
+                    "TL" => {
+                        if let Some(v) = nums.last() {
+                            state.leading = *v;
+                        }
+                    }
+                    "Tc" => {
+                        if let Some(v) = nums.last() {
+                            state.char_spacing = *v;
+                        }
+                    }
+                    "Tw" => {
+                        if let Some(v) = nums.last() {
+                            state.word_spacing = *v;
+                        }
+                    }
+                    "Tz" => {
+                        if let Some(v) = nums.last() {
+                            state.h_scale = *v;
+                        }
+                    }
                     "Td" | "TD" => {
                         if nums.len() >= 2 {
                             let (tx, ty) = (nums[nums.len() - 2], nums[nums.len() - 1]);
@@ -889,6 +909,13 @@ fn extract_into(
                         }
                     }
                     "'" | "\"" => {
+                        // `aw ac (string) "` also sets word
+                        // and char spacing; ignoring them
+                        // fabricated the advance width.
+                        if w == "\"" && nums.len() >= 2 {
+                            state.word_spacing = nums[nums.len() - 2];
+                            state.char_spacing = nums[nums.len() - 1];
+                        }
                         state.line_y -= if state.leading > 0.0 {
                             state.leading
                         } else {
@@ -987,7 +1014,20 @@ fn enter_form(
 /// PDF y grows upward, so descending y), words split on gaps
 /// wider than ~0.25 em or explicit spaces.
 pub fn layout_lines(runs: &[TextRun]) -> Vec<TextLine> {
-    let mut sorted: Vec<&TextRun> = runs.iter().filter(|r| !r.text.trim().is_empty()).collect();
+    // Non-finite geometry (forged/restored runs) has no
+    // place in reading order: NaN comparisons are not a
+    // total order for the sort and the runs leaked into
+    // layout text at fabricated positions.
+    let mut sorted: Vec<&TextRun> = runs
+        .iter()
+        .filter(|r| {
+            !r.text.trim().is_empty()
+                && r.x.is_finite()
+                && r.y.is_finite()
+                && r.font_size.is_finite()
+                && r.font_size > 0.0
+        })
+        .collect();
     // Sort by baseline descending, then x ascending; grouping
     // tolerance is relative to font size so superscripts stay
     // with their line but the next line does not merge.
@@ -1423,5 +1463,63 @@ mod proof13_tests {
         assert_eq!(runs.len(), 1);
         assert_eq!((runs[0].x, runs[0].y), (100.0, 700.0), "{runs:?}");
         assert!(truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_layout_ignores_nonfinite_runs() {
+        let mk = |text: &str, x: f32, y: f32, size: f32| TextRun {
+            text: text.to_string(),
+            x,
+            y,
+            font_size: size,
+            width: 10.0,
+        };
+        let runs = vec![
+            mk("real", 10.0, 700.0, 12.0),
+            mk("nan-y", 10.0, f32::NAN, 12.0),
+            mk("inf-x", f32::INFINITY, 690.0, 12.0),
+            mk("nan-size", 10.0, 680.0, f32::NAN),
+        ];
+        let text = layout_text(&runs);
+        assert_eq!(text, "real", "non-finite runs leaked into layout: {text:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_missing_operands_do_not_reset_text_state() {
+        // A bare TL/Tc/Tw/Tz/Tf is malformed; fabricating the
+        // default (leading 0, spacing 0, scale 100, no font)
+        // silently moves/resizes every following run.
+        let content = b"BT /F1 20 Tf 30 TL 5 Tc 7 Tw 50 Tz \
+                        TL Tc Tw Tz Tf \
+                        100 700 Td (Hi) Tj T* (Yo) Tj ET";
+        let runs = extract_runs(content, &HashMap::new());
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert_eq!(runs[0].font_size, 20.0, "{runs:?}");
+        // Width: (2 glyphs*0.5*20 + 2*5 + 0 spaces*7) * 50/100.
+        assert_eq!(runs[0].width, 15.0, "{runs:?}");
+        // T* uses the surviving 30pt leading, not 20*1.2.
+        assert_eq!(runs[1].y, 670.0, "{runs:?}");
+    }
+
+    #[test]
+    fn proof27_quote_operator_applies_word_and_char_spacing() {
+        // `aw ac (string) "` sets Tw=aw and Tc=ac before
+        // showing on the next line; ignoring them fabricated
+        // the advance width (and following positions).
+        let content = b"BT /F1 10 Tf 100 700 Td (A B) Tj 4 3 (C D) \" ET";
+        let runs = extract_runs(content, &HashMap::new());
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        // (3 glyphs*0.5*10 + 3*3 + 1 space*4) * 100/100 = 28.
+        assert_eq!(runs[1].width, 28.0, "{runs:?}");
     }
 }

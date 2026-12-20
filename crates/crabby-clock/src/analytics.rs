@@ -553,8 +553,11 @@ pub fn rolling_met_rate(
 /// day begins at noon UTC on that date; 2000-01-01 → 2451545,
 /// 1970-01-01 → 2440588). Exact integer arithmetic.
 pub fn julian_day_number(date: CivilDate) -> i64 {
-    // JDN = days since 1970-01-01 + 2440588.
-    date.to_days() + 2_440_588
+    // JDN = days since 1970-01-01 + 2440588. Computed from
+    // the raw fields (saturating) rather than
+    // `CivilDate::to_days`, whose invalid-date fallback of
+    // 0 would report the epoch's JDN for a hostile date.
+    crate::time::days_from_civil(date.year, date.month, date.day).saturating_add(2_440_588)
 }
 
 /// Inverse of [`julian_day_number`]; `None` outside the
@@ -578,6 +581,9 @@ pub fn modified_julian_date(unix: i64) -> Option<f64> {
 
 /// Ordinal date: (year, day-of-year 1..=366).
 pub fn ordinal_date(date: CivilDate) -> Option<(i64, u32)> {
+    if !date.is_valid() {
+        return None;
+    }
     Some((date.year, day_of_year(date.year, date.month, date.day)?))
 }
 
@@ -958,6 +964,18 @@ pub struct DateBreakdown {
 }
 
 pub fn breakdown_between(start: CivilDate, end: CivilDate) -> DateBreakdown {
+    if !start.is_valid() || !end.is_valid() {
+        // Refuse hostile dates with an empty breakdown
+        // instead of epoch-anchored arithmetic (and a
+        // possible `hi.year - lo.year` overflow).
+        return DateBreakdown {
+            negative: false,
+            years: 0,
+            months: 0,
+            days: 0,
+            total_days: 0,
+        };
+    }
     let total_days = start.days_until(end);
     let (lo, hi, negative) = if total_days >= 0 {
         (start, end, false)

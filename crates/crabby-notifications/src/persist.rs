@@ -161,18 +161,24 @@ fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
-fn parse_reason(s: &str) -> CloseReason {
+fn parse_reason(s: &str) -> Option<CloseReason> {
+    // Unknown/empty reasons are forged or corrupt history, not
+    // a dismissal: defaulting them fabricates how an item
+    // closed. The row is skipped by the caller.
     if let Some(rest) = s.strip_prefix("action:") {
-        CloseReason::ActionInvoked(sanitize_text(&unesc_bounded(rest, 256), 64, false))
+        let id = sanitize_text(&unesc_bounded(rest, 256), 64, false);
+        (!id.is_empty()).then_some(CloseReason::ActionInvoked(id))
     } else if let Some(rest) = s.strip_prefix("suppressed:") {
-        CloseReason::Suppressed(sanitize_text(&unesc_bounded(rest, 512), 128, false))
+        let why = sanitize_text(&unesc_bounded(rest, 512), 128, false);
+        (!why.is_empty()).then_some(CloseReason::Suppressed(why))
     } else {
         match s {
-            "expired" => CloseReason::Expired,
-            "cleared" => CloseReason::Cleared,
-            "closed-by-call" => CloseReason::ClosedByCall,
-            "replaced" => CloseReason::Replaced,
-            _ => CloseReason::Dismissed,
+            "dismissed" => Some(CloseReason::Dismissed),
+            "expired" => Some(CloseReason::Expired),
+            "cleared" => Some(CloseReason::Cleared),
+            "closed-by-call" => Some(CloseReason::ClosedByCall),
+            "replaced" => Some(CloseReason::Replaced),
+            _ => None,
         }
     }
 }
@@ -216,7 +222,15 @@ pub fn serialize(center: &Center) -> String {
     // The store format itself is capped (deserialize enforces
     // the same counts): serializing a hand-grown center must
     // not produce a file `load` would then refuse.
-    for n in center.items().iter().take(DEFAULT_MAX_ITEMS) {
+    // Transient items are live-only: never written to the
+    // shared store, so a merge/save cannot resurrect content
+    // the sender asked not to persist.
+    for n in center
+        .items()
+        .iter()
+        .filter(|n| !n.transient)
+        .take(DEFAULT_MAX_ITEMS)
+    {
         let actions = n
             .actions
             .iter()
@@ -395,6 +409,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     };
                     if urgency_byte > 2
                         || sanitize_text(&unesc_bounded(f[2], 512), 128, false).is_empty()
+                        || sanitize_text(&unesc_bounded(f[3], 256), 60, false).is_empty()
                         || sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false)
                             .is_empty()
                         || (!f[11].is_empty() && parse_ts(f[11]).is_none())
@@ -421,6 +436,8 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         read,
                         snoozed_until_unix: parse_ts(f[13]),
                         source,
+                        // Stored items are by definition not transient.
+                        transient: false,
                     });
                 }
             }
@@ -442,8 +459,11 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     };
                     if urgency_byte > 2
                         || sanitize_text(&unesc_bounded(f[2], 512), 128, false).is_empty()
+                        || sanitize_text(&unesc_bounded(f[3], 256), 60, false).is_empty()
                         || sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false)
                             .is_empty()
+                        || closed < created
+                        || parse_reason(f[9]).is_none()
                     {
                         continue;
                     }
@@ -456,7 +476,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         urgency: Urgency::from_dbus_byte(urgency_byte),
                         created_unix: created,
                         closed_unix: closed,
-                        reason: parse_reason(f[9]),
+                        reason: parse_reason(f[9]).unwrap_or(CloseReason::Dismissed),
                         source,
                     });
                 }
@@ -988,10 +1008,12 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
                 } else {
                     d.clone()
                 };
-                if l.created_unix == d.created_unix {
-                    chosen.read = l.read || d.read;
-                    chosen.snoozed_until_unix = l.snoozed_until_unix.max(d.snoozed_until_unix);
-                }
+                // Read/snooze merge regardless of which content
+                // won: a newer edit on one side must not
+                // un-read or un-snooze what the user already
+                // handled on the other (module contract above).
+                chosen.read = l.read || d.read;
+                chosen.snoozed_until_unix = l.snoozed_until_unix.max(d.snoozed_until_unix);
                 items.push(chosen);
             }
             _ => {}
@@ -1727,5 +1749,65 @@ mod tests {
         assert!(center.items().iter().any(|n| n.title == "Late post"));
         assert_eq!(center.focus, FocusMode::Focus);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof25_deserialize_rejects_forged_history_and_cross_id() {
+        // item: id app name title body urg cat group actions created expires read snoozed source
+        // hist: id app name title body urg created closed reason source
+        let text = format!(
+            "{HEADER}\n\
+             item\t1\tmail\tMail\tLive\tbody\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t9\tmail\t\tNo App Name\tbody\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             hist\t1\tmail\tMail\tLive Copy\tbody\t1\t900\t1000\tdismissed\tlocal\n\
+             hist\t2\tmail\tMail\tForged\tbody\t1\t900\t1000\twhatever\tlocal\n\
+             hist\t3\tmail\tMail\tEmpty Action\tbody\t1\t900\t1000\taction:\tlocal\n\
+             hist\t4\tmail\tMail\tBackwards\tbody\t1\t1000\t900\tdismissed\tlocal\n\
+             hist\t5\tmail\t\tNo App Name\tbody\t1\t900\t1000\tdismissed\tlocal\n\
+             hist\t6\tmail\tMail\tReal\tbody\t1\t900\t1000\texpired\tlocal\n"
+        );
+        let c = deserialize(&text).unwrap();
+        assert_eq!(c.items().len(), 1, "items: {:?}", c.items());
+        assert_eq!(c.history().len(), 1, "history: {:?}", c.history());
+        assert_eq!(c.history()[0].id, 6);
+    }
+
+    #[test]
+    fn proof25_merge_both_modified_keeps_read_and_snooze() {
+        let item = |title: &str, created: i64, read: bool, snoozed: Option<i64>| Notification {
+            id: 1,
+            app_id: "mail".into(),
+            app_name: "Mail".into(),
+            title: title.into(),
+            body: "b".into(),
+            urgency: Urgency::Normal,
+            category: None,
+            group_key: None,
+            actions: Vec::new(),
+            created_unix: created,
+            expires_unix: None,
+            read,
+            snoozed_until_unix: snoozed,
+            source: Source::Local,
+            transient: false,
+        };
+        let center = |n: Notification| {
+            let mut c = Center::default();
+            c.restore(
+                vec![n],
+                Vec::new(),
+                Vec::new(),
+                FocusMode::Off,
+                QuietHours::default(),
+            );
+            c
+        };
+        let base = center(item("Base", 100, false, None));
+        let local = center(item("Local", 200, true, Some(9_999)));
+        let disk = center(item("Disk", 300, false, None));
+        let merged = merge_centers(&base, &local, &disk);
+        assert_eq!(merged.items()[0].title, "Disk");
+        assert!(merged.items()[0].read, "read state must merge");
+        assert_eq!(merged.items()[0].snoozed_until_unix, Some(9_999));
     }
 }

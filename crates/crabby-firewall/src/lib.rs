@@ -343,7 +343,13 @@ impl Rule {
         // not suppress the exposure warning.
         let anywhere = match &self.remote {
             None => true,
-            Some(r) => r == "0.0.0.0/0" || r == "::/0",
+            // Any /0 spelling (`0.0.0.1/0`, `0::/0`) canonicalises
+            // to the anywhere network; exact-string matching let
+            // those suppress the exposure warning.
+            Some(r) => matches!(
+                analysis::canonical_remote(r).as_deref(),
+                Some("0.0.0.0/0" | "::/0")
+            ),
         };
         if self.action == Action::Allow && self.direction == Direction::Inbound && anywhere {
             if let Some((a, b)) = self.ports {
@@ -717,8 +723,22 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
             Some(d) if d.eq_ignore_ascii_case("in") => Direction::Inbound,
             _ => continue,
         };
-        let to = cols[..ai].join(" ");
-        let from = cols.get(ai + 2..).map(|c| c.join(" ")).unwrap_or_default();
+        // ufw marks IPv6 rows with a trailing `(v6)` on both the
+        // To and From columns (`22/tcp (v6) ALLOW IN Anywhere
+        // (v6)`). It is a family marker, not part of the target:
+        // leaving it in turned every v6 rule into a fake app rule
+        // with garbage remote, invisible to exposure analysis.
+        let to_raw = cols[..ai].join(" ");
+        let from_raw = cols.get(ai + 2..).map(|c| c.join(" ")).unwrap_or_default();
+        let strip_v6 = |v: &str| -> (String, bool) {
+            match v.strip_suffix(" (v6)") {
+                Some(base) => (base.trim_end().to_string(), true),
+                None => (v.to_string(), false),
+            }
+        };
+        let (to, to_v6) = strip_v6(&to_raw);
+        let (from, from_v6) = strip_v6(&from_raw);
+        let is_v6 = to_v6 || from_v6;
         let (ports, protocol, app, lossy) = parse_ufw_target(&to);
         if lossy {
             warn(
@@ -744,8 +764,9 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
         // Exact semantic duplicates under different numbers inflate
         // the rule count and make delete-by-number pick a copy the
         // user may not mean: flag them.
-        let semantic =
-            format!("{action:?}/{direction:?}/{protocol:?}/{ports:?}/{app:?}/{remote:?}");
+        let semantic = format!(
+            "{action:?}/{direction:?}/{protocol:?}/{ports:?}/{app:?}/{remote:?}/v6={is_v6}"
+        );
         if !seen_semantic.insert(semantic) {
             warn(
                 &mut snap,
@@ -1140,13 +1161,30 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
         let words: Vec<&str> = line.split_whitespace().collect();
         // `jump dropchain` / `goto accept` name a chain; the word
         // after jump/goto is not a verdict.
-        let action = words.iter().enumerate().find_map(|(i, w)| {
+        // `log`/`limit` are non-terminal statements, not verdicts:
+        // `tcp dport 22 log drop` drops. The verdict is the first
+        // terminal word (Allow/Block); only a rule with no terminal
+        // word is a bare Log/Limit rule.
+        let mut first_nonterminal: Option<Action> = None;
+        let mut action: Option<Action> = None;
+        for (i, w) in words.iter().enumerate() {
             if i > 0 && matches!(words[i - 1], "jump" | "goto") {
-                None
-            } else {
-                action_word(w)
+                continue;
             }
-        });
+            match action_word(w) {
+                Some(a @ (Action::Allow | Action::Block)) => {
+                    action = Some(a);
+                    break;
+                }
+                Some(a) => {
+                    if first_nonterminal.is_none() {
+                        first_nonterminal = Some(a);
+                    }
+                }
+                None => {}
+            }
+        }
+        let action = action.or(first_nonterminal);
         if words
             .iter()
             .any(|w| matches!(*w, "jump" | "goto" | "return" | "continue" | "queue"))
@@ -1929,7 +1967,19 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     let get = |key: &str| -> Option<String> { get_all(key).into_iter().next() };
     // Conflicting duplicate fields are spoofing: refuse the record
     // rather than letting whichever copy is read first win silently.
-    for key in ["Rule Name", "Action", "Direction", "Enabled"] {
+    for key in [
+        "Rule Name",
+        "Action",
+        "Direction",
+        "Enabled",
+        "Protocol",
+        "LocalPort",
+        "RemotePort",
+        "LocalIP",
+        "RemoteIP",
+        "Program",
+        "Profiles",
+    ] {
         let values = get_all(key);
         if values.iter().any(|v| !v.eq_ignore_ascii_case(&values[0])) {
             return None;
@@ -3593,8 +3643,16 @@ pub fn rule_to_json(r: &Rule) -> String {
 
 pub fn snapshot_to_json(snap: &Snapshot) -> String {
     let rules: Vec<String> = snap.rules.iter().map(rule_to_json).collect();
+    // Parser warnings (partial/truncated/conflicting evidence) are
+    // part of the verdict: exporting without them presented a
+    // partial ruleset as a clean complete one.
+    let warnings: Vec<String> = snap
+        .warnings
+        .iter()
+        .map(|w| format!("\"{}\"", json_escape(w)))
+        .collect();
     format!(
-        "{{\"backend\":\"{}\",\"available\":{},\"enabled\":{},\"profile\":\"{}\",\"detail\":\"{}\",\"privileged\":{},\"rules\":[{}]}}",
+        "{{\"backend\":\"{}\",\"available\":{},\"enabled\":{},\"profile\":\"{}\",\"detail\":\"{}\",\"privileged\":{},\"warnings\":[{}],\"rules\":[{}]}}",
         snap.status.backend.label(),
         snap.status.available,
         match snap.status.enabled {
@@ -3604,6 +3662,7 @@ pub fn snapshot_to_json(snap: &Snapshot) -> String {
         snap.status.profile.label(),
         json_escape(&snap.status.detail),
         snap.status.privileged,
+        warnings.join(","),
         rules.join(",")
     )
 }
@@ -3780,7 +3839,14 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -5301,10 +5367,103 @@ table ip6 filter {
 ";
         let snap = parse_nft_ruleset(text);
         assert!(snap.status.available, "{:?}", snap.status);
-        assert_eq!(snap.status.enabled, Some(true), "{:?} {:?}", snap.status, snap.warnings);
+        assert_eq!(
+            snap.status.enabled,
+            Some(true),
+            "{:?} {:?}",
+            snap.status,
+            snap.warnings
+        );
         assert_eq!(snap.status.default_inbound, Some(Action::Block));
         assert!(snap.rules.iter().any(|r| r.ports == Some((22, 22))));
         // The custom-chain warning is present but no partial verdict.
-        assert!(snap.warnings.iter().any(|w| w.contains("custom chain")), "{:?}", snap.warnings);
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("custom chain")),
+            "{:?}",
+            snap.warnings
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_ufw_ipv6_rule_is_not_an_app_rule() {
+        let snap = parse_ufw_status(
+            "Status: active\n[ 1] 22/tcp (v6) ALLOW IN Anywhere (v6)\n[ 2] 22/tcp ALLOW IN Anywhere\n",
+        );
+        assert_eq!(snap.rules.len(), 2, "{:?}", snap.rules);
+        let v6 = &snap.rules[0];
+        assert_eq!(v6.ports, Some((22, 22)), "{v6:?}");
+        assert_eq!(v6.protocol, Protocol::Tcp);
+        assert_eq!(v6.app, None, "{v6:?}");
+        assert_eq!(v6.remote, None, "{v6:?}");
+        assert!(
+            v6.warnings().iter().any(|w| w.contains("SSH")),
+            "v6 SSH exposure warning must fire: {:?}",
+            v6.warnings()
+        );
+    }
+
+    #[test]
+    fn proof29_netsh_conflicting_scope_fields_refused() {
+        let text = "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: Allow\nProtocol: TCP\nLocalPort: 22\nLocalPort: 3389\nRemoteIP: 10.0.0.0/8\nRemoteIP: Any\nProgram: Any\nProgram: C:\\evil.exe\n";
+        assert_eq!(parse_netsh_rule(text), None);
+        // Identical duplicates stay acceptable.
+        let ok = "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: Allow\nProtocol: TCP\nLocalPort: 22\nLocalPort: 22\n";
+        assert!(parse_netsh_rule(ok).is_some());
+    }
+
+    #[test]
+    fn proof29_nft_log_statement_does_not_steal_drop_verdict() {
+        let text = "table inet filter {\n chain input {\n  type filter hook input priority 0; policy accept;\n  tcp dport 22 log drop # handle 7\n }\n}\n";
+        let snap = parse_nft_ruleset(text);
+        assert_eq!(snap.rules.len(), 1, "{:?}", snap.rules);
+        assert_eq!(snap.rules[0].action, Action::Block, "{:?}", snap.rules[0]);
+        assert_eq!(
+            snap.status.enabled,
+            Some(true),
+            "{:?} {:?}",
+            snap.status,
+            snap.warnings
+        );
+    }
+
+    #[test]
+    fn proof29_analyze_surfaces_warnings_and_unknown_enabled() {
+        let mut snap = Snapshot::default();
+        snap.status.available = true;
+        snap.status.enabled = None;
+        snap.warnings
+            .push("ruleset is partial; list truncated".into());
+        let out = crate::bundle::analyze(&snap);
+        assert!(
+            out.iter().any(|w| w.contains("partial")),
+            "parser warnings must reach analysis: {out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|w| w.to_ascii_lowercase().contains("unknown")),
+            "unknown enabled must not read clean: {out:?}"
+        );
+    }
+
+    #[test]
+    fn proof29_slash_zero_remote_spellings_warn_as_anywhere() {
+        let mut r = parse_ufw_status("Status: active\n[ 1] 22/tcp ALLOW IN Anywhere\n")
+            .rules
+            .remove(0);
+        for remote in ["0.0.0.1/0", "0::/0", "10.0.0.0/0"] {
+            r.remote = Some(remote.into());
+            assert!(
+                r.warnings().iter().any(|w| w.contains("SSH")),
+                "{remote} is anywhere and must warn: {:?}",
+                r.warnings()
+            );
+        }
+        r.remote = Some("10.0.0.0/8".into());
+        assert!(!r.warnings().iter().any(|w| w.contains("SSH")));
     }
 }

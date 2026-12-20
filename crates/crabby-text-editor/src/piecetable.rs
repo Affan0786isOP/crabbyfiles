@@ -258,6 +258,26 @@ impl PieceTable {
         Ok(at + text.len())
     }
 
+    /// Newlines in byte range `start..end` (already clamped
+    /// and ordered), counted in place over the pieces.
+    fn newlines_in(&self, start: usize, end: usize) -> usize {
+        let mut pos = 0usize;
+        let mut count = 0usize;
+        for piece in &self.pieces {
+            let piece_end = pos + piece.len;
+            if piece_end > start && pos < end {
+                let from = start.max(pos) - pos;
+                let to = end.min(piece_end) - pos;
+                count += count_newlines(&self.piece_text(piece)[from..to]);
+            }
+            pos = piece_end;
+            if pos >= end {
+                break;
+            }
+        }
+        count
+    }
+
     /// Delete byte range `start..end` (clamped/snapped, order
     /// normalised). Returns the number of bytes deleted.
     pub fn delete(&mut self, start: usize, end: usize) -> usize {
@@ -266,10 +286,10 @@ impl PieceTable {
             return 0;
         }
         self.maybe_compact();
-        let removed_newlines = self
-            .slice_capped(start, end, MAX_TABLE_BYTES)
-            .map(|s| count_newlines(&s))
-            .unwrap_or(0);
+        // Count newlines in the doomed range chunk-wise:
+        // materialising it first allocated a second copy of
+        // up to MAX_TABLE_BYTES just to count '\n's.
+        let removed_newlines = self.newlines_in(start, end);
         let first = self.split_at(start);
         let last = self.split_at(end);
         self.pieces.drain(first..last);
@@ -531,6 +551,24 @@ pub struct UndoTree {
     nodes: Vec<UndoNode>,
     current: usize,
     retained_bytes: usize,
+    /// Live node count, maintained incrementally: recounting
+    /// by scanning every node ever recorded (dead included)
+    /// made each prune past the cap quadratic in total edits.
+    alive: usize,
+    /// First index not known dead; prune's victim search
+    /// starts here instead of rescanning history from 0.
+    prune_hint: usize,
+}
+
+/// Clamp a caret offset into `text` and snap it down to a
+/// char boundary, so a hostile/stale cursor or anchor can
+/// never be handed back to a host that slices with it.
+fn clamp_caret(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 impl UndoTree {
@@ -541,8 +579,8 @@ impl UndoTree {
             children: Vec::new(),
             last_child: None,
             text: text.to_string(),
-            cursor,
-            anchor,
+            cursor: clamp_caret(text, cursor),
+            anchor: clamp_caret(text, anchor),
             label: "open".to_string(),
             at_unix,
             alive: true,
@@ -551,6 +589,8 @@ impl UndoTree {
             retained_bytes: root.text.len(),
             nodes: vec![root],
             current: 0,
+            alive: 1,
+            prune_hint: 0,
         }
     }
 
@@ -564,7 +604,7 @@ impl UndoTree {
     }
 
     pub fn node_count(&self) -> usize {
-        self.nodes.iter().filter(|n| n.alive).count()
+        self.alive
     }
 
     pub fn retained_bytes(&self) -> usize {
@@ -605,6 +645,8 @@ impl UndoTree {
         label: &str,
         at_unix: i64,
     ) -> usize {
+        let cursor = clamp_caret(text, cursor);
+        let anchor = clamp_caret(text, anchor);
         let cur = &self.nodes[self.current];
         if cur.text == text && cur.cursor == cursor && cur.anchor == anchor {
             return self.current;
@@ -622,6 +664,7 @@ impl UndoTree {
             alive: true,
         });
         self.retained_bytes = self.retained_bytes.saturating_add(text.len());
+        self.alive += 1;
         let parent = self.current;
         self.nodes[parent].children.push(id);
         self.nodes[parent].last_child = Some(id);
@@ -746,14 +789,39 @@ impl UndoTree {
     /// the present; pruning a leaf just drops that future.
     fn prune(&mut self) {
         loop {
-            if self.node_count() <= MAX_UNDO_NODES && self.retained_bytes <= MAX_UNDO_BYTES {
+            if self.alive <= MAX_UNDO_NODES && self.retained_bytes <= MAX_UNDO_BYTES {
                 return;
             }
-            let Some(victim) =
-                (0..self.nodes.len()).find(|&i| self.nodes[i].alive && i != self.current)
-            else {
+            // Oldest live node other than current. The hint
+            // only ever advances past dead nodes (and stops
+            // at a live current), so total scanning across
+            // all prunes is linear in nodes ever recorded.
+            let mut victim = None;
+            let mut i = self.prune_hint;
+            while i < self.nodes.len() {
+                if self.nodes[i].alive {
+                    if i == self.current {
+                        // Oldest live, but untouchable for now;
+                        // keep the hint here so it is the first
+                        // victim once current moves on.
+                        self.prune_hint = i;
+                        i += 1;
+                        continue;
+                    }
+                    victim = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(victim) = victim else {
                 return;
             };
+            if self.prune_hint < victim && self.nodes[self.prune_hint].alive {
+                // Hint sits on the (live) current node; leave
+                // it there. Otherwise advance past the victim.
+            } else {
+                self.prune_hint = victim;
+            }
             let parent = self.nodes[victim].parent;
             let children: Vec<usize> = self.nodes[victim]
                 .children
@@ -777,6 +845,7 @@ impl UndoTree {
                 .retained_bytes
                 .saturating_sub(self.nodes[victim].text.len());
             self.nodes[victim].alive = false;
+            self.alive -= 1;
             self.nodes[victim].children.clear();
             self.nodes[victim].text.clear();
             self.nodes[victim].text.shrink_to_fit();
