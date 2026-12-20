@@ -143,19 +143,13 @@ impl std::fmt::Debug for NotificationPreview {
 /// zero-width characters, so classification must see through
 /// them too — `pass\u{200b}word` displays as `password`.
 fn fold_for_sensitivity(text: &str) -> String {
-    // Head + tail budgets: padding at either end cannot
-    // push a keyword/code out of the scanned window.
-    let total = text.chars().count();
-    let head: String = text.chars().take(4096).collect();
-    let tail: String = if total > 8192 {
-        text.chars().skip(total - 4096).collect()
-    } else if total > 4096 {
-        text.chars().skip(4096).collect()
-    } else {
-        String::new()
-    };
+    // Single implementation (proof29): callers classify each
+    // field separately and treat any field over 4096 chars as
+    // sensitive outright, so this fold only ever needs the
+    // first 4096 chars — padding cannot push a keyword/code
+    // out of the scanned window without tripping that rule.
     let mut out = String::new();
-    for c in head.chars().chain(std::iter::once(' ')).chain(tail.chars()) {
+    for c in text.chars().take(4096) {
         let c = match c {
             // Fullwidth ASCII.
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
@@ -228,8 +222,7 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
     // joining/concatenating first let a padded category/app/title
     // push the actual code/keyword in another field past the fold
     // window, so it was never scanned. A field too long to scan
-    // whole is sensitive, not clean; fold_for_sensitivity itself
-    // folds head+tail so padding cannot hide a code.
+    // whole is sensitive, not clean (proof29 rule).
     let mut folded = String::new();
     for field in [category, app, title, body] {
         if field.chars().count() > 4096 {
