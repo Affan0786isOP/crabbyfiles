@@ -264,7 +264,7 @@ pub fn ranked_search(
             score += (entry.copy_count.min(20) as i64) * 5;
             reasons.push("frequent");
         }
-        let age_hours = (now_unix - entry.created_unix).max(0) / 3600;
+        let age_hours = (now_unix.saturating_sub(entry.created_unix)).max(0) / 3600;
         if age_hours < 24 {
             score += 24 - age_hours;
             reasons.push("recent");
@@ -465,12 +465,13 @@ pub fn plan_retention(
             });
         }
     }
-    // Age rules.
+    // Age rules. Pinned entries are always exempt,
+    // sensitive ones included.
     for entry in &history.entries {
-        if entry.pinned && !entry.is_sensitive() {
+        if entry.pinned {
             continue;
         }
-        let age = now_unix - entry.created_unix;
+        let age = now_unix.saturating_sub(entry.created_unix);
         if entry.is_sensitive() {
             if let Some(limit) = rules.sensitive_max_age_secs {
                 if age > limit {
@@ -490,10 +491,12 @@ pub fn plan_retention(
     }
     // Count cap: oldest unpinned non-sensitive beyond cap.
     if let Some(cap) = rules.max_unpinned {
+        // Sensitive entries expire only under the
+        // sensitive-age rule, never by count/byte caps.
         let mut unpinned: Vec<&Entry> = history
             .entries
             .iter()
-            .filter(|e| !e.pinned && !planned.contains(&e.id))
+            .filter(|e| !e.pinned && !e.is_sensitive() && !planned.contains(&e.id))
             .collect();
         unpinned.sort_by_key(|e| e.created_unix);
         let excess = unpinned.len().saturating_sub(cap);
@@ -506,10 +509,12 @@ pub fn plan_retention(
         let mut unpinned: Vec<&Entry> = history
             .entries
             .iter()
-            .filter(|e| !e.pinned && !planned.contains(&e.id))
+            .filter(|e| !e.pinned && !e.is_sensitive() && !planned.contains(&e.id))
             .collect();
         unpinned.sort_by_key(|e| e.created_unix);
-        let mut total: usize = unpinned.iter().map(|e| e.text.len()).sum();
+        let mut total: usize = unpinned
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.text.len()));
         for entry in unpinned {
             if total <= budget {
                 break;

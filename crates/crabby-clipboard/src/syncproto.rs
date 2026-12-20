@@ -842,6 +842,13 @@ pub fn plan_conflict_resolutions(
         local.entries.iter().map(|e| (e.key.as_str(), e)).collect();
     let remote_by_key: HashMap<&str, &ManifestEntry> =
         remote.entries.iter().map(|e| (e.key.as_str(), e)).collect();
+    let existing_keys: HashSet<&str> = local
+        .entries
+        .iter()
+        .chain(remote.entries.iter())
+        .map(|e| e.key.as_str())
+        .collect();
+    let mut renamed_keys: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for step in plan
         .steps
@@ -891,7 +898,29 @@ pub fn plan_conflict_resolutions(
                         budget -= 1;
                     }
                     let head = &step.key[..budget.min(step.key.len())];
-                    let renamed = format!("{head}{suffix}");
+                    // The renamed key must not collide with
+                    // an existing key on either side (or a
+                    // rename already planned): applying it
+                    // would shadow that entry. Append a
+                    // counter until it is free, keeping the
+                    // byte cap.
+                    let mut renamed = format!("{head}{suffix}");
+                    let mut counter = 2usize;
+                    while existing_keys.contains(renamed.as_str())
+                        || renamed_keys.contains(&renamed)
+                    {
+                        let counter_suffix = format!("{suffix}-{counter}");
+                        let mut budget = MAX_SYNC_KEY_BYTES.saturating_sub(counter_suffix.len());
+                        while budget > 0 && !step.key.is_char_boundary(budget) {
+                            budget -= 1;
+                        }
+                        renamed = format!(
+                            "{}{counter_suffix}",
+                            &step.key[..budget.min(step.key.len())]
+                        );
+                        counter += 1;
+                    }
+                    renamed_keys.insert(renamed.clone());
                     ConflictResolution {
                         key: step.key.clone(),
                         winner: "both",

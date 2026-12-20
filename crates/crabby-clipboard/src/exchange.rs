@@ -279,17 +279,22 @@ pub struct ImportReport {
     pub skipped_invalid: usize,
     /// Candidates past [`MAX_IMPORT_ENTRIES`], not applied.
     pub truncated: usize,
+    /// Pre-existing entries the history cap evicted during
+    /// the import. Importing into a full history is not
+    /// free, and the report must say so.
+    pub evicted_existing: usize,
 }
 
 impl ImportReport {
     pub fn summary(&self) -> String {
         format!(
-            "imported {} new, {} duplicate, {} sensitive refused, {} invalid, {} over the import limit",
+            "imported {} new, {} duplicate, {} sensitive refused, {} invalid, {} over the import limit, {} existing evicted",
             self.added,
             self.duplicates,
             self.skipped_sensitive,
             self.skipped_invalid,
-            self.truncated
+            self.truncated,
+            self.evicted_existing
         )
     }
 }
@@ -334,6 +339,9 @@ pub fn import_into(
         report.truncated += candidates.len() - MAX_IMPORT_ENTRIES;
         candidates.truncate(MAX_IMPORT_ENTRIES);
     }
+    let pre_existing_ids: std::collections::HashSet<u64> =
+        history.entries.iter().map(|e| e.id).collect();
+    let mut added_ids: Vec<u64> = Vec::new();
     // Candidates arrive newest-first (export order); apply
     // oldest-first so `add` leaves the newest at the front.
     for candidate in candidates.into_iter().rev() {
@@ -381,12 +389,26 @@ pub fn import_into(
                     e.pinned = candidate.pinned;
                     e.copy_count = candidate.copy_count;
                 }
+                added_ids.push(id);
                 report.added += 1;
             }
             AddOutcome::Deduped(_) => report.duplicates += 1,
             AddOutcome::Rejected(_) => report.skipped_invalid += 1,
         }
     }
+    // Later imports can evict earlier ones (and
+    // pre-existing entries) under the cap: `added` counts
+    // only what is still retained at the end.
+    let retained = added_ids
+        .iter()
+        .filter(|id| history.get(**id).is_some())
+        .count();
+    report.skipped_invalid += report.added - retained;
+    report.added = retained;
+    report.evicted_existing = pre_existing_ids
+        .iter()
+        .filter(|id| history.get(**id).is_none())
+        .count();
     Ok(report)
 }
 

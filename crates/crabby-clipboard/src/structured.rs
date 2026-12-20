@@ -281,7 +281,7 @@ pub fn parse_table(text: &str) -> Result<(Table, Delimiter), String> {
 /// numbers (`-2`, `+3.5`) are data, not formulas, and
 /// round-trip untouched. Mirrors the exchange export
 /// guard; the structured table export was missing it.
-fn formula_guard(field: &str) -> String {
+pub(crate) fn formula_guard(field: &str) -> String {
     let trimmed = field.trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}', '\u{feff}']);
     let plain_number = {
         let body = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
@@ -522,11 +522,7 @@ impl<'a> JsonReader<'a> {
                 if tok == "null" {
                     return Ok(String::new());
                 }
-                if tok == "true" || tok == "false" || tok.parse::<f64>().is_ok() {
-                    // Reject f64 spellings JSON forbids.
-                    if tok.starts_with('+') || tok.starts_with('.') || tok.contains("NaN") {
-                        return Err(format!("invalid JSON number {tok:?}"));
-                    }
+                if tok == "true" || tok == "false" || is_json_number(tok) {
                     return Ok(tok.to_string());
                 }
                 Err(format!("invalid JSON value {tok:?}"))
@@ -534,6 +530,50 @@ impl<'a> JsonReader<'a> {
             None => Err("unexpected end of JSON".into()),
         }
     }
+}
+
+/// Strict JSON number grammar:
+/// `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
+/// `f64::from_str` also accepts `inf`, `01`, `1.`, `-.5`
+/// and friends, none of which is JSON; emitting them
+/// would produce a CSV cell no JSON parser accepts.
+fn is_json_number(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    let mut i = 0;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if !bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    i == bytes.len()
 }
 
 /// JSON array of flat objects -> table. Header is the
@@ -1163,6 +1203,17 @@ pub fn parse_ini(text: &str) -> Result<Vec<(String, String, String)>, String> {
 /// objects, top-level keys stay at the root).
 pub fn ini_to_json(text: &str) -> Result<String, String> {
     let entries = parse_ini(text)?;
+    // Top-level keys and section names share one JSON
+    // object namespace: `a=1` plus `[a]` would emit a
+    // duplicate `"a"` key, and downstream parsers would
+    // silently keep only one (shadowing).
+    for (section, key, _) in &entries {
+        if section.is_empty() && entries.iter().any(|(s, _, _)| !s.is_empty() && s == key) {
+            return Err(format!(
+                "top-level key {key:?} collides with section [{key}]"
+            ));
+        }
+    }
     let mut sections: Vec<String> = Vec::new();
     for (section, _, _) in &entries {
         if !sections.contains(section) {

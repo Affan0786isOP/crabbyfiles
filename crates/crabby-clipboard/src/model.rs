@@ -454,14 +454,20 @@ pub fn looks_sensitive(text: &str) -> bool {
     }
     // Key-naming / structural shapes the fixed name list in
     // the core detector does not enumerate. Run on the
-    // normalized text so escaped/homoglyph keys count too.
-    if has_secret_key_assignment(&normalized)
-        || has_secret_phrase_or_cli(&normalized)
-        || has_secret_table_column(&normalized)
-        || has_secret_xml_element(&normalized)
-        || has_password_form_field(&normalized)
-        || has_secret_name_value_pair(&normalized)
-    {
+    // normalized text so escaped/homoglyph keys count too,
+    // and on the original when normalisation changed
+    // anything: a decode pass must never destroy an
+    // assignment that was plainly there (`secretKey=5e…`
+    // quoted-printable-decodes its own operator away).
+    let structural = |t: &str| {
+        has_secret_key_assignment(t)
+            || has_secret_phrase_or_cli(t)
+            || has_secret_table_column(t)
+            || has_secret_xml_element(t)
+            || has_password_form_field(t)
+            || has_secret_name_value_pair(t)
+    };
+    if structural(&normalized) || (normalized != text && structural(text)) {
         return true;
     }
     encoded_form_looks_sensitive(text.trim())
@@ -577,6 +583,20 @@ fn has_secret_marker(text: &str) -> bool {
         "sessid",
         "session",
         "psk",
+        // Non-English password words (the accent-folded
+        // spellings; `contraseña` folds to `contrasena`).
+        "passwort",
+        "contrasena",
+        "passe",
+        "senha",
+        "wachtwoord",
+        "haslo",
+        "parola",
+        "salasana",
+        "heslo",
+        "lozinka",
+        "jelszo",
+        "sandi",
     ];
     contains_any_ci(text, MARKERS)
 }
@@ -602,6 +622,146 @@ fn squashed_has_secret_marker(key: &str) -> bool {
     has_secret_marker(std::str::from_utf8(&buf[..len]).unwrap_or(""))
 }
 
+/// Fold one confusable character to the ASCII letter it
+/// impersonates, or `None` for combining marks that vanish
+/// (`passwo\u{301}rd`). Covers accented Latin, mathematical
+/// alphanumeric blocks, circled/parenthesised letters and
+/// small caps: a secret key does not stop naming a secret
+/// because it was spelled `pássword`, `𝐩𝐚𝐬𝐬𝐰𝐨𝐫𝐝` or
+/// `ⓟⓐⓢⓢⓦⓞⓡⓓ`. Detection-only; never mutates stored
+/// text.
+fn fold_confusable_char(c: char) -> Option<char> {
+    let cp = c as u32;
+    // Combining diacritical marks vanish.
+    if matches!(
+        cp,
+        0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f
+    ) {
+        return None;
+    }
+    // Mathematical alphanumeric blocks: (block start,
+    // first letter of the block). Reserved codepoints in
+    // the script/fraktur/double-struck blocks are simply
+    // absent from the text; the arithmetic still lands on
+    // the right letter for the assigned ones.
+    const MATH_BLOCKS: &[(u32, char)] = &[
+        (0x1d400, 'A'),
+        (0x1d41a, 'a'),
+        (0x1d434, 'A'),
+        (0x1d44e, 'a'),
+        (0x1d468, 'A'),
+        (0x1d482, 'a'),
+        (0x1d49c, 'A'),
+        (0x1d4b6, 'a'),
+        (0x1d4d0, 'A'),
+        (0x1d4ea, 'a'),
+        (0x1d504, 'A'),
+        (0x1d51e, 'a'),
+        (0x1d538, 'A'),
+        (0x1d552, 'a'),
+        (0x1d56c, 'A'),
+        (0x1d586, 'a'),
+        (0x1d5a0, 'A'),
+        (0x1d5ba, 'a'),
+        (0x1d5d4, 'A'),
+        (0x1d5ee, 'a'),
+        (0x1d608, 'A'),
+        (0x1d622, 'a'),
+        (0x1d63c, 'A'),
+        (0x1d656, 'a'),
+        (0x1d670, 'A'),
+        (0x1d68a, 'a'),
+    ];
+    for &(start, base) in MATH_BLOCKS {
+        if (start..start + 26).contains(&cp) {
+            return char::from_u32(base as u32 + (cp - start));
+        }
+    }
+    // Mathematical digits, five blocks of ten.
+    for start in [0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6] {
+        if (start..start + 10).contains(&cp) {
+            return char::from_u32('0' as u32 + (cp - start));
+        }
+    }
+    // Circled and parenthesised letters.
+    if (0x24b6..=0x24cf).contains(&cp) {
+        return char::from_u32('A' as u32 + (cp - 0x24b6));
+    }
+    if (0x24d0..=0x24e9).contains(&cp) {
+        return char::from_u32('a' as u32 + (cp - 0x24d0));
+    }
+    if (0x249c..=0x24b5).contains(&cp) {
+        return char::from_u32('a' as u32 + (cp - 0x249c));
+    }
+    Some(match c {
+        // Accented Latin folds to its base letter.
+        'À'..='Å' | 'Ā' | 'Ă' | 'Ą' | 'Æ' => 'A',
+        'à'..='å' | 'ā' | 'ă' | 'ą' | 'æ' => 'a',
+        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => 'C',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'Ď' | 'Đ' | 'Ð' => 'D',
+        'ď' | 'đ' | 'ð' => 'd',
+        'È'..='Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => 'E',
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => 'G',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'Ĥ' | 'Ħ' => 'H',
+        'ĥ' | 'ħ' => 'h',
+        'Ì'..='Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => 'I',
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'Ĵ' => 'J',
+        'ĵ' => 'j',
+        'Ķ' => 'K',
+        'ķ' => 'k',
+        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => 'L',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'Ñ' | 'Ń' | 'Ņ' | 'Ň' | 'Ŋ' => 'N',
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŋ' => 'n',
+        'Ò'..='Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' | 'Œ' => 'O',
+        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'œ' => 'o',
+        'Ŕ' | 'Ŗ' | 'Ř' => 'R',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' => 'S',
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ß' | 'ſ' => 's',
+        'Ţ' | 'Ť' | 'Ŧ' => 'T',
+        'ţ' | 'ť' | 'ŧ' => 't',
+        'Ù'..='Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => 'U',
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'Ý' | 'Ŷ' | 'Ÿ' => 'Y',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'Ŵ' => 'W',
+        'ŵ' => 'w',
+        'Ź' | 'Ż' | 'Ž' => 'Z',
+        'ź' | 'ż' | 'ž' => 'z',
+        // Small caps.
+        'ᴀ' => 'a',
+        'ʙ' => 'b',
+        'ᴄ' => 'c',
+        'ᴅ' => 'd',
+        'ᴇ' => 'e',
+        'ꜰ' => 'f',
+        'ɢ' => 'g',
+        'ʜ' => 'h',
+        'ɪ' => 'i',
+        'ᴊ' => 'j',
+        'ᴋ' => 'k',
+        'ʟ' => 'l',
+        'ᴍ' => 'm',
+        'ɴ' => 'n',
+        'ᴏ' => 'o',
+        'ᴘ' => 'p',
+        'ʀ' => 'r',
+        'ꜱ' => 's',
+        'ᴛ' => 't',
+        'ᴜ' => 'u',
+        'ᴠ' => 'v',
+        'ᴡ' => 'w',
+        'ʏ' => 'y',
+        'ᴢ' => 'z',
+        _ => homoglyph_fold(c),
+    })
+}
+
 pub(crate) fn secret_key_strength(key: &str) -> Option<SecretKeyStrength> {
     // Real key names are short; a store-sized identifier
     // (a 256 KiB run of one letter) is prose/data, and
@@ -610,6 +770,19 @@ pub(crate) fn secret_key_strength(key: &str) -> Option<SecretKeyStrength> {
     if key.len() > 128 {
         return None;
     }
+    // Confusable spellings fold first, so direct callers
+    // (table headers, XML tags, name/value carriers) get
+    // the same answer as the normalised-text scan.
+    let folded_key;
+    let key = if key.is_ascii() {
+        key
+    } else {
+        folded_key = key
+            .chars()
+            .filter_map(fold_confusable_char)
+            .collect::<String>();
+        &folded_key
+    };
     // Leet spellings (`p4ssw0rd`, `s3cret`, `api_k3y`,
     // `p@ssword`) name the same secret. Fold a leet
     // character only when letters flank it, so trailing
@@ -666,6 +839,42 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
     if parts.is_empty() {
         return None;
     }
+    // Plural spellings name the same secret (`passwords:`,
+    // `api_keys:`, `tokens:`); singularise the known
+    // secret/metadata words so every check below sees one
+    // form. Only exact known plurals fold, so `pass`
+    // (already singular) and ordinary s-final words are
+    // untouched.
+    let parts: Vec<String> = parts
+        .into_iter()
+        .map(|p| {
+            match p.as_str() {
+                "passwords" => "password",
+                "passphrases" => "passphrase",
+                "passwds" => "passwd",
+                "secrets" => "secret",
+                "tokens" => "token",
+                "apikeys" => "apikey",
+                "keys" => "key",
+                "cookies" => "cookie",
+                "otps" => "otp",
+                "sessions" => "session",
+                "hints" => "hint",
+                "questions" => "question",
+                "fields" => "field",
+                "labels" => "label",
+                "types" => "type",
+                "kinds" => "kind",
+                "formats" => "format",
+                "policies" => "policy",
+                "counts" => "count",
+                "lengths" => "length",
+                "targets" => "target",
+                _ => return p,
+            }
+            .to_string()
+        })
+        .collect();
     // Metadata about a secret is not the secret:
     // `password_hint`, `token_type: bearer`,
     // `secret_question`, `token_count` stay visible.
@@ -694,6 +903,7 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
                     | "rotation"
                     | "file"
                     | "path"
+                    | "target"
             )
         )
     {
@@ -736,6 +946,20 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
             | "clientsecret"
             | "appsecret"
             | "apisecret"
+            // Non-English password words, glued or spaced
+            // (`mot de passe`, `kata sandi`).
+            | "passwort"
+            | "contrasena"
+            | "motdepasse"
+            | "senha"
+            | "wachtwoord"
+            | "haslo"
+            | "parola"
+            | "salasana"
+            | "heslo"
+            | "lozinka"
+            | "jelszo"
+            | "katasandi"
     ) {
         return Some(SecretKeyStrength::Strong);
     }
@@ -752,6 +976,16 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
                 | "credentials"
                 | "authorization"
                 | "psk"
+                | "passwort"
+                | "contrasena"
+                | "senha"
+                | "wachtwoord"
+                | "haslo"
+                | "parola"
+                | "salasana"
+                | "heslo"
+                | "lozinka"
+                | "jelszo"
         )
     }) {
         return Some(SecretKeyStrength::Strong);
@@ -961,6 +1195,21 @@ fn assignment_value_counts(
         Some(tail) => tail.trim_start_matches([' ', '\t']),
         None => rest,
     };
+    // Pretty-printed JSON/YAML can put the operator on the
+    // next line (`"secretKey"\n  : "…"`). Only whitespace
+    // may intervene, and the next non-whitespace must be
+    // the operator itself, so a bare label followed by the
+    // next field never counts.
+    let rest = if rest.starts_with(['\n', '\r']) {
+        let candidate = rest.trim_start();
+        if candidate.starts_with(['=', ':']) {
+            candidate
+        } else {
+            return false;
+        }
+    } else {
+        rest
+    };
     // `==`/`===` comparisons and R-style `<-` also carry
     // the literal secret (`password == "hunter2"`).
     let comparison = rest.starts_with("==");
@@ -976,12 +1225,45 @@ fn assignment_value_counts(
     else {
         return false;
     };
-    let quoted_value = value
+    let value = value.trim_start_matches([' ', '\t']);
+    // The value on this line, unquoted. When the operator
+    // line is otherwise empty, the value may sit on the
+    // following line (YAML nested scalar, JSON
+    // pretty-printing) for generic keys too, not only the
+    // fixed core names: `secretKey:\n  abcdef…`. A
+    // following `key:`/`key=` line is the next field, not
+    // a value, so a bare label stays visible.
+    let (same_line, following) = match value.split_once('\n') {
+        Some((line, rest)) => (line, Some(rest)),
+        None => (value, None),
+    };
+    let mut line = same_line;
+    if line.trim().is_empty() {
+        if let Some(following) = following {
+            for candidate in following.lines() {
+                if candidate.trim().is_empty() {
+                    continue;
+                }
+                let trimmed = candidate.trim().trim_start_matches("- ");
+                let bare_candidate = trimmed.trim_start_matches(['"', '\'', '`']);
+                let head: String = bare_candidate
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    .collect();
+                let key_like = !head.is_empty()
+                    && bare_candidate[head.len()..]
+                        .trim_start_matches(['"', '\'', ' ', '\t'])
+                        .starts_with([':', '=']);
+                if !key_like {
+                    line = trimmed;
+                }
+                break;
+            }
+        }
+    }
+    let quoted_value = line
         .trim_start_matches([' ', '\t'])
         .starts_with(['"', '\'', '`']);
-    let value = value.trim_start_matches([' ', '\t']);
-    // The value on this line, unquoted.
-    let line = value.lines().next().unwrap_or("");
     let bare = line.trim().trim_start_matches(['"', '\'', '`']);
     if is_placeholder_value(bare) {
         return false;
@@ -1235,7 +1517,12 @@ fn has_secret_name_value_pair(text: &str) -> bool {
         if !named_first && (first.is_empty() || is_placeholder_value(&first)) {
             continue;
         }
-        let window_end = (after_first + 512).min(lower.len());
+        // The window end must not slice inside a multibyte
+        // character straddling it.
+        let mut window_end = (after_first + 512).min(lower.len());
+        while window_end > after_first && !lower.is_char_boundary(window_end) {
+            window_end -= 1;
+        }
         let window = &lower[after_first..window_end];
         let mut search = 0;
         while search < window.len() {
@@ -1314,6 +1601,11 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
             "code",
             "wifi",
             "machine",
+            "secret",
+            "token",
+            "api_key",
+            "apikey",
+            "passphrase",
         ],
     ) {
         return false;
@@ -1380,6 +1672,38 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
                             && value.bytes().any(|b| b.is_ascii_uppercase()))
                         || value.len() >= 16);
                 if credential_shaped && real_value(value) {
+                    return true;
+                }
+            }
+        }
+        // Space-separated strong label with no operator at
+        // all (`password hunter2secret`, `api_key abc123…`,
+        // DRF-style `Token abc123…`): the value must be
+        // credential-shaped, so `secret santa`,
+        // `token count` and `password required` stay
+        // visible.
+        if matches!(
+            word(i),
+            "password"
+                | "passphrase"
+                | "api_key"
+                | "apikey"
+                | "api-key"
+                | "secret"
+                | "token"
+                | "access_token"
+                | "secret_key"
+                | "client_secret"
+        ) {
+            if let Some(value) = tokens.get(i + 1) {
+                let value = value.trim_end_matches(['.', ',', ';']);
+                let credential_shaped = value.len() >= 8
+                    && (value.bytes().any(|b| b.is_ascii_digit())
+                        || value.bytes().any(|b| !b.is_ascii_alphanumeric())
+                        || (value.bytes().any(|b| b.is_ascii_lowercase())
+                            && value.bytes().any(|b| b.is_ascii_uppercase()))
+                        || value.len() >= 16);
+                if credential_shaped && !value.starts_with(['$', '-', '<']) && real_value(value) {
                     return true;
                 }
             }
@@ -1536,6 +1860,63 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
     false
 }
 
+/// Is `name` a spaced secret phrase (`api key`,
+/// `access token`, `mot de passe`): qualifier words plus
+/// a secret noun, nothing else.
+fn is_spaced_secret_label(name: &str) -> bool {
+    let parts = secret_key_parts(name);
+    if parts.len() < 2 || parts.len() > 3 {
+        return false;
+    }
+    let (qualifiers, noun) = parts.split_at(parts.len() - 1);
+    matches!(
+        noun[0].as_str(),
+        "key"
+            | "token"
+            | "secret"
+            | "password"
+            | "passphrase"
+            | "id"
+            | "code"
+            | "passe"
+            | "sandi"
+            | "credential"
+    ) && qualifiers.iter().all(|p| {
+        matches!(
+            p.as_str(),
+            "api"
+                | "secret"
+                | "access"
+                | "refresh"
+                | "session"
+                | "master"
+                | "private"
+                | "client"
+                | "app"
+                | "auth"
+                | "bearer"
+                | "encryption"
+                | "signing"
+                | "shared"
+                | "license"
+                | "ssh"
+                | "gpg"
+                | "consumer"
+                | "host"
+                | "network"
+                | "wpa"
+                | "wep"
+                | "hmac"
+                | "wifi"
+                | "one"
+                | "time"
+                | "mot"
+                | "de"
+                | "kata"
+        )
+    })
+}
+
 /// A table (CSV/TSV/pipe/Markdown) whose header names a
 /// secret column and whose data row fills that column:
 /// `user,password` / `alice,hunter2` is a credential dump
@@ -1579,6 +1960,12 @@ fn has_secret_table_column(text: &str) -> bool {
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
                     || secret_key_strength(name).is_none()
+                    // A spaced header cell must be a secret
+                    // phrase (`api key`), not a directive
+                    // with a value (`server_tokens off`
+                    // above the next config line is not a
+                    // credential table).
+                    || (name.contains(' ') && !is_spaced_secret_label(name))
                 {
                     continue;
                 }
@@ -1772,6 +2159,32 @@ fn normalize_for_detection(text: &str) -> std::borrow::Cow<'_, str> {
                 }
             }
         }
+        // Literal `\n` / `\t` / `\r` escapes (JSON string
+        // bodies copied raw): `secretKey\n: …` is the same
+        // assignment with the operator on the next line.
+        if c == '\\' && matches!(chars.get(i + 1), Some('n' | 't' | 'r')) {
+            out.push(match chars[i + 1] {
+                'n' => '\n',
+                't' => '\t',
+                _ => '\r',
+            });
+            i += 2;
+            continue;
+        }
+        // Quoted-printable `=XX` escapes:
+        // `password=3Dhunter2…` hides the operator itself.
+        if c == '=' {
+            let hex: String = chars[i + 1..].iter().take(2).collect();
+            if hex.len() == 2 {
+                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                    if byte.is_ascii() && !byte.is_ascii_control() {
+                        out.push(byte as char);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+        }
         // %XX URL escapes.
         if c == '%' {
             let hex: String = chars[i + 1..].iter().take(2).collect();
@@ -1805,8 +2218,14 @@ fn normalize_for_detection(text: &str) -> std::borrow::Cow<'_, str> {
             '\u{ff01}'..='\u{ff5e}' => {
                 out.push(char::from_u32(c as u32 - 0xfee0).unwrap_or(c));
             }
-            // Common Cyrillic/Greek homoglyphs fold to Latin.
-            _ => out.push(homoglyph_fold(c)),
+            // Cyrillic/Greek homoglyphs, accented Latin,
+            // mathematical/circled letters fold to ASCII;
+            // combining marks vanish.
+            _ => {
+                if let Some(folded) = fold_confusable_char(c) {
+                    out.push(folded);
+                }
+            }
         }
         i += 1;
     }
@@ -1954,17 +2373,23 @@ fn encoded_benign_prose(t: &str) -> bool {
     {
         return false;
     }
-    let Some(decoded) = decode_base64_token(t) else {
-        return false;
-    };
-    match std::str::from_utf8(&decoded) {
-        Ok(text) => {
-            text.contains(' ')
+    // Base64 or base32: either encoding of plain prose is
+    // a note, not a credential. A base32 token is also
+    // base64-shaped, so both decodings are tried.
+    for decoded in [decode_base64_token(t), decode_base32_token(t)]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(text) = std::str::from_utf8(&decoded) {
+            if text.contains(' ')
                 && text.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
                 && !has_secret_key_assignment(text)
+            {
+                return true;
+            }
         }
-        Err(_) => false,
     }
+    false
 }
 
 /// Whole-text encodings of a secret assignment: base64 /
@@ -1985,6 +2410,11 @@ fn encoded_form_looks_sensitive(t: &str) -> bool {
             }
         }
         if let Some(decoded) = decode_base64_token(t) {
+            if decoded_looks_sensitive(&decoded) {
+                return true;
+            }
+        }
+        if let Some(decoded) = decode_base32_token(t) {
             if decoded_looks_sensitive(&decoded) {
                 return true;
             }
@@ -2025,6 +2455,44 @@ fn encoded_form_looks_sensitive(t: &str) -> bool {
                     return true;
                 }
             }
+            if let Some(decoded) = decode_base32_token(&wrapped) {
+                if decoded_looks_sensitive(&decoded) {
+                    return true;
+                }
+            }
+        }
+        // Byte-separated hex (`70 61 73 …`, `70:61:73:…`):
+        // the whole text is two-hex-digit groups, optionally
+        // `0x`-prefixed. A MAC address is too short, and
+        // the decoded form must itself look sensitive.
+        {
+            let groups: Vec<&str> = t
+                .split(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | ','))
+                .filter(|g| !g.is_empty())
+                .collect();
+            if groups.len() >= 8
+                && groups.iter().all(|g| {
+                    let g = g
+                        .strip_prefix("0x")
+                        .or_else(|| g.strip_prefix("0X"))
+                        .unwrap_or(g);
+                    g.len() == 2 && g.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            {
+                let joined: String = groups
+                    .iter()
+                    .map(|g| {
+                        g.strip_prefix("0x")
+                            .or_else(|| g.strip_prefix("0X"))
+                            .unwrap_or(g)
+                    })
+                    .collect();
+                if let Some(decoded) = decode_hex_token(&joined) {
+                    if decoded_looks_sensitive(&decoded) {
+                        return true;
+                    }
+                }
+            }
         }
         for token in t.split(|c: char| {
             !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
@@ -2044,7 +2512,21 @@ fn encoded_form_looks_sensitive(t: &str) -> bool {
                     return true;
                 }
             }
+            if let Some(decoded) = decode_base32_token(token) {
+                if decoded_looks_sensitive(&decoded) {
+                    return true;
+                }
+            }
         }
+    }
+    // Caesar / Atbash prose: ROT13 is only one shift. Any
+    // shift (or the reversed alphabet) that turns a token
+    // into a secret word, with an assignment shape in the
+    // transformed text, is the same laundering. Token
+    // comparison keeps this linear: only a token whose
+    // length matches a secret word can trigger a transform.
+    if t.contains([':', '=']) && caesar_or_atbash_looks_sensitive(t) {
+        return true;
     }
     // ROT13 / reversed prose: only when the transformed
     // text contains a secret assignment shape, which
@@ -2170,17 +2652,128 @@ fn decode_base64_token(t: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// RFC 4648 base32 (either case, padding optional). The
+/// decoded form must itself look sensitive, so ordinary
+/// uppercase words that happen to be base32-shaped stay
+/// visible.
+fn decode_base32_token(t: &str) -> Option<Vec<u8>> {
+    let body = t.trim_end_matches('=');
+    if body.len() < 16
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || matches!(b, b'2'..=b'7'))
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body.len() * 5 / 8);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for b in body.bytes() {
+        let value = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a'),
+            b'2'..=b'7' => u32::from(b - b'2') + 26,
+            _ => return None,
+        };
+        acc = (acc << 5) | value;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Caesar-shifted or Atbash text carrying a secret
+/// assignment. A token must transform exactly into a
+/// secret word before the whole text is transformed and
+/// re-checked, so ordinary prose pays only a token scan.
+fn caesar_or_atbash_looks_sensitive(t: &str) -> bool {
+    const SECRET_WORDS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "apikey",
+        "credential",
+        "credentials",
+        "authorization",
+        "cookie",
+        "passcode",
+        "auth",
+        "pass",
+        "pwd",
+        "otp",
+        "pin",
+        "cvv",
+        "psk",
+    ];
+    let shift_char = |c: char, shift: u8| -> char {
+        match c {
+            'a'..='z' => (b'a' + (c as u8 - b'a' + shift) % 26) as char,
+            'A'..='Z' => (b'A' + (c as u8 - b'A' + shift) % 26) as char,
+            _ => c,
+        }
+    };
+    let atbash_char = |c: char| -> char {
+        match c {
+            'a'..='z' => (b'z' - (c as u8 - b'a')) as char,
+            'A'..='Z' => (b'Z' - (c as u8 - b'A')) as char,
+            _ => c,
+        }
+    };
+    for token in t.split(|c: char| !c.is_ascii_alphabetic()) {
+        if token.len() < 3 || token.len() > 13 {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        for word in SECRET_WORDS {
+            if word.len() != lower.len() {
+                continue;
+            }
+            // The shift that would turn this token into
+            // the secret word, if one exists.
+            let shift = (word.as_bytes()[0] + 26 - lower.as_bytes()[0]) % 26;
+            if shift != 0
+                && lower
+                    .chars()
+                    .map(|c| shift_char(c, shift))
+                    .collect::<String>()
+                    == *word
+            {
+                let transformed: String = t.chars().map(|c| shift_char(c, shift)).collect();
+                if has_secret_key_assignment(&transformed) {
+                    return true;
+                }
+            }
+            if lower.chars().map(atbash_char).collect::<String>() == *word {
+                let transformed: String = t.chars().map(atbash_char).collect();
+                if has_secret_key_assignment(&transformed) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Heuristic secret detection. Conservative on purpose:
 /// false positives only mask a preview; false negatives are
 /// the risk, so known token shapes are covered explicitly.
 fn looks_sensitive_core(text: &str) -> bool {
     let t = text.trim();
-    if t.contains("-----BEGIN") && t.contains("PRIVATE KEY") {
-        return true;
-    }
-    // Encrypted-message blocks are secrets even though the
-    // armour itself is not a key.
-    if t.contains("-----BEGIN PGP MESSAGE-----") || t.contains("-----BEGIN AGE ENCRYPTED FILE-----")
+    let lower_early = t.to_ascii_lowercase();
+    // PEM armour, any case: a lowercased or title-cased
+    // header (`-----begin private key-----`) is the same
+    // key. The dashes are required so prose about private
+    // key rotation stays visible, and public-key /
+    // certificate armour is not a secret.
+    if lower_early.contains("-----begin")
+        && (lower_early.contains("private key")
+            || lower_early.contains("pgp message")
+            || lower_early.contains("age encrypted file"))
     {
         return true;
     }
@@ -2220,6 +2813,12 @@ fn looks_sensitive_core(text: &str) -> bool {
         "ghu_",
         "ghs_",
         "ghr_",
+        // Hugging Face, Groq, xAI, Square, Perplexity.
+        "hf_",
+        "gsk_",
+        "xai-",
+        "sq0atp-",
+        "pplx-",
     ] {
         // Every occurrence: a short first mention must not
         // shield a real token later in the same text.
@@ -2246,19 +2845,39 @@ fn looks_sensitive_core(text: &str) -> bool {
             return true;
         }
     }
+    // AWS temporary access key ids (`ASIA…`): the prefix
+    // alone is an English word, so require a digit in the
+    // trailing token (`ASIAPACIFIC` stays visible).
+    for (pos, _) in t.match_indices("ASIA") {
+        let rest = &t[pos + 4..];
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .collect();
+        if token.len() > 8 && token.bytes().any(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
     // Authorization headers and bearer/basic credentials.
-    let lower_early = t.to_ascii_lowercase();
-    // Require an actual credential token after the scheme:
-    // prose like "the bearer of this note" is not a secret.
-    for scheme in ["bearer ", "basic "] {
+    // The separator may be a tab or colon, not only a space
+    // (`Bearer\t…` in a copied header block). Require an
+    // actual credential token after the scheme: prose like
+    // "the bearer of this note" is not a secret.
+    for scheme in ["bearer", "basic"] {
         for (pos, _) in lower_early.match_indices(scheme) {
-            let token_chars = t[pos + scheme.len()..]
+            let boundary = pos == 0 || !t.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let after = &t[pos + scheme.len()..];
+            if !boundary || !after.starts_with([' ', '\t', ':']) {
+                continue;
+            }
+            let after = after.trim_start_matches([' ', '\t', ':']);
+            let token_chars = after
                 .chars()
                 .take_while(|c| {
                     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=')
                 })
                 .count();
-            let token = &t[pos + scheme.len()..pos + scheme.len() + token_chars];
+            let token = &after[..token_chars];
             // A long pure-alpha token is also a credential:
             // prose after "bearer"/"basic" is a short word
             // ("bearer of this note", "basic training"), so
@@ -2278,17 +2897,28 @@ fn looks_sensitive_core(text: &str) -> bool {
     // scheme://user:password@host (the password is the secret,
     // even when the rest looks like an ordinary link). A bare
     // user@host (no colon in the userinfo) is not masked.
-    for (pos, _) in t.match_indices("://") {
-        let rest = &t[pos + 3..];
+    // Password-only userinfo (`redis://:pass@host`),
+    // protocol-relative URLs (`//user:pass@host`) and a
+    // percent-encoded colon (`user%3Apass@host`) carry the
+    // same credential.
+    for (pos, _) in t.match_indices("//") {
+        let rest = &t[pos + 2..];
         // Authority only: an '@' in the path/query and a port
         // colon are not userinfo (example.com:8080/@user).
         let authority = rest
-            .split(['/', '?', '#', ' ', '\t', '\n', '"', '\''])
+            .split(['/', '?', '#', ' ', '\t', '\n', '\r', '"', '\'', '<', '>'])
             .next()
             .unwrap_or(rest);
         if let Some((userinfo, _host)) = authority.rsplit_once('@') {
-            if let Some((user, password)) = userinfo.split_once(':') {
-                if !user.is_empty() && password.len() >= 3 {
+            let password = userinfo
+                .split_once(':')
+                .map(|(_, password)| password)
+                .or_else(|| {
+                    let lower_userinfo = userinfo.to_ascii_lowercase();
+                    lower_userinfo.find("%3a").map(|at| &userinfo[at + 3..])
+                });
+            if let Some(password) = password {
+                if password.len() >= 3 {
                     return true;
                 }
             } else if userinfo.len() >= 24
@@ -2810,8 +3440,7 @@ impl History {
         self.entries
             .iter()
             .filter(|e| !e.pinned)
-            .map(|e| e.text.len())
-            .sum()
+            .fold(0usize, |acc, e| acc.saturating_add(e.text.len()))
     }
 
     pub fn add(&mut self, text: &str, source: Source, now_unix: i64) -> AddOutcome {
@@ -2977,7 +3606,9 @@ impl History {
         // so excess unpinned entries are the last ones; one
         // linear pass (bulk load can arrive thousands over).
         let unpinned = self.entries.iter().filter(|e| !e.pinned).count();
-        let mut excess = unpinned.saturating_sub(self.cap);
+        // `cap` is a public field: a hand-built zero cap
+        // must not evict the entry `add` just reported.
+        let mut excess = unpinned.saturating_sub(self.cap.max(1));
         let mut drop = vec![false; self.entries.len()];
         for (index, entry) in self.entries.iter().enumerate().rev() {
             if excess == 0 {
@@ -3088,6 +3719,13 @@ impl History {
     /// cannot probe secret contents.
     pub fn search(&self, query: &str) -> Vec<&Entry> {
         let (phrases, terms) = parse_query(query);
+        // Refuse absurd queries outright rather than
+        // silently dropping terms (which would widen an
+        // AND search) or scanning entries x terms without
+        // bound.
+        if phrases.len() + terms.len() > 64 {
+            return Vec::new();
+        }
         self.entries
             .iter()
             .filter(|entry| {
@@ -3280,6 +3918,9 @@ impl History {
     /// match sensitive entries.
     pub fn search_ranked(&self, query: &str) -> Vec<&Entry> {
         let (phrases, terms) = parse_query(query);
+        if phrases.len() + terms.len() > 64 {
+            return Vec::new();
+        }
         let mut scored: Vec<(i64, &Entry)> = Vec::new();
         for entry in &self.entries {
             let lower = if entry.is_sensitive() {
@@ -3291,7 +3932,7 @@ impl History {
             let mut matched = true;
             for term in &terms {
                 match term_score(entry, &lower, term, true) {
-                    Some(s) => score += s,
+                    Some(s) => score = score.saturating_add(s),
                     None => {
                         matched = false;
                         break;
@@ -3304,14 +3945,14 @@ impl History {
                         matched = false;
                         break;
                     }
-                    score += 50;
+                    score = score.saturating_add(50);
                 }
             }
             if matched {
                 if entry.pinned {
-                    score += 10;
+                    score = score.saturating_add(10);
                 }
-                score += (entry.copy_count as i64).min(10);
+                score = score.saturating_add((entry.copy_count as i64).min(10));
                 scored.push((score, entry));
             }
         }
@@ -3345,13 +3986,22 @@ fn parse_query(query: &str) -> (Vec<String>, Vec<String>) {
 /// text is never searched). `fuzzy` enables subsequence
 /// matching (ranked search only).
 fn term_score(entry: &Entry, lower_text: &str, term: &str, fuzzy: bool) -> Option<i64> {
-    if let Some(excluded) = term.strip_prefix('-') {
-        if excluded.is_empty() {
+    // Exclusion prefixes are counted, not recursed into:
+    // a hostile query of 100k dashes must not overflow the
+    // stack. Odd parity excludes, even parity (double
+    // negation) includes with score 0, exactly as the
+    // recursive form behaved.
+    let dashes = term.bytes().take_while(|b| *b == b'-').count();
+    if dashes > 0 {
+        let base = &term[dashes..];
+        if base.is_empty() {
             return Some(0);
         }
-        return match term_score(entry, lower_text, excluded, fuzzy) {
-            Some(_) => None,
-            None => Some(0),
+        let matched = term_score(entry, lower_text, base, fuzzy).is_some();
+        return if matched == (dashes % 2 == 0) {
+            Some(0)
+        } else {
+            None
         };
     }
     if term == "#pin" || term == "#pinned" || term == "pinned" {
