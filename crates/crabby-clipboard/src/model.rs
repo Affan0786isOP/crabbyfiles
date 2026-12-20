@@ -576,8 +576,30 @@ fn has_secret_marker(text: &str) -> bool {
         "cvc",
         "sessid",
         "session",
+        "psk",
     ];
     contains_any_ci(text, MARKERS)
+}
+
+/// Separator-split spellings (`p_a_s_s_w_o_r_d`,
+/// `p.a.s.s.w.o.r.d`) contain no contiguous marker;
+/// check the alphanumeric squash (bounded, stack buffer).
+fn squashed_has_secret_marker(key: &str) -> bool {
+    if !key.contains(['_', '-', '.']) {
+        return false;
+    }
+    let mut buf = [0u8; 40];
+    let mut len = 0usize;
+    for b in key.bytes() {
+        if b.is_ascii_alphanumeric() {
+            if len >= buf.len() {
+                return false;
+            }
+            buf[len] = b.to_ascii_lowercase();
+            len += 1;
+        }
+    }
+    has_secret_marker(std::str::from_utf8(&buf[..len]).unwrap_or(""))
 }
 
 pub(crate) fn secret_key_strength(key: &str) -> Option<SecretKeyStrength> {
@@ -599,7 +621,7 @@ pub(crate) fn secret_key_strength(key: &str) -> Option<SecretKeyStrength> {
         .bytes()
         .any(|b| matches!(b, b'0' | b'1' | b'3' | b'4' | b'5' | b'7' | b'@' | b'$'))
     {
-        if !has_secret_marker(key) {
+        if !has_secret_marker(key) && !squashed_has_secret_marker(key) {
             return None;
         }
         return secret_key_strength_parts(secret_key_parts(key));
@@ -609,11 +631,16 @@ pub(crate) fn secret_key_strength(key: &str) -> Option<SecretKeyStrength> {
         .iter()
         .enumerate()
         .map(|(idx, &c)| {
+            // Flanked by alphanumerics (or another leet
+            // symbol): multi-symbol spellings (`p@55w0rd`,
+            // `pa$$word`, `p455w0rd`) fold whole, while a
+            // trailing digit (`auth0`) still does not.
             let flanked = idx > 0
-                && key_chars[idx - 1].is_ascii_alphabetic()
+                && (key_chars[idx - 1].is_ascii_alphanumeric()
+                    || matches!(key_chars[idx - 1], '@' | '$'))
                 && key_chars
                     .get(idx + 1)
-                    .is_some_and(|n| n.is_ascii_alphabetic());
+                    .is_some_and(|n| n.is_ascii_alphanumeric() || matches!(n, '@' | '$'));
             if flanked {
                 match c {
                     '0' => 'o',
@@ -629,7 +656,7 @@ pub(crate) fn secret_key_strength(key: &str) -> Option<SecretKeyStrength> {
             }
         })
         .collect();
-    if !has_secret_marker(&folded) {
+    if !has_secret_marker(&folded) && !squashed_has_secret_marker(&folded) {
         return None;
     }
     secret_key_strength_parts(secret_key_parts(&folded))
@@ -690,6 +717,22 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
             | "consumerkey"
             | "clientkey"
             | "authkey"
+            | "appkey"
+            | "networkkey"
+            | "wpakey"
+            | "wepkey"
+            | "hmackey"
+            | "wifikey"
+            // Separator-split spellings squash to the
+            // bare secret word (`p_a_s_s_w_o_r_d`).
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "secret"
+            | "token"
+            | "credential"
+            | "credentials"
+            | "psk"
             | "clientsecret"
             | "appsecret"
             | "apisecret"
@@ -708,6 +751,7 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
                 | "credential"
                 | "credentials"
                 | "authorization"
+                | "psk"
         )
     }) {
         return Some(SecretKeyStrength::Strong);
@@ -736,6 +780,12 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
                     | "refresh"
                     | "host"
                     | "public"
+                    | "app"
+                    | "network"
+                    | "wpa"
+                    | "wep"
+                    | "hmac"
+                    | "wifi"
             )
     }) {
         // A public key is not a secret.
@@ -799,7 +849,8 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
             matches!(
                 prefix,
                 "ssh" | "db" | "user" | "admin" | "root" | "login" | "ftp" | "smtp" | "mail"
-                    | "http" | "proxy" | "sys" | "system" | "app" | "web" | "api"
+                    | "http" | "proxy" | "sys" | "system" | "app" | "web" | "api" | "store"
+                    | "key" | "keystore" | "truststore"
             )
         })
     {
@@ -838,14 +889,57 @@ fn is_placeholder_value(value: &str) -> bool {
                 | "your-password"
                 | "your_password"
         )
-        || v.starts_with("${")
-        || v.starts_with("$(")
-        || v.starts_with("{{")
+        // A placeholder must be the whole value: a
+        // reference prefix with secret material glued on
+        // (`${HUNTER}2secret`, `{{hunter2secret}}`) is a
+        // value, not a reference.
+        || placeholder_reference(v)
         || v.starts_with("{\"")
         || v.starts_with("{'")
         || v == "{}"
         || v == "[]"
         || v.chars().all(|c| c == '*')
+}
+
+fn placeholder_reference(v: &str) -> bool {
+    let ident = |s: &str| {
+        !s.is_empty()
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !s.chars().next().is_some_and(|c| c.is_ascii_digit())
+    };
+    // Suffix after the reference must be empty or a
+    // comment/separator, never glued secret material.
+    let suffix_ok = |rest: &str| {
+        let rest = rest.trim();
+        rest.is_empty() || rest.starts_with(['#', ';', ','])
+    };
+    if let Some(rest) = v.strip_prefix("${") {
+        if let Some(close) = rest.find('}') {
+            let inner = &rest[..close];
+            // `${DB_PASSWORD}`, `${vault:token}`.
+            return !inner.is_empty()
+                && inner.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-' | '/')
+                })
+                && suffix_ok(&rest[close + 1..]);
+        }
+    }
+    if let Some(rest) = v.strip_prefix("$(") {
+        if let Some(close) = rest.rfind(')') {
+            // Command substitution reference:
+            // `$(cat /run/secrets/key)`.
+            return close > 0 && suffix_ok(&rest[close + 1..]);
+        }
+    }
+    if let Some(rest) = v.strip_prefix("{{") {
+        if let Some(close) = rest.find("}}") {
+            let inner = rest[..close].trim();
+            return ident(inner)
+                && (inner.contains('_') || inner.chars().all(|c| !c.is_ascii_lowercase()))
+                && suffix_ok(&rest[close + 2..]);
+        }
+    }
+    false
 }
 
 /// Does the text right after a secret-naming identifier
@@ -867,15 +961,24 @@ fn assignment_value_counts(
         Some(tail) => tail.trim_start_matches([' ', '\t']),
         None => rest,
     };
+    // `==`/`===` comparisons and R-style `<-` also carry
+    // the literal secret (`password == "hunter2"`).
+    let comparison = rest.starts_with("==");
     let Some(value) = rest
         .strip_prefix(":=")
         .or_else(|| rest.strip_prefix("=>"))
         .or_else(|| rest.strip_prefix("->"))
+        .or_else(|| rest.strip_prefix("<-"))
+        .or_else(|| rest.strip_prefix("==="))
+        .or_else(|| rest.strip_prefix("=="))
         .or_else(|| rest.strip_prefix('='))
         .or_else(|| rest.strip_prefix(':'))
     else {
         return false;
     };
+    let quoted_value = value
+        .trim_start_matches([' ', '\t'])
+        .starts_with(['"', '\'', '`']);
     let value = value.trim_start_matches([' ', '\t']);
     // The value on this line, unquoted.
     let line = value.lines().next().unwrap_or("");
@@ -891,6 +994,19 @@ fn assignment_value_counts(
     if token.is_empty() || is_placeholder_value(token) {
         return false;
     }
+    // A comparison against a bare prose word
+    // (`password == required`) is a check, not a leak;
+    // a quoted or credential-shaped comparand is.
+    if comparison
+        && !quoted_value
+        && token.len() < 12
+        && !token.bytes().any(|b| b.is_ascii_digit())
+        && !token.bytes().any(|b| !b.is_ascii_alphanumeric())
+        && !(token.bytes().any(|b| b.is_ascii_lowercase())
+            && token.bytes().any(|b| b.is_ascii_uppercase()))
+    {
+        return false;
+    }
     // A GraphQL variable type annotation
     // (`$credential_value: String`) names a type, not
     // a value.
@@ -902,11 +1018,17 @@ fn assignment_value_counts(
     }
     match strength {
         SecretKeyStrength::Strong => {
+            // Placeholder/schema forms were refused
+            // above; a remaining `$`/`{`/`[`-led token
+            // (`${HUNTER}2secret`, `{{hunter2secret}}`)
+            // carries real material.
             let shaped = token.chars().next().is_some_and(|c| {
                 c.is_alphanumeric()
-                    || matches!(c, '<' | '*' | '_' | '-' | '|' | '>' | '&' | '!' | '[' | '{')
-            }) && !token.starts_with('{')
-                && !token.starts_with('[');
+                    || matches!(
+                        c,
+                        '<' | '*' | '_' | '-' | '|' | '>' | '&' | '!' | '[' | '{' | '$'
+                    )
+            });
             if !spaced_label {
                 return shaped;
             }
@@ -977,7 +1099,18 @@ fn has_secret_key_assignment(text: &str) -> bool {
         let mut cursor = i;
         loop {
             while cursor < bytes.len()
-                && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'_' | b'-'))
+                && (bytes[cursor].is_ascii_alphanumeric()
+                    || matches!(bytes[cursor], b'_' | b'-')
+                    // Separator/leet spellings stay one
+                    // label: `p.a.s.s.w.o.r.d`, `p@55w0rd`,
+                    // `pa$$word` (only when flanked).
+                    || (matches!(bytes[cursor], b'.' | b'@' | b'$')
+                        && cursor > start
+                        && bytes
+                            .get(cursor + 1)
+                            .is_some_and(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'@' | b'$')
+                            })))
             {
                 cursor += 1;
             }
@@ -1083,20 +1216,27 @@ fn has_secret_name_value_pair(text: &str) -> bool {
             i += 1;
         }
         let ident = &lower[start..i];
-        if !matches!(ident, "name" | "key" | "id") {
+        // Both orders occur: `key="password" value="..."`
+        // and `value="..." key="password"` (likewise
+        // meta content/name, JSON/YAML value/name). The
+        // carrier pair must be neighbours in one window
+        // with no tag end, blank line, or intervening
+        // carrier of the same kind.
+        let named_first = matches!(ident, "name" | "key" | "id");
+        if !named_first && !matches!(ident, "value" | "content") {
             continue;
         }
-        let Some((named, after_named)) = parse_assignment(start) else {
+        let Some((first, after_first)) = parse_assignment(start) else {
             continue;
         };
-        if secret_key_strength(&named).is_none() {
+        if named_first && secret_key_strength(&first).is_none() {
             continue;
         }
-        // Search the following window for the value
-        // carrier, stopping at a tag end, a blank line,
-        // or the next name/key/id carrier.
-        let window_end = (after_named + 512).min(lower.len());
-        let window = &lower[after_named..window_end];
+        if !named_first && (first.is_empty() || is_placeholder_value(&first)) {
+            continue;
+        }
+        let window_end = (after_first + 512).min(lower.len());
+        let window = &lower[after_first..window_end];
         let mut search = 0;
         while search < window.len() {
             let Some(rel) = window[search..].find(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -1115,16 +1255,30 @@ fn has_secret_name_value_pair(text: &str) -> bool {
                 end += 1;
             }
             let word = &window[at..end];
-            if matches!(word, "name" | "key" | "id") {
-                break;
-            }
-            if matches!(word, "value" | "content") {
-                if let Some((carried, _)) = parse_assignment(after_named + at) {
-                    if !carried.is_empty() && !is_placeholder_value(&carried) {
-                        return true;
-                    }
+            if named_first {
+                if matches!(word, "name" | "key" | "id") {
+                    break;
                 }
-                break;
+                if matches!(word, "value" | "content") {
+                    if let Some((carried, _)) = parse_assignment(after_first + at) {
+                        if !carried.is_empty() && !is_placeholder_value(&carried) {
+                            return true;
+                        }
+                    }
+                    break;
+                }
+            } else {
+                if matches!(word, "value" | "content") {
+                    break;
+                }
+                if matches!(word, "name" | "key" | "id") {
+                    if let Some((named, _)) = parse_assignment(after_first + at) {
+                        if secret_key_strength(&named).is_some() {
+                            return true;
+                        }
+                    }
+                    break;
+                }
             }
             search = end;
         }
@@ -1144,8 +1298,22 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
     if !contains_any_ci(
         text,
         &[
-            "sshpass", "mysql", "mariadb", "docker", "curl", "wget", "password", "mnemonic",
-            "seed", "recovery", "passcode", "code", "wifi", "machine",
+            "sshpass",
+            "mysql",
+            "mariadb",
+            "docker",
+            "curl",
+            "wget",
+            "password",
+            "mnemonic",
+            "storepass",
+            "keypass",
+            "seed",
+            "recovery",
+            "passcode",
+            "code",
+            "wifi",
+            "machine",
         ],
     ) {
         return false;
@@ -1333,6 +1501,24 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
         // Generic `--password=…` / `--http-password …`
         // long flags (any tool), excluding the stdin/file
         // forms that carry no secret themselves.
+        // Java keytool/keystore flags: `-storepass X`,
+        // `-keypass X`, `-truststorepass X` (or `=X`).
+        if matches!(
+            tok,
+            "-storepass" | "-keypass" | "-truststorepass" | "--storepass" | "--keypass"
+        ) && tokens.get(i + 1).is_some_and(|v| real_value(v))
+        {
+            return true;
+        }
+        if let Some((flag, value)) = tok.split_once('=') {
+            if matches!(
+                flag,
+                "-storepass" | "-keypass" | "-truststorepass" | "--storepass" | "--keypass"
+            ) && real_value(value)
+            {
+                return true;
+            }
+        }
         if tok.starts_with("--") && tok.contains("password") {
             if let Some((flag, value)) = tok.split_once('=') {
                 if !flag.ends_with("-stdin") && !flag.ends_with("-file") && real_value(value) {
@@ -1497,7 +1683,13 @@ fn has_password_form_field(text: &str) -> bool {
 fn normalize_for_detection(text: &str) -> std::borrow::Cow<'_, str> {
     // Fast path: plain ASCII without escape introducers
     // needs no work (the common clipboard case).
-    if text.is_ascii() && !text.contains(['&', '\\', '%']) {
+    if text.is_ascii()
+        && !text.contains(['&', '\\', '%'])
+        // Quoted-string concatenation can split a key
+        // (`"pass" + "word" = ...`); that needs the
+        // joining pass below.
+        && !(text.contains('+') && text.contains(['"', '\'']))
+    {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
@@ -1521,6 +1713,49 @@ fn normalize_for_detection(text: &str) -> std::borrow::Cow<'_, str> {
                     if let Some(decoded) = char::from_u32(value) {
                         out.push(decoded);
                         i += 6;
+                        continue;
+                    }
+                }
+            }
+        }
+        // \xHH (C/Python/YAML), \UXXXXXXXX (Python) and
+        // \u{...} (Rust) escapes naming key letters.
+        if c == '\\' && matches!(chars.get(i + 1), Some('x' | 'X')) {
+            let hex: String = chars[i + 2..].iter().take(2).collect();
+            if hex.len() == 2 {
+                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                    if byte.is_ascii() && !byte.is_ascii_control() {
+                        out.push(byte as char);
+                        i += 4;
+                        continue;
+                    }
+                }
+            }
+        }
+        if c == '\\' && chars.get(i + 1) == Some(&'U') {
+            let hex: String = chars[i + 2..].iter().take(8).collect();
+            if hex.len() == 8 {
+                if let Ok(value) = u32::from_str_radix(&hex, 16) {
+                    if let Some(decoded) = char::from_u32(value) {
+                        out.push(decoded);
+                        i += 10;
+                        continue;
+                    }
+                }
+            }
+        }
+        if c == '\\' && chars.get(i + 1) == Some(&'u') && chars.get(i + 2) == Some(&'{') {
+            let hex: String = chars[i + 3..]
+                .iter()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .take(6)
+                .collect();
+            let close = i + 3 + hex.len();
+            if !hex.is_empty() && chars.get(close) == Some(&'}') {
+                if let Ok(value) = u32::from_str_radix(&hex, 16) {
+                    if let Some(decoded) = char::from_u32(value) {
+                        out.push(decoded);
+                        i = close + 1;
                         continue;
                     }
                 }
@@ -1575,7 +1810,41 @@ fn normalize_for_detection(text: &str) -> std::borrow::Cow<'_, str> {
         }
         i += 1;
     }
-    std::borrow::Cow::Owned(out)
+    std::borrow::Cow::Owned(join_quoted_concat(out))
+}
+
+/// Collapse `"pass" + "word"` / `'pass'+'word'` joins so a
+/// key split across string literals reads whole. Only the
+/// quote-plus-quote seam is removed; other text is intact.
+fn join_quoted_concat(text: String) -> String {
+    if !text.contains('+') {
+        return text;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if matches!(chars[i], '"' | '\'') {
+            let quote = chars[i];
+            let mut j = i + 1;
+            while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '+' {
+                let mut k = j + 1;
+                while k < chars.len() && matches!(chars[k], ' ' | '\t') {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k] == quote {
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn homoglyph_fold(c: char) -> char {

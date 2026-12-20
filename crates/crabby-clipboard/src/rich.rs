@@ -208,7 +208,15 @@ fn url_is_safe(url: &str) -> bool {
         .chars()
         .filter(|c| !c.is_control() && *c != ' ')
         .collect();
-    if compact.is_empty() || compact.starts_with("//") || compact.starts_with("\\\\") {
+    // Protocol-relative in any slash/backslash spelling:
+    // browsers treat `/\host`, `\/host` and `\\host`
+    // exactly like `//host`.
+    let mut lead = compact.chars();
+    let protocol_relative = matches!(
+        (lead.next(), lead.next()),
+        (Some('/' | '\\'), Some('/' | '\\'))
+    );
+    if compact.is_empty() || protocol_relative {
         return false;
     }
     // A scheme is present when a ':' precedes any '/', '?', '#'.
@@ -400,12 +408,14 @@ pub fn sanitize_html(input: &str) -> Result<String, String> {
         let self_closing = attr_body.trim_end().ends_with('/');
 
         if DROP_CONTENT_TAGS.contains(&name.as_str()) {
-            if !closing && !self_closing {
-                // Skip to the matching close tag (first one:
-                // nested same-name opens inside script/style
-                // are not real nesting to a browser either).
-                let close = format!("</{name}");
-                match find_ascii_ci(&input[i..], &close) {
+            if !closing {
+                // A self-closing marker does not close a
+                // non-void HTML element: `<script/>alert`
+                // is script body to a browser, so drop to
+                // the matching close tag regardless. The
+                // close name must be followed by a tag
+                // delimiter (`</scriptx>` closes nothing).
+                match find_close_tag(&input[i..], &name) {
                     Some(end) => {
                         i += end;
                         i = match input[i..].find('>') {
@@ -512,6 +522,21 @@ fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
         .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
+/// Find `</name` where the name is followed by a tag
+/// delimiter (whitespace, `/`, `>` or end of input).
+fn find_close_tag(haystack: &str, name: &str) -> Option<usize> {
+    let close = format!("</{name}");
+    let mut offset = 0;
+    loop {
+        let at = offset + find_ascii_ci(&haystack[offset..], &close)?;
+        match haystack.as_bytes().get(at + close.len()) {
+            None => return Some(at),
+            Some(b) if b.is_ascii_whitespace() || matches!(b, b'/' | b'>') => return Some(at),
+            Some(_) => offset = at + close.len(),
+        }
+    }
+}
+
 /// Links (`href` targets) in an HTML payload, in document
 /// order, deduplicated, scheme-checked exactly as the
 /// sanitizer checks them — a `javascript:` href is not a link
@@ -557,7 +582,7 @@ const RTF_SKIP_DESTINATIONS: &[&str] = &[
     "field", "fldinst", "datafield", "generator", "themedata", "colorschememapping",
     "latentstyles", "listtable", "listoverridetable", "rsidtbl", "mmathPr", "wgrffmtfilter",
     "datastore", "xmlnstbl", "filetbl", "revtbl", "bkmkstart", "bkmkend", "nonshppict", "shpinst",
-    "shprslt", "do", "background", "keycode", "password", "protusertbl",
+    "shprslt", "do", "background", "keycode", "password", "protusertbl", "shppict", "pgptbl",
 ];
 
 /// Windows-1252 mapping for the 0x80..=0x9F range (RTF `\'hh`
@@ -622,7 +647,10 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
     // (first token in a group may be \* or a destination).
     let mut group_fresh = false;
     let mut i = 0;
-    let skipping = |stack: &[bool]| stack.iter().any(|s| *s);
+    // Count of skipped groups on the stack: rescanning
+    // the stack per character is O(depth x input) on
+    // deeply nested hostile RTF.
+    let mut skip_depth = 0usize;
     while i < bytes.len() {
         // Hostile shapes (a backslash before a multibyte
         // character, an over-long \bin skip) can land the
@@ -664,7 +692,9 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
                 i += 1;
             }
             b'}' => {
-                skip_stack.pop();
+                if skip_stack.pop() == Some(true) {
+                    skip_depth = skip_depth.saturating_sub(1);
+                }
                 if uc_stack.len() > 1 {
                     uc_stack.pop();
                 }
@@ -681,7 +711,7 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
                     // \'hh hex byte.
                     let hex = input.get(i + 1..i + 3).unwrap_or("");
                     if hex.len() == 2 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        if !skipping(&skip_stack) {
+                        if skip_depth == 0 {
                             let byte = u8::from_str_radix(hex, 16).unwrap_or(b'?');
                             out.push(cp1252_char(byte));
                         }
@@ -693,7 +723,7 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
                     continue;
                 }
                 if matches!(c, '{' | '}' | '\\') {
-                    if !skipping(&skip_stack) {
+                    if skip_depth == 0 {
                         out.push(c);
                     }
                     i += 1;
@@ -708,9 +738,12 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
                         // simple, safe choice is to skip the
                         // group ({\*\bkmkstart ...} etc.).
                         if let Some(top) = skip_stack.last_mut() {
-                            *top = true;
+                            if !*top {
+                                *top = true;
+                                skip_depth += 1;
+                            }
                         }
-                    } else if !skipping(&skip_stack) {
+                    } else if skip_depth == 0 {
                         match c {
                             '~' => out.push('\u{00a0}'),
                             '-' => out.push('\u{00ad}'),
@@ -739,8 +772,25 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
+                // Saturating parse: an overflowing count
+                // (`\bin99999999999999999999`) must clamp,
+                // not parse-fail to 0 and emit the binary
+                // payload as text.
                 let number: Option<i64> = if i > num_start {
-                    input[num_start..i].parse().ok()
+                    let raw = &input[num_start..i];
+                    let (sign, digits) = match raw.strip_prefix('-') {
+                        Some(d) => (-1i64, d),
+                        None => (1i64, raw),
+                    };
+                    if digits.is_empty() {
+                        None
+                    } else {
+                        let mut value: i64 = 0;
+                        for b in digits.bytes() {
+                            value = value.saturating_mul(10).saturating_add(i64::from(b - b'0'));
+                        }
+                        Some(value.saturating_mul(sign))
+                    }
                 } else {
                     None
                 };
@@ -749,7 +799,10 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
                 }
                 if group_fresh && RTF_SKIP_DESTINATIONS.contains(&word) {
                     if let Some(top) = skip_stack.last_mut() {
-                        *top = true;
+                        if !*top {
+                            *top = true;
+                            skip_depth += 1;
+                        }
                     }
                 }
                 group_fresh = false;
@@ -767,7 +820,7 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
                     }
                     continue;
                 }
-                if skipping(&skip_stack) {
+                if skip_depth > 0 {
                     continue;
                 }
                 match word {
@@ -829,7 +882,7 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
             }
             _ => {
                 let len = input[i..].chars().next().map_or(1, char::len_utf8);
-                if !skipping(&skip_stack) {
+                if skip_depth == 0 {
                     out.push_str(&input[i..i + len]);
                 }
                 group_fresh = false;

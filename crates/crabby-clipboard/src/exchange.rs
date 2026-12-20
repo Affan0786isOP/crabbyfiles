@@ -213,14 +213,21 @@ fn export_csv(entries: &[&crate::model::Entry]) -> String {
 /// Prefix a leading `'` when a spreadsheet would treat the
 /// cell as a formula (or when it already looks like a
 /// guarded formula, so unguarding on import stays exact).
+/// Would a spreadsheet evaluate this cell? Padding a
+/// spreadsheet strips (space/tab/CR/VT/FF/BOM) before the
+/// formula sigil does not make it text (` =cmd`,
+/// `\u{feff}=cmd` still evaluate in some importers).
+fn formula_dangerous(text: &str) -> bool {
+    text.trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}', '\u{feff}'])
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'))
+}
+
 fn formula_guard(text: &str) -> String {
-    let dangerous = |c: char| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r');
-    let mut chars = text.chars();
-    let needs = match chars.next() {
-        Some(c) if dangerous(c) => true,
-        Some('\'') => chars.next().map(dangerous).unwrap_or(false),
-        _ => false,
-    };
+    // Also guard an already-guarded cell so unguarding on
+    // import stays exact.
+    let needs = formula_dangerous(text) || text.strip_prefix('\'').is_some_and(formula_dangerous);
     if needs {
         format!("'{text}")
     } else {
@@ -230,17 +237,15 @@ fn formula_guard(text: &str) -> String {
 
 fn formula_unguard(text: &str) -> &str {
     // Inverse of `formula_guard`: strip one leading `'`
-    // when what follows is formula-dangerous, or is itself
-    // a guarded formula (`''=...` was an original `'=...`).
-    let dangerous = |c: char| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r');
-    let mut chars = text.chars();
-    if chars.next() != Some('\'') {
+    // when what follows is formula-dangerous (padding
+    // included), or is itself a guarded formula.
+    let Some(rest) = text.strip_prefix('\'') else {
         return text;
-    }
-    match chars.next() {
-        Some(c) if dangerous(c) => &text[1..],
-        Some('\'') if chars.next().map(dangerous).unwrap_or(false) => &text[1..],
-        _ => text,
+    };
+    if formula_dangerous(rest) || rest.strip_prefix('\'').is_some_and(formula_dangerous) {
+        rest
+    } else {
+        text
     }
 }
 
@@ -319,7 +324,7 @@ pub fn import_into(
     // commas must not allocate millions of candidates
     // before the cap is applied.
     let (mut candidates, counted_truncated) = match format {
-        ExportFormat::Json => (parse_json_candidates(text)?, 0),
+        ExportFormat::Json => parse_json_candidates(text)?,
         ExportFormat::Csv => parse_csv_candidates(text),
         ExportFormat::Text => parse_text_candidates(text),
     };
@@ -878,7 +883,7 @@ pub(crate) fn json_string_array(text: &str) -> Result<Vec<String>, String> {
     }
 }
 
-fn parse_json_candidates(text: &str) -> Result<Vec<Candidate>, String> {
+fn parse_json_candidates(text: &str) -> Result<(Vec<Candidate>, usize), String> {
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
         pos: 0,
@@ -898,7 +903,16 @@ fn parse_json_candidates(text: &str) -> Result<Vec<Candidate>, String> {
         _ => return Err("JSON import must be an array or an export object".into()),
     };
     let mut candidates = Vec::new();
+    let mut truncated = 0usize;
     for item in items {
+        if candidates.len() >= MAX_IMPORT_ENTRIES {
+            // Count the excess exactly without cloning
+            // candidate text past the cap (the report
+            // previously claimed a single truncated entry
+            // however many were dropped).
+            truncated += 1;
+            continue;
+        }
         match item {
             Json::Str(text) => candidates.push(Candidate {
                 text: text.clone(),
@@ -946,13 +960,8 @@ fn parse_json_candidates(text: &str) -> Result<Vec<Candidate>, String> {
                 source: Source::Manual,
             }),
         }
-        if candidates.len() > MAX_IMPORT_ENTRIES {
-            // Keep one past the cap so the caller can report
-            // truncation; the rest need not materialise.
-            break;
-        }
     }
-    Ok(candidates)
+    Ok((candidates, truncated))
 }
 
 #[cfg(test)]
