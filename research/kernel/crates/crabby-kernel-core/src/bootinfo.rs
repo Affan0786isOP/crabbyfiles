@@ -203,10 +203,18 @@ impl BootInfo {
         }
         // Runtime Services is a firmware table in high memory,
         // never in the low 1 MiB; and neither pointer may wrap.
+        // The table is a 24-byte header plus fourteen function
+        // pointers (136 bytes); the tail pointers
+        // (ResetSystem, QueryVariableInfo) are as much part of
+        // it as the head.
+        const RUNTIME_SERVICES_BYTES: u64 = 136;
         if (self.runtime_services_addr != 0 && self.runtime_services_addr < 0x10_0000)
             || (self.rsdp_addr != 0 && self.rsdp_addr.checked_add(36).is_none())
             || (self.runtime_services_addr != 0
-                && self.runtime_services_addr.checked_add(64).is_none())
+                && self
+                    .runtime_services_addr
+                    .checked_add(RUNTIME_SERVICES_BYTES)
+                    .is_none())
         {
             return Err(BootInfoError::BadPointer);
         }
@@ -214,7 +222,7 @@ impl BootInfo {
         // a framebuffer that aliases the memory map (or the
         // RSDP/runtime table) would corrupt what the kernel is
         // about to walk. Sizes: RSDP is 20/36 bytes, the runtime
-        // table header is well over 64.
+        // services table is 136 bytes (see above).
         let mut ranges = [(0u64, 0u64); 4];
         let mut n = 0;
         if self.framebuffer_present != 0 {
@@ -234,7 +242,10 @@ impl BootInfo {
             n += 1;
         }
         if self.runtime_services_addr != 0 {
-            ranges[n] = (self.runtime_services_addr, self.runtime_services_addr + 64);
+            ranges[n] = (
+                self.runtime_services_addr,
+                self.runtime_services_addr + RUNTIME_SERVICES_BYTES,
+            );
             n += 1;
         }
         for i in 0..n {
@@ -521,5 +532,63 @@ mod proof9_tests {
         b.memory_map_size = 41 * 16;
         assert!(b.validate().is_err());
         assert_eq!(with_fb().validate(), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    fn valid() -> BootInfo {
+        let mut b = BootInfo::new();
+        b.memory_map_addr = 0x10_0000;
+        b.memory_map_size = 40 * 16;
+        b.memory_descriptor_size = 40;
+        b.memory_descriptor_version = 1;
+        b
+    }
+    #[test]
+    fn proof14_runtime_services_full_table_must_not_overlap() {
+        // EFI_RUNTIME_SERVICES is a 24-byte header plus fourteen
+        // function pointers: 136 bytes, not 64. A framebuffer or
+        // memory map aliasing its tail (ResetSystem /
+        // QueryVariableInfo pointers) corrupts the table the
+        // kernel later calls through.
+        let mut b = valid();
+        b.runtime_services_addr = 0x7F00_0000;
+        b.framebuffer_present = 1;
+        b.framebuffer = FramebufferInfo {
+            base: 0x7F00_0000 + 64,
+            size_bytes: 4096,
+            width: 1,
+            height: 1,
+            stride_pixels: 1,
+            pixel_format: 1,
+        };
+        assert_eq!(
+            b.validate(),
+            Err(BootInfoError::BadPointer),
+            "fb over runtime tail"
+        );
+        let mut b = valid();
+        b.runtime_services_addr = 0x7F00_0000;
+        b.memory_map_addr = 0x7F00_0000 + 64;
+        assert_eq!(
+            b.validate(),
+            Err(BootInfoError::BadPointer),
+            "map over runtime tail"
+        );
+        // A runtime table whose tail wraps past 2^64.
+        let mut b = valid();
+        b.runtime_services_addr = u64::MAX - 127;
+        assert_eq!(
+            b.validate(),
+            Err(BootInfoError::BadPointer),
+            "runtime tail wraps"
+        );
+        // Clear of the full table still validates.
+        let mut b = valid();
+        b.runtime_services_addr = 0x7F00_0000;
+        b.memory_map_addr = 0x7F00_0000 + 136;
+        assert_eq!(b.validate(), Ok(()));
     }
 }
