@@ -37,7 +37,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::dst::effective_offset;
+use crate::dst::{effective_offset, next_transition};
 use crate::model::WorldCity;
 use crate::planner::{CivilDate, MonthEndPolicy};
 use crate::time::{
@@ -165,12 +165,12 @@ pub fn meeting_pain(local_start_min: u32, duration_min: u32) -> u32 {
 /// want the earliest of a plateau); ranking is stable.
 ///
 /// A slot is feasible only if its *entire* duration sits in
-/// every participant's window on a work day, evaluated with
-/// the DST offset in force at the slot start. (A slot spanning
-/// a DST transition instant itself is judged by its start
-/// offset; transitions happen at 01:00–03:00 local, outside
-/// any sane working window, so this cannot flip feasibility
-/// for realistic windows.)
+/// every participant's window on a work day, judged on the
+/// actual wall clock: a slot spanning a DST transition is
+/// checked segment by segment (proof round 3: judging by the
+/// start offset reported a spring-forward slot ending at a
+/// nonexistent 02:30 and passed night-shift windows it
+/// overran), and `end_min` is the wall-clock end minute.
 pub fn plan_meetings(
     participants: &[Participant],
     from_unix: i64,
@@ -240,10 +240,47 @@ fn evaluate_slot(
             return None;
         }
         let start_min = local.hour * 60 + local.minute;
-        let end_min = start_min + duration_min;
-        if start_min < p.work_start_min || end_min > p.work_end_min {
+        if start_min < p.work_start_min {
             return None;
         }
+        // Wall-clock end, segment by segment across any DST
+        // transition inside the slot. Minutes are relative
+        // to the local start day, so an end after local
+        // midnight reads past 1440 and fails any same-day
+        // window. Each segment must lie inside the window:
+        // fall-back repeats an hour (both passes count),
+        // spring-forward skips one (the end reads later).
+        let end_unix = start_unix + duration_min as i64 * 60;
+        let start_day = (start_unix + offset as i64 * 60).div_euclid(86_400);
+        let wall_min = |unix: i64| -> i64 {
+            let (off, _) = effective_offset(p.city, unix);
+            let local_secs = unix + off as i64 * 60;
+            (local_secs.div_euclid(86_400) - start_day) * 1440 + local_secs.rem_euclid(86_400) / 60
+        };
+        let mut segment_start = start_min as i64;
+        let mut cursor = start_unix;
+        let end_min = loop {
+            match next_transition(p.city, cursor) {
+                Some((t, _)) if t > cursor && t < end_unix => {
+                    // Segment ends at the transition instant;
+                    // its wall end is the minute the clock
+                    // jumps from.
+                    if wall_min(t - 60) + 1 > p.work_end_min as i64 {
+                        return None;
+                    }
+                    segment_start = wall_min(t);
+                    if segment_start < p.work_start_min as i64 {
+                        return None;
+                    }
+                    cursor = t;
+                }
+                _ => break wall_min(end_unix),
+            }
+        };
+        if end_min > p.work_end_min as i64 || end_min < segment_start {
+            return None;
+        }
+        let end_min = end_min as u32;
         let pain = meeting_pain(start_min, duration_min);
         total_pain = total_pain.saturating_add(pain);
         max_pain = max_pain.max(pain);
@@ -275,8 +312,13 @@ fn evaluate_slot(
 /// permanently stuck with the 07:00 slot. `None` for no slots
 /// or a history length that does not match the slots.
 pub fn fairest_slot<'a>(slots: &'a [MeetingSlot], history_pain: &[u32]) -> Option<&'a MeetingSlot> {
-    let first = slots.first()?;
-    if history_pain.len() != first.locals.len() {
+    // Every slot must carry one local per history entry;
+    // checking only the first let zip silently drop a later
+    // slot's missing/extra participant (proof round 3).
+    if slots
+        .iter()
+        .any(|slot| slot.locals.len() != history_pain.len())
+    {
         return None;
     }
     slots.iter().min_by_key(|slot| {
@@ -361,19 +403,38 @@ pub struct AdherenceSummary {
     pub last_date: Option<CivilDate>,
 }
 
-pub fn summarize_adherence(logs: &[DayLog], today: CivilDate) -> Result<AdherenceSummary, String> {
-    if logs.len() > MAX_DAY_LOGS {
-        return Err(format!("at most {MAX_DAY_LOGS} day logs"));
+/// Shared hostile-input gate for the adherence entry
+/// points: a hand-built invalid date must be refused, not
+/// merged into the epoch via `CivilDate::to_days`' fallback,
+/// and minutes are capped so duplicate-date merging cannot
+/// overflow (proof round 3: `rolling_met_rate` had neither
+/// the cap nor the date check its sibling had).
+fn validate_day_logs(logs: &[DayLog], today: CivilDate) -> Result<(), String> {
+    if !today.is_valid() {
+        return Err("today is not a valid date".into());
     }
-    // Merge duplicate dates; BTreeMap keeps day order.
-    let mut by_day: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
     for log in logs {
+        if !log.date.is_valid() {
+            return Err("day log date is not a valid date".into());
+        }
         if log.planned_min < 0 || log.done_min < 0 {
             return Err(format!("negative minutes on {}", log.date.iso()));
         }
         if log.planned_min > 100_000 || log.done_min > 100_000 {
             return Err(format!("implausible minutes on {}", log.date.iso()));
         }
+    }
+    Ok(())
+}
+
+pub fn summarize_adherence(logs: &[DayLog], today: CivilDate) -> Result<AdherenceSummary, String> {
+    if logs.len() > MAX_DAY_LOGS {
+        return Err(format!("at most {MAX_DAY_LOGS} day logs"));
+    }
+    validate_day_logs(logs, today)?;
+    // Merge duplicate dates; BTreeMap keeps day order.
+    let mut by_day: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+    for log in logs {
         let entry = by_day.entry(log.date.to_days()).or_insert((0, 0));
         entry.0 += log.planned_min;
         entry.1 += log.done_min;
@@ -523,12 +584,10 @@ pub fn rolling_met_rate(
     if logs.len() > MAX_DAY_LOGS {
         return Err(format!("at most {MAX_DAY_LOGS} day logs"));
     }
+    validate_day_logs(logs, today)?;
     let start = today.to_days() - window_days as i64 + 1;
     let mut by_day: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
     for log in logs {
-        if log.planned_min < 0 || log.done_min < 0 {
-            return Err(format!("negative minutes on {}", log.date.iso()));
-        }
         let days = log.date.to_days();
         if days < start || days > today.to_days() {
             continue;

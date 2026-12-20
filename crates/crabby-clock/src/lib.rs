@@ -263,6 +263,7 @@ pub mod model;
 pub mod persist;
 pub mod planner;
 pub mod proof2;
+pub mod proof3;
 pub mod solar;
 pub mod strings;
 pub use crabby_suite_ui::png;

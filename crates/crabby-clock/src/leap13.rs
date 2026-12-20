@@ -873,8 +873,11 @@ pub struct SimReport {
     pub total_lateness_secs: i64,
     /// Seconds with at least one alarm ringing.
     pub speaker_busy_secs: i64,
-    /// True when the timeline hit [`MAX_SIM_EVENTS`] and was
-    /// truncated (totals still cover the whole run).
+    /// True when the timeline hit [`MAX_SIM_EVENTS`] or the
+    /// processed-event cap and was truncated. Totals then
+    /// cover only the processed prefix of the run, not the
+    /// whole horizon (proof round 3: the doc claimed
+    /// otherwise while the cap broke out mid-run).
     pub truncated: bool,
 }
 
