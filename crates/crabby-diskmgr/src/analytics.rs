@@ -148,9 +148,23 @@ impl IoTracker {
         Self::default()
     }
     pub fn update(&mut self, now: &[DiskIo], dt_secs: f32) {
-        let dt = (dt_secs as f64).max(0.05);
+        // A non-positive/non-finite interval has no honest rate:
+        // clamping it to a floor would mint inflated throughput.
+        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs as f64
+        } else {
+            0.0
+        };
+        // Duplicate device rows: first wins, never double-counted
+        // in rates, totals or the next sample's baseline.
+        let mut seen: HashSet<&str> = HashSet::new();
+        let now: Vec<&DiskIo> = now
+            .iter()
+            .filter(|d| seen.insert(d.name.as_str()))
+            .collect();
         self.rates = now
             .iter()
+            .copied()
             .map(|d| {
                 let p = self.prev.get(&d.name);
                 DiskIoRate {
@@ -174,7 +188,7 @@ impl IoTracker {
             self.read_history.push(self.total_read_bps());
             self.write_history.push(self.total_write_bps());
         }
-        self.prev = now.iter().map(|d| (d.name.clone(), d.clone())).collect();
+        self.prev = now.iter().map(|d| (d.name.clone(), (*d).clone())).collect();
         self.primed = true;
     }
     fn whole(&self) -> impl Iterator<Item = &DiskIoRate> {
@@ -256,17 +270,87 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
         );
         let major_minor_ok = h.get(2).is_some_and(|mm| {
             mm.split_once(':').is_some_and(|(a, b)| {
-                crate::canonical_u64(a).is_some() && crate::canonical_u64(b).is_some()
+                [a, b]
+                    .iter()
+                    .all(|v| crate::canonical_u64(v).is_some_and(|n| n <= u32::MAX as u64))
             })
         });
+        // Optional fields are a closed grammar (shared/master/
+        // propagate_from peer ids, unbindable), each kind at most
+        // once; junk there means the record is not kernel-shaped.
+        let mut opt_kinds: Vec<&str> = Vec::new();
+        let optional_ok = h.len() >= 6
+            && h[6..].iter().all(|f| {
+                let (kind, id_ok) = if *f == "unbindable" {
+                    ("unbindable", true)
+                } else if let Some((k, v)) = f.split_once(':') {
+                    (
+                        k,
+                        matches!(k, "shared" | "master" | "propagate_from")
+                            && crate::canonical_u64(v)
+                                .is_some_and(|n| n > 0 && n <= u32::MAX as u64),
+                    )
+                } else {
+                    (*f, false)
+                };
+                id_ok && !opt_kinds.contains(&kind) && {
+                    opt_kinds.push(kind);
+                    true
+                }
+            });
+        fn clean_abs_path(s: &str) -> bool {
+            (s == "/"
+                || (s.starts_with('/')
+                    && !s.ends_with('/')
+                    && !s.contains("//")
+                    && s.split('/').all(|c| c != "." && c != "..")))
+                && crate::sanitize_untrusted(s, s.chars().count()) == s
+        }
+        fn options_ok(s: &str) -> bool {
+            let toks: Vec<&str> = s.split(',').collect();
+            !toks.is_empty()
+                && toks.iter().all(|t| {
+                    !t.is_empty()
+                        && t.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "._-=:/+".contains(c))
+                })
+                && {
+                    let mut seen: Vec<&str> = Vec::new();
+                    toks.iter().all(|t| {
+                        !seen.contains(t) && {
+                            seen.push(t);
+                            true
+                        }
+                    })
+                }
+                && !(toks.contains(&"ro") && toks.contains(&"rw"))
+        }
+        let root = crate::unescape_mount_field(h.get(3).copied().unwrap_or(""));
+        let mount_point = crate::unescape_mount_field(h.get(4).copied().unwrap_or(""));
+        let source = crate::unescape_mount_field(t.get(1).copied().unwrap_or(""));
+        let fs_ok = t.first().is_some_and(|fs| {
+            !fs.is_empty()
+                && fs.len() <= 64
+                && fs
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
+        });
+        let source_ok = !source.is_empty()
+            && source.len() <= 4096
+            && crate::sanitize_untrusted(&source, source.chars().count()) == source;
         if h.len() < 6
             || t.len() != 3
             || ids.0.is_none()
             || ids.1.is_none()
             || !major_minor_ok
+            || !optional_ok
+            || !fs_ok
+            || !source_ok
+            || !options_ok(h[5])
+            || !options_ok(t[2])
             || out.iter().any(|m| Some(m.mount_id) == ids.0)
-            || !crate::unescape_mount_field(h[4]).starts_with('/')
-            || !crate::unescape_mount_field(h[3]).starts_with('/')
+            || !clean_abs_path(&mount_point)
+            || !clean_abs_path(&root)
         {
             continue;
         }
@@ -274,11 +358,11 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
             mount_id: ids.0.unwrap_or(0),
             parent_id: ids.1.unwrap_or(0),
             major_minor: h[2].to_string(),
-            root: crate::unescape_mount_field(h[3]),
-            mount_point: crate::unescape_mount_field(h[4]),
+            root,
+            mount_point,
             options: h[5].to_string(),
             filesystem: t[0].to_string(),
-            source: crate::unescape_mount_field(t[1]),
+            source,
             super_options: t[2].to_string(),
         });
     }
@@ -537,5 +621,108 @@ mod proof39_tests {
         assert!(parse_mountinfo("x 25 8:1 / / rw - ext4 /dev/sda1 rw\n").is_empty());
         assert!(parse_mountinfo("36 25 bogus / / rw - ext4 /dev/sda1 rw\n").is_empty());
         assert!(parse_mountinfo("36 25 8:1 / relative rw - ext4 /dev/sda1 rw\n").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof72_tests {
+    use super::*;
+    const DISK: &str = "   8 0 sda 1000 0 80000 500 2000 0 160000 900 0 1200 1400\n";
+    #[test]
+    fn proof72_mountinfo_hostile_fields_refused() {
+        let base = |opt: &str, root: &str, mp: &str, opts: &str, fs: &str, src: &str, sup: &str| {
+            format!("36 25 8:1 {root} {mp} {opts} {opt} - {fs} {src} {sup}\n")
+        };
+        let good = base(
+            "shared:1",
+            "/",
+            "/",
+            "rw,relatime",
+            "ext4",
+            "/dev/sda1",
+            "rw",
+        );
+        assert_eq!(parse_mountinfo(&good).len(), 1);
+        for bad in [
+            base("bogus", "/", "/", "rw", "ext4", "/dev/sda1", "rw"),
+            base("shared:0", "/", "/", "rw", "ext4", "/dev/sda1", "rw"),
+            base("shared:01", "/", "/", "rw", "ext4", "/dev/sda1", "rw"),
+            base(
+                "shared:1 shared:2",
+                "/",
+                "/",
+                "rw",
+                "ext4",
+                "/dev/sda1",
+                "rw",
+            ),
+            base("shared:1", "/../etc", "/", "rw", "ext4", "/dev/sda1", "rw"),
+            base("shared:1", "/", "//etc", "rw", "ext4", "/dev/sda1", "rw"),
+            base("shared:1", "/", "/mnt/", "rw", "ext4", "/dev/sda1", "rw"),
+            base(
+                "shared:1",
+                "/",
+                "/mnt\\011x",
+                "rw",
+                "ext4",
+                "/dev/sda1",
+                "rw",
+            ),
+            base(
+                "shared:1",
+                "/",
+                "/",
+                "rw,,relatime",
+                "ext4",
+                "/dev/sda1",
+                "rw",
+            ),
+            base("shared:1", "/", "/", "ro,rw", "ext4", "/dev/sda1", "rw"),
+            base("shared:1", "/", "/", "rw,rw", "ext4", "/dev/sda1", "rw"),
+            base(
+                "shared:1",
+                "/",
+                "/",
+                "rw",
+                "ext4\u{202e}",
+                "/dev/sda1",
+                "rw",
+            ),
+            base(
+                "shared:1",
+                "/",
+                "/",
+                "rw",
+                "ext4",
+                "/dev/sda1\u{200b}",
+                "rw",
+            ),
+            base("shared:1", "/", "/", "rw", "ext4", "/dev/sda1", "rw,,x"),
+            "36 25 4294967296:1 / / rw shared:1 - ext4 /dev/sda1 rw\n".into(),
+        ] {
+            assert!(parse_mountinfo(&bad).is_empty(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn proof72_io_tracker_bad_dt_and_duplicates() {
+        for dt in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            let mut t = IoTracker::new();
+            t.update(&parse_diskstats(DISK), 1.0);
+            let mut now = parse_diskstats(DISK);
+            now[0].sectors_read += 2048;
+            now[0].io_ms += 500;
+            t.update(&now, dt);
+            assert_eq!(t.total_read_bps(), 0.0, "dt={dt}");
+            assert_eq!(t.rate_for("sda").unwrap().busy_pct, 0.0, "dt={dt}");
+        }
+        let mut t = IoTracker::new();
+        t.update(&parse_diskstats(DISK), 1.0);
+        let mut now = parse_diskstats(DISK);
+        now[0].sectors_read += 2048;
+        let dup = now[0].clone();
+        now.push(dup);
+        t.update(&now, 1.0);
+        assert_eq!(t.rates.iter().filter(|r| r.name == "sda").count(), 1);
+        assert_eq!(t.total_read_bps(), 1024.0 * 1024.0);
     }
 }

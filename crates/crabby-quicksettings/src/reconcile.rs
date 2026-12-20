@@ -171,7 +171,9 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
             });
         }
     }
-    if let Some(minute) = minute_of_day {
+    // An out-of-range minute is a broken clock reading, not
+    // a time to wrap into the day and flip schedules on.
+    if let Some(minute) = minute_of_day.filter(|m| *m < 24 * 60) {
         if let Some(sched) = &state.night_schedule.filter(|s| !s.is_empty()) {
             let should_be = sched.is_active(minute);
             if state.night_light != should_be {
@@ -424,5 +426,32 @@ mod tests {
             .entries
             .iter()
             .any(|e| matches!(e, DriftKind::Suggestion { .. })));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    use crate::model::DaySchedule;
+    #[test]
+    fn invalid_minute_of_day_never_flips_schedules() {
+        let mut state = QuickState::default();
+        state.night_schedule = Some(DaySchedule {
+            start_min: 0,
+            end_min: 60,
+        });
+        state.night_light = false;
+        let probe = Probe::default();
+        // 1440 would wrap to 00:00 (active) if taken modulo.
+        let report = detect_drift(&state, &probe, Some(24 * 60));
+        assert!(!report
+            .entries
+            .iter()
+            .any(|e| matches!(e, DriftKind::Schedule { .. })));
+        let report = detect_drift(&state, &probe, Some(30));
+        assert!(report
+            .entries
+            .iter()
+            .any(|e| matches!(e, DriftKind::Schedule { .. })));
     }
 }

@@ -773,6 +773,15 @@ impl AgentApi {
                 Ok(meta) if meta.is_dir() => match std::fs::read_dir(&path) {
                     Ok(items) => {
                         for item in items {
+                            // Bound the stack itself: one huge
+                            // directory must hit the entry cap
+                            // before it is materialized.
+                            if seen + stack.len() > MAX_SOURCE_ENTRIES {
+                                return Err(refuse(
+                                    self,
+                                    format!("source tree exceeds {MAX_SOURCE_ENTRIES} entries"),
+                                ));
+                            }
                             match item {
                                 Ok(item) => stack.push(item.path()),
                                 Err(e) => {
@@ -1111,21 +1120,13 @@ impl AgentApi {
                 if let Some(entry) = self.doc.entries.get(*index) {
                     deleted.insert(*index);
                     if entry.is_dir {
-                        // Same destination-equivalence subtree
-                        // the model edit deletes (`./docs/`
-                        // owns `docs/a.txt`), so the kept-entry
-                        // refusals judge the same set.
-                        let dir_key = crate::analysis::destination_key(&entry.name);
+                        // Same destination-fold subtree the
+                        // model edit deletes (`./docs/` and
+                        // `Docs/` both own `docs/a.txt`), so
+                        // the kept-entry refusals judge the
+                        // same set.
                         for other in &self.doc.entries {
-                            let other_key = crate::analysis::destination_key(&other.name);
-                            let in_subtree = if dir_key.is_empty() {
-                                !other_key.is_empty()
-                            } else {
-                                other_key
-                                    .strip_prefix(&dir_key)
-                                    .is_some_and(|rest| rest.starts_with('/'))
-                            };
-                            if in_subtree {
+                            if crate::analysis::subtree_suffix(&entry.name, &other.name).is_some() {
                                 deleted.insert(other.index);
                             }
                         }

@@ -588,7 +588,8 @@ contributor, whose keyboard-shortcuts verification
 (issue #6) merged as PR #8, and ezherulutas (with Claude),
 first contributor through the agent-ready issue funnel, whose
 three mutation-checked test PRs (#778, #779, #780) merged the
-day the issues opened. Merged contributors are also named in `CHANGELOG.md` and
+day the issues opened, followed by three fix PRs (#784, #785, #786)
+closing the findings those tests surfaced. Merged contributors are also named in `CHANGELOG.md` and
 release notes.
 
 Want your avatar here? Claim a

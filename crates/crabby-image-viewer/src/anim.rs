@@ -346,6 +346,9 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
     let mut idat_ended = false;
     let mut default_is_first_frame = false;
     let mut seen_iend = false;
+    let mut seen_plte = false;
+    let mut prev_kind: [u8; 4] = [0; 4];
+    let mut chunk_index = 0usize;
     // Header chunks are copied into every rebuilt frame PNG:
     // an unbounded pile of tiny pre-IDAT chunks times the
     // frame count is quadratic copy work from a small file.
@@ -363,6 +366,27 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
         if png_crc32(kind, chunk) != stored_crc {
             return None;
         }
+        // Chunk order is part of the format, not a hint:
+        // IHDR first, IDAT/fdAT runs consecutive (an
+        // ancillary chunk between them splits the zlib
+        // stream the spec says is one), and no unknown
+        // critical chunk anywhere. The compositor used to
+        // repair all three silently and play the result
+        // as a well-formed animation.
+        if chunk_index == 0 && kind != b"IHDR" {
+            return None;
+        }
+        if kind == b"IDAT" && seen_idat && &prev_kind != b"IDAT" {
+            return None;
+        }
+        if kind == b"fdAT" && seen_fdat && &prev_kind != b"fdAT" && &prev_kind != b"fcTL" {
+            return None;
+        }
+        if kind[0].is_ascii_uppercase() && !matches!(kind, b"IHDR" | b"PLTE" | b"IDAT" | b"IEND") {
+            return None;
+        }
+        prev_kind = kind.try_into().ok()?;
+        chunk_index += 1;
         match kind {
             b"IHDR" => {
                 if ihdr.is_some() || len != 13 {
@@ -383,7 +407,9 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                 // composited-pixel cap below would pass any
                 // frame count and the later canvas allocation
                 // would be attacker-sized.)
-                if ihdr.is_none() || seen_actl || seen_idat || len != 8 {
+                // acTL must precede PLTE as well as IDAT
+                // (APNG spec chunk order).
+                if ihdr.is_none() || seen_actl || seen_idat || seen_plte || len != 8 {
                     return None;
                 }
                 seen_actl = true;
@@ -486,6 +512,12 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                 break;
             }
             _ => {
+                if kind == b"PLTE" {
+                    if seen_plte || seen_idat {
+                        return None;
+                    }
+                    seen_plte = true;
+                }
                 if !seen_idat {
                     header_bytes += end - pos;
                     if header_bytes > 1024 * 1024 || header_chunks.len() >= 256 {

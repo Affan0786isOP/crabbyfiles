@@ -84,6 +84,15 @@ pub fn fft_1d(data: &mut [(f64, f64)], inverse: bool) -> bool {
     if n == 0 || !n.is_power_of_two() || n > MAX_FFT_SIDE * MAX_FFT_SIDE {
         return false;
     }
+    if data
+        .iter()
+        .any(|(re, im)| !re.is_finite() || !im.is_finite())
+    {
+        return false; // refused untouched, not smeared
+    }
+    if n == 1 {
+        return true; // identity (and inverse scale is 1)
+    }
     // Bit-reversal permutation.
     let bits = n.trailing_zeros();
     for i in 0..n {
@@ -149,6 +158,10 @@ impl Spectrum {
             && self.source_height >= 1
             && self.source_width <= self.width
             && self.source_height <= self.height
+            && self
+                .bins
+                .iter()
+                .all(|(re, im)| re.is_finite() && im.is_finite())
     }
 
     /// Magnitude of one bin (0 out of range).
@@ -156,7 +169,13 @@ impl Spectrum {
         if x >= self.width || y >= self.height {
             return 0.0;
         }
-        let (re, im) = self.bins[y * self.width + x];
+        let Some(&(re, im)) = y
+            .checked_mul(self.width)
+            .and_then(|row| row.checked_add(x))
+            .and_then(|i| self.bins.get(i))
+        else {
+            return 0.0;
+        };
         (re * re + im * im).sqrt()
     }
 
@@ -165,7 +184,13 @@ impl Spectrum {
         if x >= self.width || y >= self.height {
             return 0.0;
         }
-        let (re, im) = self.bins[y * self.width + x];
+        let Some(&(re, im)) = y
+            .checked_mul(self.width)
+            .and_then(|row| row.checked_add(x))
+            .and_then(|i| self.bins.get(i))
+        else {
+            return 0.0;
+        };
         im.atan2(re)
     }
 

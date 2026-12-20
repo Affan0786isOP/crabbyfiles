@@ -216,11 +216,13 @@ pub fn compare_driver_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     // the last): words, empty components, signs and prefixes are
     // not versions, and nothing is truncated or overflow-zeroed.
     fn parts(v: &str) -> Option<Vec<(String, String)>> {
-        let v = v.trim();
+        // Dotted-numeric only, exactly as written: "1-2"/"1_2" are
+        // not the same version as "1.2", and padded text is not
+        // silently repaired into a version.
         if v.is_empty() || v.chars().any(|c| c.is_whitespace()) {
             return None;
         }
-        let comps: Vec<&str> = v.split(['.', '-', '_']).collect();
+        let comps: Vec<&str> = v.split('.').collect();
         if comps.len() > 16 {
             return None;
         }
@@ -281,7 +283,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 /// Parse a driver date (`YYYY-MM-DD` or `MM/DD/YYYY`) to epoch days.
 pub fn parse_driver_date(text: &str) -> Option<i64> {
-    let t = text.trim();
+    let t = text;
     // Canonical fields only: YYYY-MM-DD or MM/DD/YYYY, zero-padded,
     // no signs, and a real calendar day (Feb 31 is not a date).
     fn num(s: &str, width: usize) -> Option<i64> {
@@ -354,7 +356,9 @@ pub fn stale_drivers(
                 device_id: d.id.clone(),
                 driver: d.driver.clone(),
                 age_days: age,
-                stale: age > stale_after_days,
+                // A negative threshold is a broken policy, not
+                // "everything is stale": nothing is judged stale.
+                stale: stale_after_days >= 0 && age > stale_after_days,
             })
         })
         .filter(|a| a.stale)
@@ -839,5 +843,39 @@ mod proof55_tests {
             assert_eq!(parse_driver_date(bad), None, "{bad}");
         }
         assert!(parse_driver_date("2024-02-29").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof72_tests {
+    use super::*;
+    #[test]
+    fn proof72_version_shape_and_stale_threshold() {
+        assert_eq!(compare_driver_versions("1-2", "1.2"), None);
+        assert_eq!(compare_driver_versions("1_2", "1.2"), None);
+        assert_eq!(compare_driver_versions(" 1.2", "1.2"), None);
+        assert_eq!(compare_driver_versions("1.2 ", "1.2"), None);
+        assert_eq!(parse_driver_date(" 2026-01-01"), None);
+        let today = parse_driver_date("2026-12-18").unwrap();
+        let mut fresh = dev72("pci:2", "2026-12-01");
+        assert!(stale_drivers(&[fresh.clone()], today, -1).is_empty());
+        fresh.properties = vec![("Driver date".into(), "2027-01-01".into())];
+        assert!(stale_drivers(&[fresh], today, -100).is_empty());
+    }
+    fn dev72(id: &str, date: &str) -> Device {
+        let mut d = crate::Device {
+            id: id.into(),
+            name: "GPU".into(),
+            category: Category::Display,
+            status: Status::Working,
+            manufacturer: None,
+            driver: Some("xe".into()),
+            location: String::new(),
+            bus: "pci".into(),
+            sysfs_path: None,
+            properties: vec![("Driver date".into(), date.into())],
+        };
+        d.properties[0].1 = date.into();
+        d
     }
 }

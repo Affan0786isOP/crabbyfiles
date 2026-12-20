@@ -199,6 +199,16 @@ pub fn unsafe_entry_name(name: &str) -> bool {
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return true; // drive letter
     }
+    // Depth past the strict audit's cap is unsafe here too, so
+    // health/create/extract never call a name fine that the
+    // audit refuses (and ancestor judging stays bounded).
+    if n.split(['/', '\\'])
+        .filter(|c| !c.is_empty() && *c != ".")
+        .count()
+        > 64
+    {
+        return true;
+    }
     // Windows strips trailing dots/spaces from each component,
     // so ".. ", ".. ." and ".." are the same traversal there;
     // judge the stripped component, not the raw bytes.
@@ -236,7 +246,37 @@ pub(crate) fn destination_key(name: &str) -> String {
 /// Unicode normalizer: it covers the collision shape that
 /// bites on APFS/NTFS without a Unicode table dependency.
 fn decompose_latin(c: char, out: &mut String) {
+    // Two-mark decompositions (Greek dialytika+tonos).
+    match c {
+        '\u{0390}' => {
+            out.push_str("\u{03b9}\u{0308}\u{0301}");
+            return;
+        }
+        '\u{03b0}' => {
+            out.push_str("\u{03c5}\u{0308}\u{0301}");
+            return;
+        }
+        _ => {}
+    }
     let (base, mark): (char, char) = match c {
+        // Greek tonos/dialytika and Cyrillic precomposed
+        // letters: APFS normalization unifies NFC/NFD for
+        // these exactly as for Latin.
+        '\u{0386}' | '\u{03ac}' => ('\u{03b1}', '\u{0301}'),
+        '\u{0388}' | '\u{03ad}' => ('\u{03b5}', '\u{0301}'),
+        '\u{0389}' | '\u{03ae}' => ('\u{03b7}', '\u{0301}'),
+        '\u{038a}' | '\u{03af}' => ('\u{03b9}', '\u{0301}'),
+        '\u{038c}' | '\u{03cc}' => ('\u{03bf}', '\u{0301}'),
+        '\u{038e}' | '\u{03cd}' => ('\u{03c5}', '\u{0301}'),
+        '\u{038f}' | '\u{03ce}' => ('\u{03c9}', '\u{0301}'),
+        '\u{03aa}' | '\u{03ca}' => ('\u{03b9}', '\u{0308}'),
+        '\u{03ab}' | '\u{03cb}' => ('\u{03c5}', '\u{0308}'),
+        '\u{0401}' | '\u{0451}' => ('\u{0435}', '\u{0308}'),
+        '\u{0419}' | '\u{0439}' => ('\u{0438}', '\u{0306}'),
+        '\u{0407}' | '\u{0457}' => ('\u{0456}', '\u{0308}'),
+        '\u{0403}' | '\u{0453}' => ('\u{0433}', '\u{0301}'),
+        '\u{040c}' | '\u{045c}' => ('\u{043a}', '\u{0301}'),
+        '\u{040e}' | '\u{045e}' => ('\u{0443}', '\u{0306}'),
         '\u{00c0}' | '\u{00e0}' => ('a', '\u{0300}'),
         '\u{00c1}' | '\u{00e1}' => ('a', '\u{0301}'),
         '\u{00c2}' | '\u{00e2}' => ('a', '\u{0302}'),
@@ -353,9 +393,73 @@ pub(crate) fn destination_fold(name: &str) -> String {
         for c in comp.chars() {
             decompose_latin(c, &mut decomposed);
         }
-        out.extend(decomposed.chars().flat_map(|c| c.to_lowercase()));
+        // Full case folding, not just lowercase: final sigma,
+        // long s, micro sign, and dotless i fold onto a
+        // different letter on NTFS/APFS, so lowercase alone
+        // let those collisions through as distinct names.
+        let mut folded: Vec<char> = decomposed
+            .chars()
+            .flat_map(|c| c.to_lowercase())
+            .map(|c| match c {
+                '\u{03c2}' => '\u{03c3}',
+                '\u{017f}' => 's',
+                '\u{00b5}' => '\u{03bc}',
+                '\u{0131}' => 'i',
+                other => other,
+            })
+            .collect();
+        // Canonical combining-mark order: a+acute+cedilla and
+        // a+cedilla+acute are one name after normalization.
+        // Sort each run of combining marks by combining class
+        // (cedilla/hook 202, below marks 220, above marks 230).
+        let class = |c: char| match c {
+            '\u{0321}' | '\u{0322}' | '\u{0327}' | '\u{0328}' => 202,
+            '\u{0316}'..='\u{0333}' => 220,
+            _ => 230,
+        };
+        let mut i = 0;
+        while i < folded.len() {
+            if ('\u{0300}'..='\u{036f}').contains(&folded[i]) {
+                let start = i;
+                while i < folded.len() && ('\u{0300}'..='\u{036f}').contains(&folded[i]) {
+                    i += 1;
+                }
+                folded[start..i].sort_by_key(|&c| (class(c), c));
+            } else {
+                i += 1;
+            }
+        }
+        out.extend(folded);
     }
     out
+}
+
+/// If `name` lies inside directory `dir_name` under the
+/// destination fold (case/normalization/trailing-dot
+/// equivalence, `./` spelling noise), the suffix path below
+/// the directory, in `name`'s own spelling. Edit delete/
+/// rename subtree expansion and the agent's deleted-set
+/// exemption share this so `Docs/` owns `docs/a.txt`
+/// exactly as extraction destinations collide.
+pub(crate) fn subtree_suffix(dir_name: &str, name: &str) -> Option<String> {
+    fn comps(n: &str) -> Vec<&str> {
+        n.split(['/', '\\'])
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect()
+    }
+    let dir = comps(dir_name);
+    let entry = comps(name);
+    if dir.is_empty() {
+        return (!entry.is_empty()).then(|| entry.join("/"));
+    }
+    if entry.len() <= dir.len() {
+        return None;
+    }
+    let owns = dir
+        .iter()
+        .zip(entry.iter())
+        .all(|(d, e)| destination_fold(d) == destination_fold(e));
+    owns.then(|| entry[dir.len()..].join("/"))
 }
 
 /// Archive-looking entry name (by extension only; content is
@@ -519,6 +623,11 @@ pub enum CreateProblem {
     WindowsHostile(String),
     /// A directory item carrying data every writer would drop.
     DirWithData(String),
+    /// Further problems past the retained cap, counted so the
+    /// truncation is stated, never silent. A hostile create
+    /// set must not make the problem list (or its summary) a
+    /// flood; the verdict is unchanged.
+    Truncated(usize),
 }
 
 impl std::fmt::Display for CreateProblem {
@@ -541,6 +650,9 @@ impl std::fmt::Display for CreateProblem {
             }
             Self::DirWithData(n) => {
                 write!(f, "folder {n} carries data that would be dropped")
+            }
+            Self::Truncated(n) => {
+                write!(f, "... and {n} more problem(s) (truncated)")
             }
         }
     }
@@ -623,6 +735,17 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         pf.problems.push(CreateProblem::Empty);
         return pf;
     }
+    // Bounded problem retention (see CreateProblem::Truncated).
+    let mut suppressed = 0usize;
+    macro_rules! push_problem {
+        ($problem:expr) => {
+            if pf.problems.len() < 64 {
+                pf.problems.push($problem);
+            } else {
+                suppressed += 1;
+            }
+        };
+    }
     let mut exact: BTreeMap<String, usize> = BTreeMap::new();
     let mut folded: BTreeMap<String, String> = BTreeMap::new();
     let mut file_names: Vec<String> = Vec::new();
@@ -632,21 +755,18 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         let key = destination_key(&item.archive_name);
         let root_dir = item.is_dir && key.is_empty();
         if !root_dir && (key.is_empty() || unsafe_entry_name(&item.archive_name)) {
-            pf.problems
-                .push(CreateProblem::UnsafeName(item.archive_name.clone()));
+            push_problem!(CreateProblem::UnsafeName(item.archive_name.clone()));
         } else if !root_dir && windows_hostile_name(&key) {
-            pf.problems
-                .push(CreateProblem::WindowsHostile(item.archive_name.clone()));
+            push_problem!(CreateProblem::WindowsHostile(item.archive_name.clone()));
         }
         let count = exact.entry(key.clone()).or_default();
         *count += 1;
         if *count == 2 {
-            pf.problems.push(CreateProblem::DuplicateName(key.clone()));
+            push_problem!(CreateProblem::DuplicateName(key.clone()));
         }
         match folded.get(&destination_fold(&item.archive_name)) {
             Some(prev) if *prev != key => {
-                pf.problems
-                    .push(CreateProblem::CaseCollision(prev.clone(), key.clone()));
+                push_problem!(CreateProblem::CaseCollision(prev.clone(), key.clone()));
             }
             _ => {
                 folded.insert(destination_fold(&item.archive_name), key.clone());
@@ -655,8 +775,7 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         if item.is_dir {
             pf.directories += 1;
             if !item.data.is_empty() {
-                pf.problems
-                    .push(CreateProblem::DirWithData(item.archive_name.clone()));
+                push_problem!(CreateProblem::DirWithData(item.archive_name.clone()));
             }
         } else {
             pf.files += 1;
@@ -677,11 +796,13 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         let mut ancestor = key.as_str();
         while let Some((parent, _)) = ancestor.rsplit_once('/') {
             if file_set.contains(parent) && reported_parents.insert(parent.to_string()) {
-                pf.problems
-                    .push(CreateProblem::FileIsParent(parent.to_string()));
+                push_problem!(CreateProblem::FileIsParent(parent.to_string()));
             }
             ancestor = parent;
         }
+    }
+    if suppressed > 0 {
+        pf.problems.push(CreateProblem::Truncated(suppressed));
     }
     pf
 }
