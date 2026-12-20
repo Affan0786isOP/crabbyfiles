@@ -722,7 +722,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-46: history names apps/downloads;
                 // verification names developer checks.
                 | "download_history_list" | "developer_verification_list" | "ratings_histogram_list"
-        ) | ("media", "search" | "player_info" | "queue" | "bookmark" | "export_playlist")
+        ) | (
+            "media",
+            "search" | "player_info" | "queue" | "bookmark" | "export_playlist"
+        )
     )
 }
 
@@ -1209,7 +1212,11 @@ impl SemanticApp for BrowserApp {
                 // sensitive (captured text); clear is
                 // destructive, always confirmed.
                 verb("reading_snapshot", false, &[("id", "integer", true)]),
-                verb("export_reading_snapshot", false, &[("id", "integer", false)]),
+                verb(
+                    "export_reading_snapshot",
+                    false,
+                    &[("id", "integer", false)],
+                ),
                 destructive("clear_reading_snapshot", &[("id", "integer", true)]),
                 destructive("import_reading_list", &[("html", "string", true)]),
                 destructive("clear_read_reading_items", &[]),
@@ -7105,7 +7112,10 @@ impl SemanticApp for MailApp {
             "focus_queue" => {
                 let rows = self
                     .api
-                    .focus_queue(opt_i64(args, "limit")?.unwrap_or(50).clamp(1, 500) as usize, now)
+                    .focus_queue(
+                        opt_i64(args, "limit")?.unwrap_or(50).clamp(1, 500) as usize,
+                        now,
+                    )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
                     ("count", Json::Num(rows.len() as f64)),
@@ -7126,7 +7136,10 @@ impl SemanticApp for MailApp {
                                 .collect(),
                         ),
                     ),
-                    ("note", Json::s("explainable local heuristic; snoozed mail hidden until due")),
+                    (
+                        "note",
+                        Json::s("explainable local heuristic; snoozed mail hidden until due"),
+                    ),
                 ]))
             }
             "focus_batch_apply" => {
@@ -7143,7 +7156,10 @@ impl SemanticApp for MailApp {
                     Json::obj(vec![
                         ("done", Json::Num(done as f64)),
                         ("skipped", Json::Num(skipped as f64)),
-                        ("note", Json::s("archive/flag/snooze/mark-read only; never delete")),
+                        (
+                            "note",
+                            Json::s("archive/flag/snooze/mark-read only; never delete"),
+                        ),
                     ]),
                     "move messages back or unsnooze to undo",
                 )
@@ -7172,7 +7188,10 @@ impl SemanticApp for MailApp {
                                 .collect(),
                         ),
                     ),
-                    ("note", Json::s("no stored reply references it; nudge is text only, nothing sent")),
+                    (
+                        "note",
+                        Json::s("no stored reply references it; nudge is text only, nothing sent"),
+                    ),
                 ]))
             }
             "attachment_audit" => {
@@ -7200,7 +7219,10 @@ impl SemanticApp for MailApp {
                                 .collect(),
                         ),
                     ),
-                    ("note", Json::s("name/size verdicts; files never opened or deleted")),
+                    (
+                        "note",
+                        Json::s("name/size verdicts; files never opened or deleted"),
+                    ),
                 ]))
             }
             "folder_forecast" => {
@@ -7221,7 +7243,10 @@ impl SemanticApp for MailApp {
                                 .collect(),
                         ),
                     ),
-                    ("note", Json::s("30-day extrapolation; quota ETA only when recorded")),
+                    (
+                        "note",
+                        Json::s("30-day extrapolation; quota ETA only when recorded"),
+                    ),
                 ]))
             }
             "carddav_status" => {
@@ -8086,7 +8111,9 @@ fn location_from_args(args: &Json) -> Result<crabby_calendar::WorkingLocation, B
         "office" => Ok(crabby_calendar::WorkingLocation::Office),
         "off" => Ok(crabby_calendar::WorkingLocation::Off),
         "custom" => Ok(crabby_calendar::WorkingLocation::Custom(
-            opt_str(args, "custom_name")?.unwrap_or("Custom").to_string(),
+            opt_str(args, "custom_name")?
+                .unwrap_or("Custom")
+                .to_string(),
         )),
         other => Err(BusError::InvalidInput {
             reason: format!("location must be home, office, off, or custom (got {other:?})"),
@@ -8673,7 +8700,10 @@ impl SemanticApp for CalendarApp {
                 verb(
                     "focus_blocks",
                     false,
-                    &[("days", "integer", false), ("min_minutes", "integer", false)],
+                    &[
+                        ("days", "integer", false),
+                        ("min_minutes", "integer", false),
+                    ],
                 ),
                 destructive(
                     "focus_block_apply",
@@ -11416,13 +11446,19 @@ impl SemanticApp for CalendarApp {
                                         ("date", Json::s(&d.date)),
                                         ("meetings", Json::Num(d.meetings as f64)),
                                         ("meeting_minutes", Json::Num(d.meeting_minutes as f64)),
-                                        ("longest_gap_minutes", Json::Num(d.longest_gap_minutes as f64)),
+                                        (
+                                            "longest_gap_minutes",
+                                            Json::Num(d.longest_gap_minutes as f64),
+                                        ),
                                     ])
                                 })
                                 .collect(),
                         ),
                     ),
-                    ("note", Json::s("visible calendars, wall-clock; all-day/free excluded")),
+                    (
+                        "note",
+                        Json::s("visible calendars, wall-clock; all-day/free excluded"),
+                    ),
                 ]))
             }
             "focus_blocks" => {
@@ -11445,7 +11481,10 @@ impl SemanticApp for CalendarApp {
                                 .map(|b| {
                                     Json::obj(vec![
                                         ("start", Json::s(&b.start.iso())),
-                                        ("start_unix", Json::Num(b.start.epoch_seconds_as_utc() as f64)),
+                                        (
+                                            "start_unix",
+                                            Json::Num(b.start.epoch_seconds_as_utc() as f64),
+                                        ),
                                         ("minutes", Json::Num(b.minutes as f64)),
                                     ])
                                 })
@@ -11535,7 +11574,10 @@ impl SemanticApp for CalendarApp {
                 ok_read(Json::obj(vec![
                     ("summary", Json::s(&health.summary())),
                     ("series", Json::Num(health.series as f64)),
-                    ("orphan_overrides", Json::Num(health.orphan_overrides as f64)),
+                    (
+                        "orphan_overrides",
+                        Json::Num(health.orphan_overrides as f64),
+                    ),
                     ("ending_soon", Json::Num(health.ending_soon as f64)),
                     (
                         "rows",
@@ -13862,7 +13904,10 @@ impl SemanticApp for NotesApp {
                     ("score", Json::Num(health.score() as f64)),
                     ("live_notes", Json::Num(health.live_notes as f64)),
                     ("orphan_notes", Json::Num(health.orphan_notes as f64)),
-                    ("broken_link_targets", Json::Num(health.broken_link_targets as f64)),
+                    (
+                        "broken_link_targets",
+                        Json::Num(health.broken_link_targets as f64),
+                    ),
                     (
                         "rows",
                         Json::Arr(
@@ -13908,7 +13953,12 @@ impl SemanticApp for NotesApp {
             "tag_merge_apply" => {
                 let changed = self
                     .api
-                    .tag_merge_apply(arg_str(args, "from_tag")?, arg_str(args, "to_tag")?, confirmed, now)
+                    .tag_merge_apply(
+                        arg_str(args, "from_tag")?,
+                        arg_str(args, "to_tag")?,
+                        confirmed,
+                        now,
+                    )
                     .map_err(classify)?;
                 ok_mutated(
                     Json::obj(vec![
@@ -13921,7 +13971,10 @@ impl SemanticApp for NotesApp {
             "hub_notes" => {
                 let rows = self
                     .api
-                    .hub_notes(opt_i64(args, "limit")?.unwrap_or(20).clamp(1, 500) as usize, now)
+                    .hub_notes(
+                        opt_i64(args, "limit")?.unwrap_or(20).clamp(1, 500) as usize,
+                        now,
+                    )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
                     (
@@ -13948,7 +14001,10 @@ impl SemanticApp for NotesApp {
                     ("summary", Json::s(&rollup.summary())),
                     ("items_total", Json::Num(rollup.items_total as f64)),
                     ("items_done", Json::Num(rollup.items_done as f64)),
-                    ("reminders_overdue", Json::Num(rollup.reminders_overdue as f64)),
+                    (
+                        "reminders_overdue",
+                        Json::Num(rollup.reminders_overdue as f64),
+                    ),
                     ("note", Json::s("read only")),
                 ]))
             }
@@ -16550,10 +16606,7 @@ impl SemanticApp for BackupApp {
                     "plan_shared_store",
                     &[("job_ids", "array", true), ("shared_store", "string", true)],
                 ),
-                destructive(
-                    "execute_shared_store",
-                    &[("retire", "boolean", false)],
-                ),
+                destructive("execute_shared_store", &[("retire", "boolean", false)]),
                 stateful(
                     "plan_shared_gc",
                     &[("job_ids", "array", true), ("shared_store", "string", true)],
@@ -19778,8 +19831,6 @@ fn channel_offer_json(offer: &crabby_store::ChannelOffer) -> Json {
     ])
 }
 
-
-
 pub struct StoreApp {
     api: crabby_store::agent::AgentApi,
 }
@@ -21903,8 +21954,9 @@ impl SemanticApp for StoreApp {
             }
             "app_compat_record" => {
                 let device_spec = opt_str(args, "device_spec")?.unwrap_or("").to_string();
-                let requirements_spec =
-                    opt_str(args, "requirements_spec")?.unwrap_or("").to_string();
+                let requirements_spec = opt_str(args, "requirements_spec")?
+                    .unwrap_or("")
+                    .to_string();
                 let lines = self
                     .api
                     .app_compat_record(&device_spec, &requirements_spec, confirmed, now)

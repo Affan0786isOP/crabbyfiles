@@ -218,9 +218,9 @@ pub mod zstd;
 
 pub use agent::{
     validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentDuplicateGroup,
-    AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentJournalTransaction, AgentPlan, AgentPolicy, AgentRequest,
-    AgentResponse, AgentResult, AgentSavedSearch, AgentStorageFile, AuditEntry, AuditOutcome,
-    RootGrant,
+    AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentJournalTransaction, AgentPlan,
+    AgentPolicy, AgentRequest, AgentResponse, AgentResult, AgentSavedSearch, AgentStorageFile,
+    AuditEntry, AuditOutcome, RootGrant,
 };
 pub use archive::{
     contained_join, crc32, create_contained_dir, deflate, detect_format, extract_archive,
@@ -328,9 +328,9 @@ pub use opjournal::{
     plan_batch_renames_fs, plan_recovery, plan_redo, plan_undo, probe_existence,
     requests_from_spec, BatchExecutionReport, BatchRenameOptions, BatchRenamePlan,
     BatchRenameSummary, CaseMode, CollisionPolicy, ExecutionStep, Existence, Journal, JournalError,
-    JournalStep, JournalStepKind, JournalStore, JournalSummary, JournalTransaction, PlanError, PlannedRename,
-    RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport, RenameIssue, RenameRequest,
-    StepAssessment, StepKind, StepState, StepVerdict, TransactionState, UndoPlan,
+    JournalStep, JournalStepKind, JournalStore, JournalSummary, JournalTransaction, PlanError,
+    PlannedRename, RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport, RenameIssue,
+    RenameRequest, StepAssessment, StepKind, StepState, StepVerdict, TransactionState, UndoPlan,
     MAX_BATCH_RENAMES, MAX_JOURNAL_BYTES, MAX_JOURNAL_STEPS, MAX_JOURNAL_TRANSACTIONS,
 };
 pub use opqueue::{

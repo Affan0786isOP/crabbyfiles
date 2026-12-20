@@ -291,6 +291,7 @@ pub fn write_install_probe_token(target_root: &Path, token: &str) -> Result<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     fn fixture_root(name: &str) -> PathBuf {
@@ -345,6 +346,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_symlink_root_and_components() {
         let root = fixture_root("symlink");
@@ -365,6 +367,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_external_os_release_symlink_and_marker_symlink() {
         // Host file claiming ID=crabby outside the root must

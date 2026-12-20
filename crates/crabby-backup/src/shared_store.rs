@@ -51,8 +51,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::dedup::{
-    chunk_path, chunk_present, read_chunk_plain, store_chunk_plain, store_chunks, ChunkRef,
-    GcChunk,
+    chunk_path, chunk_present, read_chunk_plain, store_chunk_plain, store_chunks, ChunkRef, GcChunk,
 };
 use crate::lock::JobLock;
 use crate::{

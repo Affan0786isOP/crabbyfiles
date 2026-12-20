@@ -2193,8 +2193,7 @@ impl App {
                 .as_ref()
                 .map(|page| page.doc.referrer_policy)
                 .unwrap_or_default();
-            self.pending_initiator =
-                Some((self.session.active().current.url.clone(), policy));
+            self.pending_initiator = Some((self.session.active().current.url.clone(), policy));
             self.following_script_nav = true;
             self.navigate_input(&target);
             self.following_script_nav = false;
@@ -2510,8 +2509,7 @@ impl App {
                 .map(|page| page.doc.referrer_policy)
                 .unwrap_or_default()
         });
-        self.pending_initiator =
-            Some((self.session.active().current.url.clone(), policy));
+        self.pending_initiator = Some((self.session.active().current.url.clone(), policy));
         self.pending_download_attr = download;
         self.navigate_input(url);
         self.pending_initiator = None;
@@ -3255,8 +3253,7 @@ impl App {
         }
         match submission.method {
             FormMethod::Get => {
-                self.pending_initiator =
-                    Some((document_url.clone(), document_policy));
+                self.pending_initiator = Some((document_url.clone(), document_policy));
                 self.navigate_input(&submission.url);
                 self.pending_initiator = None;
             }
@@ -3273,12 +3270,9 @@ impl App {
                 request.credentials = CredentialsMode::Include;
                 request.referrer_url = Some(document_url.clone());
                 request.referrer_policy = Some(document_policy);
-                self.pending_document_referrer = referrer_header(
-                    document_policy,
-                    &document_url,
-                    &submission.url,
-                )
-                .unwrap_or_default();
+                self.pending_document_referrer =
+                    referrer_header(document_policy, &document_url, &submission.url)
+                        .unwrap_or_default();
                 let fetched = fetch_request(&submission.url, &request);
                 if let Some((final_url, title)) =
                     self.load_fetched(fetched, &submission.url, "Form submission")

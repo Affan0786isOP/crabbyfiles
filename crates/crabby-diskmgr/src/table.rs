@@ -265,10 +265,7 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                         type_name: gpt_type_name(&tg).into(),
                         first_lba,
                         last_lba,
-                        name: crate::sanitize_untrusted(
-                            &String::from_utf16_lossy(&name_units),
-                            36,
-                        ),
+                        name: crate::sanitize_untrusted(&String::from_utf16_lossy(&name_units), 36),
                         unique_guid: Some(guid_str(&e[16..32])),
                         bootable: false,
                     });
@@ -756,7 +753,12 @@ mod chunk3_probe_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("fifo");
-        if std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false) {
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
             assert!(probe_partition_table(fifo.to_str().unwrap()).is_err());
         }
         assert!(probe_partition_table(dir.to_str().unwrap()).is_err());

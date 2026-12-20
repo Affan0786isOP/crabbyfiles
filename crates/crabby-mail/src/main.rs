@@ -11964,7 +11964,10 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
                 &mut hits,
                 Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0),
                 format!("leap34-btn-{i}"),
-                format!("Focus / waiting / attachment audit / forecast action {}", i + 1),
+                format!(
+                    "Focus / waiting / attachment audit / forecast action {}",
+                    i + 1
+                ),
             );
         }
         return hits;

@@ -2116,9 +2116,7 @@ impl App {
                     self.reload();
                     self.tab().status = i18n::tf("main.undid", &[("action", &what)]);
                 }
-                Some(Err(e)) => {
-                    self.tab().status = i18n::tf("main.undo_failed", &[("error", &e)])
-                }
+                Some(Err(e)) => self.tab().status = i18n::tf("main.undo_failed", &[("error", &e)]),
                 None => self.tab().status = i18n::t("main.nothing_undo"),
             },
             Err(e) => {
@@ -2138,9 +2136,7 @@ impl App {
                     self.reload();
                     self.tab().status = i18n::tf("main.redid", &[("action", &what)]);
                 }
-                Some(Err(e)) => {
-                    self.tab().status = i18n::tf("main.redo_failed", &[("error", &e)])
-                }
+                Some(Err(e)) => self.tab().status = i18n::tf("main.redo_failed", &[("error", &e)]),
                 None => self.tab().status = i18n::t("main.nothing_redo"),
             },
             Err(e) => {

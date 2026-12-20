@@ -467,7 +467,12 @@ pub fn load_source(source: &Source, limit: usize) -> Result<Vec<Event>, String> 
 fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
     // Bounded: drained stdout+stderr, byte cap, deadline kill,
     // pinned PATH / cleared env (journalctl/dmesg need neither).
-    match run_bounded_cmd(program, args, std::time::Duration::from_secs(15), 8 * 1024 * 1024) {
+    match run_bounded_cmd(
+        program,
+        args,
+        std::time::Duration::from_secs(15),
+        8 * 1024 * 1024,
+    ) {
         Ok(o) if o.timed_out => Err(format!("{program} timed out after 15s")),
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => {
@@ -1392,17 +1397,15 @@ impl AgentApi {
                 self.audit_dropped
             ));
         }
-        lines.extend(self.audit
-            .iter()
-            .map(|a| {
-                format!(
-                    "#{} {} {} {}",
-                    a.seq,
-                    if a.allowed { "ALLOW" } else { "DENY " },
-                    a.action,
-                    a.detail
-                )
-            }));
+        lines.extend(self.audit.iter().map(|a| {
+            format!(
+                "#{} {} {} {}",
+                a.seq,
+                if a.allowed { "ALLOW" } else { "DENY " },
+                a.action,
+                a.detail
+            )
+        }));
         lines.join("\n")
     }
 
@@ -1734,7 +1737,6 @@ pub enum ThemeChoice {
     Glass,
 }
 
-
 // ---------- chunk3 hardening helpers (argv/render/audit/subprocess) ----------
 
 /// Collect argv as UTF-8 strings. `std::env::args()` panics on a
@@ -2020,12 +2022,8 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
             }
         }
     };
-    let (stdout, t1) = out_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
-    let (stderr, t2) = err_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
+    let (stdout, t1) = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let (stderr, t2) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
     Ok(BoundedOutput {
         stdout,
         stderr,
@@ -2065,8 +2063,7 @@ mod chunk3_guard_tests {
             std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
             assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
             assert!(
-                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil")
-                    .is_err()
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil").is_err()
             );
             assert_eq!(
                 std::fs::read(base.join("real/victim.png")).unwrap(),
@@ -2117,12 +2114,17 @@ mod chunk3_guard_tests {
     }
 }
 
-
 #[cfg(test)]
 mod chunk3_args_tests {
     #[test]
     fn duplicate_and_boolean_value_flags_refused() {
-        for bad in [vec!["--once","--once"], vec!["--sample=x"], vec!["--render","a.png","--render=b.png"], vec!["--render","--once"], vec!["--render="]] {
+        for bad in [
+            vec!["--once", "--once"],
+            vec!["--sample=x"],
+            vec!["--render", "a.png", "--render=b.png"],
+            vec!["--render", "--once"],
+            vec!["--render="],
+        ] {
             let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
             assert!(super::parse_args(v.into_iter()).is_err(), "{bad:?}");
         }
@@ -2158,7 +2160,6 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
 }
 
 pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
-
     fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
             Some(v) => Err(format!("{name} takes no value, got {v:?}")),
@@ -2182,7 +2183,10 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
         }
         Ok(v)
     }
-    let mut a = Args { limit: 2000, ..Default::default() };
+    let mut a = Args {
+        limit: 2000,
+        ..Default::default()
+    };
     let mut seen: Vec<&'static str> = Vec::new();
     let mut it = it.peekable();
     while let Some(arg) = it.next() {
@@ -2219,15 +2223,31 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
             seen.push(canon);
         }
         match key.as_str() {
-            "--help" | "-h" => { no_value(&inline, "--help")?; a.help = true; }
-            "--once" => { no_value(&inline, "--once")?; a.once = true; }
-            "--sample" => { no_value(&inline, "--sample")?; a.sample = true; }
-            "--list-sources" => { no_value(&inline, "--list-sources")?; a.list_sources = true; }
-            "--list-views" => { no_value(&inline, "--list-views")?; a.list_views = true; }
+            "--help" | "-h" => {
+                no_value(&inline, "--help")?;
+                a.help = true;
+            }
+            "--once" => {
+                no_value(&inline, "--once")?;
+                a.once = true;
+            }
+            "--sample" => {
+                no_value(&inline, "--sample")?;
+                a.sample = true;
+            }
+            "--list-sources" => {
+                no_value(&inline, "--list-sources")?;
+                a.list_sources = true;
+            }
+            "--list-views" => {
+                no_value(&inline, "--list-views")?;
+                a.list_views = true;
+            }
             "--view" => a.view = Some(take_value(inline, &mut it, "--view")?),
             "--locale" => {
                 let v = take_value(inline, &mut it, "--locale")?;
-                a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?} (en|fr|de|es)"))?);
+                a.locale =
+                    Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?} (en|fr|de|es)"))?);
             }
             "--theme" => {
                 let v = take_value(inline, &mut it, "--theme")?;
@@ -2242,12 +2262,16 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
             }
             "--export" => {
                 let v = take_value(inline, &mut it, "--export")?;
-                a.export = Some(ExportFormat::parse(&v).ok_or(format!("unknown export format {v:?}"))?);
+                a.export =
+                    Some(ExportFormat::parse(&v).ok_or(format!("unknown export format {v:?}"))?);
             }
             "--out" => a.out = Some(take_value(inline, &mut it, "--out")?),
             "--limit" => {
                 let v = take_value(inline, &mut it, "--limit")?;
-                a.limit = v.parse::<usize>().ok().filter(|n| *n > 0 && *n <= 1_000_000)
+                a.limit = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0 && *n <= 1_000_000)
                     .ok_or(format!("invalid --limit {v:?}"))?;
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
