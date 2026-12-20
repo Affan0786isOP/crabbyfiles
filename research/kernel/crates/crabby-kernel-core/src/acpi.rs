@@ -775,9 +775,24 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
             let raw = &bytes[off..off + 12];
             let address = u64::from_le_bytes(raw[4..12].try_into().unwrap());
             let end = address.checked_add(block_len as u64);
+            // Same GAS shape rules gas_at/decode_gas enforce
+            // for the PM1a/PM1b/TMR forms: a real bit width
+            // (also past 8-byte blocks, where the width is not
+            // pinned to the length), an access no wider than
+            // the block, and natural alignment for a
+            // system-memory access.
+            let access_bits = [0u16, 8, 16, 32, 64]
+                .get(raw[3] as usize)
+                .copied()
+                .unwrap_or(u16::MAX);
             if raw[0] > 1
+                || raw[1] == 0
+                || raw[1] > 64
+                || raw[1] % 8 != 0
                 || raw[2] != 0
                 || raw[3] > 4
+                || access_bits > block_len as u16 * 8
+                || (raw[0] == 0 && access_bits >= 8 && address % (access_bits / 8) as u64 != 0)
                 || address == 0
                 || block_len == 0
                 || (block_len <= 8 && raw[1] != block_len * 8)
@@ -797,6 +812,37 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
     resolved[5] = pm_tmr.map(|g| (g.address_space, g.address, pm_timer_len));
     resolved[6] = x_block(220, bytes[92], u32_at(80))?;
     resolved[7] = x_block(232, bytes[93], u32_at(84))?;
+    // Declared block lengths must satisfy the same per-block
+    // shape rules whether the legacy port, the X_ GAS, or
+    // both describe the block: the legacy walk above only
+    // sees lengths for present legacy ports, so an X_-only
+    // block with a 1-byte PM1 event length (no status/enable
+    // halves) parsed as a described register.
+    let block_lens = [
+        pm1_event_len,
+        pm1_event_len,
+        pm1_control_len,
+        pm1_control_len,
+        bytes[90],
+        pm_timer_len,
+        bytes[92],
+        bytes[93],
+    ];
+    for (i, (block, &block_len)) in resolved.iter().zip(&block_lens).enumerate() {
+        if block.is_none() {
+            continue;
+        }
+        let len_ok = match i {
+            0 | 1 => (4..=8).contains(&block_len) && block_len % 2 == 0,
+            2 | 3 => (2..=8).contains(&block_len),
+            4 => (1..=8).contains(&block_len),
+            5 => (3..=4).contains(&block_len),
+            _ => block_len >= 2 && block_len % 2 == 0,
+        };
+        if !len_ok {
+            return Err(AcpiError::BadLength);
+        }
+    }
     // Sleep control/status registers are byte registers.
     let mut sleep_regs: [Option<(u8, u64, u8)>; 2] = [None; 2];
     for (i, off) in [244usize, 256].into_iter().enumerate() {
@@ -2450,5 +2496,123 @@ mod proof15_tests {
                 "HPET caps vendor {vendor:#x}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+
+    fn fix_checksum(b: &mut [u8]) {
+        b[9] = 0;
+        let sum: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(sum);
+    }
+
+    fn make_fadt() -> [u8; 276] {
+        let mut b = [0u8; 276];
+        b[0..4].copy_from_slice(b"FACP");
+        b[4..8].copy_from_slice(&276u32.to_le_bytes());
+        b[8] = 6;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[36..40].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
+        b[40..44].copy_from_slice(&0x7FFE_0000u32.to_le_bytes());
+        b[45] = 1;
+        b[46..48].copy_from_slice(&9u16.to_le_bytes());
+        b[48..52].copy_from_slice(&0xB2u32.to_le_bytes());
+        b[52] = 0xA0;
+        b[53] = 0xA1;
+        b[56..60].copy_from_slice(&0x600u32.to_le_bytes());
+        b[64..68].copy_from_slice(&0x604u32.to_le_bytes());
+        b[76..80].copy_from_slice(&0x608u32.to_le_bytes());
+        b[88] = 4;
+        b[89] = 2;
+        b[91] = 4;
+        b[109..111].copy_from_slice(&0x0003u16.to_le_bytes());
+        b[112..116].copy_from_slice(&(1u32 << 10).to_le_bytes());
+        b[116] = 1;
+        b[117] = 8;
+        b[119] = 1;
+        b[120..128].copy_from_slice(&0xCF9u64.to_le_bytes());
+        b[128] = 0x06;
+        b[132..140].copy_from_slice(&0x1_7FFF_0000u64.to_le_bytes());
+        b[140..148].copy_from_slice(&0x1_7FFE_0000u64.to_le_bytes());
+        fix_checksum(&mut b);
+        b
+    }
+
+    fn set_gas(b: &mut [u8; 276], off: usize, space: u8, width: u8, access: u8, addr: u64) {
+        b[off] = space;
+        b[off + 1] = width;
+        b[off + 2] = 0;
+        b[off + 3] = access;
+        b[off + 4..off + 12].copy_from_slice(&addr.to_le_bytes());
+        fix_checksum(b);
+    }
+
+    #[test]
+    fn x_block_gas_access_wider_than_block_rejected() {
+        // X_PM1b_EVT (160): 4-byte block, qword access would
+        // touch the adjacent registers; gas_at refuses this
+        // shape for PM1a, x_block must too.
+        let mut b = make_fadt();
+        set_gas(&mut b, 160, 1, 32, 4, 0x610);
+        assert_eq!(parse_fadt(&b), Err(AcpiError::BadLength));
+        // Sane word access to the same block parses.
+        let mut b = make_fadt();
+        set_gas(&mut b, 160, 1, 32, 2, 0x610);
+        assert!(parse_fadt(&b).is_ok());
+        // X_PM2_CNT (196): 1-byte block at an odd system-memory
+        // address with word access (wider than the block and
+        // misaligned for the access width).
+        let mut b = make_fadt();
+        b[90] = 1;
+        set_gas(&mut b, 196, 0, 8, 2, 0xFED1_0001);
+        assert_eq!(parse_fadt(&b), Err(AcpiError::BadLength));
+    }
+
+    #[test]
+    fn x_block_gpe_gas_width_must_be_real() {
+        // X_GPE0 (220) with a 16-byte block: the width check
+        // was skipped past 8 bytes, so width 0 / 72 (no such
+        // register) parsed as a described GPE block.
+        for width in [0u8, 72] {
+            let mut b = make_fadt();
+            b[92] = 16;
+            b[94] = 128; // GPE1 base past GPE0 events; no GPE1 block
+            set_gas(&mut b, 220, 0, width, 0, 0xFED1_0000);
+            // GPE1 absent requires base 0; keep that rule out
+            // of this case by using base 0 (checked separately).
+            b[94] = 0;
+            fix_checksum(&mut b);
+            assert_eq!(parse_fadt(&b), Err(AcpiError::BadLength), "width {width}");
+        }
+        let mut b = make_fadt();
+        b[92] = 16;
+        set_gas(&mut b, 220, 0, 64, 0, 0xFED1_0000);
+        assert!(parse_fadt(&b).is_ok());
+    }
+
+    #[test]
+    fn x_only_block_lengths_validated_like_legacy() {
+        // No legacy PM1a event port, X_ form present, but the
+        // declared event-block length is 1: PM1 event blocks
+        // split into status/enable halves (even, >= 4). The
+        // length rule only ran for legacy ports.
+        let mut b = make_fadt();
+        b[56..60].copy_from_slice(&0u32.to_le_bytes());
+        b[88] = 1;
+        set_gas(&mut b, 148, 1, 8, 1, 0x600);
+        assert_eq!(parse_fadt(&b), Err(AcpiError::BadLength));
+        // Odd GPE0 length with only the X_ form present.
+        let mut b = make_fadt();
+        b[92] = 3;
+        set_gas(&mut b, 220, 1, 24, 1, 0x620);
+        assert_eq!(parse_fadt(&b), Err(AcpiError::BadLength));
+        // Sane X-only PM1a event block still parses.
+        let mut b = make_fadt();
+        b[56..60].copy_from_slice(&0u32.to_le_bytes());
+        set_gas(&mut b, 148, 1, 32, 2, 0x600);
+        assert!(parse_fadt(&b).is_ok());
     }
 }
