@@ -56,6 +56,17 @@ fn normalize_rotation(rotation: u64) -> u16 {
     }
 }
 
+/// A path the JSON round-trip preserves exactly: load
+/// drops empty/whitespace-only and overlong paths, and a
+/// non-UTF8 path would be written lossily (display) and
+/// reload as a different file.
+fn path_loadable(path: &Path) -> bool {
+    match path.to_str() {
+        Some(s) => !s.trim().is_empty() && s.chars().count() <= 4096,
+        None => false,
+    }
+}
+
 impl RecentFiles {
     pub fn new() -> Self {
         Self::default()
@@ -67,7 +78,7 @@ impl RecentFiles {
         // A path load would drop (empty/overlong) is not
         // recorded: storing it would lose the entry silently
         // on the next restart.
-        if path.as_os_str().is_empty() || path.display().to_string().chars().count() > 4096 {
+        if !path_loadable(&path) {
             return;
         }
         let last_page = last_page.min(MAX_RECENT_PAGE);
@@ -108,7 +119,19 @@ impl RecentFiles {
         tab: Option<String>,
     ) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
-            e.zoom = Some(zoom);
+            // Canonicalise like ZoomMode::encode/decode, so
+            // the stored zoom is the one that reloads (a
+            // NaN custom zoom used to reload as actual size,
+            // 100x as the 8x cap, silently).
+            e.zoom = Some(match zoom {
+                crate::view::ZoomMode::Custom(s) if s.is_finite() && s > 0.0 => {
+                    crate::view::ZoomMode::Custom(
+                        s.clamp(crate::view::MIN_SCALE, crate::view::MAX_SCALE),
+                    )
+                }
+                crate::view::ZoomMode::Custom(_) => crate::view::ZoomMode::ActualSize,
+                other => other,
+            });
             e.rotation = normalize_rotation(rotation as u64);
             e.tab = tab.map(|t| t.chars().take(64).collect());
         }
@@ -231,10 +254,18 @@ impl RecentFiles {
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
         // Refuse what load would drop or cap: writing it would
         // silently destroy entries on the next restart.
+        let mut seen_paths = std::collections::HashSet::new();
         let unloadable = self.entries.len() > MAX_RECENT
             || self.entries.iter().any(|e| {
-                e.path.as_os_str().is_empty()
-                    || e.path.display().to_string().chars().count() > 4096
+                // Load dedupes by path and drops
+                // whitespace-only/non-UTF8 paths; a
+                // non-canonical zoom reloads as a different
+                // mode. Refuse all of those here.
+                !seen_paths.insert(e.path.as_path())
+                    || !path_loadable(&e.path)
+                    || matches!(e.zoom, Some(crate::view::ZoomMode::Custom(s))
+                        if !(s.is_finite()
+                            && (crate::view::MIN_SCALE..=crate::view::MAX_SCALE).contains(&s)))
                     || e.title.chars().count() > 512
                     || e.last_page > MAX_RECENT_PAGE
                     || e.opened_unix > MAX_RECENT_UNIX
@@ -280,10 +311,16 @@ impl RecentFiles {
 
 /// Default config location per OS, matching the suite's
 /// conventions (no registry, plain files).
+fn env_nonempty(name: &str) -> Option<std::ffi::OsString> {
+    // An empty XDG_CONFIG_HOME/HOME/APPDATA is unset per
+    // spec, not a relative config root.
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
 pub fn default_recent_path() -> PathBuf {
     #[cfg(windows)]
     {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
+        if let Some(appdata) = env_nonempty("APPDATA") {
             return PathBuf::from(appdata)
                 .join("Crabby")
                 .join("crabby-pdf-recent.json");
@@ -291,15 +328,15 @@ pub fn default_recent_path() -> PathBuf {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = env_nonempty("HOME") {
             return PathBuf::from(home)
                 .join("Library/Application Support/Crabby/crabby-pdf-recent.json");
         }
     }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+    if let Some(xdg) = env_nonempty("XDG_CONFIG_HOME") {
         return PathBuf::from(xdg).join("crabby/crabby-pdf-recent.json");
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = env_nonempty("HOME") {
         return PathBuf::from(home).join(".config/crabby/crabby-pdf-recent.json");
     }
     PathBuf::from("crabby-pdf-recent.json")
@@ -461,5 +498,76 @@ mod proof15_tests {
         );
         assert!(r.entries[0].tab.as_ref().unwrap().chars().count() <= 64);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    fn entry(path: &str) -> RecentEntry {
+        RecentEntry {
+            path: PathBuf::from(path),
+            title: String::new(),
+            last_page: 0,
+            opened_unix: 1,
+            zoom: None,
+            rotation: 0,
+            tab: None,
+        }
+    }
+    #[test]
+    fn proof17_recent_record_and_save_match_load_rules() {
+        // Load drops whitespace-only paths; record/save must
+        // not accept them as if they will survive a restart.
+        let mut r = RecentFiles::new();
+        r.record(PathBuf::from("   "), "Blank".into(), 0, 1);
+        assert!(r.entries.is_empty());
+        let dir = std::env::temp_dir().join(format!("crabby-pdf-proof17-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("recent.json");
+        let mut dup = RecentFiles::new();
+        dup.entries = vec![entry("/a/x.pdf"), entry("/a/x.pdf")];
+        assert!(
+            dup.save(&file).is_err(),
+            "duplicate paths saved, load dedupes"
+        );
+        let mut blank = RecentFiles::new();
+        blank.entries = vec![entry("   ")];
+        assert!(
+            blank.save(&file).is_err(),
+            "whitespace path saved, load drops it"
+        );
+        // Reading-state zoom is canonicalised on write, so
+        // what is stored is what reloads.
+        let mut r = RecentFiles::new();
+        r.record(PathBuf::from("/a/x.pdf"), "X".into(), 0, 1);
+        r.set_reading_state(
+            Path::new("/a/x.pdf"),
+            crate::view::ZoomMode::Custom(f32::NAN),
+            0,
+            None,
+        );
+        assert_eq!(r.entries[0].zoom, Some(crate::view::ZoomMode::ActualSize));
+        r.set_reading_state(
+            Path::new("/a/x.pdf"),
+            crate::view::ZoomMode::Custom(100.0),
+            0,
+            None,
+        );
+        assert_eq!(
+            r.entries[0].zoom,
+            Some(crate::view::ZoomMode::Custom(crate::view::MAX_SCALE))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn proof17_recent_non_utf8_path_not_lossy_saved() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/a/\xff.pdf"));
+        let mut r = RecentFiles::new();
+        r.record(path, "X".into(), 0, 1);
+        assert!(r.entries.is_empty(), "non-UTF8 path recorded lossily");
     }
 }
