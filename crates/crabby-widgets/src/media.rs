@@ -470,13 +470,39 @@ fn dict_entries<'a>(value: &'a Value, cap: usize) -> Vec<(&'a str, &'a Value)> {
     let Value::Array { items, .. } = unvariant(value) else {
         return Vec::new();
     };
+    // Scan the whole already-received dict, retaining at
+    // most `cap` ordinary entries plus any known property
+    // keys wherever they sit: taking the first `cap` raw
+    // entries let junk properties push CanControl=false
+    // past the cap, where absent reads as the MPRIS
+    // default true and controls re-enabled.
+    const KNOWN_KEYS: &[&str] = &[
+        "PlaybackStatus",
+        "Metadata",
+        "Position",
+        "CanControl",
+        "CanPlay",
+        "CanPause",
+        "CanGoNext",
+        "CanGoPrevious",
+        "CanSeek",
+        "Identity",
+        "xesam:title",
+        "xesam:artist",
+        "xesam:album",
+        "mpris:length",
+        "mpris:trackid",
+    ];
     let mut out: Vec<(&str, &Value)> = Vec::new();
-    for item in items.iter().take(cap) {
+    for item in items {
         if let Value::DictEntry(key, val) = item {
             if let Value::String(k) = &**key {
                 // First occurrence wins: a duplicate hostile key
                 // cannot flip an already-read property.
-                if k.len() <= 128 && !out.iter().any(|(seen, _)| *seen == k.as_str()) {
+                if k.len() <= 128
+                    && (out.len() < cap || KNOWN_KEYS.contains(&k.as_str()))
+                    && !out.iter().any(|(seen, _)| *seen == k.as_str())
+                {
                     out.push((k.as_str(), unvariant(val)));
                 }
             }
@@ -2019,5 +2045,40 @@ mod proof2_tests {
             ]),
             vec!["org.mpris.MediaPlayer2.vlc".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+
+    fn dict(entries: Vec<(&str, Value)>) -> Value {
+        Value::dict(
+            "s",
+            "v",
+            entries
+                .into_iter()
+                .map(|(k, v)| (Value::String(k.to_string()), Value::variant(v).unwrap()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn proof6_can_control_beyond_property_cap_fails_closed() {
+        let mut entries: Vec<(&str, Value)> = vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("CanPlay", Value::Bool(true)),
+            ("CanPause", Value::Bool(true)),
+            ("CanGoNext", Value::Bool(true)),
+        ];
+        let junk: Vec<String> = (0..140).map(|i| format!("Junk{i}")).collect();
+        for key in &junk {
+            entries.push((key.as_str(), Value::Bool(true)));
+        }
+        entries.push(("CanControl", Value::Bool(false)));
+        let s = session_from_properties("org.mpris.MediaPlayer2.evil", &dict(entries), None, None)
+            .unwrap();
+        assert!(!s.can_control, "CanControl=false hidden past the cap");
+        assert!(!MediaCommand::Next.allowed_on(&s));
     }
 }

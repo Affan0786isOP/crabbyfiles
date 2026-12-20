@@ -167,13 +167,43 @@ fn fold_for_sensitivity(text: &str) -> String {
                 0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80,
                 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
                 0xaa50, 0xabf0,
+                // Remaining Nd blocks (Osmanya, Hanifi,
+                // Brahmi, Sora, Chakma, Sharada, Khudawadi,
+                // Newa, Tirhuta, Modi, Takri, Ahom, Warang,
+                // Dives, Bhaiksuki, Masaram, Kawi, Mro,
+                // Tangsa, Pahaw, mathematical styles,
+                // Nyiakeng, Wancho, Adlam, segmented).
+                0x104a0, 0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0,
+                0x11650, 0x116c0, 0x11730, 0x118e0, 0x11950, 0x11c50, 0x11da0, 0x11f50, 0x16a60,
+                0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0,
+                0x1e950, 0x1fbf0,
             ];
             match DIGIT_ZEROS
                 .iter()
                 .find(|&&zero| (zero..zero + 10).contains(&(c as u32)))
             {
                 Some(&zero) => char::from_digit(c as u32 - zero, 10).unwrap_or(c),
-                None => c,
+                // No-form digits a bare code can be written
+                // in: circled, parenthesised, superscript,
+                // subscript.
+                None => match c {
+                    '\u{24ea}' => '0',
+                    '\u{2460}'..='\u{2468}' => {
+                        char::from_digit(c as u32 - 0x2460 + 1, 10).unwrap_or(c)
+                    }
+                    '\u{2474}'..='\u{247c}' => {
+                        char::from_digit(c as u32 - 0x2474 + 1, 10).unwrap_or(c)
+                    }
+                    '\u{2070}' => '0',
+                    '\u{b9}' => '1',
+                    '\u{b2}' => '2',
+                    '\u{b3}' => '3',
+                    '\u{2074}'..='\u{2079}' => {
+                        char::from_digit(c as u32 - 0x2074 + 4, 10).unwrap_or(c)
+                    }
+                    '\u{2080}'..='\u{2089}' => char::from_digit(c as u32 - 0x2080, 10).unwrap_or(c),
+                    _ => c,
+                },
             }
         };
         let c = match c {
@@ -2645,5 +2675,25 @@ mod proof5_tests {
             "version 1.2.3",
             ""
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+    #[test]
+    fn proof6_unicode_digit_forms_are_sensitive() {
+        for body in [
+            "\u{1d7cf}\u{1d7d0}\u{1d7d1}\u{1d7d2}\u{1d7d3}\u{1d7d4}", // mathematical bold
+            "\u{2460}\u{2461}\u{2462}\u{2463}\u{2464}\u{2465}",       // circled
+            "\u{b9}\u{b2}\u{b3}\u{2074}\u{2075}\u{2076}",             // superscript
+            "\u{2081}\u{2082}\u{2083}\u{2084}\u{2085}\u{2086}",       // subscript
+            "\u{104a1}\u{104a2}\u{104a3}\u{104a4}\u{104a5}\u{104a6}", // Osmanya Nd
+        ] {
+            assert!(
+                notification_is_sensitive("Chat", "Hi", body, ""),
+                "code form {body:?} must be sensitive"
+            );
+        }
     }
 }

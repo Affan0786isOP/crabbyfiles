@@ -1294,6 +1294,7 @@ pub fn verify_extension(ext_dir: &Path) -> Result<ExtensionVerify, String> {
     let mut files: Vec<(String, String)> = Vec::new();
     let mut signature: Option<String> = None;
     let mut canonical_lines: Vec<String> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
     for line in manifest.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -1303,6 +1304,15 @@ pub fn verify_extension(ext_dir: &Path) -> Result<ExtensionVerify, String> {
             .split_once('=')
             .ok_or_else(|| format!("extension verify refused: malformed manifest line {line:?}"))?;
         let (key, value) = (key.trim(), value.trim());
+        // Duplicate keys flip identity/capabilities
+        // last-wins (id=ext-demo ... id=other): refuse the
+        // manifest outright instead of guessing which wins.
+        if seen_keys.iter().any(|seen| seen == key) {
+            return Err(format!(
+                "extension verify refused: duplicate manifest key {key:?}"
+            ));
+        }
+        seen_keys.push(key.to_string());
         if key != "signature" {
             canonical_lines.push(format!("{key}={value}"));
         }
@@ -1359,12 +1369,15 @@ pub fn verify_extension(ext_dir: &Path) -> Result<ExtensionVerify, String> {
             ));
         }
     }
-    // Revocation list handling.
-    let revoked = read_scoped_file(&ext_dir.join("revocations.txt"))
-        .ok()
-        .flatten()
-        .map(|text| text.lines().any(|l| l.trim() == id))
-        .unwrap_or(false);
+    // Revocation list handling: a present-but-unreadable
+    // list (symlink, oversize, non-regular, non-UTF8) fails
+    // closed as revoked, never as "not revoked" — only a
+    // genuinely absent list means no revocations.
+    let revoked = match read_scoped_file(&ext_dir.join("revocations.txt")) {
+        Ok(Some(text)) => text.lines().any(|l| l.trim() == id),
+        Ok(None) => false,
+        Err(_) => true,
+    };
     // Checksum chain over declared files.
     let mut chain_ok = true;
     let mut chain_detail = String::new();
@@ -3560,5 +3573,47 @@ mod tests {
         ] {
             assert!(agent_assess(op).is_err(), "{op} must refuse for agents");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-proof6-host-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn proof6_revocation_unreadable_fails_closed_and_duplicate_keys_refuse() {
+        let dir = temp_dir("revoke");
+        let ext = dir.join("extensions/demo");
+        seed_demo_extension(&ext).unwrap();
+        // Oversize revocations file: not "not revoked".
+        std::fs::write(ext.join("revocations.txt"), "x".repeat(2 * 1024 * 1024)).unwrap();
+        let verify = verify_extension(&ext);
+        assert!(
+            verify.as_ref().map(|v| v.trust) != Ok("checksum-verified"),
+            "unreadable revocations verified: {verify:?}"
+        );
+        // Duplicate manifest keys flip identity last-wins: refuse.
+        seed_demo_extension(&ext).unwrap();
+        let manifest = std::fs::read_to_string(ext.join("manifest.txt")).unwrap();
+        std::fs::write(
+            ext.join("manifest.txt"),
+            format!("{manifest}id=other\ncapabilities=panel\n"),
+        )
+        .unwrap();
+        assert!(verify_extension(&ext).is_err(), "duplicate keys accepted");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

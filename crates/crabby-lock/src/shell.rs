@@ -57,7 +57,8 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     // joiner, Mongolian vowel separator, variation
                     // selectors, tag characters, object replacement
                     // and Hangul fillers: all invisible spoofing kit.
-                    | '\u{2060}' | '\u{00AD}' | '\u{034F}' | '\u{180E}'
+                    | '\u{2060}'..='\u{2064}' | '\u{206A}'..='\u{206F}'
+                    | '\u{00AD}' | '\u{034F}' | '\u{180E}'
                     | '\u{17B4}' | '\u{17B5}'
                     | '\u{FE00}'..='\u{FE0F}'
                     | '\u{E0100}'..='\u{E01EF}'
@@ -817,5 +818,18 @@ mod tests {
             1_000,
         );
         assert!(diags.iter().any(|d| d.code == "no-users"));
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+    #[test]
+    fn proof6_invisible_operators_are_stripped() {
+        assert_eq!(
+            sanitize_display_text("Ros\u{2061}han\u{206a}\u{2064}", 64),
+            "Roshan"
+        );
+        assert!(!is_clean_label("Ros\u{2061}han", 64));
     }
 }

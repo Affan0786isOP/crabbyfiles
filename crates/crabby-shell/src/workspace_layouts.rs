@@ -1626,9 +1626,7 @@ impl LayoutStore {
     /// Save the store atomically (write temp + rename in the
     /// same directory) so a crash cannot truncate layouts.
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.export_text())?;
-        std::fs::rename(&tmp, path)
+        crate::atomic_write_private(path, self.export_text().as_bytes())
     }
 
     /// Load a store file. Missing file = empty store (first

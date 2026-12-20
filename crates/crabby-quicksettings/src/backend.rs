@@ -863,7 +863,25 @@ pub fn execute_and_apply(
 ) -> (BackendOutcome, Option<Change>) {
     let outcome = execute_plan(plan, runner, sysfs_root, dry_run);
     let fold = match &outcome {
-        BackendOutcome::Applied { verified, .. } => *verified != Some(false),
+        BackendOutcome::Applied {
+            verified, attempts, ..
+        } => {
+            // Radio fallbacks are weaker than the request
+            // (rfkill unblock != powered on; nmcli radio all
+            // off leaves bluetooth untouched): an unverified
+            // fallback must not fold into the model as if
+            // the requested state were reached.
+            let radio_fallback = attempts.len() > 1
+                && matches!(
+                    plan.change,
+                    Change::Toggle(Toggle::Wifi | Toggle::Bluetooth | Toggle::Airplane, _)
+                );
+            if radio_fallback {
+                *verified == Some(true)
+            } else {
+                *verified != Some(false)
+            }
+        }
         BackendOutcome::LocalOnly => true,
         _ => false,
     };
@@ -1372,5 +1390,88 @@ mod proof5_tests {
         assert!(inverse.is_some(), "scaled actual must fold: {outcome:?}");
         assert_eq!(state.brightness, 50);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+    use crate::model::QuickState;
+
+    #[derive(Default)]
+    struct Runner {
+        fail_programs: Vec<String>,
+        capture: Vec<(String, String)>,
+    }
+    impl CommandRunner for Runner {
+        fn run(&mut self, argv: &[String]) -> Result<(), RunnerError> {
+            if self.fail_programs.iter().any(|p| p == &argv[0]) {
+                return Err(RunnerError {
+                    message: "not found".into(),
+                    not_found: true,
+                });
+            }
+            Ok(())
+        }
+        fn run_capture(&mut self, argv: &[String]) -> Result<String, RunnerError> {
+            Ok(self
+                .capture
+                .iter()
+                .find(|(p, _)| p == &argv[0])
+                .map(|(_, o)| o.clone())
+                .unwrap_or_default())
+        }
+    }
+
+    #[test]
+    fn proof6_unverified_radio_fallback_does_not_fold() {
+        // Airplane-on via nmcli fallback: wifi off cannot prove
+        // bluetooth off, so the model must not claim airplane.
+        let mut state = QuickState::default();
+        state.bluetooth = true;
+        let p = state.plan(Change::Toggle(Toggle::Airplane, true)).unwrap();
+        let mut runner = Runner {
+            fail_programs: vec!["rfkill".into()],
+            capture: vec![(
+                "nmcli".into(),
+                "disabled:disabled:disabled:disabled\n".into(),
+            )],
+        };
+        let (outcome, inverse) = execute_and_apply(
+            &mut state,
+            &p,
+            &mut runner,
+            Path::new("/nonexistent"),
+            false,
+        );
+        assert!(
+            matches!(outcome, BackendOutcome::Applied { verified: None, .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            !state.airplane && state.bluetooth,
+            "unverified fallback folded"
+        );
+        assert!(inverse.is_none());
+        // Wifi-on via rfkill unblock: unblocked is not powered.
+        let mut state = QuickState::default();
+        state.wifi = false;
+        let p = state.plan(Change::Toggle(Toggle::Wifi, true)).unwrap();
+        let mut runner = Runner {
+            fail_programs: vec!["nmcli".into()],
+            capture: vec![(
+                "rfkill".into(),
+                "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: no\n".into(),
+            )],
+        };
+        let (_outcome, inverse) = execute_and_apply(
+            &mut state,
+            &p,
+            &mut runner,
+            Path::new("/nonexistent"),
+            false,
+        );
+        assert!(!state.wifi, "rfkill unblock folded as powered on");
+        assert!(inverse.is_none());
     }
 }

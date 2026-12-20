@@ -765,6 +765,16 @@ impl App {
     }
 
     fn activate_inner(&mut self, id: &str) {
+        // The power confirmation is modal: while it is up,
+        // only its own buttons act. Underlying user/session/
+        // sign-in/locale/keyboard/a11y/power hits must not
+        // cancel or retarget the greetd conversation, switch
+        // the pending action, or start PAM behind the dialog.
+        if self.power.phase != PowerPhase::Idle
+            && !matches!(id, "power-confirm" | "power-cancel" | "power-ok")
+        {
+            return;
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -2648,7 +2658,9 @@ fn main() {
                 key, pressed: true, ..
             }) => match key {
                 PKey::Backspace => {
-                    app.controller.entry_backspace();
+                    if app.power.phase == PowerPhase::Idle {
+                        app.controller.entry_backspace();
+                    }
                 }
                 PKey::Enter => {
                     if app.power.phase == PowerPhase::Idle
@@ -2669,9 +2681,11 @@ fn main() {
                     }
                 }
                 PKey::Tab => {
-                    let next =
-                        (app.controller.selected_user + 1) % app.controller.users.len().max(1);
-                    app.activate(&format!("user:{next}"));
+                    if app.power.phase == PowerPhase::Idle {
+                        let next =
+                            (app.controller.selected_user + 1) % app.controller.users.len().max(1);
+                        app.activate(&format!("user:{next}"));
+                    }
                 }
                 _ => {}
             },
@@ -2932,5 +2946,55 @@ mod proof5_args_tests {
             parse_args(args).is_err(),
             "frozen clock in real greeter mode"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::{App, SeedState};
+    use crabby_login::model::PowerPhase;
+    use crabby_login::time::OffsetSource;
+
+    #[test]
+    fn proof6_power_dialog_is_modal_for_activate() {
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            None,
+        );
+        let user0 = app.controller.selected_user;
+        let session0 = app.controller.selected_session;
+        app.activate("power:shutdown");
+        assert!(matches!(app.power.phase, PowerPhase::Confirming(_)));
+        for id in [
+            "user:1",
+            "session:1",
+            "signin",
+            "kb-next",
+            "power:sleep",
+            "a11y-large",
+            "locale-next",
+        ] {
+            app.activate(id);
+        }
+        assert_eq!(
+            app.controller.selected_user, user0,
+            "user switched under dialog"
+        );
+        assert_eq!(app.controller.selected_session, session0);
+        assert!(
+            matches!(app.power.phase, PowerPhase::Confirming(a) if format!("{a:?}").contains("ShutDown")),
+            "pending action replaced: {:?}",
+            app.power.phase
+        );
+        // Cancel still works, then normal activation resumes.
+        app.activate("power-cancel");
+        assert_eq!(app.power.phase, PowerPhase::Idle);
     }
 }
