@@ -70,6 +70,44 @@ pub fn theme_from_str(s: &str) -> Option<ThemeKind> {
     }
 }
 
+/// Characters that spoof or corrupt a displayed/accessible
+/// name: controls, bidi embeddings/overrides/isolates, line and
+/// paragraph separators, zero-width and deprecated format
+/// characters, soft hyphen, BOM and annotation anchors.
+pub(crate) fn is_spoof_char(c: char) -> bool {
+    c.is_control()
+        || ('\u{200b}'..='\u{200f}').contains(&c)
+        || ('\u{2028}'..='\u{202e}').contains(&c)
+        || ('\u{2060}'..='\u{2064}').contains(&c)
+        || ('\u{2066}'..='\u{206f}').contains(&c)
+        || ('\u{fff9}'..='\u{fffb}').contains(&c)
+        || c == '\u{feff}'
+        || c == '\u{061c}'
+        || c == '\u{00ad}'
+        || c == '\u{180e}'
+}
+
+/// Accessible-name text with spoof characters removed (tab /
+/// newline become a space so words do not fuse), bounded so a
+/// hostile label is not a memory sink.
+pub(crate) fn sanitize_at_text(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            '\t' | '\n' | '\r' => Some(' '),
+            c if is_spoof_char(c) => None,
+            c => Some(c),
+        })
+        .take(512)
+        .collect()
+}
+
+/// Nominal text sizes are design tokens (<= ~34px, density
+/// scales after); anything astronomical is hostile geometry,
+/// not a headline.
+fn valid_text_size(size: f32) -> bool {
+    size.is_finite() && size > 0.0 && size <= 512.0
+}
+
 pub fn theme_name(kind: ThemeKind) -> &'static str {
     match kind {
         ThemeKind::Light => "Light",
@@ -106,18 +144,26 @@ impl Text {
     pub fn width(&self, s: &str, size: f32) -> f32 {
         // Invalid sizes measure as zero rather than NaN/negative
         // widths that slip past every `<= max` fit guard.
-        if !size.is_finite() || size <= 0.0 {
+        if !valid_text_size(size) {
             return 0.0;
         }
         let size = size * crate::density::current().text();
-        self.font
+        let w = self
+            .font
             .as_ref()
             .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
+            .unwrap_or(s.len() as f32 * size * 0.55);
+        // A hostile string/font metric must not hand callers an
+        // infinite or NaN width to lay out against.
+        if w.is_finite() {
+            w.clamp(0.0, 10_000_000.0)
+        } else {
+            0.0
+        }
     }
     /// Effective (density-scaled) size for a nominal text size.
     pub fn scaled(&self, size: f32) -> f32 {
-        if !size.is_finite() || size <= 0.0 {
+        if !valid_text_size(size) {
             return 0.0;
         }
         size * crate::density::current().text()
@@ -174,15 +220,20 @@ impl Text {
         color: Color,
         bold: bool,
     ) {
-        if !size.is_finite() || size <= 0.0 || !x.is_finite() || !baseline.is_finite() {
+        if !valid_text_size(size) || !x.is_finite() || !baseline.is_finite() {
             return;
         }
         let Some(font) = &self.font else { return };
         let size = size * crate::density::current().text();
         let k = p.scale();
         let ds = size * k;
+        // A hostile painter scale must not rasterize gigantic
+        // glyph bitmaps.
+        if !ds.is_finite() || ds <= 0.0 || ds > 4096.0 || !k.is_finite() || k <= 0.0 {
+            return;
+        }
         let mut pen = x;
-        for ch in s.chars() {
+        for ch in s.chars().take(16_384) {
             if ch == '\n' {
                 continue;
             }
@@ -220,7 +271,7 @@ impl Text {
     }
     /// Truncate with an ellipsis to fit `max` logical pixels.
     pub fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if !size.is_finite() || size <= 0.0 || max.is_nan() || max <= 0.0 {
+        if !valid_text_size(size) || !max.is_finite() || max <= 0.0 {
             return String::new();
         }
         if self.width(s, size) <= max {
@@ -249,9 +300,12 @@ impl Text {
     }
     /// Word-wrap plain text to at most `max_lines` lines.
     pub fn wrap(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
-        if !size.is_finite() || size <= 0.0 || max_w.is_nan() || max_w <= 0.0 || max_lines == 0 {
+        if !valid_text_size(size) || !max_w.is_finite() || max_w <= 0.0 || max_lines == 0 {
             return Vec::new();
         }
+        // Caller-supplied cap, bounded: wrap output is lines of
+        // UI text, not an allocation licence.
+        let max_lines = max_lines.min(1024);
         // One sentinel line past the cap proves content was
         // dropped, so the kept last line can be ellipsis-marked.
         let mut lines: Vec<String> = Vec::new();
@@ -626,7 +680,7 @@ pub struct HitMeta {
 impl HitMeta {
     pub fn button(label: impl Into<String>) -> Self {
         Self {
-            label: label.into(),
+            label: sanitize_at_text(&label.into()),
             role: ui::Role::Button,
             checked: false,
             selected: false,
@@ -655,15 +709,20 @@ impl HitMeta {
         self
     }
     pub fn access_key(mut self, key: char) -> Self {
-        self.access_key = Some(key);
+        // A mnemonic is one printable, non-space character; a
+        // control/format/space key can never be typed as
+        // Alt+key and only spoofs the AT shortcut text.
+        self.access_key = (!is_spoof_char(key) && !key.is_whitespace()).then_some(key);
         self
     }
     pub fn group(mut self, group: impl Into<String>) -> Self {
-        self.group = Some(group.into());
+        let group = sanitize_at_text(&group.into());
+        self.group = (!group.is_empty()).then_some(group);
         self
     }
     pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
-        self.shortcut = Some(shortcut.into());
+        let shortcut = sanitize_at_text(&shortcut.into());
+        self.shortcut = (!shortcut.is_empty()).then_some(shortcut);
         self
     }
     pub fn expanded(mut self, expanded: Option<bool>) -> Self {
@@ -671,7 +730,7 @@ impl HitMeta {
         self
     }
     pub fn level(mut self, level: Option<u32>) -> Self {
-        self.level = level.map(|l| l.max(1));
+        self.level = level.map(|l| l.clamp(1, 64));
         self
     }
 }
@@ -684,30 +743,63 @@ fn rect_is_finite(r: Rect) -> bool {
 pub struct Hits {
     items: Vec<(Rect, String)>,
     meta: Vec<HitMeta>,
+    ids: std::collections::HashSet<String>,
 }
+
+/// Per-frame registry ceiling: visible controls, not a store.
+const MAX_HITS: usize = 16_384;
 
 impl Hits {
     pub fn clear(&mut self) {
         self.items.clear();
         self.meta.clear();
+        self.ids.clear();
     }
-    pub fn push(&mut self, rect: Rect, id: impl Into<String>) {
-        if !rect_is_finite(rect) {
+    fn register(&mut self, rect: Rect, id: String, mut meta: HitMeta) {
+        // Degenerate rects are neither clickable nor focusable
+        // and poison AT bounds/group unions. Empty, oversized
+        // or spoof-char ids ambiguously alias the activated
+        // action; duplicate ids make pointer topmost-wins and
+        // focus-by-id disagree, so the first registration wins.
+        if !rect_is_finite(rect)
+            || rect.width() <= 0.0
+            || rect.height() <= 0.0
+            || id.is_empty()
+            || id.chars().count() > 512
+            || id.chars().any(is_spoof_char)
+            || self.items.len() >= MAX_HITS
+            || !self.ids.insert(id.clone())
+        {
             return;
         }
-        let id = id.into();
-        self.meta.push(HitMeta::button(id.clone()));
+        // Public HitMeta fields can be tampered after the
+        // builders ran; sanitize at the gate AT reads through.
+        meta.label = sanitize_at_text(&meta.label);
+        meta.group = meta
+            .group
+            .map(|g| sanitize_at_text(&g))
+            .filter(|g| !g.is_empty());
+        meta.shortcut = meta
+            .shortcut
+            .map(|s| sanitize_at_text(&s))
+            .filter(|s| !s.is_empty());
+        meta.access_key = meta
+            .access_key
+            .filter(|k| !is_spoof_char(*k) && !k.is_whitespace());
+        meta.level = meta.level.map(|l| l.clamp(1, 64));
+        self.meta.push(meta);
         self.items.push((rect, id));
+    }
+    pub fn push(&mut self, rect: Rect, id: impl Into<String>) {
+        let id = id.into();
+        let meta = HitMeta::button(id.clone());
+        self.register(rect, id, meta);
     }
     /// Register a hit with its accessible name/role/state. This
     /// is what makes the control reachable by Tab, arrows,
     /// Alt+letter and screen readers, not just the pointer.
     pub fn push_semantic(&mut self, rect: Rect, id: impl Into<String>, meta: HitMeta) {
-        if !rect_is_finite(rect) {
-            return;
-        }
-        self.meta.push(meta);
-        self.items.push((rect, id.into()));
+        self.register(rect, id.into(), meta);
     }
     /// Every hit with its metadata, in registration (document)
     /// order: the shared source for pointer, keyboard and AT.
@@ -756,6 +848,7 @@ impl Hits {
                 kept_meta.push(m);
             }
         }
+        self.ids = kept.iter().map(|(_, id)| id.clone()).collect();
         self.items = kept;
         self.meta = kept_meta;
     }
@@ -771,8 +864,10 @@ impl Hits {
         }
         let items = std::mem::take(&mut self.items);
         let meta = std::mem::take(&mut self.meta);
+        self.ids.clear();
         for ((r, id), m) in items.into_iter().zip(meta) {
             if id.starts_with(prefix) {
+                self.ids.insert(id.clone());
                 self.items.push((r, id));
                 self.meta.push(m);
             }
@@ -2523,5 +2618,93 @@ mod tests {
             );
         }
         assert!(fb.pixels().iter().all(|&px| px == 0));
+    }
+
+    #[test]
+    fn proof74_hits_reject_degenerate_duplicate_and_spoofed_ids() {
+        let mut h = Hits::default();
+        // Zero/negative-area rects are not clickable or focusable
+        // controls; they poison AT bounds and group unions.
+        h.push(Rect::new(0.0, 0.0, 0.0, 40.0), "zero-w");
+        h.push(Rect::new(0.0, 0.0, 40.0, -10.0), "neg-h");
+        // Empty and control/format-char ids spoof or ambiguously
+        // alias the action a click/Tab/Enter activates.
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "");
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "save\u{202e}");
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "save\nnow");
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "save\u{2066}");
+        assert_eq!(h.len(), 0);
+        // Duplicate ids: pointer topmost-wins vs focus-by-id
+        // disagree about which control activates. First wins.
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "save");
+        h.push_semantic(
+            Rect::new(100.0, 0.0, 40.0, 40.0),
+            "save",
+            HitMeta::button("Save copy"),
+        );
+        assert_eq!(h.len(), 1);
+        assert_eq!(h.hit(Point::new(110.0, 10.0)), None);
+        // The registry is per-frame UI, not an unbounded store.
+        let mut big = Hits::default();
+        for i in 0..20_000 {
+            big.push(Rect::new(0.0, 0.0, 10.0, 10.0), format!("id:{i}"));
+        }
+        assert!(big.len() <= 16_384, "registry grew to {}", big.len());
+    }
+
+    #[test]
+    fn proof74_hitmeta_sanitizes_spoofed_at_text() {
+        let m = HitMeta::button("Delete\u{2066}all\u{2028}now\u{00ad}")
+            .group("\u{202e}")
+            .shortcut("Ctrl+\u{0}F")
+            .access_key('\u{202e}')
+            .level(Some(u32::MAX));
+        assert!(
+            !m.label
+                .chars()
+                .any(|c| c.is_control() || c == '\u{2066}' || c == '\u{00ad}'),
+            "{:?}",
+            m.label
+        );
+        assert_eq!(m.group, None);
+        assert_eq!(m.shortcut.as_deref(), Some("Ctrl+F"));
+        assert_eq!(m.access_key, None);
+        assert_eq!(m.level, Some(64));
+        assert_eq!(HitMeta::button("x").access_key(' ').access_key, None);
+        assert_eq!(HitMeta::button("x").access_key('n').access_key, Some('n'));
+        // Public fields can be tampered after construction;
+        // push_semantic is the gate AT actually reads through.
+        let mut h = Hits::default();
+        let mut meta = HitMeta::button("ok");
+        meta.label = "Pay\u{2067}now".into();
+        meta.group = Some("Grp\u{202e}".into());
+        h.push_semantic(Rect::new(0.0, 0.0, 40.0, 40.0), "pay", meta);
+        let (_, _, m) = h.entries().next().unwrap();
+        assert!(!m.label.contains('\u{2067}'), "{:?}", m.label);
+        assert!(!m.group.as_deref().unwrap().contains('\u{202e}'));
+        // Accessible names are bounded, not a memory sink.
+        let long = HitMeta::button("x".repeat(100_000));
+        assert!(long.label.chars().count() <= 512);
+    }
+
+    #[test]
+    fn proof74_text_geometry_is_bounded() {
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
+        let text = Text::load();
+        // Finite-but-astronomical sizes overflowed width/scaled
+        // to inf and rasterized gigantic glyph bitmaps.
+        assert_eq!(text.width("hi", 1.0e30), 0.0);
+        assert_eq!(text.scaled(1.0e30), 0.0);
+        assert_eq!(text.fit("hello", 1.0e30, 100.0), "");
+        // An infinite box is not a fit verdict.
+        assert_eq!(text.fit("hello", 14.0, f32::INFINITY), "");
+        assert!(text.wrap("hello world", 13.0, f32::INFINITY, 4).is_empty());
+        // max_lines is caller input, not an allocation licence.
+        let many = "word ".repeat(5_000);
+        let lines = text.wrap(&many, 13.0, 60.0, usize::MAX);
+        assert!(lines.len() <= 1024, "wrap produced {} lines", lines.len());
     }
 }

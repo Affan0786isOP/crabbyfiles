@@ -112,11 +112,9 @@ impl SuiteA11y {
             }
         }
         if let Ok(v) = std::env::var("CRABBY_REDUCE_MOTION") {
-            settings.reduced_motion = match v.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => Preference::On,
-                "0" | "false" | "no" | "off" => Preference::Off,
-                _ => settings.reduced_motion,
-            };
+            if let Some(p) = parse_reduce_motion_env(&v) {
+                settings.reduced_motion = p;
+            }
         }
         // Text scale follows the shared density settings (the
         // slider the user actually moved), not a second copy.
@@ -379,7 +377,7 @@ impl SuiteA11y {
         // order for Tab comes from the focus registry, which is
         // exact. AT browse order grouping is the better trade.
         children.extend(group_nodes.into_iter().map(|(_, g)| g));
-        SemanticNode::new(Role::Window, title, bounds)
+        SemanticNode::new(Role::Window, crate::chrome::sanitize_at_text(title), bounds)
             .state(A11yState {
                 focused: true,
                 ..Default::default()
@@ -447,23 +445,44 @@ fn opaque_palette(mut pal: Pal) -> Pal {
 /// Parse accessibility preferences from the shared Crabby
 /// settings file text (Explorer/Shell keys). Unknown/missing
 /// keys keep defaults; the file is forgiving by design.
+/// Canonical QA override only (`CRABBY_REDUCE_MOTION=1|0`, as
+/// documented): trim/case/alias leniency accepted values no
+/// writer emits, unlike the density env parsers.
+fn parse_reduce_motion_env(v: &str) -> Option<Preference> {
+    match v {
+        "1" => Some(Preference::On),
+        "0" => Some(Preference::Off),
+        _ => None,
+    }
+}
+
 pub fn settings_from_shared_config(text: &str) -> AccessibilitySettings {
     let mut s = AccessibilitySettings::default();
     let Ok(cfg) = foundation::Config::parse(text) else {
         return s;
     };
-    // Explorer's existing boolean toggle.
-    if let Some(hc) = cfg.get_bool("accessibility.high_contrast") {
+    // Explorer's existing boolean toggle. An explicit toggle
+    // wins over a stale contrast_theme: the theme only refines
+    // the palette of an explicit on, or decides when the
+    // toggle is absent. It must not re-enable high contrast
+    // the user turned off, nor disable one they turned on.
+    let toggle = cfg.get_bool("accessibility.high_contrast");
+    if let Some(hc) = toggle {
         s.contrast = if hc {
-            // Palette choice may refine this below.
             ContrastMode::Theme(ui::HighContrastTheme::NightSky)
         } else {
             ContrastMode::Off
         };
     }
     if let Some(id) = cfg.get_string("accessibility.contrast_theme") {
-        if let Some(mode) = ContrastMode::from_id(&id) {
-            s.contrast = mode;
+        if let Some(mode @ ContrastMode::Theme(_)) = ContrastMode::from_id(&id) {
+            if toggle != Some(false) {
+                s.contrast = mode;
+            }
+        } else if toggle.is_none() {
+            if let Some(mode) = ContrastMode::from_id(&id) {
+                s.contrast = mode;
+            }
         }
     }
     if let Some(reduce) = cfg
@@ -797,6 +816,57 @@ mod tests {
                 group.bounds.height()
             ),
             (16.0, 130.0, 220.0, 210.0)
+        );
+    }
+
+    #[test]
+    fn proof74_contrast_theme_cannot_override_explicit_toggle() {
+        // A stale contrast_theme re-enabled high contrast after
+        // the user explicitly turned it off (and "off" as a
+        // theme silently defeated an explicit on).
+        let s = settings_from_shared_config(
+            "[accessibility]\nhigh_contrast = false\ncontrast_theme = \"desert\"\n",
+        );
+        assert_eq!(s.contrast, ContrastMode::Off);
+        let s = settings_from_shared_config(
+            "[accessibility]\nhigh_contrast = true\ncontrast_theme = \"off\"\n",
+        );
+        assert_eq!(
+            s.contrast,
+            ContrastMode::Theme(ui::HighContrastTheme::NightSky)
+        );
+        // Theme still refines an explicit on, and decides alone.
+        let s = settings_from_shared_config(
+            "[accessibility]\nhigh_contrast = true\ncontrast_theme = \"desert\"\n",
+        );
+        assert_eq!(
+            s.contrast,
+            ContrastMode::Theme(ui::HighContrastTheme::Desert)
+        );
+    }
+
+    #[test]
+    fn proof74_reduce_motion_env_is_canonical() {
+        // Documented as 1|0; trim/case/alias leniency accepted
+        // values no writer emits, unlike the density env parsers.
+        assert_eq!(parse_reduce_motion_env("1"), Some(Preference::On));
+        assert_eq!(parse_reduce_motion_env("0"), Some(Preference::Off));
+        for v in [" true ", "TRUE", "yes", "on", "01", "+1", "1\n"] {
+            assert_eq!(parse_reduce_motion_env(v), None, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn proof74_semantic_title_is_sanitized() {
+        let a = SuiteA11y::default();
+        let tree = a.semantic_tree(
+            "Bank\u{2066}login\u{2028}now",
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+        );
+        assert!(
+            !tree.name.contains('\u{2066}') && !tree.name.contains('\u{2028}'),
+            "{:?}",
+            tree.name
         );
     }
 }

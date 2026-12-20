@@ -662,6 +662,9 @@ impl Center {
             if item.id == 0
                 || item.id > MAX_NOTIFICATION_ID
                 || self.items.iter().any(|n| n.id == item.id)
+                // One shared id space (as in restore): a snapshot
+                // reusing a history id would duplicate on close.
+                || self.history.iter().any(|h| h.id == item.id)
                 || self.items.len() >= self.item_cap()
             {
                 continue;
@@ -670,7 +673,7 @@ impl Center {
             item.app_name = sanitize_text(&item.app_name, 60, false);
             item.title = sanitize_text(&item.title, MAX_TITLE_CHARS, false);
             item.body = sanitize_text(&item.body, MAX_BODY_CHARS, true);
-            if item.app_id.is_empty() || item.title.is_empty() {
+            if item.app_id.is_empty() || item.app_name.is_empty() || item.title.is_empty() {
                 continue;
             }
             item.category = item
@@ -687,6 +690,9 @@ impl Center {
             item.created_unix = clamp_timestamp(item.created_unix);
             item.expires_unix = item.expires_unix.map(clamp_timestamp);
             item.snoozed_until_unix = item.snoozed_until_unix.map(clamp_timestamp);
+            if item.expires_unix.is_some_and(|exp| exp < item.created_unix) {
+                continue;
+            }
             self.items.insert(0, item);
             restored += 1;
         }
@@ -1339,7 +1345,12 @@ impl Center {
             n.expires_unix = n.expires_unix.map(clamp_timestamp);
             n.snoozed_until_unix = n.snoozed_until_unix.map(clamp_timestamp);
         }
-        items.retain(|n| !n.app_id.is_empty() && !n.app_name.is_empty() && !n.title.is_empty());
+        items.retain(|n| {
+            !n.app_id.is_empty()
+                && !n.app_name.is_empty()
+                && !n.title.is_empty()
+                && n.expires_unix.is_none_or(|exp| exp >= n.created_unix)
+        });
         let mut seen_hist = std::collections::HashSet::new();
         let mut history: Vec<HistoryEntry> = history
             .into_iter()
@@ -1367,14 +1378,25 @@ impl Center {
         // item's id would duplicate when that item closes and
         // shadow it in id lookups. Live wins; drop the copy.
         let live_ids: std::collections::HashSet<u64> = items.iter().map(|n| n.id).collect();
-        history
-            .retain(|h| !h.app_id.is_empty() && !h.title.is_empty() && !live_ids.contains(&h.id));
+        history.retain(|h| {
+            !h.app_id.is_empty()
+                && !h.app_name.is_empty()
+                && !h.title.is_empty()
+                && h.closed_unix >= h.created_unix
+                && match &h.reason {
+                    CloseReason::ActionInvoked(id) => !id.is_empty(),
+                    CloseReason::Suppressed(why) => !why.is_empty(),
+                    _ => true,
+                }
+                && !live_ids.contains(&h.id)
+        });
         let mut seen_apps = std::collections::HashSet::new();
         let mut deduped: Vec<AppPermission> = Vec::new();
         for mut p in permissions.into_iter().take(MAX_PERMISSIONS) {
             p.app_id = sanitize_text(&p.app_id, 128, false);
             p.app_name = sanitize_text(&p.app_name, 60, false);
-            if !p.app_id.is_empty() && seen_apps.insert(p.app_id.clone()) {
+            if !p.app_id.is_empty() && !p.app_name.is_empty() && seen_apps.insert(p.app_id.clone())
+            {
                 deduped.push(p);
             }
         }
@@ -2112,6 +2134,68 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn proof75_restore_coherence() {
+        let item = |id: u64| Notification {
+            id,
+            app_id: "mail".into(),
+            app_name: "Mail".into(),
+            title: "Hi".into(),
+            body: String::new(),
+            urgency: Urgency::Normal,
+            category: None,
+            group_key: None,
+            actions: vec![],
+            created_unix: 1_000,
+            expires_unix: None,
+            read: false,
+            snoozed_until_unix: None,
+            source: Source::Local,
+            transient: false,
+        };
+        let hist = |id: u64| HistoryEntry {
+            id,
+            app_id: "mail".into(),
+            app_name: "Mail".into(),
+            title: "Old".into(),
+            body: String::new(),
+            urgency: Urgency::Normal,
+            created_unix: 900,
+            closed_unix: 950,
+            reason: CloseReason::Dismissed,
+            source: Source::Local,
+        };
+        let mut bad_item = item(1);
+        bad_item.expires_unix = Some(500);
+        let mut bad_hist = hist(2);
+        bad_hist.closed_unix = 100;
+        let mut nameless_hist = hist(3);
+        nameless_hist.app_name = "\u{200b}".into();
+        let mut empty_reason = hist(4);
+        empty_reason.reason = CloseReason::ActionInvoked("\u{202e}".into());
+        let mut c = Center::default();
+        c.restore(
+            vec![bad_item, item(5)],
+            vec![bad_hist, nameless_hist, empty_reason, hist(6)],
+            vec![AppPermission::new("ghost", "\u{200b}")],
+            FocusMode::Off,
+            QuietHours::default(),
+        );
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.items()[0].id, 5);
+        assert_eq!(c.history().len(), 1);
+        assert_eq!(c.history()[0].id, 6);
+        assert!(c.permissions.is_empty(), "nameless permission row kept");
+        let mut collide = item(6);
+        collide.title = "Zombie".into();
+        let mut nameless = item(7);
+        nameless.app_name = "\u{2060}".into();
+        let mut backwards = item(8);
+        backwards.expires_unix = Some(1);
+        assert_eq!(c.restore_items(vec![collide, nameless, backwards]), 0);
+        assert_eq!(c.items().len(), 1);
+    }
+
     #[test]
     fn proof63_quiet_hours_out_of_range_never_active() {
         let q = QuietHours {

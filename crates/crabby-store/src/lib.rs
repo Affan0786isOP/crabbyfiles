@@ -276,6 +276,8 @@ pub use uninstall_exec::{
     execute_uninstall_batch, recover_uninstalls, uninstall_txn_path, RemovedApp,
     UninstallExecReport, UninstallTxn, MAX_UNINSTALL_BATCH, UNINSTALL_TXN_FILE,
 };
+#[cfg(test)]
+mod proof76;
 pub mod update_plan;
 pub mod version_range;
 pub use library::{
@@ -1673,12 +1675,50 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, ManifestError> {
 /// isolates, BOM, soft hyphen, Arabic letter mark).
 pub(crate) fn is_format_char(c: char) -> bool {
     matches!(c,
-        '\u{00ad}' | '\u{061c}' | '\u{180e}'
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
         | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}'
         | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{2069}'
-        | '\u{feff}')
+        | '\u{2066}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}'
+        | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+
+/// Strict inverse of the store modules' `esc`: only the exact
+/// uppercase escapes `esc` emits decode (`%25 %7C %0A %0D`, plus
+/// `%2C` where the module escapes commas). Any other `%XX` —
+/// identity rewrites like `%41`, lowercase hex, foreign escapes —
+/// is a record the writer could not have minted; refuse it
+/// rather than silently rewriting the stored identity.
+pub(crate) fn unesc_canonical(text: &str, comma: bool) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text
+                .get(i + 1..i + 3)
+                .ok_or_else(|| "bad escape at end of file".to_string())?;
+            let byte = match hex {
+                "25" => b'%',
+                "7C" => b'|',
+                "0A" => b'\n',
+                "0D" => b'\r',
+                "2C" if comma => b',',
+                _ => return Err(format!("non-canonical escape %{hex} in file")),
+            };
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
 }
 
 fn field_ok(s: &str) -> bool {

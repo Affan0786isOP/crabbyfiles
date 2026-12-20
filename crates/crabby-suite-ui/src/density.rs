@@ -60,14 +60,18 @@ fn clean_absolute_path(p: &str) -> Option<std::path::PathBuf> {
     // suite app read whatever settings.toml the cwd happens
     // to contain.
     let path = std::path::PathBuf::from(p);
-    if path.is_absolute()
-        && !p.chars().any(|c| {
-            c.is_control()
-                || ('\u{200b}'..='\u{200f}').contains(&c)
-                || ('\u{202a}'..='\u{202e}').contains(&c)
-                || c == '\u{feff}'
-                || c == '\u{061c}'
-        })
+    // Canonical absolute paths only: traversal (../, ./),
+    // doubled separators (UNC/network forms) and spoof
+    // characters mean this is not the agreed settings file.
+    if p.len() <= 4096
+        && path.is_absolute()
+        && !p.contains("//")
+        && !p.chars().any(crate::chrome::is_spoof_char)
+        // Component iteration normalizes a mid-path `./` away,
+        // so check the raw segments too.
+        && !p
+            .split(['/', '\\'])
+            .any(|seg| seg == "." || seg == "..")
     {
         Some(path)
     } else {
@@ -636,5 +640,24 @@ mod density_tests {
         }
         set_current(UiDensity::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof74_settings_path_rejects_traversal_and_isolates() {
+        // A settings path that traverses (../, ./) or hides
+        // behind bidi isolates/separators is not the canonical
+        // file every suite app agreed to read.
+        for p in [
+            "/tmp/../etc/settings.toml",
+            "/tmp/./settings.toml",
+            "/tmp/\u{2066}home/settings.toml",
+            "/tmp/\u{2028}home/settings.toml",
+            "//tmp/settings.toml",
+        ] {
+            assert_eq!(clean_absolute_path(p), None, "{p:?}");
+        }
+        assert!(clean_absolute_path("/home/me/.config/crabby/settings.toml").is_some());
+        let long = format!("/tmp/{}", "x".repeat(10_000));
+        assert_eq!(clean_absolute_path(&long), None);
     }
 }

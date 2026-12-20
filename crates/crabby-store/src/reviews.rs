@@ -449,29 +449,7 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    // Escapes are bytes (see gift_redeem): multi-byte UTF-8
-    // survives, invalid bytes refuse.
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of reviews file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in reviews file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in reviews file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "reviews file is not UTF-8".to_string())
+    crate::unesc_canonical(text, false)
 }
 
 pub fn reviews_path(home: &Path) -> PathBuf {
@@ -610,10 +588,13 @@ mod tests {
         // Non-canonical numbers.
         let bad_num = "crabby-store-reviews v1\nreview: com.example.app#ada#1|com.example.app|Ada|+05|T|B|1|approved|0\n";
         assert!(Reviews::decode(bad_num).is_err());
-        // Percent escapes are bytes: %C3%A9 is one é, and %FF
-        // is not UTF-8 at all (not a ÿ).
+        // Percent escapes are canonical-only (proof76): esc()
+        // stores é raw and never emits %C3%A9, so the escaped
+        // form is a record the writer could not have minted.
         let escaped = "crabby-store-reviews v1\nreview: com.example.app#caf#1|com.example.app|caf%C3%A9|5|T|B|1|approved|0\n";
-        let decoded = Reviews::decode(escaped).unwrap();
+        assert!(Reviews::decode(escaped).is_err());
+        let raw = "crabby-store-reviews v1\nreview: com.example.app#caf#1|com.example.app|café|5|T|B|1|approved|0\n";
+        let decoded = Reviews::decode(raw).unwrap();
         assert_eq!(decoded.entries[0].author, "café");
         let invalid = "crabby-store-reviews v1\nreview: com.example.app#ada#1|com.example.app|Ad%FFa|5|T|B|1|approved|0\n";
         assert!(Reviews::decode(invalid).is_err());

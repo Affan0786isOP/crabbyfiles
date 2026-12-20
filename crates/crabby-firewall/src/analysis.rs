@@ -24,6 +24,13 @@ pub fn parse_port_spec(spec: &str) -> Result<(u16, u16), String> {
     if spec.is_empty() {
         return Err("port spec is empty".into());
     }
+    // Outer padding is UI leniency; internal whitespace/format
+    // chars ("8000 - 8010") are not a canonical port spec.
+    if spec.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || crate::has_identity_format_char(&c.to_string())
+    }) {
+        return Err("port spec contains whitespace or format characters".into());
+    }
     let parse_one = |s: &str| -> Result<u16, String> {
         let s = s.trim();
         // Strict decimal: no sign, no leading zeros, bounded length.
@@ -103,9 +110,18 @@ pub(crate) fn parse_prefix_strict(p: &str) -> Option<u32> {
 }
 
 pub fn parse_network(s: &str) -> Option<(IpAddr, u8)> {
-    let (addr, prefix) = match s.trim().split_once('/') {
+    // Padded text is not a network spelling: trim leniency here
+    // canonicalised spoofed backend text into a trusted remote.
+    if s.is_empty()
+        || s.trim() != s
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+        || crate::has_identity_format_char(s)
+    {
+        return None;
+    }
+    let (addr, prefix) = match s.split_once('/') {
         Some((a, p)) => (a, Some(u8::try_from(parse_prefix_strict(p)?).ok()?)),
-        None => (s.trim(), None),
+        None => (s, None),
     };
     let ip: IpAddr = addr.parse().ok()?;
     let max = if ip.is_ipv4() { 32 } else { 128 };
@@ -252,12 +268,36 @@ fn scope_overlaps(a: &Rule, b: &Rule) -> bool {
     }
 }
 
+/// A rule whose scope fields are mutually coherent and
+/// representable. Incoherent rules (port 0, backwards range,
+/// app+port, ICMP ports, invalid remote, no backend) match no
+/// well-defined packet set, so they neither cover nor are covered.
+fn coherent_rule(r: &Rule) -> bool {
+    r.backend != Backend::None
+        && !(r.app.is_some() && r.ports.is_some())
+        && r.ports.is_none_or(|(a, b)| a >= 1 && a <= b)
+        && !(r.protocol == Protocol::Icmp && r.ports.is_some())
+        && r.app.as_deref().is_none_or(|app| {
+            !app.is_empty()
+                && app.trim() == app
+                && !app.chars().any(|c| c.is_control() || c == '"')
+                && !crate::has_identity_format_char(app)
+        })
+        && r.remote.as_deref().is_none_or(crate::valid_remote)
+}
+
 /// True when every packet `b` could match is already matched by `a`
 /// (assuming `a` comes first). Direction must be identical: an inbound
-/// rule never shadows an outbound one.
+/// rule never shadows an outbound one. Disabled and non-terminal
+/// (`Log`) rules cover nothing.
 pub fn rule_covers(a: &Rule, b: &Rule) -> bool {
     // Different backends are different enforcement planes.
-    a.backend == b.backend
+    a.enabled
+        && b.enabled
+        && a.action != Action::Log
+        && coherent_rule(a)
+        && coherent_rule(b)
+        && a.backend == b.backend
         && a.direction == b.direction
         && profile_covers(a.profile, b.profile)
         && protocol_covers(a.protocol, b.protocol)
@@ -358,13 +398,13 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
         .collect();
     let mut findings = Vec::new();
     for (j, later) in rules.iter().enumerate() {
-        if !later.enabled {
+        if !later.enabled || !coherent_rule(later) {
             continue;
         }
         let mut conflict: Option<RuleFinding> = None;
         let mut covered = false;
         for (i, earlier) in rules.iter().enumerate().take(j) {
-            if !earlier.enabled || earlier.action == Action::Log {
+            if !earlier.enabled || earlier.action == Action::Log || !coherent_rule(earlier) {
                 continue;
             }
             if earlier.backend == later.backend
@@ -471,8 +511,29 @@ pub fn effective_rule<'a>(rules: &'a [Rule], packet: &Packet) -> Option<&'a Rule
         // profile, and port 0 is not a real packet port.
         return None;
     }
+    // ICMP has no port; a TCP/UDP packet always has one. An
+    // incoherent packet has no well-defined verdict.
+    match packet.protocol {
+        Protocol::Icmp if packet.port.is_some() => return None,
+        Protocol::Tcp | Protocol::Udp if packet.port.is_none() => return None,
+        _ => {}
+    }
+    // A mixed-backend list is two enforcement planes; there is no
+    // single first-match verdict across them.
+    let mut plane: Option<Backend> = None;
+    for r in rules
+        .iter()
+        .filter(|r| r.enabled && r.action != Action::Log && r.app.is_none())
+    {
+        match plane {
+            None => plane = Some(r.backend),
+            Some(b) if b != r.backend => return None,
+            _ => {}
+        }
+    }
     rules.iter().find(|r| {
         r.enabled
+            && coherent_rule(r)
             && r.action != Action::Log
             && r.app.is_none()
             && r.direction == packet.direction
@@ -782,8 +843,15 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
         return Err("trailing data after rule JSON".into());
     }
     if let Some(id) = &id {
-        if id.len() > 256 || id.chars().any(|c| c.is_control()) {
-            return Err("rule id is too long or contains control characters".into());
+        if id.is_empty()
+            || id.trim() != id.as_str()
+            || id.len() > 256
+            || id.chars().any(|c| c.is_control())
+            || crate::has_identity_format_char(id)
+        {
+            return Err(
+                "rule id is empty, padded, too long, or contains control/format characters".into(),
+            );
         }
     }
     if !(seen_ports && seen_app && seen_remote) {
@@ -801,7 +869,10 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
         app,
         remote,
         profile: profile.ok_or("rule JSON has no profile")?,
-        backend: backend.ok_or("rule JSON has no backend")?,
+        backend: match backend.ok_or("rule JSON has no backend")? {
+            Backend::None => return Err("rule JSON backend is none detected".into()),
+            b => b,
+        },
         handle: None,
         number: None,
         raw: String::new(),
@@ -1153,5 +1224,110 @@ mod proof58_tests {
         let b = rule("nft-block", Action::Block, Backend::Nftables);
         assert!(!rule_covers(&a, &b));
         assert!(analyze_rules(&[a, b]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof74_tests {
+    use super::*;
+
+    fn rule(name: &str, action: Action, backend: Backend) -> Rule {
+        Rule::new_port(
+            name,
+            action,
+            Direction::Inbound,
+            Protocol::Tcp,
+            (80, 80),
+            Profile::All,
+            backend,
+        )
+    }
+
+    #[test]
+    fn proof74_padded_network_and_internal_port_space_refused() {
+        // Trim leniency must not canonicalise padded backend text
+        // into a trusted remote, nor accept spaced port ranges.
+        assert_eq!(parse_network(" 192.168.1.0/24"), None);
+        assert_eq!(parse_network("192.168.1.0/24\n"), None);
+        assert_eq!(canonical_remote("\t192.168.1.1"), None);
+        assert!(parse_port_spec("8000 - 8010").is_err());
+        assert!(parse_port_spec("80\u{200b}").is_err());
+        assert_eq!(parse_port_spec(" 443 "), Ok((443, 443)));
+    }
+
+    #[test]
+    fn proof74_disabled_log_and_incoherent_rules_do_not_cover() {
+        let later = rule("later", Action::Block, Backend::Ufw);
+        let mut earlier = rule("earlier", Action::Allow, Backend::Ufw);
+        earlier.enabled = false;
+        assert!(!rule_covers(&earlier, &later), "disabled rule covers");
+        earlier.enabled = true;
+        earlier.action = Action::Log;
+        assert!(!rule_covers(&earlier, &later), "non-terminal Log covers");
+        earlier.action = Action::Allow;
+        earlier.ports = Some((0, 80));
+        assert!(!rule_covers(&earlier, &later), "port 0 scope covers");
+        earlier.ports = Some((80, 80));
+        earlier.app = Some("/bin/app".into());
+        assert!(!rule_covers(&earlier, &later), "app+port scope covers");
+        earlier.app = None;
+        earlier.backend = Backend::None;
+        let mut later_none = later.clone();
+        later_none.backend = Backend::None;
+        assert!(!rule_covers(&earlier, &later_none), "backend-less covers");
+        // Analysis must not report an incoherent later rule as
+        // shadowed, nor let an incoherent earlier rule shadow.
+        let mut bad_later = rule("bad", Action::Block, Backend::Ufw);
+        bad_later.ports = Some((90, 80));
+        assert!(analyze_rules(&[rule("a", Action::Allow, Backend::Ufw), bad_later]).is_empty());
+    }
+
+    #[test]
+    fn proof74_effective_rule_packet_and_plane_coherence() {
+        let rules = vec![rule("web", Action::Allow, Backend::Ufw)];
+        let pkt = |protocol, port| Packet {
+            direction: Direction::Inbound,
+            protocol,
+            port,
+            remote: None,
+            profile: Profile::Home,
+        };
+        // ICMP has no port; TCP/UDP packets always have one.
+        assert!(effective_rule(&rules, &pkt(Protocol::Icmp, Some(80))).is_none());
+        assert!(effective_rule(&rules, &pkt(Protocol::Tcp, None)).is_none());
+        assert!(effective_rule(&rules, &pkt(Protocol::Tcp, Some(80))).is_some());
+        // A mixed-backend list is two enforcement planes: no single
+        // first-match verdict is representable.
+        let mixed = vec![
+            rule("ufw-web", Action::Allow, Backend::Ufw),
+            rule("nft-web", Action::Block, Backend::Nftables),
+        ];
+        assert!(effective_rule(&mixed, &pkt(Protocol::Tcp, Some(80))).is_none());
+    }
+
+    #[test]
+    fn proof74_json_import_identity_and_backend_coherence() {
+        let base = |id: &str, backend: &str| {
+            format!(
+                "{{\"id\":\"{id}\",\"name\":\"x\",\"enabled\":true,\"action\":\"Allow\",\"direction\":\"Inbound\",\"protocol\":\"TCP\",\"ports\":[80,80],\"app\":null,\"remote\":null,\"profile\":\"All profiles\",\"backend\":\"{backend}\"}}"
+            )
+        };
+        assert!(
+            rule_from_json(&base("", "ufw")).is_err(),
+            "empty id imported"
+        );
+        assert!(
+            rule_from_json(&base(" x ", "ufw")).is_err(),
+            "padded id imported"
+        );
+        assert!(
+            rule_from_json(&base("x\\u202e", "ufw")).is_err(),
+            "bidi id imported"
+        );
+        assert!(
+            rule_from_json(&base("x", "none detected")).is_err(),
+            "backend-less rule imported as a template"
+        );
+        assert!(rule_from_json(&base("x", "ufw")).is_ok());
     }
 }

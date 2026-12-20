@@ -115,11 +115,29 @@ impl Locale {
         if lang.len() != 2 || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
             return None;
         }
+        if s.len() > 32 {
+            return None;
+        }
         for part in parts {
+            // Each suffix part is alphanumerics with single internal
+            // '.'/'@' separators: "en-US.", "en-@", "en-US..UTF-8"
+            // are garbage suffixes, not locales.
             if part.is_empty()
                 || !part
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'@'))
+                || !part
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                || !part
+                    .bytes()
+                    .last()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                || part.contains("..")
+                || part.contains(".@")
+                || part.contains("@.")
+                || part.contains("@@")
             {
                 return None;
             }
@@ -458,6 +476,18 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
             if anchor_hash.is_empty() || anchor_hash.chars().count() > 128 {
                 return Err("bad checkpoint anchor hash".into());
             }
+            // A 0/0 checkpoint is genesis: an arbitrary anchor
+            // there would re-root the chain at a forged prev_hash.
+            if anchor_seq == 0 && anchor_hash != "genesis" {
+                return Err("audit checkpoint genesis anchor mismatch".into());
+            }
+            if anchor_hash
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                || crate::has_identity_format_char(&anchor_hash)
+            {
+                return Err("bad checkpoint anchor hash".into());
+            }
             continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
@@ -473,6 +503,15 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
             let v = unesc(raw).ok_or("non-canonical escape in audit field")?;
             if v.chars().count() > crate::AUDIT_FIELD_CAP {
                 return Err("audit field exceeds cap".into());
+            }
+            // esc() only ever emits tab/newline/CR controls (escaped);
+            // raw ESC/other controls or identity-format chars are
+            // not fields this writer produced.
+            if v.chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                || crate::has_identity_format_char(&v)
+            {
+                return Err("audit field contains control/format characters".into());
             }
             Ok(v)
         };
@@ -608,9 +647,12 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
                     .filter(|head| head.eq_ignore_ascii_case(k))
                     .map(|_| &w[k.len()..]);
                 if let Some(v) = v {
-                    // Cap copied field length: one hostile token
-                    // must not become a multi-megabyte "address".
-                    let v: String = v.chars().take(128).collect();
+                    // Overlong fields are unknown, never silently
+                    // truncated into a fabricated address/value.
+                    if v.chars().count() > 128 {
+                        return None;
+                    }
+                    let v: String = v.to_string();
                     match &found {
                         None => found = Some(v),
                         Some(prev) if *prev != v => return None,
@@ -646,12 +688,21 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         while !line.is_char_boundary(raw_end) {
             raw_end -= 1;
         }
+        // Address/proto fields are validated, not copied on
+        // trust: a hostname/garbage/empty value is unknown.
+        let addr = |k: &str| field(k).filter(|v| v.parse::<std::net::IpAddr>().is_ok());
+        let proto = field("PROTO=").filter(|v| {
+            matches!(
+                v.to_ascii_uppercase().as_str(),
+                "TCP" | "UDP" | "ICMP" | "ICMPV6" | "IGMP" | "GRE" | "ESP" | "AH"
+            )
+        });
         out.push(LogEvent {
             action: action.to_string(),
             direction: direction.into(),
-            src: field("SRC="),
-            dst: field("DST="),
-            proto: field("PROTO="),
+            src: addr("SRC="),
+            dst: addr("DST="),
+            proto,
             spt: field("SPT=").and_then(|v| parse_log_port(&v)),
             dpt: field("DPT=").and_then(|v| parse_log_port(&v)),
             raw: line[..raw_end].to_string(),
@@ -1092,5 +1143,53 @@ mod tests {
         ] {
             assert!(audit_from_text_checkpoint(bad).is_err(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof74_tests {
+    use super::*;
+
+    #[test]
+    fn proof74_locale_garbage_suffix_refused() {
+        for bad in ["en-US.", "en-.", "en-@", "en-US..UTF-8", "en-US@", "en-.US"] {
+            assert_eq!(Locale::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(Locale::parse("en_US.UTF-8"), Some(Locale::En));
+        assert_eq!(Locale::parse("de-DE"), Some(Locale::De));
+    }
+
+    #[test]
+    fn proof74_audit_checkpoint_genesis_anchor_not_forgeable() {
+        // A 0/0 checkpoint is genesis; an arbitrary anchor hash
+        // there must not re-root the chain at a forged prev_hash.
+        assert!(audit_from_text_checkpoint("#checkpoint\t0\t0\tforged").is_err());
+        assert!(audit_from_text_checkpoint("#checkpoint\t0\t0\tgenesis").is_ok());
+        // Raw control/format chars are not fields esc() produced.
+        assert!(audit_from_text("1\t1\ta\u{1b}ctor\tact\ttgt\tok\tdet\tgenesis\th1").is_err());
+        assert!(audit_from_text("1\t1\tactor\tact\ttgt\tok\tdet\u{202e}\tgenesis\th1").is_err());
+    }
+
+    #[test]
+    fn proof74_log_fields_validated_not_truncated() {
+        let ev = parse_log(
+            "[UFW BLOCK] IN=eth0 OUT= SRC=999.1.1.1 DST=evil.example PROTO=BANANA SPT=1111 DPT=22\n",
+        );
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].src, None, "invalid src kept: {ev:?}");
+        assert_eq!(ev[0].dst, None, "hostname dst kept: {ev:?}");
+        assert_eq!(ev[0].proto, None, "garbage proto kept: {ev:?}");
+        assert_eq!(ev[0].dpt, Some(22));
+        // Empty and overlong fields are unknown, never Some("")
+        // or a silently truncated fabricated address.
+        let long = "1".repeat(200);
+        let ev = parse_log(&format!(
+            "[UFW BLOCK] IN=eth0 SRC= DST={long} PROTO=TCP DPT=22\n"
+        ));
+        assert_eq!(ev[0].src, None);
+        assert_eq!(ev[0].dst, None);
+        let ev = parse_log("[UFW BLOCK] IN=eth0 SRC=1.2.3.4 DST=5.6.7.8 PROTO=TCP DPT=22\n");
+        assert_eq!(ev[0].src.as_deref(), Some("1.2.3.4"));
+        assert_eq!(ev[0].proto.as_deref(), Some("TCP"));
     }
 }
