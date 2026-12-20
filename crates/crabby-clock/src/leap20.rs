@@ -154,7 +154,8 @@ pub fn twin_paradox20(beta: f64, distance_light_years: f64) -> Option<(f64, f64)
     }
     let gamma = lorentz_gamma20(beta)?;
     let home = 2.0 * distance_light_years / beta;
-    Some((home, home / gamma))
+    let traveller = home / gamma;
+    (home.is_finite() && traveller.is_finite()).then_some((home, traveller))
 }
 
 /// Relativistic velocity addition for collinear speeds, both
@@ -496,7 +497,10 @@ pub fn bateman_chain20(lambdas: &[f64], initial: f64, years: f64) -> Option<Vec<
             return None;
         }
         for &other in &lambdas[..i] {
-            if (lambda - other).abs() <= 1e-15 * lambda.max(other).max(1e-300) {
+            // Near-equal lambdas cancel catastrophically in
+            // the Bateman sum (terms ~1/(lambda_i-lambda_j));
+            // refuse a wider band than exact equality.
+            if (lambda - other).abs() <= 1e-8 * lambda.max(other).max(1e-300) {
                 return None;
             }
         }
@@ -526,11 +530,18 @@ pub fn bateman_chain20(lambdas: &[f64], initial: f64, years: f64) -> Option<Vec<
         }
         // Round-off can give tiny negatives for a member that
         // has effectively not grown in yet; clamp those.
-        amounts.push(if amount < 0.0 && amount > -1e-9 * initial {
-            0.0
-        } else {
-            amount
-        });
+        if amount < -1e-9 * initial {
+            return None;
+        }
+        amounts.push(if amount < 0.0 { 0.0 } else { amount });
+    }
+    // With a stable final member mass is conserved; a sum
+    // far from the initial amount means cancellation won.
+    if lambdas.last() == Some(&0.0) {
+        let sum: f64 = amounts.iter().sum();
+        if (sum - initial).abs() > 1e-6 * initial {
+            return None;
+        }
     }
     Some(amounts)
 }
@@ -2320,7 +2331,7 @@ pub fn doomsday_weekday20(year: i64) -> Option<u32> {
 /// (0 = Sunday), independent of the day-count arithmetic in
 /// `time` — the two agreeing is a real cross-check.
 pub fn doomsday_weekday_of_date20(year: i64, month: u32, day: u32) -> Option<u32> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=12).contains(&month) || day == 0 || day > crate::time::days_in_month(year, month) {
         return None;
     }
     let leap = crate::time::is_leap_year(year);

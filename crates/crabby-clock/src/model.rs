@@ -432,8 +432,10 @@ impl Alarm {
             return false;
         }
         if let Some(snooze) = self.snooze_until_unix {
-            if snooze > from_unix && snooze <= to_unix {
-                return true;
+            if snooze > from_unix {
+                // A pending snooze overrides the schedule:
+                // only the snooze instant itself can trigger.
+                return snooze <= to_unix;
             }
         }
         // Walk candidate days covering the window.
