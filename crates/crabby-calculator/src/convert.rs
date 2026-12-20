@@ -970,7 +970,9 @@ fn parse_feet_inches(t: &str) -> Result<Option<f64>, String> {
     if tail.is_empty() && !rest.starts_with('\'') {
         return Ok(None);
     }
-    let sign = if feet < 0.0 { -1.0 } else { 1.0 };
+    // is_sign_negative, not `< 0.0`: `-0 ft 10 in` has
+    // feet = -0.0 and the typed sign must still apply.
+    let sign = if feet.is_sign_negative() { -1.0 } else { 1.0 };
     let metres = sign * feet_inches_to_metres(feet.abs(), inches);
     if metres.is_finite() {
         Ok(Some(metres))
@@ -988,6 +990,12 @@ fn parse_feet_inches(t: &str) -> Result<Option<f64>, String> {
 /// (documented, deterministic). Compound feet/inches parse to
 /// metres in Length.
 pub fn parse_quantity(text: &str) -> Result<(f64, &'static Category, usize), String> {
+    // Bound the input before scanning/echoing it: a typed
+    // quantity is a number plus a unit name, far shorter
+    // than this; the agent verb caps at the same order.
+    if text.len() > 1024 {
+        return Err("quantity is too long".into());
+    }
     let owned = text.replace('\u{2212}', "-");
     let t = owned.trim();
     if t.is_empty() {
@@ -1039,7 +1047,11 @@ pub fn parse_quantity(text: &str) -> Result<(f64, &'static Category, usize), Str
             return Ok((value, cat, idx));
         }
     }
-    Err(format!("unknown unit {want:?}"))
+    // Truncate the echo so a hostile unit string cannot
+    // flood the error message.
+    let shown: String = want.chars().take(32).collect();
+    let suffix = if want.chars().count() > 32 { "..." } else { "" };
+    Err(format!("unknown unit {shown:?}{suffix}"))
 }
 
 /// Exact symbol/name/plural match only (no aliases), so an

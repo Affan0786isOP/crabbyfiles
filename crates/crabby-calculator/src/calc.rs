@@ -229,6 +229,25 @@ impl Calculator {
         self.ends_with_constant()
     }
 
+    /// Ends with an incomplete exponent (`1e`, `1e-`,
+    /// `2.5e+`): one number token still being typed. Keys
+    /// that would append a new operand/call must stay inert
+    /// here instead of merging into the token (`1epi`,
+    /// `1esin(`); a digit completes the exponent.
+    fn ends_with_incomplete_exponent(&self) -> bool {
+        let Some(tok) = self.current_number_token() else {
+            return false;
+        };
+        let bytes = tok.as_bytes();
+        let last = bytes[bytes.len() - 1];
+        if matches!(last, b'e' | b'E') {
+            return bytes.len() > 1;
+        }
+        matches!(last, b'+' | b'-')
+            && bytes.len() > 2
+            && matches!(bytes[bytes.len() - 2], b'e' | b'E')
+    }
+
     /// Ends with a named constant (`pi`, `tau`, `phi`, `egamma`, or a
     /// standalone `e`) as a whole token. The `e` of an
     /// incomplete exponent (`1e`) and identifier suffixes
@@ -400,6 +419,9 @@ impl Calculator {
                 }
             }
             Key::LParen => {
+                if self.ends_with_incomplete_exponent() {
+                    return;
+                }
                 self.start_fresh_if_evaluated();
                 self.expr.push('(');
             }
@@ -472,6 +494,9 @@ impl Calculator {
                 if !is_function(name) || is_multi_arg_function(name) {
                     return;
                 }
+                if self.ends_with_incomplete_exponent() {
+                    return;
+                }
                 self.error = None;
                 if self.ends_with_operand() {
                     self.expr = format!("{name}({})", self.closed_expr());
@@ -483,6 +508,9 @@ impl Calculator {
             }
             Key::MultiFunc(name) => {
                 if !is_multi_arg_function(name) {
+                    return;
+                }
+                if self.ends_with_incomplete_exponent() {
                     return;
                 }
                 self.error = None;
@@ -506,6 +534,9 @@ impl Calculator {
             }
             Key::Constant(name) => {
                 if !matches!(name, "pi" | "e" | "tau" | "phi") {
+                    return;
+                }
+                if self.ends_with_incomplete_exponent() {
                     return;
                 }
                 self.start_fresh_if_evaluated();

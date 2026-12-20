@@ -688,7 +688,8 @@ impl Rational {
             Some((m, e)) => (m, e.parse::<i32>().ok()?),
             None => (text, 0),
         };
-        if exp.abs() > 36 {
+        // unsigned_abs: i32::MIN.abs() panics/wraps.
+        if exp.unsigned_abs() > 36 {
             return None;
         }
         let (sign, digits_part) = match mantissa.strip_prefix('-') {
@@ -2901,15 +2902,38 @@ pub fn interpolate_barycentric(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
 /// `None`, because a spline extension is invention.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CubicSpline {
+    /// Nodes divided by `x_scale` (a power of two, 1.0 for
+    /// ordinary magnitudes).
     xs: Vec<f64>,
     ys: Vec<f64>,
     second: Vec<f64>,
+    /// Power-of-two node scaling. A node span like
+    /// [-1e308, 1e308] has h = inf in raw coordinates, which
+    /// poisoned every weight (0 * inf in the curvature
+    /// term) and refused the spline's own midpoint; in
+    /// scaled coordinates the span is ~2 and the spline is
+    /// exact. Power-of-two scaling is exact, and it only
+    /// engages past 2^500 so ordinary cases are untouched.
+    x_scale: f64,
+}
+
+/// Power-of-two scale bringing the largest |x| into
+/// [1, 2), or 1.0 when the nodes are already ordinary.
+fn node_x_scale(xs: &[f64]) -> f64 {
+    let max_abs = xs.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if max_abs <= 2f64.powi(500) {
+        return 1.0;
+    }
+    let exp_field = (max_abs.to_bits() >> 52) & 0x7ff;
+    f64::from_bits(exp_field << 52)
 }
 
 impl CubicSpline {
     pub fn new(xs: &[f64], ys: &[f64]) -> Option<CubicSpline> {
         check_nodes(xs, ys)?;
         let n = xs.len();
+        let x_scale = node_x_scale(xs);
+        let xs: Vec<f64> = xs.iter().map(|x| x / x_scale).collect();
         let h: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
         // Tridiagonal system for interior second derivatives,
         // solved with the Thomas algorithm (diagonally
@@ -2947,14 +2971,20 @@ impl CubicSpline {
             second[1..n - 1].copy_from_slice(&interior);
         }
         Some(CubicSpline {
-            xs: xs.to_vec(),
+            xs,
             ys: ys.to_vec(),
             second,
+            x_scale,
         })
     }
 
     fn segment(&self, x: f64) -> Option<usize> {
-        if !x.is_finite() || x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
+        // `x` is in original coordinates; nodes are scaled.
+        if !x.is_finite() {
+            return None;
+        }
+        let x = x / self.x_scale;
+        if x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
             return None;
         }
         let idx = self.xs.partition_point(|&node| node <= x);
@@ -2963,6 +2993,7 @@ impl CubicSpline {
 
     pub fn eval(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
+        let x = x / self.x_scale;
         let h = self.xs[i + 1] - self.xs[i];
         let (a, b) = ((self.xs[i + 1] - x) / h, (x - self.xs[i]) / h);
         let value = a * self.ys[i]
@@ -2974,11 +3005,16 @@ impl CubicSpline {
 
     pub fn derivative(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
+        let x = x / self.x_scale;
         let h = self.xs[i + 1] - self.xs[i];
         let (a, b) = ((self.xs[i + 1] - x) / h, (x - self.xs[i]) / h);
-        let value = (self.ys[i + 1] - self.ys[i]) / h
-            + ((3.0 * b * b - 1.0) * self.second[i + 1] - (3.0 * a * a - 1.0) * self.second[i]) * h
-                / 6.0;
+        // Derivative in scaled coordinates, divided by the
+        // scale to return to original coordinates.
+        let value = ((self.ys[i + 1] - self.ys[i]) / h
+            + ((3.0 * b * b - 1.0) * self.second[i + 1] - (3.0 * a * a - 1.0) * self.second[i])
+                * h
+                / 6.0)
+            / self.x_scale;
         value.is_finite().then_some(value)
     }
 
@@ -3001,6 +3037,10 @@ impl CubicSpline {
                         + self.second[i + 1] * (b.powi(4) / 4.0 - b * b / 2.0)))
         };
         let (first, last) = (self.segment(lo)?, self.segment(hi)?);
+        // Antiderivative is in scaled coordinates; segment
+        // bounds convert the same way, and the total is
+        // multiplied back by the scale at the end.
+        let (lo, hi) = (lo / self.x_scale, hi / self.x_scale);
         let mut total = 0.0;
         for i in first..=last {
             let seg_lo = if i == first { lo } else { self.xs[i] };
@@ -3010,7 +3050,8 @@ impl CubicSpline {
                 return None;
             }
         }
-        Some(total)
+        let total = total * self.x_scale;
+        total.is_finite().then_some(total)
     }
 }
 

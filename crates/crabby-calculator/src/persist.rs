@@ -335,7 +335,8 @@ pub fn serialize_full(
         if let Some(((ay, am, ad), (by, bm, bd), add)) = &ui.date {
             if valid_ui_date((*ay, *am, *ad))
                 && valid_ui_date((*by, *bm, *bd))
-                && add.abs() <= 3_650_000
+                // unsigned_abs: i64::MIN.abs() panics/wraps.
+                && add.unsigned_abs() <= 3_650_000
             {
                 out.push_str(&format!(
                     "ui-date {ay}-{am:02}-{ad:02} {by}-{bm:02}-{bd:02} {add}\n"
@@ -621,7 +622,8 @@ pub fn deserialize_full_into(
                 let add: i64 = it
                     .next()
                     .and_then(|v| v.parse().ok())
-                    .filter(|d: &i64| d.abs() <= 3_650_000)
+                    // unsigned_abs: i64::MIN.abs() panics/wraps.
+                    .filter(|d: &i64| d.unsigned_abs() <= 3_650_000)
                     .ok_or_else(|| bad("ui-date add-days"))?;
                 if it.next().is_some() {
                     return Err(bad("ui-date record (trailing data)"));

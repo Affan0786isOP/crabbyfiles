@@ -477,7 +477,8 @@ pub const MAX_DATE_YEAR: i64 = 999_999_999;
 impl Date {
     pub fn new(year: i64, month: u32, day: u32) -> Option<Date> {
         let d = Date { year, month, day };
-        if year.abs() <= MAX_DATE_YEAR
+        // unsigned_abs: i64::MIN.abs() panics/wraps.
+        if year.unsigned_abs() <= MAX_DATE_YEAR as u64
             && (1..=12).contains(&month)
             && day >= 1
             && day <= days_in_month(year, month)
@@ -2199,11 +2200,16 @@ pub fn one_way_anova(groups: &[&[f64]]) -> Option<Anova> {
         return None;
     }
     // Scale by the largest deviation so squares stay in range;
-    // F and eta-squared are scale-invariant.
+    // F and eta-squared are scale-invariant. Deviations are
+    // formed on halved values: v - grand itself overflows
+    // for opposite-signed extremes (v = -1.7e308 against a
+    // positive grand mean), which refused a computable F.
+    // Halving is exact and the common factor cancels in
+    // both F and eta-squared.
     let scale = groups
         .iter()
         .flat_map(|g| g.iter())
-        .map(|v| (v - grand).abs())
+        .map(|v| (v / 2.0 - grand / 2.0).abs())
         .fold(0.0f64, f64::max);
     if scale == 0.0 || !scale.is_finite() {
         return None;
@@ -2211,10 +2217,10 @@ pub fn one_way_anova(groups: &[&[f64]]) -> Option<Anova> {
     let mut ss_between = 0.0f64;
     let mut ss_within = 0.0f64;
     for (g, s) in groups.iter().zip(summaries.iter()) {
-        let dm = (s.mean - grand) / scale;
+        let dm = (s.mean / 2.0 - grand / 2.0) / scale;
         ss_between += s.count as f64 * dm * dm;
         for v in *g {
-            let d = (v - s.mean) / scale;
+            let d = (v / 2.0 - s.mean / 2.0) / scale;
             ss_within += d * d;
         }
     }
@@ -2396,6 +2402,17 @@ pub fn best_rational(x: f64, max_denominator: u64) -> Option<(i64, i64)> {
                 let k = (cap + q2) / q1;
                 if k >= 1 {
                     let (sp, sq) = (k * p1 + p2, k * q1 + q2);
+                    // Clamp the numerator to the i64 range
+                    // before comparing: an unclamped
+                    // semiconvergent past i64 used to return
+                    // None although a representable answer
+                    // exists.
+                    let limit = if sign < 0 {
+                        (i64::MAX as i128) + 1
+                    } else {
+                        i64::MAX as i128
+                    };
+                    let sp = sp.min(limit);
                     let err_conv = (target - p1 as f64 / q1 as f64).abs();
                     let err_semi = (target - sp as f64 / sq as f64).abs();
                     if err_semi < err_conv {
@@ -2417,14 +2434,32 @@ pub fn best_rational(x: f64, max_denominator: u64) -> Option<(i64, i64)> {
         }
     }
     if q1 == 0 {
-        // x itself is past the exact-integer range; the cap
-        // still bounds q, so report the nearest integer over 1
-        // only when that integer is representable in i64.
-        return i64::try_from(sign * (target.round() as i128))
-            .ok()
-            .map(|p| (p, 1));
+        // x itself is past the exact-integer range. The best
+        // representable p/q is the nearest integer over 1,
+        // clamped to the i64 numerator range (the negative
+        // side reaches one further, to i64::MIN): returning
+        // None here contradicted the documented contract
+        // (None only for non-finite x / zero cap) although
+        // (i64::MAX, 1) is the closest answer the return
+        // type can express for e.g. x = 1e19.
+        let limit = if sign < 0 {
+            (i64::MAX as i128) + 1
+        } else {
+            i64::MAX as i128
+        };
+        let p = (target.round() as i128).min(limit);
+        return i64::try_from(sign * p).ok().map(|p| (p, 1));
     }
-    i64::try_from(sign * p1).ok().zip(i64::try_from(q1).ok())
+    // A convergent numerator past i64 (huge x with a small
+    // denominator cap) clamps the same way instead of
+    // refusing: q is already within the cap.
+    let limit = if sign < 0 {
+        (i64::MAX as i128) + 1
+    } else {
+        i64::MAX as i128
+    };
+    let p = p1.min(limit);
+    i64::try_from(sign * p).ok().zip(i64::try_from(q1).ok())
 }
 
 #[cfg(test)]
