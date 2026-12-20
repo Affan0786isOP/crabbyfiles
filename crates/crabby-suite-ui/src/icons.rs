@@ -1165,20 +1165,15 @@ pub fn svg_icon(glyph: IconGlyph, tint: u32, title: &str) -> String {
     // text: escape quotes as well as angle brackets, and drop
     // control/bidi-format characters that corrupt or spoof the
     // accessible name.
-    let mut escaped = String::with_capacity(title.len());
-    for c in title.chars() {
+    let mut escaped = String::with_capacity(title.len().min(1024));
+    for c in title.chars().take(256) {
         match c {
             '&' => escaped.push_str("&amp;"),
             '<' => escaped.push_str("&lt;"),
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&apos;"),
-            c if c.is_control()
-                || ('\u{200b}'..='\u{200f}').contains(&c)
-                || ('\u{202a}'..='\u{202e}').contains(&c)
-                || ('\u{2060}'..='\u{2064}').contains(&c)
-                || c == '\u{feff}'
-                || c == '\u{061c}' => {}
+            c if crate::chrome::is_spoof_char(c) => {}
             c => escaped.push(c),
         }
     }
@@ -1342,5 +1337,23 @@ mod tests {
         assert!(svg.contains("&quot;"), "{svg}");
         assert!(!svg.contains('\u{202e}') && !svg.contains('\u{0}'), "{svg}");
         assert!(svg.contains("fill=\"#123456\""), "{svg}");
+    }
+
+    #[test]
+    fn proof74_svg_title_strips_isolates_and_is_bounded() {
+        // proof61 stripped embeddings/overrides; bidi isolates,
+        // line/paragraph separators, soft hyphen and deprecated
+        // format chars still spoofed the accessible name, and a
+        // hostile title grew the SVG without bound.
+        let svg = svg_icon(
+            IconGlyph::Pin,
+            0x123456,
+            "Pay\u{2066}now\u{2028}later\u{00ad}\u{180e}\u{206a}",
+        );
+        for c in ['\u{2066}', '\u{2028}', '\u{00ad}', '\u{180e}', '\u{206a}'] {
+            assert!(!svg.contains(c), "svg kept {c:?}: {svg}");
+        }
+        let svg = svg_icon(IconGlyph::Pin, 0x123456, &"x".repeat(100_000));
+        assert!(svg.len() < 2_000, "svg grew to {} bytes", svg.len());
     }
 }
