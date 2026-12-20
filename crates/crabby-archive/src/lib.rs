@@ -134,6 +134,8 @@ mod proof2;
 mod proof3;
 #[cfg(test)]
 mod proof4;
+#[cfg(test)]
+mod proof5;
 pub use crabby_core::password_prompt;
 pub mod probe;
 pub mod strict;
@@ -4069,7 +4071,11 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
                     '\u{200b}'..='\u{200f}'
                     | '\u{202a}'..='\u{202e}'
                     | '\u{2066}'..='\u{2069}'
-                    | '\u{feff}')
+                    | '\u{feff}'
+                    // Windows-illegal filename characters
+                    // (the colon is also the ADS separator):
+                    // the result is joined onto a directory.
+                    | '<' | '>' | ':' | '"' | '|' | '?' | '*')
             {
                 '-'
             } else {
@@ -4966,8 +4972,15 @@ impl DropQueue {
     }
 
     pub fn move_item(&mut self, index: usize, delta: isize) -> bool {
-        let target = index as isize + delta;
-        if index >= self.items.len() || target < 0 || target as usize >= self.items.len() {
+        if index >= self.items.len() {
+            return false;
+        }
+        // Checked: hostile index/delta pairs overflowed the
+        // isize addition (panic in debug, wrap in release).
+        let Some(target) = (index as isize).checked_add(delta) else {
+            return false;
+        };
+        if target < 0 || target as usize >= self.items.len() {
             return false;
         }
         self.items.swap(index, target as usize);
@@ -4976,6 +4989,26 @@ impl DropQueue {
 
     pub fn clear(&mut self) {
         self.items.clear();
+    }
+
+    /// Remove the Ready items (they were just archived),
+    /// keeping non-ready items queued instead of silently
+    /// discarding them with the whole queue. Duplicates
+    /// whose name is now free promote back to Ready.
+    /// Returns how many items remain queued.
+    pub fn clear_ready(&mut self) -> usize {
+        self.items.retain(|i| i.state != QueueState::Ready);
+        let mut seen: HashSet<String> = HashSet::new();
+        for item in &mut self.items {
+            let fold = crate::analysis::destination_fold(&item.archive_name);
+            if item.state == QueueState::Duplicate && !seen.contains(&fold) {
+                item.state = QueueState::Ready;
+            }
+            if item.state == QueueState::Ready {
+                seen.insert(fold);
+            }
+        }
+        self.items.len()
     }
 
     pub fn ready_count(&self) -> usize {
@@ -4993,6 +5026,22 @@ impl DropQueue {
         let mut warnings = Vec::new();
         let mut suppressed = 0usize;
         let mut total_bytes: u64 = 0;
+        // Non-ready items are omitted from the archive;
+        // name every omission instead of reporting a clean
+        // success for a partial queue (callers that must be
+        // all-or-nothing, like the agent facade, check
+        // states themselves; GUI callers show these).
+        for item in self.items.iter().filter(|i| i.state != QueueState::Ready) {
+            expand_warn(
+                &mut warnings,
+                &mut suppressed,
+                format!(
+                    "queued item {} ({:?}) was not included",
+                    item.path.display(),
+                    item.state
+                ),
+            );
+        }
         for item in self.items.iter().filter(|i| i.state == QueueState::Ready) {
             expand_path(
                 &item.path,
@@ -5185,8 +5234,12 @@ fn expand_path(
         }
         let mut data = Vec::new();
         file.take(meta.len() + 1).read_to_end(&mut data)?;
-        if data.len() as u64 > meta.len() {
-            return Err(ArchiveError::Invalid("file grew while queueing; try again"));
+        if data.len() as u64 != meta.len() {
+            // Grew or shrank under us: either way the bytes
+            // are not the file the queue judged.
+            return Err(ArchiveError::Invalid(
+                "file changed size while queueing; try again",
+            ));
         }
         out.push(CreateItem {
             archive_name: archive_name.to_string(),

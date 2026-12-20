@@ -660,7 +660,10 @@ impl App {
                         format!(" — {}", warnings.join("; "))
                     }
                 );
-                self.queue.clear();
+                // Keep non-ready items queued (the status
+                // warnings name them as not included);
+                // clearing the whole queue discarded them.
+                self.queue.clear_ready();
                 self.open(out);
             }
             Err(e) => self.status = format!("Create failed: {e}"),
@@ -857,7 +860,7 @@ impl App {
         let report = self.doc.edit_to_file(ops, spec, &out, password)?;
         self.edit_dialog = false;
         if clear_queue {
-            self.queue.clear();
+            self.queue.clear_ready();
         }
         self.status = format!("{}: {}", out.display(), report.summary(spec.format));
         Ok(())
