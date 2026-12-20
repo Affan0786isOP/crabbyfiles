@@ -32,21 +32,32 @@ impl Locale {
     /// Language subtag canonicalized for matching: public fields
     /// may hold un-normalized values (`"DE"`, `"de-DE"`).
     fn canonical_language(&self) -> String {
-        primary_language(&self.language)
+        // Public fields may hold spoofed fragments; only a real
+        // 2..=8-letter language survives, else English.
+        let lang = primary_language(&self.language);
+        if (2..=8).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+            lang
+        } else {
+            "en".to_string()
+        }
     }
 
     fn canonical_script(&self) -> Option<String> {
-        self.script.as_ref().map(|s| {
-            let mut out = s.trim().to_ascii_lowercase();
-            if !out.is_empty() {
-                out[..1].make_ascii_uppercase();
-            }
-            out
-        })
+        let s = self.script.as_ref()?;
+        let s = s.trim();
+        if s.len() != 4 || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        let mut out = s.to_ascii_lowercase();
+        out[..1].make_ascii_uppercase();
+        Some(out)
     }
 
     fn canonical_region(&self) -> Option<String> {
-        self.region.as_ref().map(|r| r.trim().to_ascii_uppercase())
+        let r = self.region.as_ref()?.trim();
+        let ok = (r.len() == 2 && r.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (r.len() == 3 && r.bytes().all(|b| b.is_ascii_digit()));
+        ok.then(|| r.to_ascii_uppercase())
     }
 
     /// Canonical tag, e.g. `zh-Hans-CN`.
@@ -72,12 +83,12 @@ impl Locale {
     pub fn fallback_chain(&self) -> Vec<String> {
         let language = self.canonical_language();
         let mut chain = vec![self.tag()];
-        if self.region.is_some() {
+        if self.canonical_region().is_some() {
             let mut l = self.clone();
             l.region = None;
             chain.push(l.tag());
         }
-        if self.script.is_some() {
+        if self.canonical_script().is_some() {
             chain.push(language.clone());
         }
         if language != "en" {
@@ -132,15 +143,36 @@ fn parse_locale(tag: &str) -> Option<Locale> {
     }
     let (tag, modifier) = match tag.split_once('@') {
         Some((t, m)) => {
-            // One modifier only, and it must be non-empty.
-            if m.is_empty() || m.contains('@') {
+            // One modifier only, a plain token: trailing junk
+            // after a dot is not silently discarded.
+            if m.is_empty()
+                || !m
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
                 return None;
             }
-            (t, Some(m.split('.').next().unwrap_or("")))
+            (t, Some(m))
         }
         None => (tag, None),
     };
-    let tag = tag.split('.').next().unwrap_or("");
+    // Encoding suffix (en_US.UTF-8) must be a plain token too.
+    let tag = match tag.split_once('.') {
+        Some((t, encoding)) => {
+            if encoding.is_empty()
+                || !encoding
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            t
+        }
+        None => tag,
+    };
+    if tag.len() > 128 {
+        return None;
+    }
     if tag.eq_ignore_ascii_case("c") || tag.eq_ignore_ascii_case("posix") {
         return Some(Locale {
             language: "en".to_string(),
@@ -167,14 +199,46 @@ fn parse_locale(tag: &str) -> Option<Locale> {
     let mut region: Option<String> = None;
     let mut extlang_seen = false;
     let mut variants: Vec<String> = Vec::new();
-    for part in &parts[1..] {
+    let mut extensions_seen: Vec<u8> = Vec::new();
+    let mut idx = 1;
+    while idx < parts.len() {
+        let part = parts[idx];
+        idx += 1;
         let alpha = part.chars().all(|c| c.is_ascii_alphabetic());
         let alnum = part.chars().all(|c| c.is_ascii_alphanumeric());
         if part.len() == 1 && alnum {
             // Extension/private-use singleton (u, x, a, ...):
             // everything after it is extension data, never a
-            // script/region this parser may claim.
-            break;
+            // script/region this parser may claim -- but it must
+            // still be well-formed: at least one 2..=8 alnum
+            // subtag, no duplicate singleton.
+            let singleton = part.as_bytes()[0].to_ascii_lowercase();
+            if extensions_seen.contains(&singleton) {
+                return None;
+            }
+            extensions_seen.push(singleton);
+            let mut subtags = 0;
+            while idx < parts.len() && parts[idx].len() != 1 {
+                let sub = parts[idx];
+                if !(2..=8).contains(&sub.len()) || !sub.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    return None;
+                }
+                subtags += 1;
+                idx += 1;
+            }
+            if subtags == 0 {
+                return None;
+            }
+            // Re-enter the loop at the next singleton, if any;
+            // extension data after private-use (x) ends the tag.
+            if singleton == b'x' {
+                if idx < parts.len() {
+                    return None;
+                }
+                break;
+            }
+            continue;
         } else if part.len() == 4 && alpha {
             // Script: exactly one, before region/variants.
             if script.is_some() || region.is_some() || !variants.is_empty() {
@@ -631,25 +695,44 @@ impl MessageCatalog {
     }
 }
 
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
 fn valid_message_key(key: &str) -> bool {
+    // No control/format characters anywhere in the key: a
+    // trailing zero-width char is a second, visually identical
+    // identity for the same message.
     !key.is_empty()
-        && key.chars().any(|c| {
-            !c.is_whitespace()
-                && !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}'
-                        | '\u{2066}'..='\u{206f}'
-                        | '\u{feff}'
-                )
-        })
+        && key.len() <= 256
+        && key.trim() == key
+        && key.chars().any(|c| !c.is_whitespace())
+        && !key.chars().any(|c| c.is_control() || is_format_char(c))
 }
 
 fn render_template(template: &str, args: &[(&str, &str)]) -> String {
-    let mut out = String::with_capacity(template.len());
+    // Bounded expansion: a template repeating one placeholder
+    // over a huge argument must not allocate without limit.
+    const MAX_RENDERED: usize = 64 * 1024;
+    let mut out = String::with_capacity(template.len().min(MAX_RENDERED));
     let mut chars = template.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -695,6 +778,17 @@ fn render_template(template: &str, args: &[(&str, &str)]) -> String {
             }
             _ => out.push(c),
         }
+        if out.len() > MAX_RENDERED {
+            break;
+        }
+    }
+    if out.len() > MAX_RENDERED {
+        let mut cut = MAX_RENDERED;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str(" [truncated]");
     }
     out
 }

@@ -260,6 +260,38 @@ impl Value {
 /// parse error instead of a stack overflow.
 pub const MAX_DEPTH: usize = 64;
 
+/// Largest settings document accepted, and most entries in it.
+/// Settings files are small; a hostile one must not force
+/// unbounded allocation/entry growth in the parser.
+pub const MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CONFIG_ENTRIES: usize = 262_144;
+
+/// Format/bidi/invisible characters that spoof identity or
+/// display wherever they appear (extended set).
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigError {
     pub line: usize,
@@ -285,6 +317,9 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Config, ConfigError> {
+        if text.len() > MAX_CONFIG_BYTES {
+            return Err(err(1, "config document too large"));
+        }
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut config = Config::new();
         let mut current_path: Vec<String> = Vec::new();
@@ -299,10 +334,11 @@ impl Config {
             // one spoof the settings file a human reviews (and
             // TOML comments allow only tab + non-control text).
             let comment = &raw_line[stripped.len()..];
-            if comment.chars().skip(1).any(|c| {
-                (c.is_control() && c != '\t')
-                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            }) {
+            if comment
+                .chars()
+                .skip(1)
+                .any(|c| (c.is_control() && c != '\t') || is_format_char(c))
+            {
                 return Err(err(idx + 1, "control character in comment"));
             }
             match &mut pending {
@@ -335,6 +371,9 @@ impl Config {
         // inline tables: TOML forbids redefining/extending any of
         // them later. Implicit parents ([a.b] before [a]) are in
         // none of these sets, so defining them later stays legal.
+        if logical.len() > MAX_CONFIG_ENTRIES {
+            return Err(err(1, "too many config entries"));
+        }
         let mut explicit_sections: HashSet<Vec<String>> = HashSet::new();
         let mut dotted_tables: HashSet<Vec<String>> = HashSet::new();
         let mut sealed_tables: HashSet<Vec<String>> = HashSet::new();
@@ -398,6 +437,13 @@ impl Config {
                     line_no,
                     "key extends an inline table (inline tables are sealed)",
                 ));
+            }
+            // A dotted key may not extend a table defined by a
+            // header ([a.b] then [a] b.c = 1 redefines b).
+            if ((current_path.len() + 1)..full_path.len())
+                .any(|n| explicit_sections.contains(&full_path[..n]))
+            {
+                return Err(err(line_no, "dotted key extends a header-defined table"));
             }
             for n in (current_path.len() + 1)..full_path.len() {
                 dotted_tables.insert(full_path[..n].to_vec());
@@ -474,8 +520,10 @@ impl Config {
             return;
         }
         let keys: Vec<String> = path.split('.').map(|s| s.to_string()).collect();
-        if keys.iter().any(|k| is_invisible_only_key(k)) {
-            return; // empty/invisible segment: unreachable ""-like key
+        if keys.iter().any(|k| {
+            is_invisible_only_key(k) || k.chars().any(|c| c.is_control() || is_format_char(c))
+        }) {
+            return; // empty/invisible/spoofable segment
         }
         if keys.len() > MAX_DEPTH || keys.len() + value.depth() > MAX_DEPTH {
             // Never silently set a truncated (wrong) key, nor a
@@ -561,6 +609,11 @@ impl Config {
                 return;
             }
             for (key, value) in src {
+                if is_invisible_only_key(key)
+                    || key.chars().any(|c| c.is_control() || is_format_char(c))
+                {
+                    continue;
+                }
                 match (dst.get_mut(key), value) {
                     (Some(Value::Table(dst_inner)), Value::Table(src_inner)) => {
                         merge_into(dst_inner, src_inner, depth + 1);
@@ -696,7 +749,13 @@ fn format_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c if c.is_control() || is_format_char(c) || matches!(c, '\u{2028}' | '\u{2029}') => {
+                if (c as u32) > 0xffff {
+                    out.push_str(&format!("\\U{:08X}", c as u32));
+                } else {
+                    out.push_str(&format!("\\u{:04X}", c as u32));
+                }
+            }
             c => out.push(c),
         }
     }
@@ -839,20 +898,8 @@ fn bracket_depth(text: &str) -> i32 {
 /// True when a key segment has no visible identity: empty, or
 /// only whitespace/control/format characters.
 fn is_invisible_only_key(key: &str) -> bool {
-    key.chars().all(|c| {
-        c.is_whitespace()
-            || c.is_control()
-            || matches!(
-                c,
-                '\u{00ad}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{206f}'
-                    | '\u{fe00}'..='\u{fe0f}'
-                    | '\u{feff}'
-            )
-    })
+    key.chars()
+        .all(|c| c.is_whitespace() || c.is_control() || is_format_char(c))
 }
 
 fn parse_key_path(text: &str) -> Option<Vec<String>> {
@@ -931,7 +978,10 @@ fn parse_key_path(text: &str) -> Option<Vec<String>> {
     // flatten's dotted form; refuse them in this subset.
     // Whitespace/invisible-only keys are the same hole with a
     // disguise.
-    if keys.iter().any(|k| is_invisible_only_key(k)) {
+    if keys
+        .iter()
+        .any(|k| is_invisible_only_key(k) || k.chars().any(|c| c.is_control() || is_format_char(c)))
+    {
         return None;
     }
     Some(keys)

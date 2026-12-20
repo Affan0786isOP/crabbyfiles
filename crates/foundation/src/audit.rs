@@ -338,7 +338,24 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            // Format/bidi characters are escaped so the stored
+            // line a human reviews cannot reorder or hide text.
+            c if (c as u32) < 0x20
+                || matches!(
+                    c,
+                    '\u{007f}'
+                        | '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{feff}'
+                ) =>
+            {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -567,6 +584,30 @@ fn field_int(fields: &[(String, JsonValue)], key: &str) -> Option<i64> {
         })
 }
 
+/// Identity fields (actor/action/outcome) must be one visible
+/// token sequence: no controls, no format/bidi characters
+/// anywhere (a trailing zero-width char makes a second,
+/// visually identical identity), no leading/trailing space.
+fn valid_identity(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.chars().any(|c| !c.is_whitespace())
+        && !value.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{feff}'
+                )
+        })
+}
+
 fn parse_entry_line(line: &str) -> Option<StoredEntry> {
     let fields = parse_flat_object(line)?;
     if fields.len() != 10 {
@@ -597,6 +638,23 @@ fn parse_entry_line(line: &str) -> Option<StoredEntry> {
         || entry.action.len() > MAX_ACTION_BYTES
         || entry.outcome.len() > MAX_OUTCOME_BYTES
         || entry.detail.len() > MAX_DETAIL_BYTES
+    {
+        return None;
+    }
+    // Stored identity coherence: the genuine writer only emits
+    // a 32-hex session, valid identity fields, and a
+    // non-negative timestamp.
+    if entry.session.len() != 32
+        || !entry
+            .session
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !valid_identity(&entry.actor)
+        || !valid_identity(&entry.action)
+        || !valid_identity(&entry.outcome)
+        || entry.action.chars().any(|c| c.is_whitespace())
+        || entry.outcome.chars().any(|c| c.is_whitespace())
+        || entry.unix_time < 0
     {
         return None;
     }
@@ -797,9 +855,19 @@ fn verify_chain_link(prev: Option<(u64, [u8; 32])>, entry: &StoredEntry) -> Audi
         None => {
             if entry.action == ROTATE_ACTION {
                 // Rotated segment: prev_hash links to the prior
-                // segment's head, named in the detail for humans.
-                if entry.seq == 1 {
-                    return Err(corrupt("rotation genesis at seq 1"));
+                // segment's head, named exactly in the detail.
+                if entry.seq == 1
+                    || entry.prev_hash == [0u8; 32]
+                    || entry.actor != "crabby-audit"
+                    || entry.outcome != "completed"
+                    || entry.detail
+                        != format!(
+                            "prior_seq={} prior_head={}",
+                            entry.seq - 1,
+                            to_hex(&entry.prev_hash)
+                        )
+                {
+                    return Err(corrupt("incoherent rotation genesis"));
                 }
             } else if entry.seq != 1 || entry.prev_hash != [0u8; 32] {
                 return Err(corrupt(
@@ -809,6 +877,9 @@ fn verify_chain_link(prev: Option<(u64, [u8; 32])>, entry: &StoredEntry) -> Audi
             }
         }
         Some((prev_seq, prev_hash)) => {
+            if entry.action == ROTATE_ACTION {
+                return Err(corrupt("rotation action outside segment genesis"));
+            }
             if prev_seq.checked_add(1) != Some(entry.seq) {
                 return Err(corrupt(&format!(
                     "sequence discontinuity after {prev_seq}, found {} (entry deleted or reordered)",
@@ -1373,6 +1444,15 @@ impl PersistentAuditLog {
         let mut recovered_torn_tail = false;
         let mut bytes = scan.total_bytes;
         match (&anchor, scan.is_empty()) {
+            (None, true) if scan.torn_tail => {
+                // Foreign bytes with no anchor and no entries are
+                // not a fresh log: anchoring genesis over them
+                // would strand them ahead of the first entry.
+                return Err(AuditError::Corrupt {
+                    seq: None,
+                    reason: "unparseable bytes in an unanchored empty audit log".to_string(),
+                });
+            }
             (None, true) => {
                 // Fresh log: anchor the genesis so later truncation
                 // to empty is detectable from the start.
@@ -1548,39 +1628,43 @@ impl PersistentAuditLog {
     /// durable and anchored before this returns `Ok`. Any failure
     /// is returned and poisons the handle.
     pub fn append(&mut self, record: AuditRecord<'_>) -> AuditResult<StoredEntry> {
-        // Identity fields must name someone/something: an empty
-        // or whitespace-only actor/action/outcome, or a caller
-        // claiming the reserved rotation-genesis action, is a
-        // caller bug. Reject before touching the log and without
-        // poisoning the handle, so a fixed caller can retry.
-        for (field, value) in [
-            ("actor", record.actor),
-            ("action", record.action),
-            ("outcome", record.outcome),
+        // Identity fields must name someone/something visibly
+        // and unambiguously; overlong identity fields refuse
+        // instead of truncating into a colliding identity.
+        // Reject before touching the log and without poisoning.
+        for (field, value, max) in [
+            ("actor", record.actor, MAX_ACTOR_BYTES),
+            ("action", record.action, MAX_ACTION_BYTES),
+            ("outcome", record.outcome, MAX_OUTCOME_BYTES),
         ] {
-            if value.chars().all(|c| {
-                c.is_whitespace()
-                    || c.is_control()
-                    || matches!(
-                        c,
-                        '\u{00ad}'
-                            | '\u{200b}'..='\u{200f}'
-                            | '\u{202a}'..='\u{202e}'
-                            | '\u{2060}'..='\u{2064}'
-                            | '\u{2066}'..='\u{206f}'
-                            | '\u{feff}'
-                    )
-            }) {
+            if !valid_identity(value)
+                || value.len() > max
+                || (field != "actor" && value.chars().any(|c| c.is_whitespace()))
+            {
                 return Err(AuditError::Io {
-                    context: format!("audit record {field} must not be empty"),
-                    source: io::Error::new(io::ErrorKind::InvalidInput, "empty audit field"),
+                    context: format!("audit record {field} is not a valid identity"),
+                    source: io::Error::new(io::ErrorKind::InvalidInput, "invalid audit field"),
                 });
             }
+        }
+        if record.unix_time < 0 {
+            return Err(AuditError::Io {
+                context: "audit record unix_time must not be negative".to_string(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "invalid audit time"),
+            });
         }
         if record.action == ROTATE_ACTION {
             return Err(AuditError::Io {
                 context: format!("audit action {ROTATE_ACTION} is reserved for rotation"),
                 source: io::Error::new(io::ErrorKind::InvalidInput, "reserved audit action"),
+            });
+        }
+        // Stored seq is an i64 in the JSON line; never append an
+        // entry the next open could not parse back.
+        if self.seq >= i64::MAX as u64 {
+            return Err(AuditError::Corrupt {
+                seq: Some(self.seq),
+                reason: "audit sequence exhausted".to_string(),
             });
         }
         if let Some(reason) = &self.poisoned {
@@ -2069,10 +2153,12 @@ mod tests {
         )
         .unwrap();
         assert!(anchor.exists());
-        assert!(matches!(
-            PersistentAuditLog::open(&path, AuditConfig::default()),
-            Err(AuditError::Corrupt { .. })
-        ));
+        let reopened = PersistentAuditLog::open(&path, AuditConfig::default());
+        assert!(
+            matches!(reopened, Err(AuditError::Corrupt { .. })),
+            "expected Corrupt, got {:?}",
+            reopened.map(|log| log.head())
+        );
     }
 
     #[test]
@@ -2405,8 +2491,8 @@ mod tests {
             let mut log = open(&path);
             let e = log
                 .append(AuditRecord {
-                    unix_time: -5,
-                    actor: "a\"b\\c\n",
+                    unix_time: 5,
+                    actor: "a\"b\\c",
                     action: "files.search",
                     outcome: "completed",
                     detail: &long_detail,
