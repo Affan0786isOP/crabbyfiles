@@ -152,14 +152,17 @@ pub struct ZipProbe {
 const MAX_PROBE_CD_ENTRIES: u64 = 100_000;
 
 fn u16le(d: &[u8], o: usize) -> Option<u16> {
-    d.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+    // Checked: declared offsets may sit near usize::MAX,
+    // where `o + 2` overflowed (panic on forged EOCD).
+    d.get(o..o.checked_add(2)?)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
 }
 fn u32le(d: &[u8], o: usize) -> Option<u32> {
-    d.get(o..o + 4)
+    d.get(o..o.checked_add(4)?)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 fn u64le(d: &[u8], o: usize) -> Option<u64> {
-    d.get(o..o + 8)
+    d.get(o..o.checked_add(8)?)
         .map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
@@ -251,7 +254,9 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
             let mut walked = 0u64;
             let mut ok = true;
             while walked < entries_total.min(MAX_PROBE_CD_ENTRIES) {
-                if data.get(pos..pos + 4) != Some(b"PK\x01\x02".as_slice()) {
+                if pos.checked_add(4).and_then(|end| data.get(pos..end))
+                    != Some(b"PK\x01\x02".as_slice())
+                {
                     ok = false;
                     break;
                 }
@@ -274,7 +279,13 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                 if method == 99 {
                     aes_n += 1;
                 }
-                pos += 46 + nl as usize + el as usize + cl as usize;
+                match pos.checked_add(46 + nl as usize + el as usize + cl as usize) {
+                    Some(next) => pos = next,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
                 walked += 1;
             }
             // The walked directory must end exactly where the
@@ -830,6 +841,15 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
             ));
         }
     }
+    // Warnings embed archive-controlled names (maintainer
+    // scripts, signatures): one warning is one bounded line
+    // for every caller, not only the open path that used to
+    // sanitize after the fact.
+    probe.warnings = probe
+        .warnings
+        .iter()
+        .map(|w| crate::sanitize_metadata_line(w))
+        .collect();
     probe
 }
 

@@ -56,6 +56,21 @@ pub fn handle_message(
     msg: &Json,
     now_unix: i64,
 ) -> Option<Json> {
+    if !matches!(msg, Json::Obj(_)) {
+        // Batch arrays / scalars are not MCP requests; answer
+        // with an envelope error instead of silently dropping.
+        return Some(Json::obj(vec![
+            ("jsonrpc", Json::s("2.0")),
+            ("id", Json::Null),
+            (
+                "error",
+                Json::obj(vec![
+                    ("code", Json::Num(-32600.0)),
+                    ("message", Json::s("invalid JSON-RPC request envelope")),
+                ]),
+            ),
+        ]));
+    }
     let id = msg.get("id").cloned();
     if id.is_none() {
         // Notification (initialized, cancelled, …): no reply,
@@ -67,7 +82,15 @@ pub fn handle_message(
     // well-formed JSON-RPC 2.0 request must not reach dispatch
     // by defaulting (missing/wrong jsonrpc, non-string method,
     // or an object/array id echoed back as if valid).
-    let id_ok = matches!(id, Json::Null | Json::Str(_) | Json::Num(_));
+    // Numeric ids must be exact integers: a fractional or
+    // >2^53 id cannot round-trip and must not be echoed as if
+    // it named the request. String ids are length-bounded.
+    let id_ok = match &id {
+        Json::Null => true,
+        Json::Str(s) => s.len() <= 256,
+        Json::Num(_) => id.as_i64().is_some(),
+        _ => false,
+    };
     let method = msg.get("method").and_then(Json::as_str);
     if !id_ok
         || msg.get("jsonrpc").and_then(Json::as_str) != Some("2.0")
@@ -89,6 +112,29 @@ pub fn handle_message(
     let params = msg.get("params").cloned().unwrap_or(Json::Null);
     let result = match method {
         "initialize" => {
+            if !matches!(params, Json::Obj(_))
+                || params
+                    .get("protocolVersion")
+                    .is_some_and(|v| v.as_str().is_none())
+                || params
+                    .get("capabilities")
+                    .is_some_and(|v| !matches!(v, Json::Obj(_)))
+                || params
+                    .get("clientInfo")
+                    .is_some_and(|v| !matches!(v, Json::Obj(_)))
+            {
+                return Some(Json::obj(vec![
+                    ("jsonrpc", Json::s("2.0")),
+                    ("id", id),
+                    (
+                        "error",
+                        Json::obj(vec![
+                            ("code", Json::Num(-32602.0)),
+                            ("message", Json::s("invalid initialize params")),
+                        ]),
+                    ),
+                ]));
+            }
             let requested = params
                 .get("protocolVersion")
                 .and_then(Json::as_str)
@@ -132,8 +178,26 @@ pub fn handle_message(
                 ),
             ]))
         }
-        "ping" => Ok(Json::obj(vec![])),
-        "tools/list" => Ok(tools_list(host, session)),
+        "ping" => {
+            if matches!(params, Json::Null | Json::Obj(_)) {
+                Ok(Json::obj(vec![]))
+            } else {
+                Err((-32602, "invalid ping params".to_string()))
+            }
+        }
+        "tools/list" => {
+            // Pagination is not implemented and no cursor is
+            // ever issued: accepting and ignoring one would
+            // silently return the first (only) page again.
+            if !matches!(params, Json::Null | Json::Obj(_)) || params.get("cursor").is_some() {
+                Err((
+                    -32602,
+                    "invalid tools/list params (cursor pagination not supported)".to_string(),
+                ))
+            } else {
+                Ok(tools_list(host, session))
+            }
+        }
         "tools/call" => Ok(tools_call(host, session, &params, now_unix)),
         // Do not reflect an unbounded hostile method string.
         other => Err((
@@ -207,7 +271,7 @@ fn tools_list(host: &Host, session: &SessionId) -> Json {
                         ("readOnlyHint", Json::Bool(!desc.mutates)),
                         (
                             "destructiveHint",
-                            Json::Bool(desc.mutates && desc.requires_confirmation),
+                            Json::Bool(desc.mutates && desc.effective_requires_confirmation()),
                         ),
                         ("idempotentHint", Json::Bool(false)),
                         ("openWorldHint", Json::Bool(false)),
@@ -270,7 +334,23 @@ fn tools_call(host: &mut Host, session: &SessionId, params: &Json, now_unix: i64
     let Some(name) = params.get("name").and_then(Json::as_str) else {
         return invalid(host, "<none>", "tool name must be a string");
     };
-    if name.is_empty() || name.len() > 160 {
+    // Tool-name grammar is exactly `app__name` with grant-
+    // grammar segments: a triple underscore or dotted name is
+    // malformed input, not an unknown action to dispatch.
+    let segment = |seg: &str| {
+        !seg.is_empty()
+            && !seg.starts_with('_')
+            && !seg.ends_with('_')
+            && !seg.contains("__")
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    let name_ok = name.len() <= 160
+        && name
+            .split_once("__")
+            .is_some_and(|(app, verb)| segment(app) && segment(verb));
+    if !name_ok {
         return invalid(host, "<none>", "tool name is malformed");
     }
     let name = name.to_string();

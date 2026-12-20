@@ -202,7 +202,7 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
             .drivers
             .iter()
             .flatten()
-            .any(|existing| existing.name == d.name)
+            .any(|existing| existing.name.eq_ignore_ascii_case(d.name))
         {
             return Err(RegistryError::DuplicateDriver(d.name));
         }
@@ -210,11 +210,9 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
         // first-wins tie shadowing; PCI overlap stays legal
         // because scores disambiguate it.
         if d.bus != Bus::Pci
-            && self
-                .drivers
-                .iter()
-                .flatten()
-                .any(|existing| existing.named_id == d.named_id && !existing.named_id.is_empty())
+            && self.drivers.iter().flatten().any(|existing| {
+                existing.named_id.eq_ignore_ascii_case(d.named_id) && !existing.named_id.is_empty()
+            })
         {
             return Err(RegistryError::InvalidDescriptor);
         }
@@ -247,7 +245,7 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
             // Named devices are one physical device whatever bus
             // label they arrived under (ACPI "COM1" and platform
             // "COM1" must not double-register).
-            (!d.named_id.is_empty() && existing.named_id == d.named_id)
+            (!d.named_id.is_empty() && existing.named_id.eq_ignore_ascii_case(d.named_id))
                 || (existing.bus == d.bus
                     && d.bus == Bus::Pci
                     && existing.pci_address == d.pci_address)
@@ -283,7 +281,12 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
                 driver.pci_rules.iter().filter_map(|r| r.score(&id)).max()
             }
             Bus::Acpi | Bus::Platform => {
-                if !driver.named_id.is_empty() && driver.named_id == device.named_id {
+                // ACPI _HID / platform names are case-insensitive
+                // identities (registration rejects case variants
+                // as duplicates, so this cannot be ambiguous).
+                if !driver.named_id.is_empty()
+                    && driver.named_id.eq_ignore_ascii_case(device.named_id)
+                {
                     Some(50)
                 } else {
                     None
@@ -307,6 +310,7 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
         // satisfy a driver requiring that same invented bit.
         let granted = Capabilities(granted.0 & 0b11_1111);
         let mut best: Option<(usize, u32)> = None;
+        let mut best_tie = false;
         let mut best_bindable: Option<(usize, u32)> = None;
         let mut bindable_tie = false;
         for (i, driver) in self.drivers.iter().enumerate() {
@@ -315,8 +319,14 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
                 None => continue,
             };
             if let Some(score) = Self::match_score(driver, device) {
-                if best.map_or(true, |(_, s)| score > s) {
-                    best = Some((i, score));
+                match best {
+                    None => best = Some((i, score)),
+                    Some((_, s)) if score > s => {
+                        best = Some((i, score));
+                        best_tie = false;
+                    }
+                    Some((_, s)) if score == s => best_tie = true,
+                    _ => {}
                 }
                 // A design-only or capability-denied best match
                 // must not shadow a lower-scoring driver that can
@@ -346,6 +356,10 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
         }
         match best {
             None => BindingState::Unmatched,
+            // Nothing bindable and the top score is tied (e.g.
+            // design-only vs capability-denied): registration
+            // order must not decide which story is reported.
+            Some((_, score)) if best_tie => BindingState::Ambiguous { score },
             Some((i, score)) => {
                 let driver = self.drivers[i].unwrap();
                 if driver.stage == DriverStage::DesignOnly {
@@ -926,5 +940,120 @@ mod audit_tests {
         }
         // PS/2 keyboard is implemented in the shell: Prototype.
         assert_eq!(builtin::PS2_KEYBOARD.stage, DriverStage::Prototype);
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    use crate::pci::{MatchRule, PciAddress, PciId};
+    const RULES: &[MatchRule] = &[MatchRule::exact(0x8086, 0x100e)];
+    fn driver(name: &'static str, stage: DriverStage, requires: Capabilities) -> DriverDescriptor {
+        DriverDescriptor {
+            name,
+            bus: Bus::Pci,
+            pci_rules: RULES,
+            named_id: "",
+            requires,
+            stage,
+        }
+    }
+    #[test]
+    fn proof9_unbindable_tie_is_ambiguous_not_first_wins() {
+        // Design-only vs capability-denied at the same score:
+        // registration order must not decide which story the
+        // caller is told.
+        for order in [0, 1] {
+            let mut reg = Registry::<4, 2>::new();
+            let a = driver("design-nic", DriverStage::DesignOnly, Capabilities::NONE);
+            let b = driver("denied-nic", DriverStage::Prototype, Capabilities::DMA);
+            if order == 0 {
+                reg.register_driver(a).unwrap();
+                reg.register_driver(b).unwrap();
+            } else {
+                reg.register_driver(b).unwrap();
+                reg.register_driver(a).unwrap();
+            }
+            let dev = reg
+                .register_device(DeviceDescriptor {
+                    bus: Bus::Pci,
+                    pci_id: Some(PciId {
+                        vendor: 0x8086,
+                        device: 0x100e,
+                        class: 0x02,
+                        subclass: 0,
+                        prog_if: 0,
+                        revision: 0,
+                    }),
+                    pci_address: Some(PciAddress {
+                        segment: 0,
+                        bus: 0,
+                        device: 3,
+                        function: 0,
+                    }),
+                    named_id: "",
+                    label: "0000:00:03.0",
+                })
+                .unwrap();
+            assert!(
+                matches!(
+                    reg.bind(dev, Capabilities::NONE),
+                    BindingState::Ambiguous { .. }
+                ),
+                "order {order}: {:?}",
+                reg.bind(dev, Capabilities::NONE)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn platform_driver(name: &'static str, named_id: &'static str) -> DriverDescriptor {
+        DriverDescriptor {
+            name,
+            bus: Bus::Platform,
+            pci_rules: &[],
+            named_id,
+            requires: Capabilities::PORT_IO,
+            stage: DriverStage::Prototype,
+        }
+    }
+    fn platform_device(named_id: &'static str) -> DeviceDescriptor {
+        DeviceDescriptor {
+            bus: Bus::Platform,
+            pci_id: None,
+            pci_address: None,
+            named_id,
+            label: "dev",
+        }
+    }
+
+    #[test]
+    fn proof28_named_identity_is_case_insensitive() {
+        // ACPI _HID / platform names are case-insensitive
+        // identities: "com1" must not shadow or double-register
+        // "COM1", and a device reported in lower case still
+        // binds the driver registered in upper case.
+        let mut r = Registry::<8, 8>::new();
+        r.register_driver(platform_driver("serial", "COM1"))
+            .unwrap();
+        assert!(r
+            .register_driver(platform_driver("serial2", "com1"))
+            .is_err());
+        assert!(r
+            .register_driver(platform_driver("SERIAL", "COM2"))
+            .is_err());
+        let dev = r.register_device(platform_device("com1")).unwrap();
+        assert!(matches!(
+            r.bind(dev, Capabilities::PORT_IO),
+            BindingState::Bound { .. }
+        ));
+        assert_eq!(
+            r.register_device(platform_device("COM1")),
+            Err(RegistryError::DuplicateDevice)
+        );
     }
 }

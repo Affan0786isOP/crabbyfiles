@@ -162,12 +162,57 @@ impl Rrule2 {
     }
 
     /// Structural validity of a hand-built rule (the parser
-    /// already enforces all of this).
+    /// already enforces all of this). Proof round 2: this
+    /// now also refuses duplicate BYxxx entries (the Leap-6
+    /// rule got this in proof round 1; the full-depth rule
+    /// did not), COUNT above the parser cap, COUNT+UNTIL
+    /// together, ordinal BYDAY outside MONTHLY/YEARLY (it
+    /// was silently ignored by WEEKLY/DAILY/sub-daily
+    /// expansion, so `FREQ=WEEKLY;BYDAY=1MO` expanded to
+    /// just DTSTART), ordinal BYDAY with BYWEEKNO, and
+    /// BYSETPOS with no other BYxxx to select from.
     pub fn is_valid(&self) -> bool {
         if self.interval == 0 || self.interval > 10_000 || self.week_start > 6 {
             return false;
         }
-        if self.count == Some(0) {
+        if self.count.is_some_and(|c| c == 0 || c > 1_000_000) {
+            return false;
+        }
+        if self.count.is_some() && self.until_unix.is_some() {
+            return false;
+        }
+        fn no_dups<T: PartialEq>(list: &[T]) -> bool {
+            list.iter().enumerate().all(|(i, v)| !list[..i].contains(v))
+        }
+        if !no_dups(&self.by_month)
+            || !no_dups(&self.by_week_no)
+            || !no_dups(&self.by_year_day)
+            || !no_dups(&self.by_month_day)
+            || !no_dups(&self.by_day)
+            || !no_dups(&self.by_hour)
+            || !no_dups(&self.by_minute)
+            || !no_dups(&self.by_second)
+            || !no_dups(&self.by_set_pos)
+        {
+            return false;
+        }
+        let has_ordinal_byday = self.by_day.iter().any(|bd| bd.ordinal.is_some());
+        if has_ordinal_byday
+            && (!matches!(self.freq, Rrule2Freq::Monthly | Rrule2Freq::Yearly)
+                || !self.by_week_no.is_empty())
+        {
+            return false;
+        }
+        if !self.by_set_pos.is_empty()
+            && self.by_month.is_empty()
+            && self.by_week_no.is_empty()
+            && self.by_year_day.is_empty()
+            && self.by_month_day.is_empty()
+            && self.by_day.is_empty()
+            && self.by_hour.is_empty()
+            && self.by_minute.is_empty()
+            && self.by_second.is_empty()
+        {
             return false;
         }
         let lists_ok = self.by_month.len() <= MAX_BY_LIST
@@ -230,7 +275,7 @@ fn weekday_name2(wd: u32) -> &'static str {
     ["SU", "MO", "TU", "WE", "TH", "FR", "SA"][(wd % 7) as usize]
 }
 
-fn parse_int_list<T>(
+fn parse_int_list<T: PartialEq>(
     text: &str,
     lo: i64,
     hi: i64,
@@ -238,7 +283,7 @@ fn parse_int_list<T>(
 ) -> Result<Vec<T>, String> {
     let mut out = Vec::new();
     for part in text.split(',') {
-        if part.is_empty() || part.len() > 6 {
+        if part.is_empty() || part.len() > 6 || part.starts_with('+') {
             return Err(format!("bad list value {part:?}"));
         }
         let v: i64 = part
@@ -247,7 +292,11 @@ fn parse_int_list<T>(
         if !(lo..=hi).contains(&v) || v == 0 && lo < 0 {
             return Err(format!("list value {v} out of range"));
         }
-        out.push(conv(v).ok_or_else(|| format!("list value {v} out of range"))?);
+        let value = conv(v).ok_or_else(|| format!("list value {v} out of range"))?;
+        if out.contains(&value) {
+            return Err(format!("duplicate list value {v}"));
+        }
+        out.push(value);
         if out.len() > MAX_BY_LIST {
             return Err("BY list too long".into());
         }
@@ -345,6 +394,9 @@ pub fn parse_rrule2(text: &str) -> Result<Rrule2, String> {
         match *key {
             "FREQ" => {}
             "INTERVAL" => {
+                if !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("bad INTERVAL".into());
+                }
                 let v: u32 = value.parse().map_err(|_| "bad INTERVAL")?;
                 if v == 0 || v > 10_000 {
                     return Err("INTERVAL out of range".into());
@@ -352,6 +404,9 @@ pub fn parse_rrule2(text: &str) -> Result<Rrule2, String> {
                 r.interval = v;
             }
             "COUNT" => {
+                if !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("bad COUNT".into());
+                }
                 let v: u32 = value.parse().map_err(|_| "bad COUNT")?;
                 if v == 0 || v > 1_000_000 {
                     return Err("COUNT out of range".into());
@@ -394,13 +449,20 @@ pub fn parse_rrule2(text: &str) -> Result<Rrule2, String> {
                     let ordinal = if num.is_empty() {
                         None
                     } else {
+                        if num.starts_with('+') {
+                            return Err(format!("bad BYDAY {item:?}"));
+                        }
                         let o: i8 = num.parse().map_err(|_| format!("bad BYDAY {item:?}"))?;
                         if o == 0 || !(-53..=53).contains(&o) {
                             return Err(format!("bad BYDAY ordinal {item:?}"));
                         }
                         Some(o)
                     };
-                    r.by_day.push(ByDay { weekday, ordinal });
+                    let entry = ByDay { weekday, ordinal };
+                    if r.by_day.contains(&entry) {
+                        return Err(format!("duplicate BYDAY {item:?}"));
+                    }
+                    r.by_day.push(entry);
                     if r.by_day.len() > MAX_BY_LIST {
                         return Err("BYDAY too long".into());
                     }
@@ -424,44 +486,108 @@ pub fn parse_rrule2(text: &str) -> Result<Rrule2, String> {
 
 /// Canonical text form of a rule (round-trips through
 /// [`parse_rrule2`] for parser-produced rules; UNTIL is
-/// rendered in UTC date-time form).
+/// rendered in UTC date-time form). A hand-built hostile
+/// rule is sanitised so the output still parses back:
+/// out-of-range and duplicate list entries are dropped,
+/// lists are capped, INTERVAL is clamped, COUNT wins over
+/// UNTIL when both are set (the combination is invalid),
+/// an UNTIL outside the four-digit year range is dropped
+/// rather than rendered unparseably, and a weekday above 6
+/// is dropped instead of wrapping modulo 7 to a different
+/// day. Mirrors Leap-6 `format_rrule` (proof rounds 1-2).
 pub fn format_rrule2(rule: &Rrule2) -> String {
+    fn clean<T: Copy + PartialEq>(vals: &[T], keep: impl Fn(&T) -> bool) -> Vec<T> {
+        let mut out: Vec<T> = Vec::new();
+        for v in vals.iter().copied().filter(|v| keep(v)) {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+            if out.len() >= MAX_BY_LIST {
+                break;
+            }
+        }
+        out
+    }
     fn join<T: std::fmt::Display>(vals: &[T]) -> String {
         vals.iter()
             .map(|v| v.to_string())
             .collect::<Vec<_>>()
             .join(",")
     }
+    let by_month = clean(&rule.by_month, |m| (1..=12).contains(m));
+    let by_week_no = if rule.freq == Rrule2Freq::Yearly {
+        clean(&rule.by_week_no, |w| {
+            (-53..=-1).contains(w) || (1..=53).contains(w)
+        })
+    } else {
+        Vec::new()
+    };
+    let by_year_day = clean(&rule.by_year_day, |d| {
+        (-366..=-1).contains(d) || (1..=366).contains(d)
+    });
+    let by_month_day = clean(&rule.by_month_day, |d| {
+        (-31..=-1).contains(d) || (1..=31).contains(d)
+    });
+    let ordinal_ok =
+        matches!(rule.freq, Rrule2Freq::Monthly | Rrule2Freq::Yearly) && by_week_no.is_empty();
+    let by_day = clean(&rule.by_day, |bd| {
+        bd.weekday <= 6
+            && bd
+                .ordinal
+                .is_none_or(|o| ordinal_ok && ((-53..=-1).contains(&o) || (1..=53).contains(&o)))
+    });
+    let by_hour = clean(&rule.by_hour, |h| *h <= 23);
+    let by_minute = clean(&rule.by_minute, |m| *m <= 59);
+    let by_second = clean(&rule.by_second, |s| *s <= 59);
+    let mut by_set_pos = if rule.freq.is_sub_daily() {
+        Vec::new()
+    } else {
+        clean(&rule.by_set_pos, |p| {
+            (-366..=-1).contains(p) || (1..=366).contains(p)
+        })
+    };
+    if by_month.is_empty()
+        && by_week_no.is_empty()
+        && by_year_day.is_empty()
+        && by_month_day.is_empty()
+        && by_day.is_empty()
+        && by_hour.is_empty()
+        && by_minute.is_empty()
+        && by_second.is_empty()
+    {
+        by_set_pos.clear();
+    }
     let mut out = format!("FREQ={}", rule.freq.name());
-    if rule.interval != 1 {
-        out += &format!(";INTERVAL={}", rule.interval);
+    let interval = rule.interval.clamp(1, 10_000);
+    if interval != 1 {
+        out += &format!(";INTERVAL={interval}");
     }
-    if let Some(c) = rule.count {
+    if let Some(c) = rule.count.filter(|c| (1..=1_000_000).contains(c)) {
         out += &format!(";COUNT={c}");
-    }
-    if let Some(until) = rule.until_unix {
+    } else if let Some(until) = rule.until_unix {
         if let Some(c) = checked_civil_from_unix(until, 0) {
-            out += &format!(
-                ";UNTIL={:04}{:02}{:02}T{:02}{:02}{:02}Z",
-                c.year, c.month, c.day, c.hour, c.minute, c.second
-            );
+            if (0..=9999).contains(&c.year) {
+                out += &format!(
+                    ";UNTIL={:04}{:02}{:02}T{:02}{:02}{:02}Z",
+                    c.year, c.month, c.day, c.hour, c.minute, c.second
+                );
+            }
         }
     }
-    if !rule.by_month.is_empty() {
-        out += &format!(";BYMONTH={}", join(&rule.by_month));
+    if !by_month.is_empty() {
+        out += &format!(";BYMONTH={}", join(&by_month));
     }
-    if !rule.by_week_no.is_empty() {
-        out += &format!(";BYWEEKNO={}", join(&rule.by_week_no));
+    if !by_week_no.is_empty() {
+        out += &format!(";BYWEEKNO={}", join(&by_week_no));
     }
-    if !rule.by_year_day.is_empty() {
-        out += &format!(";BYYEARDAY={}", join(&rule.by_year_day));
+    if !by_year_day.is_empty() {
+        out += &format!(";BYYEARDAY={}", join(&by_year_day));
     }
-    if !rule.by_month_day.is_empty() {
-        out += &format!(";BYMONTHDAY={}", join(&rule.by_month_day));
+    if !by_month_day.is_empty() {
+        out += &format!(";BYMONTHDAY={}", join(&by_month_day));
     }
-    if !rule.by_day.is_empty() {
-        let days: Vec<String> = rule
-            .by_day
+    if !by_day.is_empty() {
+        let days: Vec<String> = by_day
             .iter()
             .map(|bd| match bd.ordinal {
                 Some(o) => format!("{o}{}", weekday_name2(bd.weekday)),
@@ -470,19 +596,19 @@ pub fn format_rrule2(rule: &Rrule2) -> String {
             .collect();
         out += &format!(";BYDAY={}", days.join(","));
     }
-    if !rule.by_hour.is_empty() {
-        out += &format!(";BYHOUR={}", join(&rule.by_hour));
+    if !by_hour.is_empty() {
+        out += &format!(";BYHOUR={}", join(&by_hour));
     }
-    if !rule.by_minute.is_empty() {
-        out += &format!(";BYMINUTE={}", join(&rule.by_minute));
+    if !by_minute.is_empty() {
+        out += &format!(";BYMINUTE={}", join(&by_minute));
     }
-    if !rule.by_second.is_empty() {
-        out += &format!(";BYSECOND={}", join(&rule.by_second));
+    if !by_second.is_empty() {
+        out += &format!(";BYSECOND={}", join(&by_second));
     }
-    if !rule.by_set_pos.is_empty() {
-        out += &format!(";BYSETPOS={}", join(&rule.by_set_pos));
+    if !by_set_pos.is_empty() {
+        out += &format!(";BYSETPOS={}", join(&by_set_pos));
     }
-    if rule.week_start != 1 {
+    if rule.week_start <= 6 && rule.week_start != 1 {
         out += &format!(";WKST={}", weekday_name2(rule.week_start));
     }
     out
@@ -1172,6 +1298,13 @@ pub fn recurrence_set_overlap(
 /// and screen readers. Deterministic; unknown structure is
 /// described, never hidden.
 pub fn describe_rrule2(rule: &Rrule2) -> String {
+    if !rule.is_valid() {
+        // Never describe a hostile rule as a plausible
+        // schedule (weekday 99 wrapping to a real day,
+        // INTERVAL=0 reading as "every day", `-d` on
+        // i8::MIN overflowing).
+        return "invalid recurrence rule".to_string();
+    }
     let unit = match rule.freq {
         Rrule2Freq::Secondly => "second",
         Rrule2Freq::Minutely => "minute",
@@ -1225,7 +1358,7 @@ pub fn describe_rrule2(rule: &Rrule2) -> String {
                 } else if d == -1 {
                     "the last day".to_string()
                 } else {
-                    format!("day {} from the end", -d)
+                    format!("day {} from the end", -(d as i16))
                 }
             })
             .collect();

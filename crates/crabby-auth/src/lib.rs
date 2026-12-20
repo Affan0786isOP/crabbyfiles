@@ -40,6 +40,7 @@
 pub mod family_gate;
 #[cfg(feature = "greetd-ipc")]
 pub mod greetd;
+pub mod lock_policy;
 pub mod passkey;
 pub mod session_lock;
 pub mod time;
@@ -52,7 +53,7 @@ pub mod time;
 /// Display-spoofing format characters (bidi overrides/isolates,
 /// zero-width, BOM) never belong in names, credentials or prompts
 /// shown on a login/lock surface.
-pub(crate) fn is_format_spoof(c: char) -> bool {
+pub fn is_format_spoof(c: char) -> bool {
     matches!(c,
         '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')

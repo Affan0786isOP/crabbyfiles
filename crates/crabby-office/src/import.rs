@@ -1603,6 +1603,7 @@ fn docx_table(tbl: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Result<Table>
     Ok(Table {
         cells: rows,
         header_row,
+        repeat_header: header_row,
         col_weights: weights,
     })
 }
@@ -2965,6 +2966,36 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                 }
             }
             '[' => return None,
+            // Excel's file spellings for the implicit-
+            // intersection operator and the spill-range
+            // reference: `_xlfn.SINGLE(x)` is `@x` and
+            // `_xlfn.ANCHORARRAY(A1)` is `A1#` (Leap-26).
+            '_' if starts_ci(i, "_xlfn.single(") => {
+                out.push_str("@(");
+                i += "_xlfn.single(".len();
+            }
+            '_' if starts_ci(i, "_xlfn.anchorarray(") => {
+                let start = i + "_xlfn.anchorarray(".len();
+                let mut j = start;
+                let mut depth = 1usize;
+                while j < chars.len() && depth > 0 {
+                    match chars[j] {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth > 0 {
+                        j += 1;
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+                let inner: String = chars[start..j].iter().collect();
+                out.push_str(inner.trim());
+                out.push('#');
+                i = j + 1;
+            }
             '_' if starts_ci(i, "_xlfn.") => {
                 let mut j = i + "_xlfn.".len();
                 if starts_ci(j, "_xlws.") {
@@ -3022,6 +3053,7 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "CHOOSECOLS",
                     "CHOOSEROWS",
                     "TEXTSPLIT",
+                    "RANDARRAY",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -3959,6 +3991,7 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
     Ok(Table {
         cells: rows,
         header_row,
+        repeat_header: header_row,
         col_weights,
     })
 }
@@ -4181,6 +4214,7 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "CHOOSECOLS",
                     "CHOOSEROWS",
                     "TEXTSPLIT",
+                    "RANDARRAY",
                 ]
                 .into_iter()
                 .find(|name| {
@@ -6448,7 +6482,10 @@ mod tests {
                 .as_deref(),
             Some("XLOOKUP(A1,B1:B3,C1:C3)+SORT(A1:A3)")
         );
-        assert_eq!(normalize_xlsx_formula("_xlfn.RANDARRAY(3)"), None);
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.RANDARRAY(3)"),
+            Some("RANDARRAY(3)".into())
+        );
     }
 
     #[test]

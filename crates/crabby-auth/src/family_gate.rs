@@ -381,8 +381,12 @@ impl FamilyGate {
         max_age_secs: Option<u64>,
         pid_alive: impl Fn(u32) -> bool,
     ) -> GateFreshness {
-        let (Some(pid), Some(updated)) = (self.writer_pid, self.updated_epoch_secs) else {
-            return GateFreshness::Legacy;
+        let (pid, updated) = match (self.writer_pid, self.updated_epoch_secs) {
+            (None, None) => return GateFreshness::Legacy,
+            (Some(pid), Some(updated)) => (pid, updated),
+            // A partial stamp is corrupt/hand-built state, not a
+            // legacy file: never let it pass as fresh.
+            _ => return GateFreshness::StaleAge { age_secs: u64::MAX },
         };
         if updated > now_epoch_secs.max(0) as u64 + MAX_GATE_CLOCK_SKEW_SECS {
             return GateFreshness::ClockSkew;
@@ -1576,5 +1580,17 @@ mod tests {
         // Must refuse, not block waiting for a writer.
         assert!(load_family_gate(&fifo).is_err(), "fifo refused");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn proof5_partial_stamp_is_unrefreshed_not_legacy() {
+        let mut gate = parse_family_gate(&valid("allowed", "45", "none")).unwrap();
+        gate.writer_pid = Some(4242);
+        // updated_epoch_secs deliberately missing: hand-built partial stamp.
+        let verdict = gate.evaluate_at("roshan", "2026-12-18", 21, 1_000_000, Some(600));
+        assert!(
+            verdict.blocks_login(),
+            "partial stamp must fail closed: {verdict:?}"
+        );
     }
 }

@@ -187,8 +187,14 @@ pub(crate) fn redact_exec(exec: &str) -> String {
     let mut redact_next = false;
     for arg in exec.split_whitespace() {
         if redact_next {
-            out.push("[redacted]".into());
-            redact_next = false;
+            // `Authorization: Bearer <token>`: the scheme word is
+            // not the credential; keep waiting for the token.
+            if arg.eq_ignore_ascii_case("bearer") || arg.eq_ignore_ascii_case("basic") {
+                out.push(arg.to_string());
+            } else {
+                out.push("[redacted]".into());
+                redact_next = false;
+            }
             continue;
         }
         // `Authorization: Bearer <token>` and URL userinfo
@@ -208,19 +214,45 @@ pub(crate) fn redact_exec(exec: &str) -> String {
             }
         }
         let lower = arg.to_ascii_lowercase();
-        let key = lower.trim_start_matches('-');
-        if let Some((k, _)) = key.split_once('=') {
-            if KEYS.iter().any(|s| k.contains(s)) {
+        // Normalise the key side: strip option dashes and JSON /
+        // quoting punctuation so `{"password":`, `--client_secret`
+        // and `X-Api-Key:` are recognised, not just `--password=`.
+        let norm = |k: &str| {
+            k.trim_start_matches(['-', '{', '"', '\''])
+                .trim_end_matches(['"', '\''])
+                .to_string()
+        };
+        let is_cred = |k: &str| {
+            let k = norm(k);
+            !k.is_empty()
+                && k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                && KEYS.iter().any(|s| k.contains(s))
+        };
+        if let Some((k, _)) = lower.split_once('=') {
+            if is_cred(k) {
                 out.push(format!(
                     "{}=[redacted]",
                     &arg[..arg.len() - arg.split_once('=').unwrap().1.len() - 1]
                 ));
                 continue;
             }
-        } else if KEYS
-            .iter()
-            .any(|s| key == *s || key.ends_with(&format!("-{s}")))
-        {
+        } else if let Some((k, v)) = lower.split_once(':') {
+            // Colon forms: `Password: value`, `--password:value`,
+            // `X-Api-Key:value`, JSON `"password": "value"`.
+            if is_cred(k) {
+                if v.is_empty() {
+                    redact_next = true;
+                    out.push(arg.to_string());
+                } else {
+                    let cut = arg.len() - arg.split_once(':').unwrap().1.len();
+                    out.push(format!("{}[redacted]", &arg[..cut]));
+                }
+                continue;
+            }
+        } else if is_cred(&lower) {
+            // Space form, including underscore-suffixed keys such
+            // as --client_secret / --access_token.
             redact_next = true;
         }
         out.push(arg.to_string());
@@ -238,11 +270,12 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
         path: sanitize_text(path, 1024),
         ..Default::default()
     };
-    let mut end = text.len().min(MAX_UNIT_FILE_BYTES as usize);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    // Oversized unit text is refused whole: parsing a truncated
+    // prefix could keep an ExecStart whose later directives (or
+    // reset) were cut off, and mark a refused unit Running.
+    if text.len() as u64 > MAX_UNIT_FILE_BYTES {
+        return u;
     }
-    let text = &text[..end];
     // CRLF files: `\\\r\n` is a continuation too. Joining only
     // `\\\n` left the next line to be parsed as its own directive
     // (a continuation line naming ExecStart= would inject one).
@@ -407,7 +440,14 @@ fn read_unit_file_bounded(path: &Path) -> Option<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let mut f = opts.open(path).ok()?;
     let m = f.metadata().ok()?;
@@ -531,7 +571,16 @@ pub fn parse_proc_cmdline(bytes: &[u8]) -> Vec<String> {
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
         .take(64)
-        .map(|p| sanitize_text(&String::from_utf8_lossy(p), 512))
+        .map(|p| {
+            // An oversized arg is blanked, not truncated: a cut
+            // argv[0] must not become proc evidence, and the
+            // lossy conversion must not allocate the whole arg.
+            if p.len() > 2048 {
+                String::new()
+            } else {
+                sanitize_text(&String::from_utf8_lossy(p), 512)
+            }
+        })
         .collect()
 }
 
@@ -555,13 +604,26 @@ pub fn apply_proc_evidence(
     let mut unit_by_id: HashMap<&str, &UnitFile> = HashMap::new();
     for u in units {
         unit_by_id.entry(u.id.as_str()).or_insert(u);
+        if u.masked {
+            continue;
+        }
         if let Some(bin) = u.exec_start.split_whitespace().next() {
-            *binary_owners.entry(basename(bin).to_string()).or_default() += 1;
+            let base = basename(bin);
+            if !base.is_empty() {
+                *binary_owners.entry(base.to_string()).or_default() += 1;
+            }
         }
     }
     let mut proc_hits: HashMap<String, Vec<u32>> = HashMap::new();
     for (pid, argv) in procs.iter().take(8192) {
+        // PID 0 is the kernel/idle, never a service main pid.
+        if *pid == 0 {
+            continue;
+        }
         if let Some(a) = argv.first() {
+            if basename(a).is_empty() {
+                continue;
+            }
             let hits = proc_hits.entry(basename(a).to_string()).or_default();
             if hits.len() < 2 {
                 hits.push(*pid);
@@ -574,14 +636,22 @@ pub fn apply_proc_evidence(
         if !seen_ids.insert(svc.id.clone()) {
             continue;
         }
+        // A masked unit/service cannot be running, whatever a
+        // same-named process is doing.
+        if svc.startup == Startup::Masked {
+            continue;
+        }
         let Some(u) = unit_by_id.get(svc.id.as_str()) else {
             continue;
         };
+        if u.masked {
+            continue;
+        }
         let Some(bin) = u.exec_start.split_whitespace().next() else {
             continue;
         };
         let base = basename(bin);
-        if binary_owners.get(base).copied().unwrap_or(0) != 1 {
+        if base.is_empty() || binary_owners.get(base).copied().unwrap_or(0) != 1 {
             continue;
         }
         if let Some(hits) = proc_hits.get(base) {
@@ -887,5 +957,62 @@ mod tests {
     fn proc_cmdline_parse() {
         assert_eq!(parse_proc_cmdline(b"/bin/x\0-a\0\0"), vec!["/bin/x", "-a"]);
         assert!(parse_proc_cmdline(b"").is_empty());
+    }
+
+    #[test]
+    fn proof5_redact_credential_forms() {
+        for exec in [
+            "/bin/app --client_secret sekrit1",
+            "/bin/app --access_token sekrit2",
+            "/bin/app --header X-Api-Key:sekrit3",
+            "/bin/app Password: sekrit4",
+            "/bin/app --password:sekrit5",
+            r#"/bin/app {"password": "sekrit6"}"#,
+        ] {
+            let red = redact_exec(exec);
+            assert!(!red.contains("sekrit"), "{exec} -> {red}");
+        }
+    }
+    #[test]
+    fn proof16_proc_evidence_never_pid0_masked_or_empty_binary() {
+        let unit = parse_unit_file(
+            "a.service",
+            "/x/a.service",
+            "[Service]\nExecStart=/usr/bin/daemon\n",
+        );
+        let mut svcs = vec![unit.to_service()];
+        assert_eq!(
+            apply_proc_evidence(&mut svcs, &[unit.clone()], &[(0, vec!["daemon".into()])]),
+            0
+        );
+        assert_ne!(svcs[0].state, ServiceState::Running);
+        // Masked service/unit is never marked Running by a name match.
+        let mut masked_unit = unit.clone();
+        masked_unit.masked = true;
+        let mut svcs = vec![masked_unit.to_service()];
+        assert_eq!(
+            apply_proc_evidence(&mut svcs, &[masked_unit], &[(42, vec!["daemon".into()])]),
+            0
+        );
+        assert_ne!(svcs[0].state, ServiceState::Running);
+        // Empty basename on both sides is not a match.
+        let slash = parse_unit_file("b.service", "/x/b.service", "[Service]\nExecStart=/\n");
+        let mut svcs = vec![slash.to_service()];
+        assert_eq!(
+            apply_proc_evidence(&mut svcs, &[slash], &[(42, vec!["/".into()])]),
+            0
+        );
+        // Oversized argv0 is not truncated into evidence; oversized
+        // unit text is refused whole, not parsed as a prefix.
+        let big_arg = vec![b'x'; 8192];
+        assert_eq!(parse_proc_cmdline(&big_arg), vec![String::new()]);
+        let big_unit = format!(
+            "[Service]\nExecStart=/usr/bin/daemon\n#{}",
+            "x".repeat(300_000)
+        );
+        assert_eq!(
+            parse_unit_file("a.service", "/x/a.service", &big_unit).exec_start,
+            ""
+        );
     }
 }

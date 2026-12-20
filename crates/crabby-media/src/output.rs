@@ -29,9 +29,9 @@ use crate::dsp::{
     crossfade_mix, normalize_gain, sleep_fade_gain, varispeed, DspConfig, Equalizer,
     NORMALIZE_TARGET_DBFS, SLEEP_FADE_SECS,
 };
-use crate::settings::{NormalizeMode, OutputSink};
 use crate::player::AudioOutput;
 use crate::resample::Resampler;
+use crate::settings::{NormalizeMode, OutputSink};
 use crate::track::Track;
 
 /// A PCM destination. `write_frames` may block (device/pipe
@@ -941,9 +941,7 @@ impl Engine {
         let sink_pref = Arc::new(AtomicU32::new(0));
         let factory_pref = sink_pref.clone();
         let mut engine = Self::with_factory(Box::new(move |_| {
-            sink_for(sink_pref_from_code(
-                factory_pref.load(Ordering::Relaxed),
-            ))
+            sink_for(sink_pref_from_code(factory_pref.load(Ordering::Relaxed)))
         }));
         engine.sink_pref = sink_pref;
         engine
@@ -1103,9 +1101,7 @@ fn spawn_analysis(shared: &Arc<Shared>, path: PathBuf) {
     std::thread::Builder::new()
         .name("crabby-media-waveform".into())
         .spawn(move || {
-            if let Ok((peaks, _, _, peak, rms)) =
-                waveform_peaks_with_loudness(&path, 240)
-            {
+            if let Ok((peaks, _, _, peak, rms)) = waveform_peaks_with_loudness(&path, 240) {
                 if wave_shared.load_generation.load(Ordering::Relaxed) == generation {
                     *wave_shared.waveform.lock().unwrap() = Some(peaks);
                     wave_shared
@@ -1326,8 +1322,7 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
         let mut read_amount = 2048usize;
         if dsp.crossfade_secs > 0.0 && (next_track.is_some() || crossfade.is_some()) {
             let total = shared.total_frames.load(Ordering::Relaxed);
-            let fade_frames =
-                (dsp.crossfade_secs * format.sample_rate as f32) as u64;
+            let fade_frames = (dsp.crossfade_secs * format.sample_rate as f32) as u64;
             if total > 0 && fade_frames > 0 {
                 let pos = base_frames + written_frames;
                 let boundary = if crossfade.is_some() {
@@ -1347,9 +1342,7 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                 let incoming = if let Some(fade) = crossfade.take() {
                     Some((fade.path, fade.decoder, fade.done_frames))
                 } else if dsp.gapless || dsp.crossfade_secs > 0.0 {
-                    next_track
-                        .take()
-                        .map(|next| (next.path, next.decoder, 0))
+                    next_track.take().map(|next| (next.path, next.decoder, 0))
                 } else {
                     None
                 };
@@ -1372,29 +1365,23 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                                     *snk = Box::new(null);
                                 }
                             }
-                            shared
-                                .is_real
-                                .store(snk.is_real(), Ordering::Relaxed);
+                            shared.is_real.store(snk.is_real(), Ordering::Relaxed);
                         }
                         *shared.label.lock().unwrap() =
                             format!("{} via {}", new_dec.codec_name(), snk.label());
                         shared
                             .sample_rate
                             .store(new_format.sample_rate, Ordering::Relaxed);
-                        shared.total_frames.store(
-                            new_dec.total_frames().unwrap_or(0),
-                            Ordering::Relaxed,
-                        );
-                        *shared.codec.lock().unwrap() =
-                            new_dec.codec_name().to_string();
+                        shared
+                            .total_frames
+                            .store(new_dec.total_frames().unwrap_or(0), Ordering::Relaxed);
+                        *shared.codec.lock().unwrap() = new_dec.codec_name().to_string();
                         *shared.waveform.lock().unwrap() = None;
                         spawn_analysis(&shared, path);
                         *dec = new_dec;
                         base_frames = already;
                         written_frames = 0;
-                        shared
-                            .position_frames
-                            .store(already, Ordering::Relaxed);
+                        shared.position_frames.store(already, Ordering::Relaxed);
                         shared.finished.store(false, Ordering::Relaxed);
                         shared.advanced.store(true, Ordering::Relaxed);
                         // playing stays true: no gap inserted.
@@ -1414,13 +1401,9 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
             Ok(frames) => {
                 // Crossfade: start mixing the preloaded track
                 // over the tail when formats match exactly.
-                if crossfade.is_none()
-                    && dsp.crossfade_secs > 0.0
-                    && next_track.is_some()
-                {
+                if crossfade.is_none() && dsp.crossfade_secs > 0.0 && next_track.is_some() {
                     let total = shared.total_frames.load(Ordering::Relaxed);
-                    let fade_frames =
-                        (dsp.crossfade_secs * format.sample_rate as f32) as u64;
+                    let fade_frames = (dsp.crossfade_secs * format.sample_rate as f32) as u64;
                     // Chunk start position: the read cap
                     // lands chunks exactly on the fade
                     // boundary, so mixing begins with the
@@ -1429,10 +1412,7 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                     if total > 0
                         && fade_frames > 0
                         && pos + fade_frames >= total
-                        && next_track
-                            .as_ref()
-                            .map(|n| n.decoder.format())
-                            == Some(format)
+                        && next_track.as_ref().map(|n| n.decoder.format()) == Some(format)
                     {
                         let next = next_track.take().unwrap();
                         crossfade = Some(Crossfade {
@@ -1445,10 +1425,7 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                 }
                 if let Some(fade) = &mut crossfade {
                     let mut incoming: Vec<f32> = Vec::new();
-                    let got = fade
-                        .decoder
-                        .read_frames(&mut incoming, frames)
-                        .unwrap_or(0);
+                    let got = fade.decoder.read_frames(&mut incoming, frames).unwrap_or(0);
                     incoming.resize(frames * channels, 0.0);
                     let _ = got;
                     crossfade_mix(
@@ -1482,12 +1459,8 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                 // Gain: volume x normalization x sleep fade.
                 let mut gain = volume;
                 if dsp.normalize != NormalizeMode::Off {
-                    let peak = f32::from_bits(
-                        shared.loud_peak_bits.load(Ordering::Relaxed),
-                    );
-                    let rms = f32::from_bits(
-                        shared.loud_rms_bits.load(Ordering::Relaxed),
-                    );
+                    let peak = f32::from_bits(shared.loud_peak_bits.load(Ordering::Relaxed));
+                    let rms = f32::from_bits(shared.loud_rms_bits.load(Ordering::Relaxed));
                     if rms > 0.0 {
                         gain *= normalize_gain(
                             peak,
@@ -1499,10 +1472,8 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                 }
                 if let Some(remaining) = dsp.sleep_remaining_secs {
                     gain *= sleep_fade_gain(remaining, SLEEP_FADE_SECS);
-                    let played =
-                        frames as f64 / format.sample_rate.max(1) as f64;
-                    dsp.sleep_remaining_secs =
-                        Some((remaining - played).max(0.0));
+                    let played = frames as f64 / format.sample_rate.max(1) as f64;
+                    dsp.sleep_remaining_secs = Some((remaining - played).max(0.0));
                 }
                 if gain != 1.0 {
                     for s in &mut chunk {
@@ -1766,7 +1737,6 @@ mod tests {
         let expected = samples[800] as f32 / 32768.0 * 0.5;
         assert!((first - expected).abs() < 1e-6);
     }
-
 
     fn recording_engine() -> (Engine, Arc<StdMutex<VecSink>>) {
         let recorded = Arc::new(StdMutex::new(VecSink::default()));
