@@ -48,7 +48,9 @@ pub const MONTHS: [&str; 12] = [
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     // Clamp hostile inputs into a range the arithmetic cannot
     // overflow (civil dates in any real UI are far inside it).
-    let y = y.clamp(-1_000_000, 1_000_000);
+    // Wide enough to round-trip every date civil_from_days can
+    // print (its clamp is ~1M years), still overflow-safe.
+    let y = y.clamp(-10_000_000, 10_000_000);
     let m = m.clamp(1, 12);
     let d = d.clamp(1, 31);
     let y = if m <= 2 { y - 1 } else { y };
@@ -95,7 +97,9 @@ pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
         hour: (secs / 3600) as u32,
         minute: ((secs % 3600) / 60) as u32,
         second: (secs % 60) as u32,
-        weekday: weekday_from_days(days),
+        // Weekday of the clamped date actually printed, so an
+        // extreme timestamp cannot print a mismatched weekday.
+        weekday: weekday_from_days(days.clamp(-365_000_000, 365_000_000)),
     }
 }
 
@@ -130,10 +134,20 @@ pub fn format_time(c: &Civil, hour12: bool, seconds: bool) -> String {
 
 /// `Tuesday, 15 December 2026`.
 pub fn format_date_long(c: &Civil) -> String {
+    // Clamp to the real month length: 31 February is not a date
+    // a lock screen may print, however the Civil was built.
+    let month = c.month.clamp(1, 12);
+    let leap = c.year % 4 == 0 && (c.year % 100 != 0 || c.year % 400 == 0);
+    let month_len = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
     format!(
         "{}, {} {} {}",
         WEEKDAYS[(c.weekday % 7) as usize],
-        c.day.clamp(1, 31),
+        c.day.clamp(1, month_len),
         MONTHS[(c.month.clamp(1, 12) - 1) as usize],
         c.year
     )
@@ -141,7 +155,7 @@ pub fn format_date_long(c: &Civil) -> String {
 
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape) to offset minutes.
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
-    let s = s.trim();
+    let s = s.trim_ascii();
     // Sign is required: `date +%z` always emits one, and an
     // unsigned `0500` is not that shape.
     let (sign, rest) = match s.strip_prefix('-') {
@@ -156,7 +170,8 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     // Real offsets run -12:00..=+14:00; +14:30 and -12:01 are
     // not zones.
     let total = sign * (hh * 60 + mm);
-    if mm > 59 || !(-12 * 60..=14 * 60).contains(&total) {
+    // -0000 means "unknown zone" (RFC 2822), not UTC.
+    if (sign < 0 && total == 0) || mm > 59 || !(-12 * 60..=14 * 60).contains(&total) {
         return None;
     }
     Some(total)
@@ -328,6 +343,49 @@ mod proof37_tests {
             "+3600", "03600", "3599", "-3599", "50460", "-46800", " 3600",
         ] {
             assert_eq!(parse_env_offset_secs(bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_offset_and_civil_coherence() {
+        assert_eq!(
+            parse_offset_hhmm("-0000"),
+            None,
+            "-0000 is unknown-zone, not UTC"
+        );
+        assert_eq!(
+            parse_offset_hhmm("\u{a0}+0500\u{a0}"),
+            None,
+            "NBSP padding is not date output"
+        );
+        assert_eq!(parse_offset_hhmm("+0500\n"), Some(300));
+        let feb = Civil {
+            year: 2026,
+            month: 2,
+            day: 31,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            weekday: 0,
+        };
+        assert!(
+            format_date_long(&feb).contains("28 February 2026"),
+            "{}",
+            format_date_long(&feb)
+        );
+        let leap = Civil { year: 2024, ..feb };
+        assert!(format_date_long(&leap).contains("29 February 2024"));
+        for v in [i64::MAX, i64::MIN] {
+            let c = civil_from_unix(v, 0);
+            assert_eq!(
+                c.weekday,
+                weekday_from_days(days_from_civil(c.year, c.month, c.day)),
+                "weekday must match printed date at {v}"
+            );
         }
     }
 }

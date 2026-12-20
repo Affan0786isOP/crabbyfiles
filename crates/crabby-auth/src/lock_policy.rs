@@ -130,6 +130,15 @@ fn parse_flag(s: &str) -> Option<bool> {
 
 impl EnforcedLockPolicy {
     pub fn from_text(text: &str) -> EnforcedLockPolicy {
+        // Writer shape is LF lines, no blanks, known keys only:
+        // CRLF/blank/unknown-row files are foreign, and honouring
+        // a weakened row from one is exactly the forgery shape.
+        if text.contains('\r')
+            || text.lines().count() > 257
+            || text.lines().skip(1).any(|l| l.is_empty())
+        {
+            return EnforcedLockPolicy::default();
+        }
         let mut lines = text.lines();
         // Header must match exactly; anything else is not a
         // policy file we trust (fail closed to defaults).
@@ -160,8 +169,10 @@ impl EnforcedLockPolicy {
                     | "preview"
                     | "media"
                     | "widgets"
-            ) || !seen.insert(key)
-            {
+            ) {
+                return EnforcedLockPolicy::default();
+            }
+            if !seen.insert(key) {
                 continue;
             }
             match parts.as_slice() {
@@ -209,6 +220,12 @@ impl EnforcedLockPolicy {
                     // tokens, or duplicates are not writer
                     // output; keep the default method set whole
                     // rather than honouring a subset.
+                    if v.is_empty() {
+                        // Writer empty set: no method configured.
+                        // Defaulting to password would invent one.
+                        p.configured_methods = BTreeSet::new();
+                        continue;
+                    }
                     let tokens: Vec<&str> = v.split(',').collect();
                     let set: BTreeSet<String> = tokens.iter().map(|m| m.to_string()).collect();
                     if !tokens.is_empty()
@@ -338,7 +355,24 @@ impl EnforcedLockPolicy {
     pub fn redact(&self, sender: &str, title: &str, body: &str) -> (String, String) {
         match self.preview_mode {
             PreviewMode::HideAll => ("Notification".into(), String::new()),
-            PreviewMode::ShowSenderOnly => (sender.to_string(), String::new()),
+            PreviewMode::ShowSenderOnly => {
+                // Sender is readout text: escapes/invisibles must
+                // not reach the lock surface through redaction.
+                let clean: String = sender
+                    .chars()
+                    .filter(|c| !c.is_control() && !crate::is_format_spoof(*c))
+                    .take(80)
+                    .collect();
+                let clean = clean.trim().to_string();
+                (
+                    if clean.is_empty() {
+                        "Notification".into()
+                    } else {
+                        clean
+                    },
+                    String::new(),
+                )
+            }
             PreviewMode::ShowAll => (title.to_string(), body.to_string()),
         }
     }
@@ -401,17 +435,29 @@ pub fn lock_policy_path_from(
     home: Option<&str>,
     xdg_data: Option<&str>,
 ) -> PathBuf {
-    if let Some(p) = env_file.filter(|p| std::path::Path::new(p).is_absolute()) {
+    // Absolute is not enough: `..`/`.` detours and control or
+    // format characters in a base path are not writer/home shape.
+    fn clean_abs(p: &str) -> bool {
+        p.len() > 1
+            && std::path::Path::new(p).is_absolute()
+            && !p
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_spoof(c))
+            && p.split('/')
+                .skip(1)
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+    }
+    if let Some(p) = env_file.filter(|p| clean_abs(p)) {
         return PathBuf::from(p);
     }
-    if let Some(dir) = shell_data_dir.filter(|p| std::path::Path::new(p).is_absolute()) {
+    if let Some(dir) = shell_data_dir.filter(|p| clean_abs(p)) {
         return PathBuf::from(dir).join("lock-policy.txt");
     }
     let data = xdg_data
-        .filter(|s| std::path::Path::new(s).is_absolute())
+        .filter(|s| clean_abs(s))
         .map(PathBuf::from)
         .or_else(|| {
-            home.filter(|h| std::path::Path::new(h).is_absolute())
+            home.filter(|h| clean_abs(h))
                 .map(|h| PathBuf::from(h).join(".local/share"))
         })
         .unwrap_or_else(|| PathBuf::from("/nonexistent/.local/share"));
@@ -507,5 +553,46 @@ mod tests {
         );
         assert!(path.is_absolute(), "{path:?}");
         assert!(!path.starts_with("relative"));
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_policy_shape_and_redact_and_paths() {
+        // CRLF / blank / unknown rows are not writer output: defaults whole,
+        // never a weakened idle/preview honoured from a foreign file.
+        for text in [
+            "crabby-lock-policy\t1\r\nidle\t0\r\npreview\tshow\r\n",
+            "crabby-lock-policy\t1\n\nidle\t0\n",
+            "crabby-lock-policy\t1\nbogus\t1\nidle\t0\n",
+        ] {
+            let p = EnforcedLockPolicy::from_text(text);
+            assert!(!p.from_file, "{text:?}");
+            assert_eq!(p.idle_timeout_secs, 900);
+            assert_eq!(p.preview_mode, PreviewMode::HideAll);
+        }
+        // Writer empty method set means no method, not default password.
+        let p = EnforcedLockPolicy::from_text("crabby-lock-policy\t1\nmethods\t\n");
+        assert!(p.configured_methods.is_empty());
+        assert!(!p.method_allowed("password"));
+        // Sender-only redaction must not leak escapes/invisibles.
+        let mut p = EnforcedLockPolicy::default();
+        p.preview_mode = PreviewMode::ShowSenderOnly;
+        assert_eq!(
+            p.redact("Mail\u{1b}[31m\u{202e}\u{2800}", "t", "b").0,
+            "Mail[31m"
+        );
+        assert_eq!(p.redact("\u{202e}\u{2800}", "t", "b").0, "Notification");
+        // Absolute-but-traversing/format paths never resolve as policy.
+        let path = lock_policy_path_from(
+            Some("/tmp/../etc/policy.txt"),
+            None,
+            Some("/home/\u{202e}evil"),
+            None,
+        );
+        assert!(!path.to_string_lossy().contains(".."), "{path:?}");
+        assert!(!path.to_string_lossy().contains('\u{202e}'), "{path:?}");
     }
 }

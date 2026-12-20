@@ -182,8 +182,8 @@ pub fn parse_srv_response(packet: &[u8], name: &str, txid: u16) -> Result<Vec<Sr
         return Err("DNS response transaction id mismatch; ignored".into());
     }
     let flags = u16_at(packet, 2)?;
-    if flags & 0x8000 == 0 {
-        return Err("DNS packet is not a response".into());
+    if flags & 0x8000 == 0 || flags & 0x7800 != 0 {
+        return Err("DNS packet is not a standard response".into());
     }
     if flags & 0x0200 != 0 {
         return Err("DNS response truncated (TC); TCP retry not offered".into());
@@ -213,7 +213,7 @@ pub fn parse_srv_response(packet: &[u8], name: &str, txid: u16) -> Result<Vec<Sr
     offset += 4;
     let mut records = Vec::new();
     for _ in 0..an {
-        let (_owner, after) = decode_name(packet, offset)?;
+        let (owner, after) = decode_name(packet, offset)?;
         offset = after;
         let rtype = u16_at(packet, offset)?;
         let rclass = u16_at(packet, offset + 2)?;
@@ -223,19 +223,28 @@ pub fn parse_srv_response(packet: &[u8], name: &str, txid: u16) -> Result<Vec<Sr
             return Err("DNS answer runs past the packet".into());
         }
         if rtype == TYPE_SRV && rclass == CLASS_IN {
+            if !owner.eq_ignore_ascii_case(&qname) {
+                return Err("DNS SRV answer owner does not match the query".into());
+            }
             if rdlen < 7 {
                 return Err("malformed SRV record".into());
             }
             let priority = u16_at(packet, rdata)?;
             let weight = u16_at(packet, rdata + 2)?;
             let port = u16_at(packet, rdata + 4)?;
-            let (target, _) = decode_name(packet, rdata + 6)?;
-            records.push(SrvRecord {
+            let (target, tend) = decode_name(packet, rdata + 6)?;
+            if tend != rdata + rdlen {
+                return Err("malformed SRV record: target does not fill rdlen".into());
+            }
+            let rec = SrvRecord {
                 priority,
                 weight,
                 port,
                 target: target.to_ascii_lowercase(),
-            });
+            };
+            if !records.contains(&rec) {
+                records.push(rec);
+            }
             if records.len() > MAX_SRV_ANSWERS {
                 return Err("too many SRV records".into());
             }
@@ -262,8 +271,8 @@ pub fn parse_txt_response(packet: &[u8], name: &str, txid: u16) -> Result<Vec<St
         return Err("DNS response transaction id mismatch; ignored".into());
     }
     let flags = u16_at(packet, 2)?;
-    if flags & 0x8000 == 0 {
-        return Err("DNS packet is not a response".into());
+    if flags & 0x8000 == 0 || flags & 0x7800 != 0 {
+        return Err("DNS packet is not a standard response".into());
     }
     if flags & 0x0200 != 0 {
         return Err("DNS response truncated (TC); TCP retry not offered".into());
@@ -293,7 +302,7 @@ pub fn parse_txt_response(packet: &[u8], name: &str, txid: u16) -> Result<Vec<St
     offset += 4;
     let mut records = Vec::new();
     for _ in 0..an {
-        let (_owner, after) = decode_name(packet, offset)?;
+        let (owner, after) = decode_name(packet, offset)?;
         offset = after;
         let rtype = u16_at(packet, offset)?;
         let rclass = u16_at(packet, offset + 2)?;
@@ -303,6 +312,12 @@ pub fn parse_txt_response(packet: &[u8], name: &str, txid: u16) -> Result<Vec<St
             return Err("DNS answer runs past the packet".into());
         }
         if rtype == TYPE_TXT && rclass == CLASS_IN {
+            if !owner.eq_ignore_ascii_case(&qname) {
+                return Err("DNS TXT answer owner does not match the query".into());
+            }
+            if rdlen == 0 {
+                return Err("malformed TXT record: empty".into());
+            }
             let mut text = Vec::new();
             let mut pos = rdata;
             let end = rdata + rdlen;
@@ -318,7 +333,10 @@ pub fn parse_txt_response(packet: &[u8], name: &str, txid: u16) -> Result<Vec<St
                     return Err("TXT record exceeds the size cap".into());
                 }
             }
-            records.push(String::from_utf8_lossy(&text).into_owned());
+            let text = String::from_utf8(text).map_err(|_| "TXT record is not valid UTF-8")?;
+            if !records.contains(&text) {
+                records.push(text);
+            }
             if records.len() > MAX_TXT_ANSWERS {
                 return Err("too many TXT records".into());
             }
@@ -387,10 +405,13 @@ pub fn parse_resolv_conf(text: &str) -> Vec<IpAddr> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.split(['#', ';']).next().unwrap_or("").trim();
-        if let Some(rest) = line.strip_prefix("nameserver") {
-            if let Ok(ip) = rest.trim().parse::<IpAddr>() {
-                if !out.contains(&ip) {
-                    out.push(ip);
+        let mut parts = line.split_ascii_whitespace();
+        if parts.next() == Some("nameserver") {
+            if let (Some(addr), None) = (parts.next(), parts.next()) {
+                if let Ok(ip) = addr.parse::<IpAddr>() {
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
                 }
             }
         }
@@ -601,5 +622,45 @@ mod tests {
         assert!(build_srv_query("bad name.example.com", 1).is_err());
         assert!(build_srv_query("", 1).is_err());
         assert!(build_srv_query(&"a".repeat(64), 1).is_err());
+    }
+    #[test]
+    fn proof59_owner_rdlen_opcode_and_resolv() {
+        let name = "_imaps._tcp.example.com";
+        let mut p = response(name, 7, &[(0, 0, 993, "imap.example.com")]);
+        // Owner name unrelated to question must not be accepted as answer.
+        let qlen = build_srv_query(name, 7).unwrap().len();
+        let mut evil = p.clone();
+        evil[qlen] = 0; // root owner
+        assert!(parse_srv_response(&evil, name, 7).is_err());
+        // Opcode nonzero (status/query confusion) refused.
+        let mut evil = p.clone();
+        evil[2] = 0x89;
+        assert!(parse_srv_response(&evil, name, 7).is_err());
+        // Trailing byte inside rdlen after target name refused.
+        p.push(0);
+        let rdpos = qlen + 2 + 2 + 2 + 4;
+        let rd = u16::from_be_bytes([p[rdpos], p[rdpos + 1]]) + 1;
+        p[rdpos..rdpos + 2].copy_from_slice(&rd.to_be_bytes());
+        assert!(parse_srv_response(&p, name, 7).is_err());
+        // Duplicate identical SRV records collapse.
+        let dup = response(
+            name,
+            7,
+            &[
+                (0, 0, 993, "imap.example.com"),
+                (0, 0, 993, "IMAP.example.com"),
+            ],
+        );
+        assert_eq!(parse_srv_response(&dup, name, 7).unwrap().len(), 1);
+        // resolv.conf: keyword must be whole word, trailing junk refused.
+        assert!(
+            parse_resolv_conf(
+                "nameserverx 1.1.1.1\nnameserver 8.8.8.8 junk\nnameserver\t9.9.9.9\n"
+            )
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+                == ["9.9.9.9"]
+        );
     }
 }
