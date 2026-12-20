@@ -62,10 +62,7 @@ pub const MAX_AUDIT_ENTRIES: usize = 512;
 fn clean_detail(s: &str) -> String {
     s.chars()
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}' | '\u{feff}')
-            {
+            if c.is_control() || crate::is_format_spoof(c) {
                 '?'
             } else {
                 c

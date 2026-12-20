@@ -105,14 +105,8 @@ fn exec_argv_checked(exec: &str) -> Option<Vec<String>> {
 /// True when a display string carries control or bidi-format
 /// characters that can spoof what the tile/detail strip shows.
 fn spoofy(s: &str) -> bool {
-    s.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{17b4}' | '\u{17b5}'
-                | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffc}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
-    })
+    s.chars()
+        .any(|c| c.is_control() || crate::is_format_spoof(c))
 }
 
 /// `TryExec=` availability: an absolute/relative path must be
@@ -504,10 +498,25 @@ pub fn start_menu_dirs() -> Vec<PathBuf> {
 /// here it is modelled as argv `["<url>"]` with a note, and the
 /// launch plan refuses non-program targets (see `launch`).
 pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
+    // Any format/control spoof anywhere in the file refuses
+    // whole: per-line trim() would silently strip trailing
+    // separators and repair the target into a clean URL.
+    if text
+        .chars()
+        .any(|c| crate::is_format_spoof(c) || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    {
+        return None;
+    }
     let mut url = String::new();
     for line in text.lines() {
         if let Some((k, v)) = line.trim().split_once('=') {
             if k.trim().eq_ignore_ascii_case("URL") && url.is_empty() {
+                // Refuse before trim: trim() silently strips
+                // trailing line/paragraph separators, repairing
+                // a spoofed URL into a clean-looking one.
+                if spoofy(v) {
+                    return None;
+                }
                 url = v.trim().into();
             }
         }
@@ -564,8 +573,12 @@ fn windows_target_reasons(target: &str) -> Vec<String> {
             reasons.push("its target path contains a parent-directory traversal".into());
         }
     }
-    if target.contains('"') || target.chars().any(|c| c.is_control()) {
-        reasons.push("its target path contains a quote or control character".into());
+    if target.contains('"')
+        || target
+            .chars()
+            .any(|c| c.is_control() || crate::is_format_spoof(c))
+    {
+        reasons.push("its target path contains a quote or control/format character".into());
     }
     reasons
 }

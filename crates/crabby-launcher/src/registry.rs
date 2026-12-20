@@ -618,12 +618,7 @@ impl Registry {
         fn shadow_key(name: &str) -> String {
             name.trim()
                 .chars()
-                .filter(|c| {
-                    !matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}'
-                        | '\u{fff9}'..='\u{fffc}' | '\u{feff}')
-                })
+                .filter(|c| !crate::is_format_spoof(*c))
                 .collect::<String>()
                 .to_lowercase()
         }
@@ -635,7 +630,9 @@ impl Registry {
             if e.source == AppSource::Suite
                 || crate::persist::clean_app_id(&e.id).is_none()
                 || e.name.trim().is_empty()
-                || e.name.chars().any(|c| c.is_control())
+                || e.name
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_format_spoof(c))
             {
                 continue;
             }
@@ -948,7 +945,10 @@ pub fn slugify(name: &str) -> String {
     let mut out = String::new();
     let mut last_dash = true; // suppress leading dash
     for c in name.chars() {
-        if c.is_alphanumeric() {
+        // Invisible fillers (Hangul/braille) are alphanumeric
+        // by Unicode category; retaining them would mint an id
+        // that displays as a different app.
+        if c.is_alphanumeric() && !crate::is_format_spoof(c) {
             out.extend(c.to_lowercase());
             last_dash = false;
         } else if !last_dash {

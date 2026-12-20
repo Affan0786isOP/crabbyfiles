@@ -64,6 +64,8 @@ fn clean_absolute_path(p: &str) -> Option<std::path::PathBuf> {
     // doubled separators (UNC/network forms) and spoof
     // characters mean this is not the agreed settings file.
     if p.len() <= 4096
+        && p != "/"
+        && !p.ends_with('/')
         && path.is_absolute()
         && !p.contains("//")
         && !p.chars().any(crate::chrome::is_spoof_char)
@@ -659,5 +661,19 @@ mod density_tests {
         assert!(clean_absolute_path("/home/me/.config/crabby/settings.toml").is_some());
         let long = format!("/tmp/{}", "x".repeat(10_000));
         assert_eq!(clean_absolute_path(&long), None);
+    }
+
+    #[test]
+    fn proof94_settings_path_root_trailing_and_extended_format() {
+        for p in [
+            "/",
+            "/home/me/",
+            "/tmp/\u{180b}home/settings.toml",
+            "/tmp/\u{e0100}home/settings.toml",
+            "/tmp/\u{3164}home/settings.toml",
+        ] {
+            assert_eq!(clean_absolute_path(p), None, "{p:?}");
+        }
+        assert!(clean_absolute_path("/home/me/.config/crabby/settings.toml").is_some());
     }
 }

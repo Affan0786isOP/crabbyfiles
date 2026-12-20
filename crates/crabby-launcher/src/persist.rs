@@ -36,14 +36,9 @@ const MAX_STORE_LINES: usize = 8192;
 pub fn clean_app_id(id: &str) -> Option<String> {
     let ok = !id.is_empty()
         && id.chars().count() <= MAX_ID_CHARS
-        && !id.chars().any(|c| {
-            c.is_whitespace()
-                || c.is_control()
-                || c == ','
-                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}'
-                | '\u{fff9}'..='\u{fffc}' | '\u{feff}')
-        });
+        && !id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == ',' || crate::is_format_spoof(c));
     ok.then(|| id.to_string())
 }
 
@@ -79,9 +74,9 @@ fn cleaned_layout(layout: &StartLayout) -> StartLayout {
         let name = group.name.trim();
         if name.is_empty()
             || name.chars().count() > crate::start::MAX_GROUP_NAME_CHARS
-            || name.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}'
-                | '\u{fff9}'..='\u{fffc}' | '\u{feff}'))
+            || name
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_spoof(c))
             || out.groups.iter().any(|g| g.name.eq_ignore_ascii_case(name))
         {
             continue;

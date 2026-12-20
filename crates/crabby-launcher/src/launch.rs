@@ -47,11 +47,7 @@ impl LaunchPlan {
 /// trailing backslash: control and bidi-format characters are
 /// escaped, never emitted raw. Display only, never re-parsed.
 fn format_char(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{17b4}' | '\u{17b5}'
-        | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffc}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+    crate::is_format_spoof(c)
 }
 
 pub(crate) fn quote(s: &str) -> String {

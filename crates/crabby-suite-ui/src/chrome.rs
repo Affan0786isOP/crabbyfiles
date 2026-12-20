@@ -75,16 +75,19 @@ pub fn theme_from_str(s: &str) -> Option<ThemeKind> {
 /// paragraph separators, zero-width and deprecated format
 /// characters, soft hyphen, BOM and annotation anchors.
 pub(crate) fn is_spoof_char(c: char) -> bool {
+    // Canonical extended set (proof94, parity with auth/widgets):
+    // a narrower AT/SVG/path list let Mongolian separators,
+    // Hangul/braille fillers, tag chars and variation-selector
+    // supplement spoof accessible names and settings paths.
     c.is_control()
-        || ('\u{200b}'..='\u{200f}').contains(&c)
-        || ('\u{2028}'..='\u{202e}').contains(&c)
-        || ('\u{2060}'..='\u{2064}').contains(&c)
-        || ('\u{2066}'..='\u{206f}').contains(&c)
-        || ('\u{fff9}'..='\u{fffb}').contains(&c)
-        || c == '\u{feff}'
-        || c == '\u{061c}'
-        || c == '\u{00ad}'
-        || c == '\u{180e}'
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Accessible-name text with spoof characters removed (tab /
@@ -2706,5 +2709,40 @@ mod tests {
         let many = "word ".repeat(5_000);
         let lines = text.wrap(&many, 13.0, 60.0, usize::MAX);
         assert!(lines.len() <= 1024, "wrap produced {} lines", lines.len());
+    }
+}
+
+#[cfg(test)]
+mod proof94_tests {
+    use super::*;
+    #[test]
+    fn proof94_extended_format_set_sanitized() {
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0100}',
+        ] {
+            assert!(is_spoof_char(c), "{c:?}");
+            assert!(
+                !sanitize_at_text(&format!("Pay{c}now")).contains(c),
+                "{c:?}"
+            );
+        }
+        let mut h = Hits::default();
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "save\u{180b}");
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "save\u{e0100}");
+        assert_eq!(h.len(), 0);
     }
 }

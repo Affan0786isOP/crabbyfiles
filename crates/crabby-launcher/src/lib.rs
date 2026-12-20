@@ -64,3 +64,80 @@ pub fn now_unix() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
+
+/// Canonical invisible/format spoof set (proof94, parity with
+/// auth/widgets extended set): Mongolian vowel separators,
+/// line/paragraph separators, Hangul/braille fillers, shorthand
+/// and musical format controls, tag characters and variation
+/// selectors supplement. Every launcher hand-list delegates
+/// here so a narrower list cannot split identity/display.
+pub(crate) fn is_format_spoof(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
+}
+
+#[cfg(test)]
+mod proof94_tests {
+    use super::*;
+    const EXT: &[char] = &[
+        '\u{180b}',
+        '\u{180f}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{115f}',
+        '\u{1160}',
+        '\u{2800}',
+        '\u{3164}',
+        '\u{ffa0}',
+        '\u{1bca0}',
+        '\u{1d173}',
+        '\u{e0000}',
+        '\u{e0002}',
+        '\u{e0100}',
+    ];
+    #[test]
+    fn proof94_extended_format_set_everywhere() {
+        for c in EXT {
+            assert_eq!(clean_app_id(&format!("app{c}x")), None, "id {c:?}");
+            assert!(!slugify(&format!("Fire{c}fox")).contains(*c), "slug {c:?}");
+            assert!(
+                parse_url_shortcut(
+                    "[InternetShortcut]\nURL=https://example.com/\n",
+                    &format!("Bank{c}login")
+                )
+                .is_none(),
+                "url name {c:?}"
+            );
+            assert!(
+                parse_url_shortcut(
+                    &format!("[InternetShortcut]\nURL=https://example.com/{c}\n"),
+                    "Bank"
+                )
+                .is_none(),
+                "url {c:?}"
+            );
+        }
+        assert_eq!(slugify("Fire\u{3164}fox"), "fire-fox");
+        assert_eq!(acronym("\u{3164}Task Manager"), "tm");
+    }
+    #[test]
+    fn proof94_registry_refuses_format_spoofed_discovered_name() {
+        let mut reg = Registry::with_suite();
+        let mut e = suite_entries()[0].clone();
+        e.id = "discovered:evil".into();
+        e.source = AppSource::DesktopFile;
+        e.name = "Bank\u{202e}login".into();
+        assert_eq!(reg.add_discovered(vec![e]), 0);
+        let mut e2 = suite_entries()[0].clone();
+        e2.id = "discovered:evil2".into();
+        e2.source = AppSource::DesktopFile;
+        e2.name = "Crabby\u{180b}Files".into();
+        assert_eq!(reg.add_discovered(vec![e2]), 0);
+    }
+}

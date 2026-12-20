@@ -176,8 +176,7 @@ fn clean_field(s: String, allow_tab: bool) -> Option<Option<String>> {
             || (c.is_control() && !(allow_tab && c == '\t'))
             // Bidi overrides/isolates and friends can make the
             // displayed target differ from the real one.
-            || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200e}' | '\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            || crate::is_format_spoof(c)
     }) {
         return None;
     }

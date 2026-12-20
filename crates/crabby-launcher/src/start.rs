@@ -44,12 +44,10 @@ fn valid_group_name(name: &str) -> Result<&str, String> {
             "group name is longer than {MAX_GROUP_NAME_CHARS} characters"
         ));
     }
-    if name.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}'
-                | '\u{fff9}'..='\u{fffc}' | '\u{feff}')
-    }) {
+    if name
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_spoof(c))
+    {
         return Err("group name contains control or format characters".into());
     }
     Ok(name)
@@ -194,9 +192,9 @@ impl StartLayout {
         let name = name.trim();
         if name.is_empty()
             || name.chars().count() > MAX_GROUP_NAME_CHARS
-            || name.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}'
-                | '\u{fff9}'..='\u{fffc}' | '\u{feff}'))
+            || name
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_spoof(c))
         {
             return None;
         }
@@ -300,11 +298,9 @@ pub fn recommended(
     for f in recent_files {
         if f.path.trim().is_empty()
             || f.opened_unix <= 0
-            || f.path.chars().any(|c| {
-                c.is_control()
-                    || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}' | '\u{feff}')
-            })
+            || f.path
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_spoof(c))
         {
             continue;
         }

@@ -94,7 +94,7 @@ pub fn fuzzy_subsequence_score(token: &str, text: &str) -> Option<i32> {
 /// ("Task Manager" -> "tm", "Disk Management" -> "dm"). Hyphens and
 /// other separators split words too.
 pub fn acronym(name: &str) -> String {
-    name.split(|c: char| !c.is_alphanumeric())
+    name.split(|c: char| !c.is_alphanumeric() || crate::is_format_spoof(c))
         .filter(|w| !w.is_empty())
         .filter_map(|w| w.chars().next())
         .flat_map(|c| c.to_lowercase())
