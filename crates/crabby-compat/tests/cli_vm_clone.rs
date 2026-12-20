@@ -124,10 +124,9 @@ fn execute_registers_clone_with_new_disk() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let text = stdout(&out);
     assert!(text.contains("win2"), "{text}");
-    assert!(
-        text.contains(&fx.clone_disk.replace('\\', "\\\\")),
-        "{text}"
-    );
+    // Registry list prints the plain path (unlike the clone
+    // dry-run render, which escapes backslashes).
+    assert!(text.contains(&fx.clone_disk), "{text}");
     assert!(text.contains("2 VM(s)"), "{text}");
 
     let out = run(&["vm", "registry", "show", &fx.registry, "win2"]);
