@@ -145,6 +145,15 @@ impl ToUnicode {
                                 && i + len <= bytes.len()
                                 && self.in_codespace(len as u8, code_value(&bytes[i..i + len]))
                         })
+                        // A code in a codespace gap is still
+                        // one glyph of the longest declared
+                        // length, not one replacement per byte.
+                        .or_else(|| {
+                            self.code_lengths
+                                .iter()
+                                .copied()
+                                .find(|&len| len > 0 && i + len as usize <= bytes.len())
+                        })
                         .unwrap_or(1);
                     out.push('\u{fffd}');
                     i += step as usize;
@@ -157,26 +166,39 @@ impl ToUnicode {
     fn in_codespace(&self, len: u8, code: u32) -> bool {
         // No declared codespace: any code of a mapped length is
         // plausible (some producers omit the section).
-        self.codespaces.is_empty()
-            || self
-                .codespaces
-                .iter()
-                .any(|&(l, lo, hi)| l == len && (lo..=hi).contains(&code))
+        if self.codespaces.is_empty() {
+            return true;
+        }
+        // Ranges are merged and sorted by (len, lo) at parse
+        // time (from_single_byte holds one range), so binary
+        // search instead of scanning up to MAX_CODESPACES
+        // ranges per glyph per code length.
+        let idx = self
+            .codespaces
+            .partition_point(|&(l, lo, _)| (l, lo) <= (len, code));
+        match idx.checked_sub(1) {
+            Some(i) => {
+                let (l, lo, hi) = self.codespaces[i];
+                l == len && (lo..=hi).contains(&code)
+            }
+            None => false,
+        }
     }
 
     fn insert(&mut self, src: &[u8], dst_units: &[u16]) {
-        if src.is_empty() || src.len() > 4 || dst_units.is_empty() {
+        if src.is_empty() || src.len() > 4 {
             return;
         }
         let len = src.len() as u8;
         // Register the code length even when the destination
-        // is rejected: decode must step over the whole code
-        // (one U+FFFD), not emit one per byte.
+        // is rejected (empty/odd/oversize): decode must step
+        // over the whole code (one U+FFFD), not emit one per
+        // byte.
         if !self.code_lengths.contains(&len) {
             self.code_lengths.push(len);
             self.code_lengths.sort_unstable_by(|a, b| b.cmp(a));
         }
-        if dst_units.len() > MAX_DST_UNITS {
+        if dst_units.is_empty() || dst_units.len() > MAX_DST_UNITS {
             return;
         }
         // The entry cap bounds new codes; updating an
@@ -199,7 +221,8 @@ impl ToUnicode {
                 let spoofing_format = matches!(c,
                     '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
                     | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
-                    | '\u{feff}');
+                    | '\u{206a}'..='\u{206f}' | '\u{feff}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}');
                 if spoofing_format || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
                     '\u{fffd}'
                 } else {
@@ -222,8 +245,14 @@ fn code_bytes(len: usize, value: u32) -> Vec<u8> {
         .collect()
 }
 
-/// UTF-16BE bytes -> code units (odd trailing byte dropped).
+/// UTF-16BE bytes -> code units. An odd byte count is not
+/// UTF-16BE: return empty (destination rejected, code
+/// decodes as U+FFFD) instead of silently dropping the
+/// trailing byte and decoding a different character.
 fn utf16_units(bytes: &[u8]) -> Vec<u16> {
+    if bytes.len() % 2 != 0 {
+        return Vec::new();
+    }
     bytes
         .chunks_exact(2)
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
@@ -766,5 +795,49 @@ mod proof5_tests {
         data.push_str("endbfrange");
         let cmap = parse_cmap(data.as_bytes());
         assert_eq!(cmap.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_many_codespaces_decode_boundaries() {
+        // 512 disjoint 2-byte codespaces with one mapping
+        // each; decode must respect every range boundary.
+        let mut cmap_text = String::from("512 begincodespacerange\n");
+        for i in 0..512u32 {
+            cmap_text.push_str(&format!("<{:04X}> <{:04X}>\n", i * 16, i * 16 + 7));
+        }
+        cmap_text.push_str("endcodespacerange\n512 beginbfchar\n");
+        for i in 0..512u32 {
+            cmap_text.push_str(&format!("<{:04X}> <{:04X}>\n", i * 16, 0x41 + (i % 26)));
+        }
+        cmap_text.push_str("endbfchar\n");
+        let cmap = parse_cmap(cmap_text.as_bytes());
+        // First code of range 300 maps; a code in the gap
+        // after it is one replacement char.
+        let hit = (300u32 * 16).to_be_bytes();
+        assert_eq!(cmap.decode(&hit[2..]), "O"); // 0x41 + (300 % 26)
+        let gap = (300u32 * 16 + 8).to_be_bytes();
+        assert_eq!(cmap.decode(&gap[2..]), "\u{fffd}");
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_tag_chars_sanitized_and_odd_dst_rejected() {
+        // <0001> -> U+E0061 (tag a, surrogate pair DB40 DC61),
+        // <0002> -> odd-length destination <004100> (dangling byte).
+        let cmap = parse_cmap(
+            b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+              2 beginbfchar <0001> <DB40DC61> <0002> <004100> endbfchar",
+        );
+        let out = cmap.decode(&[0, 1, 0, 2]);
+        assert!(!out.contains('\u{e0061}'), "tag char leaked: {out:?}");
+        assert_eq!(out, "\u{fffd}\u{fffd}", "odd dst must not decode as NUL");
     }
 }

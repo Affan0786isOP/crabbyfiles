@@ -1161,10 +1161,24 @@ pub fn draw_app_tile_icon(
 /// installers / `.desktop` Icon= / web use. White line glyph,
 /// same shapes as [`draw_glyph`] simplified to SVG primitives.
 pub fn svg_icon(glyph: IconGlyph, tint: u32, title: &str) -> String {
-    let title = title
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+    // The title lands in an attribute (aria-label) and element
+    // text: escape quotes as well as angle brackets, and drop
+    // control/bidi-format characters that corrupt or spoof the
+    // accessible name.
+    let mut escaped = String::with_capacity(title.len().min(1024));
+    for c in title.chars().take(256) {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            c if crate::chrome::is_spoof_char(c) => {}
+            c => escaped.push(c),
+        }
+    }
+    let title = escaped;
+    let tint = tint & 0x00ff_ffff;
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" role=\"img\" aria-label=\"{title}\">\n\
          <title>{title}</title>\n\
@@ -1305,5 +1319,41 @@ mod tests {
             assert!(svg.is_ascii(), "{} svg not ascii", icon.slug);
         }
         assert!(svg_icon(IconGlyph::Pin, 0, "a<b&c").contains("a&lt;b&amp;c"));
+    }
+
+    #[test]
+    fn proof61_svg_title_cannot_break_out_of_attribute() {
+        // The title lands inside aria-label="...": an unescaped
+        // quote is attribute breakout (inline-SVG script
+        // injection on the website), and bidi/control characters
+        // spoof or corrupt the accessible name. A tint wider
+        // than 24 bits must not emit an invalid 8-digit colour.
+        let svg = svg_icon(
+            IconGlyph::Pin,
+            0xff12_3456,
+            "x\" onload=\"alert(1)\u{202e}\u{0}<&",
+        );
+        assert!(!svg.contains("onload=\""), "{svg}");
+        assert!(svg.contains("&quot;"), "{svg}");
+        assert!(!svg.contains('\u{202e}') && !svg.contains('\u{0}'), "{svg}");
+        assert!(svg.contains("fill=\"#123456\""), "{svg}");
+    }
+
+    #[test]
+    fn proof74_svg_title_strips_isolates_and_is_bounded() {
+        // proof61 stripped embeddings/overrides; bidi isolates,
+        // line/paragraph separators, soft hyphen and deprecated
+        // format chars still spoofed the accessible name, and a
+        // hostile title grew the SVG without bound.
+        let svg = svg_icon(
+            IconGlyph::Pin,
+            0x123456,
+            "Pay\u{2066}now\u{2028}later\u{00ad}\u{180e}\u{206a}",
+        );
+        for c in ['\u{2066}', '\u{2028}', '\u{00ad}', '\u{180e}', '\u{206a}'] {
+            assert!(!svg.contains(c), "svg kept {c:?}: {svg}");
+        }
+        let svg = svg_icon(IconGlyph::Pin, 0x123456, &"x".repeat(100_000));
+        assert!(svg.len() < 2_000, "svg grew to {} bytes", svg.len());
     }
 }

@@ -37,21 +37,61 @@
 //! Honest limits live in `GAPS.md` in this crate.
 
 pub mod agent;
+pub mod array_formulas;
+pub mod autocorrect;
+pub mod bibliography;
+pub mod cf_manager;
+pub mod chart;
 pub mod compare;
+pub mod consolidation;
+pub mod cross_refs;
+pub mod custom_shows;
+pub mod data_connections;
+pub mod defined_names;
+pub mod doc_properties;
+pub mod dv_manager;
+pub mod equations;
 pub mod export;
+pub mod external_links;
+pub mod figures_index;
+pub mod footnote_manager;
+pub mod handouts;
 pub mod history;
 pub mod i18n;
 pub mod import;
+pub mod inspector;
 pub mod lint;
+pub mod mail_merge;
+pub mod master_document;
+pub mod pdf_options;
 pub mod pivot;
+pub mod presenter_view;
+pub mod print;
+pub mod print_titles;
+pub mod readability;
 pub mod regress;
 pub mod sheet;
+pub mod slide_animation;
+pub mod slide_master;
+pub mod slide_transitions;
 pub mod slides;
+pub mod solver;
+pub mod sparklines;
 pub mod spill;
+pub mod subtotals;
+pub mod text_boxes;
+pub mod theme_variants;
+pub mod tracked_changes;
 pub mod ui;
+pub mod what_if;
 pub mod writer;
+pub mod writer_sections;
 
 pub use agent::{Capability, OfficeAction, OfficeAgent, OfficeModels};
+pub use chart::{
+    analyse_chart, series_from_sheet, ChartPoint, ChartReport, ChartSpec, ErrorKind, LabelKind,
+    TrendKind, MAX_CHART_POINTS, MAX_FORECAST, MAX_LABEL_CHARS,
+};
 pub use compare::{
     compare_documents, plan_merge, ChangeKind, CompareReport, CompareRow, MergePlan, MergePolicy,
     MergeRow, MergeRowKind, WordSpan, MAX_COMPARE_BLOCKS, MAX_COMPARE_CHARS,
@@ -68,6 +108,11 @@ pub use lint::{
     lint_all, lint_deck, lint_sheets, lint_writer, LintFinding, LintKind, LintPolicy, LintReport,
     LintSeverity, MAX_LINT_BLOCKS, MAX_LINT_CHARS, MAX_LINT_FINDINGS, MAX_LINT_POLICY_TEXT_BYTES,
 };
+pub use mail_merge::{
+    load_merge_jobs, merge_jobs_path, plan_merge as plan_mail_merge, preview_record,
+    save_merge_jobs, template_fields, FieldMapping, MailMergePlan, MergeJob, MergeJobs,
+    MergeSource,
+};
 pub use pivot::{
     build_pivot, parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet,
     CalculatedField, DateGroup, PivotAgg, PivotCell, PivotError, PivotRow, PivotSort, PivotSpec,
@@ -83,7 +128,14 @@ pub use sheet::{
 };
 pub use slides::{Deck, Shape, ShapeKind, Slide, SlideTiming};
 pub use spill::{is_spill_function, ArrayGrid, MAX_SPILL_CELLS};
-pub use writer::{Block, Document, DocumentStats, Paragraph, Run};
+pub use tracked_changes::{
+    load_tracked, save_tracked, tracked_path, ChangeState, TrackedChange, TrackedChanges,
+    TrackedKind,
+};
+pub use writer::{
+    model_text_width_pt, Block, Document, DocumentStats, FieldKind, PageGeometry, PageSpan,
+    Pagination, Paragraph, Run, Table,
+};
 
 /// Escape a field for the line-oriented own formats
 /// (`\` -> `\\`, newline -> `\n`, tab -> `\t`, `|` -> `\|`).

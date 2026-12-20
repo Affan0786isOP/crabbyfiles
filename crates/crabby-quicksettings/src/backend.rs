@@ -345,7 +345,9 @@ pub fn argv_chain_for_change(change: &Change) -> Vec<Vec<String>> {
         Change::Slider(Slider::Brightness, v) => vec![vec![
             "brightnessctl".into(),
             "set".into(),
-            format!("{}%", v.min(&100)),
+            // Same 5% floor as argv_for_change: chain head
+            // must agree with the plan, never 0% (black panel).
+            format!("{}%", v.clamp(&5, &100)),
         ]],
         Change::Muted(m) => vec![
             argv(&[
@@ -438,6 +440,26 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
         }
         Some(soft.into_iter().zip(hard).collect())
     };
+    // wpctl prints exactly "Volume: 0.45" or "Volume: 0.45
+    // [MUTED]": canonical decimal, no trailing junk.
+    let wpctl = |t: &str| -> Option<(f64, bool)> {
+        let rest = t.strip_prefix("Volume: ")?;
+        let (num, muted) = match rest.strip_suffix(" [MUTED]") {
+            Some(n) => (n, true),
+            None => (rest, false),
+        };
+        let (int, frac) = num.split_once('.')?;
+        if int.is_empty()
+            || frac.len() != 2
+            || !int.bytes().all(|b| b.is_ascii_digit())
+            || !frac.bytes().all(|b| b.is_ascii_digit())
+            || (int.len() > 1 && int.starts_with('0'))
+        {
+            return None;
+        }
+        let v: f64 = num.parse().ok()?;
+        (v.is_finite() && (0.0..=1.5).contains(&v)).then_some((v, muted))
+    };
     match (change, program) {
         (Change::Toggle(Toggle::Wifi, on), "nmcli") => match text {
             "enabled" => Some(*on),
@@ -459,11 +481,21 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                 Some(radios.iter().all(|(soft, hard)| *soft || *hard))
             }
         }
-        (Change::Toggle(Toggle::Bluetooth, on), "bluetoothctl") => text
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("Powered:"))
-            .and_then(yes_no)
-            .map(|powered| powered == *on),
+        (Change::Toggle(Toggle::Bluetooth, on), "bluetoothctl") => {
+            // Exactly one Powered line: duplicates (contradictory
+            // or not) make the probe unverifiable, first-wins
+            // would false-verify.
+            let mut found: Vec<bool> = Vec::new();
+            for l in text.lines() {
+                if let Some(v) = l.trim().strip_prefix("Powered:") {
+                    found.push(yes_no(v)?);
+                }
+            }
+            match found.as_slice() {
+                [powered] => Some(*powered == *on),
+                _ => None,
+            }
+        }
         (Change::Toggle(Toggle::Airplane, on), "rfkill") => {
             let radios = rfkill(text)?;
             if *on {
@@ -477,8 +509,17 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             // wifi is visible here; bluetooth is untouched by
             // nmcli, so airplane-on can be disproved but never
             // fully verified by this probe.
-            let first = text.split(':').next()?.trim();
-            match first {
+            // Full wifi:wwan:wimax:all shape, each a known
+            // radio state; a bare "disabled" is not this probe.
+            let fields: Vec<&str> = text.split(':').collect();
+            if fields.len() != 4
+                || !fields
+                    .iter()
+                    .all(|f| matches!(*f, "enabled" | "disabled" | "unavailable"))
+            {
+                return None;
+            }
+            match fields[0] {
                 "enabled" => Some(false),
                 "disabled" if *on => None,
                 "disabled" => Some(true),
@@ -486,20 +527,33 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             }
         }
         (Change::Slider(Slider::Volume, v), "wpctl") => {
-            let raw = text.strip_prefix("Volume:")?.split_whitespace().next()?;
-            let frac: f64 = raw.parse().ok()?;
-            if !frac.is_finite() || !(0.0..=1.5).contains(&frac) {
-                return None;
-            }
+            let (frac, _) = wpctl(text)?;
             let pct = (frac * 100.0).round() as i64;
             Some(pct.abs_diff(i64::from(*v.min(&100))) <= 2)
         }
         (Change::Slider(Slider::Volume, v), "pactl") => {
-            let pcts: Vec<i64> = text
-                .split('/')
-                .filter_map(|part| part.trim().strip_suffix('%'))
-                .map(|n| n.trim().parse::<i64>().ok())
-                .collect::<Option<Vec<_>>>()?;
+            // Real shape: "Volume: front-left: 32768 /  50% /
+            // -18.00 dB,   front-right: ..." Every %-segment
+            // must be a canonical percent preceded by a raw
+            // value segment; a bare "45%" or garbage around a
+            // percent is not a pactl readout.
+            if !text.starts_with("Volume:") {
+                return None;
+            }
+            let mut pcts: Vec<i64> = Vec::new();
+            for part in text.split('/') {
+                let part = part.trim();
+                if let Some(n) = part.strip_suffix('%') {
+                    let n = n.trim();
+                    if n.is_empty()
+                        || !n.bytes().all(|b| b.is_ascii_digit())
+                        || (n.len() > 1 && n.starts_with('0'))
+                    {
+                        return None;
+                    }
+                    pcts.push(n.parse().ok()?);
+                }
+            }
             if pcts.is_empty() || pcts.iter().any(|pct| !(0..=150).contains(pct)) {
                 return None;
             }
@@ -509,24 +563,21 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             )
         }
         (Change::Muted(m), "wpctl") => {
-            // Require a parseable volume first: "Volume: garbage"
-            // must not read as unmuted.
-            let raw = text.strip_prefix("Volume:")?.split_whitespace().next()?;
-            let frac: f64 = raw.parse().ok()?;
-            if !frac.is_finite() || !(0.0..=1.5).contains(&frac) {
-                return None;
-            }
-            Some(text.contains("[MUTED]") == *m)
+            let (_, muted) = wpctl(text)?;
+            Some(muted == *m)
         }
         (Change::Muted(m), "pactl") => text
             .strip_prefix("Mute:")
             .and_then(yes_no)
             .map(|muted| muted == *m),
         (Change::PowerProfile(p), "powerprofilesctl") => {
-            if text.is_empty() {
+            // Exactly one line, exactly a known profile id.
+            if text.lines().count() != 1
+                || !matches!(text, "power-saver" | "balanced" | "performance")
+            {
                 None
             } else {
-                Some(text.lines().next().unwrap_or("").trim() == p.id())
+                Some(text == p.id())
             }
         }
         _ => None,
@@ -1247,5 +1298,97 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof62_readback_no_false_verify_on_contradiction_or_junk() {
+        // Contradictory duplicate Powered lines: unverifiable.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Bluetooth, true),
+                "bluetoothctl",
+                "Powered: yes\nPowered: no"
+            ),
+            None
+        );
+        // Extra contradictory profile line.
+        assert_eq!(
+            parse_readback(
+                &Change::PowerProfile(PowerProfile::Performance),
+                "powerprofilesctl",
+                "performance\nbalanced"
+            ),
+            None
+        );
+        // wpctl non-canonical / trailing junk.
+        for bad in [
+            "Volume: +0.45",
+            "Volume: .45",
+            "Volume: 4.5e-1",
+            "Volume: 0.45 junk",
+            "Volume: 00.45",
+        ] {
+            assert_eq!(
+                parse_readback(&Change::Slider(Slider::Volume, 45), "wpctl", bad),
+                None,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            parse_readback(&Change::Muted(false), "wpctl", "Volume: 0.45 [MUTED] extra"),
+            None
+        );
+        // pactl garbage segments / non-canonical percent must not verify.
+        for bad in [
+            "garbage / 45%",
+            "45% / garbage",
+            "Volume: x / +45% / y",
+            "Volume: x / 045% / y",
+            "45%",
+        ] {
+            assert_eq!(
+                parse_readback(&Change::Slider(Slider::Volume, 45), "pactl", bad),
+                None,
+                "{bad}"
+            );
+        }
+        // nmcli radio-all shape must be complete.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Airplane, false),
+                "nmcli",
+                "disabled"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Airplane, false),
+                "nmcli",
+                "disabled:garbage:x:disabled"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Airplane, false),
+                "nmcli",
+                "enabled:enabled:enabled:enabled"
+            ),
+            Some(false)
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn brightness_chain_head_has_floor() {
+        let chain = argv_chain_for_change(&Change::Slider(Slider::Brightness, 0));
+        assert_eq!(chain[0].last().map(String::as_str), Some("5%"));
+        assert_eq!(
+            chain[0],
+            argv_for_change(&Change::Slider(Slider::Brightness, 0)).unwrap()
+        );
     }
 }

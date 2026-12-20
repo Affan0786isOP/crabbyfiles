@@ -52,23 +52,27 @@ pub fn esc_display(text: &str) -> String {
     out
 }
 
-pub(crate) fn unesc(field: &str) -> String {
+/// Strict inverse of [`esc`], the only decoder for store fields:: only the escapes `esc` can emit
+/// (`\\`, `\t`, `\n`, `\r`) decode. An unknown escape or a
+/// trailing backslash is corrupt/forged store text, not a field
+/// to silently rewrite (`\q` -> `q` changed identities/paths).
+pub(crate) fn unesc_strict(field: &str) -> Option<String> {
     let mut out = String::with_capacity(field.len());
     let mut chars = field.chars();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
-            match chars.next() {
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                't' => out.push('\t'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                _ => return None,
             }
         } else {
             out.push(ch);
         }
     }
-    out
+    Some(out)
 }
 
 /// `Some(true)`/`Some(false)`/`None` as `1`/`0`/`-` for tri-state
@@ -104,7 +108,7 @@ mod tests {
             "line\nbreak",
             "C:\\Games\\x.exe",
         ] {
-            assert_eq!(unesc(&esc(s)), s);
+            assert_eq!(unesc_strict(&esc(s)).as_deref(), Some(s));
         }
         assert_eq!(parse_tri(tri(Some(true))), Some(Some(true)));
         assert_eq!(parse_tri(tri(None)), Some(None));

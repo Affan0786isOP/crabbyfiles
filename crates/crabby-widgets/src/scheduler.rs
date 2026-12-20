@@ -76,9 +76,28 @@ impl Entry {
 pub const MAX_ERROR_CHARS: usize = 200;
 
 fn cap_error(error: &str) -> String {
+    // Bounded scan, and provider errors are display text:
+    // bidi/invisible format payload is stripped, not kept.
     let cleaned: String = error
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_ERROR_CHARS * 4 + 64)
+        .filter_map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                Some(' ')
+            } else if matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+            {
+                None
+            } else {
+                Some(c)
+            }
+        })
         .collect();
     let trimmed = cleaned.trim();
     if trimmed.chars().count() <= MAX_ERROR_CHARS {
@@ -162,7 +181,9 @@ impl RefreshScheduler {
                 continue;
             }
             if let Some(due_at) = entry.due_at() {
-                if now >= due_at {
+                // A future last attempt must not suppress refresh
+                // until the skewed clock catches up.
+                if now >= due_at || entry.last_attempt.is_some_and(|at| at > now) {
                     out.push(entry.widget_id);
                 }
             }
@@ -251,8 +272,10 @@ impl RefreshScheduler {
             return Freshness::Error;
         }
         match (e.last_success, e.interval_secs) {
+            // A future success (clock skew/forged state) is not
+            // fresh data, mirroring RefreshState.
             (Some(at), Some(interval))
-                if now.saturating_sub(at) <= (interval as i64).saturating_mul(2) =>
+                if at <= now && now.saturating_sub(at) <= (interval as i64).saturating_mul(2) =>
             {
                 Freshness::Fresh
             }
@@ -422,6 +445,26 @@ mod tests {
         let kept = sched.last_error(id).unwrap();
         assert!(kept.chars().count() <= MAX_ERROR_CHARS);
         assert!(!kept.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn proof75_future_success_not_fresh_and_error_sanitized() {
+        let (_board, mut sched) = scheduler();
+        let id = sched.due(0)[0];
+        assert!(sched.record_success(id, 10_000));
+        assert_eq!(
+            sched.freshness(id, 0),
+            Freshness::Stale,
+            "future success is Fresh"
+        );
+        assert!(sched.record_failure(id, 0, "bad\u{202e}err\u{200b}or\u{e0041}"));
+        let kept = sched.last_error(id).unwrap();
+        assert!(
+            !kept
+                .chars()
+                .any(|c| matches!(c, '\u{202e}' | '\u{200b}' | '\u{e0041}')),
+            "{kept:?}"
+        );
     }
 
     #[test]

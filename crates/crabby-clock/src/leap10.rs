@@ -1401,7 +1401,7 @@ pub fn evaluate_roster(shifts: &[ShiftSpan], rules: &FatigueRules) -> Option<Ros
             });
         }
         if i > 0 {
-            let rest = s.start_min - sorted[i - 1].end_min;
+            let rest = s.start_min.saturating_sub(sorted[i - 1].end_min);
             if rest < 0 {
                 violations.push(RosterViolation {
                     kind: ViolationKind::OverlappingShifts,
@@ -1470,11 +1470,12 @@ pub fn evaluate_roster(shifts: &[ShiftSpan], rules: &FatigueRules) -> Option<Ros
     let mut night_run = 0usize;
     for (i, s) in sorted.iter().enumerate() {
         if s.night {
-            let continues =
-                i > 0 && sorted[i - 1].night && s.start_min - sorted[i - 1].end_min < 36 * 60;
+            let continues = i > 0
+                && sorted[i - 1].night
+                && s.start_min.saturating_sub(sorted[i - 1].end_min) < 36 * 60;
             night_run = if continues { night_run + 1 } else { 1 };
             longest_nights = longest_nights.max(night_run);
-            if night_run == rules.max_consecutive_nights + 1 {
+            if night_run == rules.max_consecutive_nights.saturating_add(1) {
                 violations.push(RosterViolation {
                     kind: ViolationKind::TooManyConsecutiveNights,
                     shift_index: i,
