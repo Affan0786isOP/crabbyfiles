@@ -283,6 +283,8 @@ mod proof102;
 #[cfg(test)]
 mod proof107;
 #[cfg(test)]
+mod proof114;
+#[cfg(test)]
 mod proof76;
 pub mod update_plan;
 pub mod version_range;
@@ -1688,16 +1690,21 @@ pub fn is_format_char(c: char) -> bool {
     // blank, Hangul/halfwidth fillers, variation selectors,
     // interlinear annotation, object replacement, shorthand
     // and musical format chars, tag characters and the
-    // variation-selector supplement.
-    matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
-        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
-        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
-        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}')
+    // variation-selector supplement. Proof114 parity
+    // completion: Egyptian format controls, unassigned
+    // specials and plane noncharacters (the proof106-113
+    // canonical additions) were still missing.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
 }
 
 /// Canonical unsigned decimal: the only spelling `encode`/
