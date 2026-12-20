@@ -106,21 +106,34 @@ pub fn outline_rows(outline: &[OutlineItem], page_count: usize) -> Vec<OutlineRo
 /// preferring greater depth on ties. `None` before the first
 /// bookmark or when the outline is empty/unresolved.
 pub fn active_row<'a>(rows: &'a [OutlineRow], page: usize) -> Option<&'a OutlineRow> {
+    // Prefer a section that actually contains the page: a
+    // child section that already ended must not shadow its
+    // still-open parent in the breadcrumb. Rows with no
+    // known end count as containing; if no row contains
+    // the page (forged ends), fall back to the last row
+    // starting at or before it.
     let mut best: Option<&OutlineRow> = None;
+    let mut best_containing = false;
     for row in rows {
         let Some(start) = row.page else { continue };
         if start > page {
             continue;
         }
+        let containing = row.end_page.is_none_or(|end| end >= page);
         let better = match best {
             None => true,
             Some(b) => {
-                let b_start = b.page.unwrap_or(0);
-                start > b_start || (start == b_start && row.depth >= b.depth)
+                if containing != best_containing {
+                    containing
+                } else {
+                    let b_start = b.page.unwrap_or(0);
+                    start > b_start || (start == b_start && row.depth >= b.depth)
+                }
             }
         };
         if better {
             best = Some(row);
+            best_containing = containing;
         }
     }
     best
@@ -251,28 +264,63 @@ pub fn highlight_segments(
     if query.is_empty() {
         return (snippet.to_string(), String::new(), String::new());
     }
-    let hay: Vec<char> = snippet.chars().collect();
-    let needle: Vec<char> = query.chars().collect();
-    let eq = |a: char, b: char| {
+    // Normalise both sides char by char (lowercase can
+    // expand a char: İ -> i + combining dot) and KMP-scan
+    // the normalised sequence, mapping the match back to
+    // whole original chars. This matches find_all's
+    // semantics (query "i" matches inside İ) and stays
+    // linear where the old per-position rescan was
+    // quadratic on a cap-length query over its snippet.
+    let orig: Vec<char> = snippet.chars().collect();
+    let mut hay: Vec<char> = Vec::new();
+    let mut map: Vec<usize> = Vec::new();
+    for (i, c) in orig.iter().enumerate() {
         if case_sensitive {
-            a == b
+            hay.push(*c);
+            map.push(i);
         } else {
-            a.to_lowercase().eq(b.to_lowercase())
-        }
-    };
-    if needle.len() <= hay.len() {
-        for i in 0..=hay.len() - needle.len() {
-            if hay[i..i + needle.len()]
-                .iter()
-                .zip(&needle)
-                .all(|(a, b)| eq(*a, *b))
-            {
-                return (
-                    hay[..i].iter().collect(),
-                    hay[i..i + needle.len()].iter().collect(),
-                    hay[i + needle.len()..].iter().collect(),
-                );
+            for lc in c.to_lowercase() {
+                hay.push(lc);
+                map.push(i);
             }
+        }
+    }
+    let needle: Vec<char> = if case_sensitive {
+        query.chars().collect()
+    } else {
+        query.chars().flat_map(char::to_lowercase).collect()
+    };
+    if needle.is_empty() || needle.len() > hay.len() {
+        return (snippet.to_string(), String::new(), String::new());
+    }
+    // KMP failure table.
+    let mut fail = vec![0usize; needle.len()];
+    let mut k = 0usize;
+    for i in 1..needle.len() {
+        while k > 0 && needle[i] != needle[k] {
+            k = fail[k - 1];
+        }
+        if needle[i] == needle[k] {
+            k += 1;
+        }
+        fail[i] = k;
+    }
+    let mut k = 0usize;
+    for (i, c) in hay.iter().enumerate() {
+        while k > 0 && *c != needle[k] {
+            k = fail[k - 1];
+        }
+        if *c == needle[k] {
+            k += 1;
+        }
+        if k == needle.len() {
+            let start = map[i + 1 - needle.len()];
+            let end = map[i] + 1;
+            return (
+                orig[..start].iter().collect(),
+                orig[start..end].iter().collect(),
+                orig[end..].iter().collect(),
+            );
         }
     }
     (snippet.to_string(), String::new(), String::new())
@@ -471,5 +519,48 @@ mod proof14_tests {
         outline.push(item("End", Some(5), 0));
         let rows = outline_rows(&outline, 10);
         assert!(rows[..2000].iter().all(|r| r.end_page == Some(4)));
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    fn row(title: &str, page: usize, depth: usize, end: Option<usize>) -> OutlineRow {
+        OutlineRow {
+            title: title.into(),
+            page: Some(page),
+            depth,
+            path: vec![title.into()],
+            has_children: false,
+            end_page: end,
+        }
+    }
+    #[test]
+    fn proof17_active_row_prefers_containing_section() {
+        // Child section ended at p.3; p.5 is inside the
+        // parent, so the breadcrumb must not claim the child.
+        let rows = vec![row("Parent", 0, 0, Some(9)), row("Child", 2, 1, Some(3))];
+        assert_eq!(
+            active_row(&rows, 5).map(|r| r.title.as_str()),
+            Some("Parent")
+        );
+        assert_eq!(
+            active_row(&rows, 3).map(|r| r.title.as_str()),
+            Some("Child")
+        );
+        assert_eq!(section_progress(&rows, 5), Some((6, 10)));
+    }
+    #[test]
+    fn proof17_highlight_lowercase_expansion_matches_search() {
+        // Search matches "i" inside İ (lowercase expansion);
+        // highlight must segment the same character, not
+        // report no verbatim match.
+        let (before, matched, after) = highlight_segments("xİy", "i", false);
+        assert_eq!(
+            (before.as_str(), matched.as_str(), after.as_str()),
+            ("x", "İ", "y")
+        );
+        let (_, matched, _) = highlight_segments("xİy", "i\u{307}", false);
+        assert_eq!(matched, "İ");
     }
 }

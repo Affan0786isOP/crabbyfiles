@@ -65,7 +65,14 @@ pub struct SearchSession {
 
 impl SearchSession {
     pub fn run(&mut self, page_texts: &[String], query: &str, options: SearchOptions) {
-        self.query = query.chars().take(MAX_SEARCH_QUERY_CHARS + 1).collect();
+        // Trim before capping (matching find_all): capping
+        // a leading-space flood first stored only spaces
+        // and blanked the status label despite real hits.
+        self.query = query
+            .trim()
+            .chars()
+            .take(MAX_SEARCH_QUERY_CHARS + 1)
+            .collect();
         self.options = options;
         let (hits, truncated) = find_all_capped(page_texts, query, options);
         self.hits = hits;
@@ -848,5 +855,25 @@ mod proof15_tests {
             find_all_capped(&pages, &"h".repeat(100_000), SearchOptions::default());
         assert!(hits.is_empty());
         assert!(truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    #[test]
+    fn proof17_session_status_survives_leading_space_flood() {
+        // The stored query is capped; capping before trim
+        // stored only spaces and blanked the status label
+        // despite real hits.
+        let pages = vec!["hello world".to_string()];
+        let mut s = SearchSession::default();
+        s.run(
+            &pages,
+            &format!("{}hello", " ".repeat(5_000)),
+            SearchOptions::default(),
+        );
+        assert_eq!(s.hits.len(), 1);
+        assert_eq!(s.status_label(), "1 of 1");
     }
 }

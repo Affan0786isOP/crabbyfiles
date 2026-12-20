@@ -139,11 +139,29 @@ impl ViewState {
     /// Parse a 1-based page number typed by the user ("3" -> page
     /// index 2). Out-of-range clamps; garbage returns None.
     pub fn goto_typed(&mut self, text: &str) -> Option<bool> {
-        let n: i64 = text.trim().parse().ok()?;
+        // Saturating parse: a typed number too large for
+        // i64 is still a number, and out-of-range clamps
+        // (the documented contract) instead of reading as
+        // garbage. Garbage (non-digits) is still None.
+        let text = text.trim();
+        let (negative, digits) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix('+').unwrap_or(text)),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if negative {
+            return Some(self.goto(0));
+        }
+        let mut n: usize = 0;
+        for b in digits.bytes() {
+            n = n.saturating_mul(10).saturating_add((b - b'0') as usize);
+        }
         if n < 1 {
             return Some(self.goto(0));
         }
-        Some(self.goto((n - 1) as usize))
+        Some(self.goto(n - 1))
     }
 
     /// View rotation is a right angle; a planted/restored
@@ -289,9 +307,12 @@ impl ViewState {
         if self.page_count == 0 {
             "No pages".into()
         } else {
+            // Forged page past the end clamps to the last
+            // page instead of labelling a page that does
+            // not exist.
             format!(
                 "Page {} of {}",
-                self.page.saturating_add(1),
+                self.page.min(self.page_count - 1) + 1,
                 self.page_count
             )
         }
@@ -426,5 +447,27 @@ mod proof15_tests {
             Some(ZoomMode::Custom(MAX_SCALE))
         );
         assert_eq!(ZoomMode::Custom(0.001).label(), "10%");
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    #[test]
+    fn proof17_forged_page_label_and_typed_overflow() {
+        let mut v = ViewState::new(3);
+        v.page = usize::MAX;
+        assert_eq!(v.page_label(), "Page 3 of 3");
+        // Out-of-range typed pages clamp (module contract),
+        // including numbers too large for i64.
+        let mut v = ViewState::new(3);
+        assert_eq!(v.goto_typed("99999999999999999999999"), Some(true));
+        assert_eq!(v.page, 2);
+        assert_eq!(v.goto_typed("-99999999999999999999999"), Some(true));
+        assert_eq!(v.page, 0);
+        assert_eq!(v.goto_typed("+2"), Some(true));
+        assert_eq!(v.page, 1);
+        assert_eq!(v.goto_typed("12a"), None);
+        assert_eq!(v.goto_typed(""), None);
     }
 }
