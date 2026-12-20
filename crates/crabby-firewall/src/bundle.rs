@@ -749,6 +749,15 @@ pub fn health_json(snap: &Snapshot) -> String {
 /// Exposure warnings across the whole set (pure analysis).
 pub fn analyze(snap: &Snapshot) -> Vec<String> {
     let mut out = Vec::new();
+    // Parser warnings and unknown enabled state are findings, not
+    // a clean bill: a partial/conflicting ruleset must not analyse
+    // as empty.
+    for w in &snap.warnings {
+        out.push(w.clone());
+    }
+    if snap.status.available && snap.status.enabled.is_none() {
+        out.push("firewall enabled state is unknown; rules may not be enforced".into());
+    }
     if snap.status.available && snap.status.enabled == Some(false) {
         out.push("firewall is OFF while rules exist; rules are not being enforced".into());
     }

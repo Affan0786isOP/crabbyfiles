@@ -189,6 +189,18 @@ fn fold_for_sensitivity(text: &str) -> String {
             'χ' | 'Χ' => 'x',
             _ => c,
         };
+        // Non-ASCII decimal digits (Arabic-Indic, Devanagari,
+        // Thai, ...) are digit codes too; fold them to ASCII so
+        // the code heuristic and leet folding see them.
+        let c = match c {
+            '\u{660}'..='\u{669}' => char::from_u32('0' as u32 + c as u32 - 0x660).unwrap_or(c),
+            '\u{6f0}'..='\u{6f9}' => char::from_u32('0' as u32 + c as u32 - 0x6f0).unwrap_or(c),
+            '\u{966}'..='\u{96f}' => char::from_u32('0' as u32 + c as u32 - 0x966).unwrap_or(c),
+            '\u{9e6}'..='\u{9ef}' => char::from_u32('0' as u32 + c as u32 - 0x9e6).unwrap_or(c),
+            '\u{e50}'..='\u{e59}' => char::from_u32('0' as u32 + c as u32 - 0xe50).unwrap_or(c),
+            '\u{1040}'..='\u{1049}' => char::from_u32('0' as u32 + c as u32 - 0x1040).unwrap_or(c),
+            _ => c,
+        };
         if c.is_control()
             || matches!(
                 c,
@@ -212,16 +224,20 @@ fn fold_for_sensitivity(text: &str) -> String {
 /// leet/homoglyph-obfuscated keyword, and digit-code forms
 /// all count. Bare `verification`/`security` stay sensitive.
 pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &str) -> bool {
-    // Fold each field with its own budget: concatenating
-    // first let a padded category/app push the actual
-    // code/keyword in title/body past the fold window.
-    let folded = [
-        fold_for_sensitivity(category),
-        fold_for_sensitivity(app),
-        fold_for_sensitivity(title),
-        fold_for_sensitivity(body),
-    ]
-    .join(" ");
+    // Classify every field separately with its own budget:
+    // joining/concatenating first let a padded category/app/title
+    // push the actual code/keyword in another field past the fold
+    // window, so it was never scanned. A field too long to scan
+    // whole is sensitive, not clean; fold_for_sensitivity itself
+    // folds head+tail so padding cannot hide a code.
+    let mut folded = String::new();
+    for field in [category, app, title, body] {
+        if field.chars().count() > 4096 {
+            return true;
+        }
+        folded.push_str(&fold_for_sensitivity(field));
+        folded.push(' ');
+    }
     // Word form: leet-folded, punctuation as separators.
     let words: Vec<String> = folded
         .split(|c: char| !c.is_alphanumeric())
@@ -258,6 +274,7 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "credentials",
         "login",
         "signin",
+        "authentication",
         "approve",
         "approval",
         "reset",
@@ -292,6 +309,8 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "verificationcode",
         "logincode",
         "authcode",
+        // "log in" is the same phrase as the `login` word term.
+        "login",
     ];
     if SQUASHED_TERMS.iter().any(|t| squashed.contains(t)) {
         return true;
@@ -2447,6 +2466,39 @@ mod proof3_notification_tests {
             "Chat",
             "Hi",
             &format!("{pad} 123456"),
+            ""
+        ));
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_sensitivity_not_padded_or_phrased_past() {
+        // Title padding must not push the code body out of the scan.
+        let padded = "a".repeat(4096);
+        assert!(notification_is_sensitive("Mail", &padded, "123456", ""));
+        assert!(notification_is_sensitive(
+            "Mail",
+            "Hello",
+            "Log in: 1234",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Mail",
+            "Hello",
+            "Authentication: 1234",
+            ""
+        ));
+        // Arabic-Indic digits are a digit code too.
+        assert!(notification_is_sensitive("Mail", "Hello", "١٢٣٤٥٦", ""));
+        // Ordinary content stays non-sensitive.
+        assert!(!notification_is_sensitive(
+            "Mail",
+            "Lunch?",
+            "See you at 1230 by the door",
             ""
         ));
     }

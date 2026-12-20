@@ -52,6 +52,29 @@ pub fn esc_display(text: &str) -> String {
     out
 }
 
+/// Strict inverse of [`esc`]: only the escapes `esc` can emit
+/// (`\\`, `\t`, `\n`, `\r`) decode. An unknown escape or a
+/// trailing backslash is corrupt/forged store text, not a field
+/// to silently rewrite (`\q` -> `q` changed identities/paths).
+pub(crate) fn unesc_strict(field: &str) -> Option<String> {
+    let mut out = String::with_capacity(field.len());
+    let mut chars = field.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                't' => out.push('\t'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
 pub(crate) fn unesc(field: &str) -> String {
     let mut out = String::with_capacity(field.len());
     let mut chars = field.chars();

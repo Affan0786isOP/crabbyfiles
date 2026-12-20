@@ -29,10 +29,10 @@ use std::path::PathBuf;
 
 pub mod security;
 pub use security::{
-    classify_file_name, constant_time_eq, grant_pattern_matches, is_sensitive_path, redact_secrets,
-    truncate_labelled, validate_action_id, validate_actor_id, validate_bounded_text,
-    validate_grant_pattern, ConfirmationRecord, NameClass, QuotaCounter, RateWindow, ScopedGrant,
-    TokenError, TokenState,
+    classify_file_name, constant_time_eq, grant_pattern_matches, is_invisible_format_char,
+    is_sensitive_path, redact_secrets, truncate_labelled, validate_action_id, validate_actor_id,
+    validate_bounded_text, validate_grant_pattern, ConfirmationRecord, NameClass, QuotaCounter,
+    RateWindow, ScopedGrant, TokenError, TokenState,
 };
 
 /// Ordered grant strength. `Deny` is an explicit carve-out: a nested

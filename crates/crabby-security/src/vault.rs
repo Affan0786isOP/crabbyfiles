@@ -651,6 +651,15 @@ impl VaultEntry {
         if self.title.trim().is_empty() {
             return Err(VaultError::Validation("title must not be empty".into()));
         }
+        // Title/username are display + TOTP binding identity.
+        // Padding mints a look-alike twin ("Bank " vs "Bank")
+        // and an entry TOTP enrollment then refuses; refuse
+        // the padding at validation instead.
+        if self.title.trim() != self.title || self.username.trim() != self.username {
+            return Err(VaultError::Validation(
+                "title/username must not have leading or trailing whitespace".into(),
+            ));
+        }
         for (name, value) in [
             ("title", &self.title),
             ("username", &self.username),
@@ -743,6 +752,9 @@ impl VaultEntry {
                     None => (authority, None),
                 }
             };
+            if authority.starts_with('[') && host.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(bad_authority("bracketed host is not an IPv6 literal"));
+            }
             if host.is_empty()
                 || host.starts_with(['.', '-'])
                 || host.ends_with(['.', '-'])
@@ -755,7 +767,10 @@ impl VaultEntry {
             }
             if let Some(port) = port {
                 match port.parse::<u32>() {
-                    Ok(p) if (1..=65_535).contains(&p) && !port.starts_with('0') => {}
+                    Ok(p)
+                        if (1..=65_535).contains(&p)
+                            && !port.starts_with('0')
+                            && port.bytes().all(|b| b.is_ascii_digit()) => {}
                     _ => return Err(bad_authority("port is not 1..=65535")),
                 }
             }
@@ -797,6 +812,8 @@ impl VaultEntry {
     }
     fn wipe_secrets(&mut self) {
         wipe_string(&mut self.secret);
+        // Notes routinely hold recovery codes / answers.
+        wipe_string(&mut self.notes);
         if let Some(totp) = &mut self.totp_secret_base32 {
             wipe_string(totp);
         }
@@ -1739,7 +1756,10 @@ impl UnlockedVault {
             .iter()
             .filter(|e| {
                 e.kind == EntryKind::Login
-                    && now_unix.saturating_sub(e.modified_unix) > 365 * 24 * 3600
+                    && (now_unix.saturating_sub(e.modified_unix) > 365 * 24 * 3600
+                        // Future-dated beyond clock skew evades
+                        // staleness forever; fail closed.
+                        || e.modified_unix > now_unix.saturating_add(24 * 3600))
             })
             .count();
         let logins_without_totp = self
@@ -2759,7 +2779,7 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     });
     // A short pattern repeated to length is not strong:
     // "abcabcabcabc" has length points but ~3 chars of entropy.
-    let repeated_pattern = (1..=8).any(|period| {
+    let repeated_pattern = (1..=64).any(|period| {
         chars.len() >= period * 3
             && chars
                 .iter()
@@ -2960,17 +2980,28 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
     // believes 2FA moved when it did not. Refuse the file so
     // they can re-export or enroll explicitly.
     if columns.iter().any(|c| {
-        matches!(
-            c.as_str(),
-            "totp"
-                | "otp"
-                | "2fa"
-                | "one_time_password"
-                | "one-time password"
-                | "totp_secret"
-                | "otp_secret"
-                | "authenticator"
-                | "mfa"
+        // Normalize separators/case so "totp secret",
+        // "2fa_secret", "authenticator-key" cannot slip past
+        // an exact-name list and vanish silently.
+        let norm: String = c
+            .chars()
+            .map(|ch| if ch.is_alphanumeric() { ch } else { '_' })
+            .collect();
+        let tokens: Vec<&str> = norm.split('_').filter(|t| !t.is_empty()).collect();
+        tokens.iter().any(|t| {
+            matches!(
+                *t,
+                "totp" | "otp" | "2fa" | "mfa" | "authenticator" | "seed" | "passkey"
+            )
+        }) || matches!(
+            norm.as_str(),
+            "one_time_password"
+                | "recovery_codes"
+                | "recovery_code"
+                | "backup_codes"
+                | "backup_code"
+                | "private_key"
+                | "seed_phrase"
         )
     }) {
         return Err(VaultError::Validation(
@@ -2992,6 +3023,8 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
             .unwrap_or_default()
     };
     let mut report = CsvImportReport::default();
+    let mut seen_identities: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
     for line in lines {
         if report.entries.len() + report.skipped_rows >= MAX_ENTRIES {
             return Err(VaultError::Validation(
@@ -3034,6 +3067,19 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
             wipe_string(f);
         }
         if entry.validate().is_err() {
+            entry.wipe_secrets();
+            report.skipped_rows += 1;
+            continue;
+        }
+        // A second row for the same title+username+url is an
+        // ambiguous twin (which password is current?); skip
+        // and count it instead of importing both silently.
+        let identity = (
+            entry.title.to_lowercase(),
+            entry.username.to_lowercase(),
+            entry.url.to_lowercase(),
+        );
+        if !seen_identities.insert(identity) {
             entry.wipe_secrets();
             report.skipped_rows += 1;
             continue;
@@ -4303,5 +4349,74 @@ mod tests {
             assert!(import_csv(&csv, 100).is_err(), "column {col}");
         }
         assert!(import_csv("name,username,password\nBank,user,pw\n", 100).is_ok());
+    }
+
+    #[test]
+    fn proof29_url_identity_csv_strength_health_wipe() {
+        // Bracketed host must be a real IPv6 literal; port canonical.
+        for url in [
+            "https://[not-an-ip]/",
+            "https://[:::]/",
+            "https://[999.999.999.999]/",
+            "https://[::1%25eth0]/",
+            "https://bank.example:+443/",
+            "https://bank.example:443x/",
+        ] {
+            let mut e = VaultEntry::new_login("Bank", "alice", "pw", 100);
+            e.url = url.into();
+            assert!(e.validate().is_err(), "{url}");
+        }
+        let mut e = VaultEntry::new_login("Bank", "alice", "pw", 100);
+        e.url = "https://[::1]:8443/".into();
+        assert!(e.validate().is_ok());
+        // Title/username are TOTP binding identity: padding must not
+        // mint a look-alike entry that later fails enrollment.
+        for (t, u) in [
+            (" Bank", "alice"),
+            ("Bank ", "alice"),
+            ("Bank", " alice"),
+            ("Bank", "alice "),
+            ("Bank\u{00a0}", "alice"),
+            ("Bank", "\u{00a0}alice"),
+        ] {
+            assert!(
+                VaultEntry::new_login(t, u, "pw", 100).validate().is_err(),
+                "{t:?}/{u:?}"
+            );
+        }
+        // Credential columns under variant names must not vanish.
+        for col in [
+            "totp secret",
+            "2fa_secret",
+            "authenticator_key",
+            "recovery_codes",
+            "backup codes",
+            "private_key",
+            "seed_phrase",
+            "otp seed",
+        ] {
+            let csv = format!("name,username,password,{col}\nBank,user,pw,GEZDGNBV\n");
+            assert!(import_csv(&csv, 100).is_err(), "column {col}");
+        }
+        // Duplicate identity rows: second must be skipped, not imported
+        // as an ambiguous twin.
+        let report = import_csv(
+            "name,username,password,url\nBank,alice,pw1,https://bank.example\nBank,alice,pw2,https://bank.example\nMail,alice,pw3,\n", 100).unwrap();
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.skipped_rows, 1);
+        // Repeated pattern with period > 8 is still a pattern.
+        assert!(estimate_strength("abcdefghijabcdefghijabcdefghij").score <= 1);
+        assert!(estimate_strength("Xk9!mQ2$vL8#Xk9!mQ2$vL8#Xk9!mQ2$vL8#").score <= 1);
+        // Future-dated modified must not evade stale forever.
+        let mut vault = sample_vault();
+        vault.entries[0].modified_unix = 9_999_999_999;
+        vault.entries[1].modified_unix = 1_700_000_000;
+        assert_eq!(vault.health(1_700_000_000).stale_entries, 1);
+        // Notes can hold secrets; wipe must clear them too.
+        let mut e = VaultEntry::new_login("Bank", "alice", "pw", 100);
+        e.notes = "recovery code 1234".into();
+        e.wipe_secrets();
+        assert!(e.notes.is_empty());
+        assert!(e.secret.is_empty());
     }
 }

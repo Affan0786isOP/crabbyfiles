@@ -286,7 +286,16 @@ pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
                     fields.push(&rest[..i]);
                     rest = &rest[i..];
                 }
-                None => break,
+                // A unit with no Description= ends after the
+                // fourth column; dropping the row hid failed
+                // units from health entirely.
+                None => {
+                    if !rest.is_empty() {
+                        fields.push(rest);
+                        rest = "";
+                    }
+                    break;
+                }
             }
         }
         let _ = parts.next();
@@ -320,7 +329,11 @@ pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
 
 fn parse_startup(word: &str) -> Startup {
     match word {
-        "enabled" | "enabled-runtime" | "linked" | "linked-runtime" | "alias" => Startup::Enabled,
+        "enabled" | "enabled-runtime" => Startup::Enabled,
+        // linked/alias prove a symlink exists, not boot
+        // enablement; counting them as Enabled inflated the
+        // enabled-at-boot count and blocked Enable as done.
+        "linked" | "linked-runtime" | "alias" => Startup::Static,
         "disabled" => Startup::Disabled,
         "static" | "indirect" | "generated" | "transient" => Startup::Static,
         "masked" | "masked-runtime" => Startup::Masked,
@@ -1571,9 +1584,24 @@ impl AgentApi {
         }
         // Exact id wins; a name matching several services is an
         // error, never a silent pick of the first (wrong-target
-        // control actions are the failure mode).
-        if let Some(svc) = self.services.iter().find(|s| s.id == id) {
-            return Ok(svc.clone());
+        // control actions are the failure mode). Duplicate exact
+        // ids are ambiguous for the same reason.
+        let mut exact = self.services.iter().filter(|s| s.id == id);
+        match (exact.next(), exact.next()) {
+            (Some(svc), None) => return Ok(svc.clone()),
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "ambiguous service id {id:?}; duplicate rows in the service list"
+                ))
+            }
+            _ => {}
+        }
+        // Name fallback only when the query is a bare stem (no
+        // unit suffix): `foo.service` must not resolve to the
+        // backup unit `foo.service.backup` whose derived stem
+        // happens to spell `foo.service`.
+        if id.contains('.') {
+            return Err(format!("no such service: {id}"));
         }
         let mut by_name = self.services.iter().filter(|s| s.name == id);
         match (by_name.next(), by_name.next()) {
@@ -1639,6 +1667,19 @@ impl AgentApi {
             return Err("permission denied: agent has read-only access".into());
         }
         let svc = self.get(id)?;
+        // The preview/audit command is built from svc.backend;
+        // executing through a different backend would run a
+        // different command against a different target than the
+        // one shown and recorded.
+        if svc.backend != self.backend {
+            let msg = format!(
+                "backend mismatch: service {id} belongs to the {} backend, this API executes via {}",
+                svc.backend.label(),
+                self.backend.label()
+            );
+            self.gate.record_refusal(action, id, &msg);
+            return Err(msg);
+        }
         let pending = self.gate.request(&svc, action)?;
         if self.permissions.require_confirmation && !confirmed {
             // Disarm: a refused request must not leave a live
@@ -2793,5 +2834,81 @@ mod chunk3_audit_tests {
         assert_eq!(state("com.example.signalled"), ServiceState::Failed);
         assert_eq!(state("com.example.clean"), ServiceState::Stopped);
         assert_eq!(state("com.example.running"), ServiceState::Running);
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_systemctl_descriptionless_rows_and_linked_not_enabled() {
+        let svcs = parse_systemctl_list_units(
+            "● broken.service loaded failed failed\ncron.service loaded active running\n",
+        );
+        assert_eq!(svcs.len(), 2, "{svcs:?}");
+        assert_eq!(svcs[0].state, ServiceState::Failed);
+        assert_eq!(svcs[1].state, ServiceState::Running);
+        let files = parse_unit_files(
+            "foo.service linked -\nbar.service alias -\nbaz.service enabled enabled\n",
+        );
+        assert!(!files["foo.service"].is_enabled(), "{files:?}");
+        assert!(!files["bar.service"].is_enabled(), "{files:?}");
+        assert!(files["baz.service"].is_enabled());
+    }
+
+    #[test]
+    fn proof29_agent_backend_mismatch_and_alias_resolution_refused() {
+        let mut svc = services_from_initd(&["cron".to_string()])[0].clone();
+        svc.state = ServiceState::Stopped;
+        svc.startup = Startup::Disabled;
+        let mut api = AgentApi::new(
+            vec![svc],
+            Backend::Systemd,
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: false,
+            },
+        );
+        // Preview says `service cron start`; execution must not
+        // silently become `systemctl start cron`.
+        let err = api
+            .request_action_with("cron", Action::Start, true, |_, _| {
+                panic!("runner must not be called on backend mismatch")
+            })
+            .unwrap_err();
+        assert!(err.contains("backend"), "{err}");
+
+        // foo.service.backup must not resolve as foo.service.
+        let svcs =
+            parse_systemctl_list_units("foo.service.backup loaded inactive dead Backup copy\n");
+        let api = AgentApi::new(
+            svcs,
+            Backend::Systemd,
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: false,
+            },
+        );
+        assert!(api.get("foo.service").is_err());
+        assert!(api.get("foo.service.backup").is_ok());
+
+        // Duplicate exact ids are ambiguous, never first-wins.
+        let mut a = Service::new("a.service", Backend::Systemd);
+        a.state = ServiceState::Running;
+        let mut b = Service::new("a.service", Backend::Systemd);
+        b.state = ServiceState::Stopped;
+        let api = AgentApi::new(
+            vec![a, b],
+            Backend::Systemd,
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: false,
+            },
+        );
+        assert!(api.get("a.service").is_err());
     }
 }

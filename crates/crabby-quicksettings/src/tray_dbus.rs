@@ -1327,24 +1327,40 @@ impl SniTransport {
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
     pub fn fetch_item(&mut self, _service: &str, _path: &str) {}
+    fn check_coords(x: i32, y: i32) -> Result<(), String> {
+        if x.unsigned_abs() > 100_000 || y.unsigned_abs() > 100_000 {
+            return Err("refusing tray activation at implausible coordinates".into());
+        }
+        Ok(())
+    }
+    fn check_scroll_delta(delta: i32) -> Result<(), String> {
+        if delta == 0 || delta.unsigned_abs() > 10_000 {
+            return Err("refusing tray scroll with zero/implausible delta".into());
+        }
+        Ok(())
+    }
     pub fn poll(&mut self, _timeout: Duration) -> bool {
         false
     }
-    pub fn activate(&mut self, _item: &TrayItem, _x: i32, _y: i32) -> Result<(), String> {
+    pub fn activate(&mut self, _item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
-    pub fn secondary_activate(&mut self, _item: &TrayItem, _x: i32, _y: i32) -> Result<(), String> {
+    pub fn secondary_activate(&mut self, _item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
-    pub fn context_menu(&mut self, _item: &TrayItem, _x: i32, _y: i32) -> Result<(), String> {
+    pub fn context_menu(&mut self, _item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
     pub fn scroll(
         &mut self,
         _item: &TrayItem,
-        _delta: i32,
+        delta: i32,
         _horizontal: bool,
     ) -> Result<(), String> {
+        Self::check_scroll_delta(delta)?;
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
     pub fn menu_click(&mut self, _item: &TrayItem, _entry_id: i32) -> Result<(), String> {
