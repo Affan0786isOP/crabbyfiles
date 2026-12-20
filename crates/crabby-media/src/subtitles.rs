@@ -761,6 +761,11 @@ fn parse_timed_blocks(text: &str, is_vtt: bool) -> (Vec<Cue>, bool, usize) {
         let mut text = String::new();
         for line in lines {
             if text.len() > 65_536 {
+                // Remaining lines are dropped content, even
+                // when markup stripping would have shrunk the
+                // retained prefix under the cue-text cap:
+                // signal it, never present a prefix as whole.
+                truncated = true;
                 break;
             }
             if !text.is_empty() {
@@ -2062,5 +2067,20 @@ mod proof21_tests {
         );
         assert_eq!(ok.cues.len(), 1);
         assert!(!ok.truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_markup_heavy_cue_truncation_signalled() {
+        let mut text = String::from("1\n00:00:01,000 --> 00:00:04,000\nx");
+        for _ in 0..30_000 {
+            text.push_str("<i>");
+        }
+        text.push_str("\nreal tail\n");
+        let sheet = CueSheet::parse(SubtitleFormat::Srt, &text);
+        assert!(sheet.truncated, "tail silently dropped: {:?}", sheet.cues);
     }
 }

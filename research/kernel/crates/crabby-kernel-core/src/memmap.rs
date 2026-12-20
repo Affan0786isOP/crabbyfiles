@@ -265,9 +265,13 @@ pub fn largest_usable_region(regions: &[MemoryRegion]) -> Option<MemoryRegion> {
     // page-aligned, above the low-memory reserve, and not
     // shadowed by an overlapping non-usable region. Raw `len`
     // let a mostly-reserved or MMIO-shadowed region win.
-    let effective = |r: &MemoryRegion| -> u64 {
+    // Return the trimmed effective span itself, not the raw
+    // region: a caller carving frames from the returned start
+    // must not reach below the reserve or into ragged edges
+    // the ranking had excluded.
+    let effective = |r: &MemoryRegion| -> (u64, u64) {
         if r.kind != MemoryKind::Usable || r.start.checked_add(r.len).is_none() {
-            return 0;
+            return (0, 0);
         }
         if regions.iter().any(|o| {
             o.kind != MemoryKind::Usable
@@ -276,16 +280,24 @@ pub fn largest_usable_region(regions: &[MemoryRegion]) -> Option<MemoryRegion> {
                 && o.start < r.end()
                 && r.start < o.end()
         }) {
-            return 0;
+            return (0, 0);
         }
         let start = align_up(r.start.max(LOW_MEMORY_RESERVE_END), PAGE_SIZE);
-        r.end().saturating_sub(start) / PAGE_SIZE * PAGE_SIZE
+        let len = r.end().saturating_sub(start) / PAGE_SIZE * PAGE_SIZE;
+        (start, len)
     };
     regions
         .iter()
-        .filter(|r| effective(r) > 0)
-        .max_by_key(|r| effective(r))
-        .copied()
+        .map(|r| {
+            let (start, len) = effective(r);
+            MemoryRegion {
+                start,
+                len,
+                kind: MemoryKind::Usable,
+            }
+        })
+        .filter(|r| r.len > 0)
+        .max_by_key(|r| r.len)
 }
 
 /// A bump frame allocator over the usable regions.
@@ -899,5 +911,31 @@ mod proof30_tests {
             region(0x40_0000, 0x10_0000, MemoryKind::Usable),
         ];
         assert_eq!(largest_usable_region(&unaligned).unwrap().start, 0x40_0000);
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    fn region(start: u64, len: u64, kind: MemoryKind) -> MemoryRegion {
+        MemoryRegion { start, len, kind }
+    }
+    #[test]
+    fn proof34_largest_usable_returns_trimmed_span() {
+        // Ranking used the effective span, but the returned
+        // region was the raw one: start below the 1 MiB
+        // reserve / unaligned, ragged end. A caller carving
+        // frames from the returned start would hand out low
+        // or unaligned frames the ranking had excluded.
+        let regions = [region(0x8000, 0x20_0000, MemoryKind::Usable)];
+        let got = largest_usable_region(&regions).unwrap();
+        assert_eq!(got.start, LOW_MEMORY_RESERVE_END);
+        assert_eq!(got.len, 0x20_8000 - LOW_MEMORY_RESERVE_END);
+        let regions = [region(0x10_0800, 0x10_0800, MemoryKind::Usable)];
+        let got = largest_usable_region(&regions).unwrap();
+        assert_eq!(got.start, 0x10_1000);
+        assert_eq!(got.start % PAGE_SIZE, 0);
+        assert_eq!(got.len % PAGE_SIZE, 0);
+        assert!(got.end() <= 0x10_0800 + 0x10_0800);
     }
 }

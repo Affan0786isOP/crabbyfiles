@@ -246,6 +246,9 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
             // label they arrived under (ACPI "COM1" and platform
             // "COM1" must not double-register).
             (!d.named_id.is_empty() && existing.named_id.eq_ignore_ascii_case(d.named_id))
+                // Labels are the log identity: one label, one
+                // physical device, whatever the bus.
+                || existing.label.eq_ignore_ascii_case(d.label)
                 || (existing.bus == d.bus
                     && d.bus == Bus::Pci
                     && existing.pci_address == d.pci_address)
@@ -1055,5 +1058,45 @@ mod proof28_tests {
             r.register_device(platform_device("COM1")),
             Err(RegistryError::DuplicateDevice)
         );
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    use crate::pci::{PciAddress, PciId};
+    fn pci_device(device: u8, label: &'static str) -> DeviceDescriptor {
+        DeviceDescriptor {
+            bus: Bus::Pci,
+            pci_id: Some(PciId {
+                vendor: 0x8086,
+                device: 0x100e,
+                class: 0x02,
+                subclass: 0,
+                prog_if: 0,
+                revision: 0,
+            }),
+            pci_address: Some(PciAddress::new(0, 0, device, 0)),
+            named_id: "",
+            label,
+        }
+    }
+    #[test]
+    fn proof34_duplicate_device_label_refused() {
+        // Labels are the log identity ("0000:00:1f.2"): two
+        // physical devices under one label make fault logs
+        // ambiguous, the same reason duplicate driver names
+        // and named devices are refused.
+        let mut r = Registry::<8, 8>::new();
+        r.register_device(pci_device(3, "nic-03")).unwrap();
+        assert_eq!(
+            r.register_device(pci_device(4, "nic-03")),
+            Err(RegistryError::DuplicateDevice)
+        );
+        assert_eq!(
+            r.register_device(pci_device(4, "NIC-03")),
+            Err(RegistryError::DuplicateDevice)
+        );
+        r.register_device(pci_device(4, "nic-04")).unwrap();
     }
 }
