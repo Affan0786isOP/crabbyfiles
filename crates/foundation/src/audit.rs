@@ -341,6 +341,7 @@ fn json_escape(s: &str) -> String {
             // Format/bidi characters are escaped so the stored
             // line a human reviews cannot reorder or hide text.
             c if (c as u32) < 0x20
+                || (c as u32 & 0xffff) >= 0xfffe
                 || matches!(
                     c,
                     '\u{007f}' | '\u{00ad}'
@@ -363,7 +364,7 @@ fn json_escape(s: &str) -> String {
                         | '\u{1bca0}'..='\u{1bca3}'
                         | '\u{1d173}'..='\u{1d17a}'
                         | '\u{e0000}'..='\u{e007f}'
-                        | '\u{e0100}'..='\u{e01ef}'
+                        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
                 ) =>
             {
                 // Astral format chars need a surrogate pair:
@@ -618,7 +619,7 @@ fn valid_identity(value: &str) -> bool {
         && value.trim() == value
         && value.chars().any(|c| !c.is_whitespace())
         && !value.chars().any(|c| {
-            c.is_control()
+            c.is_control() || (c as u32 & 0xffff) >= 0xfffe
                 || matches!(
                     c,
                     '\u{00ad}'
@@ -641,7 +642,7 @@ fn valid_identity(value: &str) -> bool {
                         | '\u{1bca0}'..='\u{1bca3}'
                         | '\u{1d173}'..='\u{1d17a}'
                         | '\u{e0000}'..='\u{e007f}'
-                        | '\u{e0100}'..='\u{e01ef}'
+                        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
                 )
         })
 }
@@ -2927,6 +2928,38 @@ mod tests {
                 JsonValue::Str(s) => assert_eq!(s, &detail, "U+{:04X}", c as u32),
                 JsonValue::Int(_) => panic!("detail parsed as int"),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof108_tests {
+    use super::*;
+    #[test]
+    fn proof108_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters must not split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(
+                !valid_identity(&format!("a{c}b")),
+                "{c:?} identity accepted"
+            );
+            assert!(
+                !json_escape(&format!("a{c}b")).contains(c),
+                "{c:?} raw in json"
+            );
         }
     }
 }

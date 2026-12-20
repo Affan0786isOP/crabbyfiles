@@ -45,29 +45,30 @@ pub fn sanitize_weather_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut last_space = true; // also trims leading space
     for c in text.chars() {
-        let invisible = matches!(
-            c,
-            '\u{00ad}'
-                | '\u{034f}'
-                | '\u{061c}'
-                | '\u{115f}'..='\u{1160}'
-                | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180f}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{2800}'
-                | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffb}'
-                | '\u{fffc}'
-                | '\u{1bca0}'..='\u{1bca3}'
-                | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e007f}'
-                | '\u{e0100}'..='\u{e01ef}'
-        );
+        let invisible = (c as u32 & 0xffff) >= 0xfffe
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{034f}'
+                    | '\u{061c}'
+                    | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}'
+                    | '\u{180b}'..='\u{180f}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}'
+                    | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{feff}'
+                    | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffb}'
+                    | '\u{fffc}'
+                    | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e007f}'
+                    | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+            );
         // Directional/line-separator controls separate words
         // ("Evil\u{202e}Town" -> "Evil Town"); other invisible
         // format characters join ("Os\u{200b}lo" -> "Oslo").
@@ -722,7 +723,7 @@ pub fn redirect_path(host: &str, location: &str) -> Result<String, String> {
         || location.chars().any(|c| {
             c.is_control()
                 || c.is_whitespace()
-                || c == '\\'
+                || c == '\\' || (c as u32 & 0xffff) >= 0xfffe
                 || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
                     | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
                     | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
@@ -730,7 +731,7 @@ pub fn redirect_path(host: &str, location: &str) -> Result<String, String> {
                     | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
                     | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
                     | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                    | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+                    | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
         })
         || location.len() > 2048
     {
@@ -1865,6 +1866,39 @@ mod tests {
             "/a\u{3164}b",
         ] {
             assert!(redirect_path("example.com", bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof108_tests {
+    use super::*;
+    #[test]
+    fn proof108_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters must not split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert_eq!(
+                sanitize_weather_text(&format!("a{c}b"), 80),
+                "ab",
+                "{c:?} kept"
+            );
+            assert!(
+                redirect_path("example.com", &format!("/a{c}b")).is_err(),
+                "{c:?} redirect accepted"
+            );
         }
     }
 }

@@ -91,7 +91,7 @@ impl FocusSchedule {
             return Err("schedule name has leading/trailing whitespace".into());
         }
         if self.name.chars().any(|c| {
-            c.is_control()
+            c.is_control() || (c as u32 & 0xffff) >= 0xfffe
                 || matches!(
                     c,
                     '\u{00ad}'
@@ -113,7 +113,7 @@ impl FocusSchedule {
                         | '\u{1bca0}'..='\u{1bca3}'
                         | '\u{1d173}'..='\u{1d17a}'
                         | '\u{e0000}'..='\u{e007f}'
-                        | '\u{e0100}'..='\u{e01ef}'
+                        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
                 )
         }) {
             return Err("schedule name contains control/format characters".into());
@@ -825,6 +825,35 @@ mod tests {
             "+3600", "03600", "-0", " 3600", "3600 ", "3599", "90", "-46800", "54000", "",
         ] {
             assert_eq!(parse_env_offset_secs(bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof108_tests {
+    use super::*;
+    #[test]
+    fn proof108_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters must not split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(
+                FocusSchedule::new(format!("a{c}b"), FocusMode::Focus, DAYS_EVERY_DAY, 60, 120)
+                    .is_err(),
+                "{c:?} accepted"
+            );
         }
     }
 }

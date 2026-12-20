@@ -139,6 +139,7 @@ pub fn sanitize_card_title(raw: &str, fallback: &str) -> String {
     let mut last_space = true; // also trims leading space
     for c in raw.chars() {
         if (c.is_control() && !c.is_whitespace())
+            || (c as u32 & 0xffff) >= 0xfffe
             || matches!(
                 c,
                 '\u{00ad}' | '\u{034f}' | '\u{061c}'
@@ -149,7 +150,7 @@ pub fn sanitize_card_title(raw: &str, fallback: &str) -> String {
                     | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
                     | '\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
                     | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-                    | '\u{e0100}'..='\u{e01ef}'
+                    | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
             )
         {
             continue;
@@ -1157,6 +1158,35 @@ mod tests {
             .unwrap();
             assert_eq!(s.upcoming.len(), 0, "{dt}");
             assert_eq!(s.tz_unresolved, 1, "{dt}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof108_tests {
+    use super::*;
+    #[test]
+    fn proof108_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters must not split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert_eq!(
+                sanitize_card_title(&format!("a{c}b"), "x"),
+                "ab",
+                "{c:?} kept"
+            );
         }
     }
 }
