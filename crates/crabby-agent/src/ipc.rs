@@ -147,12 +147,23 @@ pub fn handle_request(
     let Some(action) = request.get("action").and_then(Json::as_str) else {
         return invalid(host, "<none>", "action must be a string");
     };
-    if action.is_empty()
-        || action.len() > 128
-        || !action
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_'))
-    {
+    // Action ids are exactly `app.name` in the grant grammar
+    // (segments of [a-z0-9_], 1-64 chars). Anything else --
+    // clock..add, .clock.add, clock., clock.add.extra, a bare
+    // app -- is a malformed envelope refused before dispatch,
+    // not an unknown action charged against quota and audited
+    // as a real attempt.
+    let segment = |seg: &str| {
+        !seg.is_empty()
+            && seg.len() <= 64
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    let action_ok = action
+        .split_once('.')
+        .is_some_and(|(app, name)| segment(app) && segment(name));
+    if !action_ok {
         return invalid(host, action, "action id is malformed");
     }
     let action = action.to_string();
