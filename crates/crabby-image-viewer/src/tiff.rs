@@ -393,19 +393,7 @@ impl<'a> Tiff<'a> {
         out
     }
 
-    fn tag(&self, entries: &[Entry], tag: u16) -> Option<Vec<i64>> {
-        entries
-            .iter()
-            .find(|e| e.tag == tag)
-            .map(|e| self.values(e))
-            .filter(|v| !v.is_empty())
-    }
-
-    fn tag1(&self, entries: &[Entry], tag: u16) -> Option<i64> {
-        self.tag(entries, tag).and_then(|v| v.into_iter().next())
-    }
-
-    /// Like `tag`, but a present-yet-unreadable entry
+    /// A present-yet-unreadable entry
     /// (value array past EOF, zero count, non-numeric type)
     /// is a named error instead of looking absent: falling
     /// back to defaults would fabricate geometry (1-bit
@@ -427,9 +415,14 @@ impl<'a> Tiff<'a> {
     }
 
     fn tag1_checked(&self, entries: &[Entry], tag: u16) -> Result<Option<i64>, String> {
-        Ok(self
-            .tag_checked(entries, tag)?
-            .and_then(|v| v.into_iter().next()))
+        match self.tag_checked(entries, tag)? {
+            None => Ok(None),
+            // Scalar tag with count > 1 is ambiguous (the
+            // duplicate-tag rationale): ImageWidth [2, 999]
+            // must not silently decode as 2-wide.
+            Some(v) if v.len() != 1 => Err(format!("TIFF scalar tag {tag} has {} values", v.len())),
+            Some(v) => Ok(v.into_iter().next()),
+        }
     }
 
     fn rationals_checked(&self, entries: &[Entry], tag: u16) -> Result<Vec<f64>, String> {
@@ -558,7 +551,7 @@ impl<'a> Tiff<'a> {
             format!(
                 "TIFF has {} page(s); page {} does not exist",
                 offsets.len(),
-                page + 1
+                page.saturating_add(1)
             )
         })?;
         let (entries, _) = self.ifd(at)?;
@@ -621,12 +614,12 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
     // of 2^32+2 truncating to 2 (or compression 65537 to 1 =
     // uncompressed) is a forged geometry, not a small image.
     let width = t
-        .tag1(entries, 256)
+        .tag1_checked(entries, 256)?
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0)
         .ok_or("TIFF ImageWidth is missing or out of range")?;
     let height = t
-        .tag1(entries, 257)
+        .tag1_checked(entries, 257)?
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0)
         .ok_or("TIFF ImageLength is missing or out of range")?;
@@ -669,7 +662,7 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
     let compression = u16::try_from(t.tag1_checked(entries, 259)?.unwrap_or(1))
         .map_err(|_| "TIFF Compression value is out of range".to_string())?;
     let photometric = t
-        .tag1(entries, 262)
+        .tag1_checked(entries, 262)?
         .and_then(|v| u16::try_from(v).ok())
         .ok_or("TIFF PhotometricInterpretation is missing or out of range")?;
     let planar = u16::try_from(t.tag1_checked(entries, 284)?.unwrap_or(1))
@@ -1621,6 +1614,13 @@ fn decode_jpeg_segments(data: &[u8], h: &Header) -> Result<Image, String> {
             return Err("TIFF aggregate segment size exceeds the decode budget".into());
         }
     }
+    // JPEGTables is copied into every segment stream: cap
+    // segments x tables materialisation work (a 1 MiB table
+    // over 1M tiny tiles is ~1 TiB of copying).
+    let tables_work = (grid.total as u64).saturating_mul(h.jpeg_tables.len() as u64);
+    if tables_work > 1024 * 1024 * 1024 {
+        return Err("TIFF JPEG tables work exceeds the decode budget".into());
+    }
     let mut pixels = vec![0xff00_0000u32; w * ht];
     for seg in 0..grid.total {
         let (gx, gy) = (seg % grid.across, seg / grid.across);
@@ -1953,13 +1953,6 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             h.width, h.height
         ));
     }
-    // Normalised samples, w*h*spp.
-    let mut samples: Vec<u16> = Vec::new();
-    samples
-        .try_reserve_exact(w * ht * spp)
-        .map_err(|_| "TIFF is too large to decode".to_string())?;
-    samples.resize(w * ht * spp, 0);
-
     // Segment grid: (x0, y0, seg_w, seg_h, plane) per segment index.
     let grid = segment_grid(&h);
     let (seg_w, seg_h, across, per_plane, total_segments) = (
@@ -1990,6 +1983,23 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             h.ycbcr_subsampling.0, h.ycbcr_subsampling.1
         ));
     }
+
+    // Validate compression and segment presence before the
+    // normalised-sample allocation: a 512 MiB buffer must
+    // not be committed for a file that fails on its first
+    // header fact.
+    if !matches!(h.compression, 1 | 5 | 8 | 32773 | 32946) {
+        return Err(format!(
+            "TIFF compression {} is not supported yet",
+            h.compression
+        ));
+    }
+    // Normalised samples, w*h*spp.
+    let mut samples: Vec<u16> = Vec::new();
+    samples
+        .try_reserve_exact(w * ht * spp)
+        .map_err(|_| "TIFF is too large to decode".to_string())?;
+    samples.resize(w * ht * spp, 0);
 
     // Aggregate decompressed-segment budget (see
     // aggregate_segment_cap): bounded by a multiple of the
@@ -2089,6 +2099,30 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
                 let blocks = seg_w.div_ceil(hsub);
                 let count = blocks * (hsub * vsub + 2);
                 let values = unpack_row(row, count, &h.bits, &[0, 1, 2], t.le, h.fill_order)?;
+                // Float NaN rejection must cover the subsampled
+                // path too (it normalises straight past the
+                // non-subsampled NaN check).
+                if h.sample_format.iter().take(3).any(|&f| f == 3) {
+                    for (i, &raw_v) in values.iter().enumerate() {
+                        let ch = if i % (hsub * vsub + 2) < hsub * vsub {
+                            0
+                        } else if i % (hsub * vsub + 2) == hsub * vsub {
+                            1
+                        } else {
+                            2
+                        };
+                        if h.sample_format[ch] == 3 {
+                            let v = match h.bits[ch] {
+                                16 => half_to_f32(raw_v as u16) as f64,
+                                32 => f32::from_bits(raw_v as u32) as f64,
+                                _ => f64::from_bits(raw_v),
+                            };
+                            if v.is_nan() {
+                                return Err("TIFF float sample is NaN".into());
+                            }
+                        }
+                    }
+                }
                 let mut at = 0usize;
                 for bx in 0..blocks {
                     let ys = &values[at..at + hsub * vsub];
@@ -2166,13 +2200,21 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
     // ExtraSamples 0 = unspecified: that sample is not
     // declared alpha and must not cut transparency into the
     // picture. Absent tag keeps the tolerant alpha reading.
-    let alpha_at =
-        if spp > color_channels && h.extra_samples.first().is_none_or(|&v| v == 1 || v == 2) {
-            Some(color_channels)
-        } else {
-            None
-        };
-    let premultiplied = h.extra_samples.first() == Some(&1);
+    // Alpha may be any extra sample: ExtraSamples [0, 2]
+    // declares the second extra as alpha; reading only the
+    // first forced opacity. Absent tag keeps the tolerant
+    // first-extra reading.
+    let alpha_at = if spp <= color_channels {
+        None
+    } else if h.extra_samples.is_empty() {
+        Some(color_channels)
+    } else {
+        h.extra_samples
+            .iter()
+            .position(|&v| v == 1 || v == 2)
+            .map(|i| color_channels + i)
+    };
+    let premultiplied = alpha_at.and_then(|i| h.extra_samples.get(i - color_channels)) == Some(&1);
     let mut pixels: Vec<u32> = Vec::new();
     pixels
         .try_reserve_exact(w * ht)
@@ -2224,6 +2266,14 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             8 => lab_to_rgb(&h, px),
             9 => lab_to_rgb_icc(&h, px, true),
             _ => unreachable!(),
+        };
+        // Associated alpha applies to every photometric:
+        // palette/CMYK/YCbCr/Lab output was left premultiplied
+        // (darkened) while gray/RGB were corrected.
+        let (r, g, b) = if matches!(h.photometric, 0 | 1 | 2) {
+            (r, g, b)
+        } else {
+            (unpremultiply(r), unpremultiply(g), unpremultiply(b))
         };
         pixels.push((to_u8(alpha) << 24) | (to_u8(r) << 16) | (to_u8(g) << 8) | to_u8(b));
     }

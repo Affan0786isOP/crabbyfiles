@@ -44,7 +44,7 @@ use crate::analysis::{analyze, ImageAnalysis};
 use crate::color::{color_info, ColorInfo};
 use crate::edit::EditStack;
 use crate::exif::{format_name, parse_exif_fields, Fields};
-use crate::gallery::{scan_gallery, Gallery};
+use crate::gallery::{scan_gallery_capped, Gallery};
 use crate::hostile::{audit_image, AuditReport};
 use crate::library::{PhotoEntry, PhotoLibrary};
 use crate::metadata::{
@@ -628,9 +628,25 @@ impl AgentApi {
         index: Option<usize>,
         now: i64,
     ) -> Result<Option<ColorInfo>, String> {
-        self.read_gate()?;
         let index = index.unwrap_or(self.gallery.index);
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "read_color_profile",
+                format!("refused colour profile read of image {index}: no read permission"),
+                false,
+                "read-only",
+            );
+            return Err(e);
+        }
         let Some(path) = self.gallery.paths.get(index).cloned() else {
+            self.log(
+                now,
+                "read_color_profile",
+                format!("no image {index}"),
+                false,
+                "read-only",
+            );
             return Err(format!("no image with index {index}"));
         };
         let prefix = match safeio::read_prefix_bounded(&path, MAX_EXIF_PREFIX_BYTES, "image file") {
@@ -704,6 +720,16 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<(), String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                action,
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: file verbs need the read grant".into());
+        }
         if !self.permissions.can_control {
             self.log(
                 now,
@@ -791,6 +817,21 @@ impl AgentApi {
         now: i64,
     ) -> Result<BatchReport, String> {
         self.always_confirm_gate("batch_export", confirmed, now)?;
+        if settings.scope != BatchScope::All && !self.permissions.can_read_exif {
+            // Keepers runs the duplicate scan and Favorites
+            // reads curation: both are the content-metadata
+            // surface find_duplicates gates behind EXIF.
+            self.log(
+                now,
+                "batch_export",
+                "refused: keepers/favorites scope needs the EXIF grant".into(),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "permission denied: keepers/favorites batch scope needs the EXIF grant".into(),
+            );
+        }
         let favorite_paths = if settings.scope == BatchScope::Favorites {
             match self.favorite_paths() {
                 Ok(paths) if !paths.is_empty() => Some(paths),
@@ -833,10 +874,19 @@ impl AgentApi {
                 return Err(e);
             }
         };
+        let mut scan_failures: Vec<String> = Vec::new();
         let paths: Vec<std::path::PathBuf> = if let Some(favorites) = favorite_paths {
             favorites
         } else if settings.scope == BatchScope::Keepers {
             let scan = scan_paths(&self.gallery.paths, DEFAULT_MAX_DISTANCE);
+            // Incomplete scan (cap/budget/unreadable) must
+            // not silently claim keepers-only: unscanned
+            // photos are exported, and the report says so.
+            scan_failures = scan
+                .failures
+                .iter()
+                .map(|f| format!("duplicate scan incomplete: {f}"))
+                .collect();
             let non = scan.non_keepers();
             self.gallery
                 .paths
@@ -848,7 +898,8 @@ impl AgentApi {
         } else {
             self.gallery.paths.clone()
         };
-        let report = export_batch_paths(&paths, &dir, &settings.clamped());
+        let mut report = export_batch_paths(&paths, &dir, &settings.clamped());
+        report.failures.splice(0..0, scan_failures);
         self.log(
             now,
             "batch_export",
@@ -886,14 +937,16 @@ impl AgentApi {
             }
         };
         let mut entries = Vec::new();
+        let mut unreadable = 0usize;
         for path in self.gallery.paths.iter().take(120) {
-            if let Ok(img) = load_for_export(path) {
-                entries.push((
+            match load_for_export(path) {
+                Ok(img) => entries.push((
                     path.file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default(),
                     img.thumbnail(320, 240),
-                ));
+                )),
+                Err(_) => unreadable += 1,
             }
         }
         let out = match write_contact_sheet(&entries, &dir, &settings.clamped()) {
@@ -913,15 +966,20 @@ impl AgentApi {
             now,
             "contact_sheet",
             format!(
-                "contact sheet of {} photos written{}",
+                "contact sheet of {} photos written{}{}",
                 entries.len(),
                 if self.gallery.paths.len() > 120 {
                     format!(" (first 120 of {})", self.gallery.paths.len())
                 } else {
                     String::new()
+                },
+                if unreadable > 0 {
+                    format!("; {unreadable} unreadable skipped")
+                } else {
+                    String::new()
                 }
             ),
-            true,
+            unreadable == 0,
             "delete the contact sheet to undo",
         );
         Ok(out)
@@ -955,8 +1013,19 @@ impl AgentApi {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let data = safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file")
-            .map_err(|e| format!("cannot read {name}: {e}"))?;
+        let data = match safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file") {
+            Ok(data) => data,
+            Err(e) => {
+                self.log(
+                    now,
+                    "strip_metadata_copy",
+                    format!("read of {name:?} failed"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("cannot read {name}: {e}"));
+            }
+        };
         let (clean, report) = match strip_metadata(&data, strip_icc) {
             Ok(pair) => pair,
             Err(e) => {
@@ -970,7 +1039,19 @@ impl AgentApi {
                 return Err(e);
             }
         };
-        let dir = self.export_dir()?;
+        let dir = match self.export_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.log(
+                    now,
+                    "strip_metadata_copy",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         let stem = path
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
@@ -979,9 +1060,23 @@ impl AgentApi {
             .extension()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "img".into());
+        // Byte-cap the stem so -clean/-tagged cannot push
+        // the component past the 255-byte filename limit.
+        let stem: String = stem.chars().take(180).collect();
         let desired = dir.join(format!("{stem}-clean.{ext}"));
-        let written = crate::edit::write_export_new(&desired, &clean)
-            .map_err(|e| format!("write stripped copy: {e}"))?;
+        let written = match crate::edit::write_export_new(&desired, &clean) {
+            Ok(written) => written,
+            Err(e) => {
+                self.log(
+                    now,
+                    "strip_metadata_copy",
+                    "write of stripped copy failed".into(),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("write stripped copy: {e}"));
+            }
+        };
         self.log(
             now,
             "strip_metadata_copy",
@@ -1034,8 +1129,19 @@ impl AgentApi {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let data = safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file")
-            .map_err(|e| format!("cannot read {name}: {e}"))?;
+        let data = match safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file") {
+            Ok(data) => data,
+            Err(e) => {
+                self.log(
+                    now,
+                    "write_metadata_copy",
+                    format!("read of {name:?} failed"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("cannot read {name}: {e}"));
+            }
+        };
         let (embedded, report) = match embed_xmp(&data, metadata) {
             Ok(pair) => pair,
             Err(e) => {
@@ -1049,7 +1155,19 @@ impl AgentApi {
                 return Err(e);
             }
         };
-        let dir = self.export_dir()?;
+        let dir = match self.export_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.log(
+                    now,
+                    "write_metadata_copy",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         let stem = path
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1058,9 +1176,21 @@ impl AgentApi {
             .extension()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "img".into());
+        let stem: String = stem.chars().take(180).collect();
         let desired = dir.join(format!("{stem}-tagged.{ext}"));
-        let written = crate::edit::write_export_new(&desired, &embedded)
-            .map_err(|e| format!("write tagged copy: {e}"))?;
+        let written = match crate::edit::write_export_new(&desired, &embedded) {
+            Ok(written) => written,
+            Err(e) => {
+                self.log(
+                    now,
+                    "write_metadata_copy",
+                    "write of tagged copy failed".into(),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("write tagged copy: {e}"));
+            }
+        };
         let field_count = metadata.fields().len();
         self.log(
             now,
@@ -1224,7 +1354,7 @@ impl AgentApi {
             info(
                 "open_gallery",
                 "Open a photo/folder as the gallery (scans the filesystem)",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
                 if p.can_control {
                     "allowed with explicit confirmation on every call".into()
@@ -1242,7 +1372,7 @@ impl AgentApi {
             info(
                 "batch_export",
                 "Batch-export gallery photos (all, duplicate keepers, or favorites from .crabby-library) to a crabby-export subfolder; new files only, originals untouched",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
                 if p.can_control {
                     "allowed with explicit confirmation on every call".into()
@@ -1253,7 +1383,7 @@ impl AgentApi {
             info(
                 "contact_sheet",
                 "Write a labelled contact-sheet image of the gallery to a crabby-export subfolder; new file only",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
                 if p.can_control {
                     "allowed with explicit confirmation on every call".into()
@@ -1264,7 +1394,7 @@ impl AgentApi {
             info(
                 "strip_metadata_copy",
                 "Write a metadata-stripped copy (EXIF/XMP/IPTC removed) of one photo to crabby-export; new file only, original untouched",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
                 if p.can_control {
                     "allowed with explicit confirmation on every call".into()
@@ -1275,7 +1405,7 @@ impl AgentApi {
             info(
                 "write_metadata_copy",
                 "Write a copy of one photo with XMP title/description/keywords/rating embedded to crabby-export; new file only, original untouched",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
                 if p.can_control {
                     "allowed with explicit confirmation on every call".into()
@@ -1293,7 +1423,7 @@ impl AgentApi {
             info(
                 "rename_image",
                 "Rename an image file within its own directory (never overwrites)",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
                 if p.can_control {
                     "allowed with explicit confirmation on every call".into()
@@ -1304,7 +1434,7 @@ impl AgentApi {
             info(
                 "edit_image",
                 "Apply a non-destructive edit (crop/turns/flips/adjustments) via the .crabbyedit sidecar; original never modified",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
                 if p.can_control {
                     "allowed with explicit confirmation on every call".into()
@@ -1322,7 +1452,7 @@ impl AgentApi {
             info(
                 "restore_edit",
                 "Undo an agent edit by restoring the previous .crabbyedit sidecar text exactly",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
                 if p.can_control {
                     "allowed with explicit confirmation on every call".into()
@@ -1333,7 +1463,7 @@ impl AgentApi {
             info(
                 "copy_to_clipboard",
                 "Copy the image path text to the host clipboard history",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
                 if p.can_control {
                     "allowed with explicit confirmation on every call".into()
@@ -1524,15 +1654,15 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<(usize, usize), String> {
-        if !self.permissions.can_control {
+        if !self.permissions.can_read || !self.permissions.can_control {
             self.log(
                 now,
                 "open_gallery",
-                "refused: read-only".into(),
+                "refused: needs read + control grants".into(),
                 false,
                 "no state changed",
             );
-            return Err("permission denied: agent has read-only access".into());
+            return Err("permission denied: open_gallery needs read + control grants".into());
         }
         if !confirmed {
             self.log(
@@ -1554,13 +1684,25 @@ impl AgentApi {
             );
             return Err(format!("no such photo or folder: {}", target.display()));
         }
-        let (mut paths, index) = scan_gallery(target);
-        paths.truncate(MAX_GALLERY);
-        let index = if paths.is_empty() {
-            0
-        } else {
-            index.min(paths.len() - 1)
-        };
+        if !target.is_dir() && !target.is_file() {
+            // FIFO/device/socket: scan would yield an empty
+            // gallery and Ok((0,0)), replacing the previous
+            // gallery with a false success.
+            self.log(
+                now,
+                "open_gallery",
+                "refused: target is not a photo or folder".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!("not a photo or folder: {}", target.display()));
+        }
+        // Capped scan preserves the explicitly opened file
+        // in the last slot; truncating the uncapped scan
+        // silently selected a different photo at index
+        // MAX_GALLERY-1.
+        let (paths, index, truncated) = scan_gallery_capped(target);
+        debug_assert!(paths.len() <= MAX_GALLERY);
         self.gallery = Gallery::new(paths, index);
         self.reset_view();
         self.slideshow = false;
@@ -1568,7 +1710,14 @@ impl AgentApi {
         self.log(
             now,
             "open_gallery",
-            format!("opened gallery of {total} images at index {index}"),
+            format!(
+                "opened gallery of {total} images at index {index}{}",
+                if truncated {
+                    " (folder truncated at gallery cap)"
+                } else {
+                    ""
+                }
+            ),
             true,
             "open the previous gallery to undo",
         );
@@ -1587,7 +1736,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
-        if !self.permissions.can_control {
+        if !self.permissions.can_read || !self.permissions.can_control {
             self.log(
                 now,
                 "rename_image",
@@ -1643,12 +1792,37 @@ impl AgentApi {
                 "target file already exists; rename never overwrites".into(),
             ));
         }
-        if let Err(e) = std::fs::rename(&old, &new) {
+        // The edit sidecar travels with the photo; a target
+        // sidecar already present refuses the rename rather
+        // than orphaning or overwriting either edit.
+        let old_sidecar = Self::sidecar_path(&old);
+        let new_sidecar = Self::sidecar_path(&new);
+        let has_sidecar = std::fs::symlink_metadata(&old_sidecar).is_ok();
+        if has_sidecar && std::fs::symlink_metadata(&new_sidecar).is_ok() {
+            return Err(refuse(
+                self,
+                format!("refused rename of image {index}: target edit sidecar exists"),
+                "target edit sidecar already exists; rename would orphan an edit".into(),
+            ));
+        }
+        if let Err(e) = rename_no_replace(&old, &new) {
             return Err(refuse(
                 self,
                 format!("rename of image {index} failed"),
                 format!("rename failed: {e}"),
             ));
+        }
+        if has_sidecar {
+            if let Err(e) = rename_no_replace(&old_sidecar, &new_sidecar) {
+                // Roll the photo back so name and edit stay
+                // together; report either way.
+                let _ = rename_no_replace(&new, &old);
+                return Err(refuse(
+                    self,
+                    format!("rename of image {index} failed moving edit sidecar"),
+                    format!("rename edit sidecar failed: {e}"),
+                ));
+            }
         }
         self.gallery.paths[index] = new.clone();
         self.log(
@@ -1706,10 +1880,10 @@ impl AgentApi {
             api.log(now, "edit_image", detail, false, "no state changed");
             err
         };
-        if !self.permissions.can_control {
+        if !self.permissions.can_read || !self.permissions.can_control {
             return Err(refuse(
                 self,
-                format!("refused edit of image {index}: read-only"),
+                format!("refused edit of image {index}: needs read + control grants"),
                 "permission denied: agent has read-only access".into(),
             ));
         }
@@ -1737,6 +1911,9 @@ impl AgentApi {
             stack.adj.vignette,
             stack.adj.blacks,
             stack.adj.whites,
+            stack.adj.hue_degrees,
+            stack.adj.grayscale,
+            stack.adj.sepia,
         ]
         .iter()
         .all(|v| v.is_finite());
@@ -1789,8 +1966,8 @@ impl AgentApi {
         // stack edit must not silently drop it.
         let filter_line = previous_sidecar.as_ref().and_then(|text| {
             text.lines()
-                .find(|l| l.starts_with("filter "))
-                .map(|l| l.to_string())
+                .find(|l| l.trim().starts_with("filter "))
+                .map(|l| l.trim().to_string())
         });
         let applied_sidecar = if stack.is_identity() && filter_line.is_none() {
             match std::fs::remove_file(&sidecar) {
@@ -1857,11 +2034,11 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<(), String> {
-        if !self.permissions.can_control {
+        if !self.permissions.can_read || !self.permissions.can_control {
             self.log(
                 now,
-                "edit_image",
-                format!("refused edit undo of image {index}: read-only"),
+                "restore_edit",
+                format!("refused edit undo of image {index}: needs read + control grants"),
                 false,
                 "no state changed",
             );
@@ -1870,7 +2047,7 @@ impl AgentApi {
         if !confirmed {
             self.log(
                 now,
-                "edit_image",
+                "restore_edit",
                 format!("refused edit undo of image {index}: confirmation required"),
                 false,
                 "no state changed",
@@ -1886,7 +2063,7 @@ impl AgentApi {
         {
             self.log(
                 now,
-                "edit_image",
+                "restore_edit",
                 format!("refused edit undo of image {index}: sidecar text over cap"),
                 false,
                 "no state changed",
@@ -1909,6 +2086,13 @@ impl AgentApi {
             }
         }
         let Some(path) = self.gallery.paths.get(index).cloned() else {
+            self.log(
+                now,
+                "restore_edit",
+                format!("no image {index}"),
+                false,
+                "no state changed",
+            );
             return Err(format!("no image with index {index}"));
         };
         let sidecar = Self::sidecar_path(&path);
@@ -1936,7 +2120,7 @@ impl AgentApi {
         if current.as_deref() != expected {
             self.log(
                 now,
-                "edit_image",
+                "restore_edit",
                 format!("refused edit undo of image {index}: sidecar changed since"),
                 false,
                 "no state changed",
@@ -1945,18 +2129,28 @@ impl AgentApi {
                 "edit sidecar changed since the agent edit; refusing to overwrite it".into(),
             );
         }
-        match previous {
+        let restore_result = match previous {
             Some(text) => safeio::write_edit_sidecar_atomic(&sidecar, text)
-                .map_err(|e| format!("restore sidecar {}: {e}", sidecar.display()))?,
+                .map_err(|e| format!("restore sidecar {}: {e}", sidecar.display())),
             None => match std::fs::remove_file(&sidecar) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("remove sidecar {}: {e}", sidecar.display())),
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("remove sidecar {}: {e}", sidecar.display())),
             },
+        };
+        if let Err(e) = restore_result {
+            self.log(
+                now,
+                "restore_edit",
+                format!("edit undo of image {index} failed"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
         }
         self.log(
             now,
-            "edit_image",
+            "restore_edit",
             format!("restored previous edit sidecar of image {index}"),
             true,
             "re-apply the edit to redo",
@@ -1979,10 +2173,10 @@ impl AgentApi {
             api.log(now, "copy_to_clipboard", detail, false, "no state changed");
             err
         };
-        if !self.permissions.can_control {
+        if !self.permissions.can_read || !self.permissions.can_control {
             return Err(refuse(
                 self,
-                format!("refused clipboard copy of image {index}: read-only"),
+                format!("refused clipboard copy of image {index}: needs read + control grants"),
                 "permission denied: agent has read-only access".into(),
             ));
         }
@@ -2014,6 +2208,40 @@ impl AgentApi {
         );
         Ok(path.display().to_string())
     }
+}
+
+/// Rename that never replaces an existing entry, even one
+/// created after the caller's existence check: hard-link +
+/// unlink for regular files (link fails if the target
+/// appeared), recreate for symlinks, plain rename only as
+/// a last resort for other types within the same folder.
+fn rename_no_replace(old: &Path, new: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(old)?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(old)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, new)?;
+        #[cfg(not(unix))]
+        std::fs::rename(old, new)?;
+        #[cfg(unix)]
+        std::fs::remove_file(old)?;
+        return Ok(());
+    }
+    if meta.is_file() {
+        std::fs::hard_link(old, new)?;
+        if let Err(e) = std::fs::remove_file(old) {
+            let _ = std::fs::remove_file(new);
+            return Err(e);
+        }
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(new).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "target already exists",
+        ));
+    }
+    std::fs::rename(old, new)
 }
 
 /// Plain-basename check for rename: non-empty, no separators

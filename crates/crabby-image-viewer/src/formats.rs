@@ -344,7 +344,7 @@ pub fn decode_tga(data: &[u8]) -> Result<Image, String> {
             let raw = data
                 .get(pos + i * entry..pos + (i + 1) * entry)
                 .ok_or("TGA: truncated colormap")?;
-            cmap.push(tga_pixel(raw, hd.cmap_depth, 8));
+            cmap.push(tga_pixel(raw, hd.cmap_depth, hd.descriptor & 0x0F));
         }
         pos += hd.cmap_len as usize * entry;
     }
@@ -378,7 +378,15 @@ pub fn decode_tga(data: &[u8]) -> Result<Image, String> {
                 .copied()
                 .ok_or_else(|| "TGA: colormap index out of range".into())
         } else if matches!(hd.img_type, 3 | 11) && hd.depth == 16 {
-            Ok(argb(raw[1], raw[0], raw[0], raw[0]))
+            // Alpha byte counts only when the descriptor
+            // declares it, as for truecolor: writers that
+            // zero the descriptor rendered invisible.
+            let a = if hd.descriptor & 0x0F > 0 {
+                raw[1]
+            } else {
+                255
+            };
+            Ok(argb(a, raw[0], raw[0], raw[0]))
         } else {
             Ok(tga_pixel(raw, hd.depth, hd.descriptor & 0x0F))
         }
@@ -556,6 +564,18 @@ pub fn decode_ico(data: &[u8]) -> Result<Image, String> {
     let (_, dir_bpp, offset, len, entry_w, entry_h) = best.ok_or("ICO: no readable entry")?;
     let entry = &data[offset..offset + len];
     if entry.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        // IHDR preflight before decoding: a 1x1 directory
+        // entry wrapping a 10000x10000 PNG forced a 400 MB
+        // allocation before the size check below rejected it.
+        if entry.len() >= 24 && &entry[12..16] == b"IHDR" {
+            let pw = u32::from_be_bytes(entry[16..20].try_into().unwrap());
+            let ph = u32::from_be_bytes(entry[20..24].try_into().unwrap());
+            if pw != entry_w || ph != entry_h {
+                return Err(format!(
+                    "ICO: PNG entry is {pw}x{ph}, directory says {entry_w}x{entry_h}"
+                ));
+            }
+        }
         let img = render::decode_image(entry).map_err(|e| format!("ICO PNG entry: {e}"))?;
         // The directory entry is the size contract; a PNG
         // claiming different dimensions is a corrupt icon,
@@ -1513,7 +1533,9 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
     if bpp == 8 && planes == 1 && !grayscale && trailer_palette.is_none() && data[1] == 5 {
         // Version 5 indexed colour without its palette:
         // indices >= 16 have no defined colour; inventing a
-        // gray ramp is a false decode.
+        // gray ramp is a false decode. Earlier versions
+        // may legitimately use only the 16-colour header
+        // palette; an index past it is refused at decode.
         return Err("PCX: 256-colour file is missing its trailer palette".into());
     }
     let palette_color = |index: usize| -> (u8, u8, u8) {
@@ -1555,7 +1577,12 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
     } else {
         data.len()
     };
-    let min_row_input = row_bytes.div_ceil(63).saturating_mul(2);
+    // Densest encoding: 63-byte runs (2 input bytes each)
+    // plus a remainder that costs 1 literal byte when it
+    // is a single byte. div_ceil(63)*2 overestimated by
+    // one for row_bytes % 63 == 1 and rejected valid
+    // maximally-compressed files.
+    let min_row_input = (row_bytes / 63) * 2 + (row_bytes % 63).min(2);
     if data_end.saturating_sub(128) < min_row_input.saturating_mul(h as usize) {
         return Err("PCX: pixel count exceeds the data present".into());
     }
@@ -1592,6 +1619,12 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
                 // Planar RGB: one scanline per channel.
                 argb(255, row[x], row[bpl + x], row[2 * bpl + x])
             } else if bpp == 8 {
+                if !grayscale && trailer_palette.is_none() && row[x] >= 16 {
+                    return Err(
+                        "PCX: colour index past the 16-colour header palette with no trailer palette"
+                            .into(),
+                    );
+                }
                 let (r, g, b) = palette_color(row[x] as usize);
                 argb(255, r, g, b)
             } else if planes >= 3 {
