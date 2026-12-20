@@ -633,7 +633,10 @@ impl Connection {
                 let message = match values.into_iter().next() {
                     Some(Value::String(s)) => {
                         let mut out = String::new();
-                        for c in s.chars().filter(|c| !c.is_control()) {
+                        for c in s
+                            .chars()
+                            .filter(|c| !c.is_control() && !crate::dnd::is_format_char(*c))
+                        {
                             if out.len() + c.len_utf8() > MAX_REMOTE_ERROR_BYTES {
                                 break;
                             }

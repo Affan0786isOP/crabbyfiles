@@ -635,7 +635,9 @@ impl WaylandDragSource {
         // A peer-supplied mime is stored verbatim; cap it and
         // refuse control characters rather than echoing them into
         // logs/UI later.
-        let mime = mime.filter(|m| m.len() <= MAX_MIME_BYTES && !m.chars().any(|c| c.is_control()));
+        let mime = mime.filter(|m| {
+            m.len() <= MAX_MIME_BYTES && !m.chars().any(|c| c.is_control() || is_format_char(c))
+        });
         self.target_mime = mime.map(str::to_owned);
         self.phase = if mime.is_some() {
             WaylandDragPhase::Targeted
@@ -1085,5 +1087,27 @@ mod proof96_tests {
             assert!(is_format_char(c), "{c:?} must be refused/stripped");
         }
         assert!(!is_format_char('a'));
+    }
+}
+
+#[cfg(test)]
+mod proof104_tests {
+    use super::*;
+    #[test]
+    fn proof104_on_target_mime_format_spoof_refused() {
+        // Peer mime with invisible format chars was stored verbatim
+        // (is_control-only) and echoed into logs/UI as a willing target.
+        for mime in [
+            "text/\u{034f}plain",
+            "text/plain\u{e0041}",
+            "text/\u{202e}plain",
+        ] {
+            let mut drag = WaylandDragSource::new();
+            assert!(drag.on_target(Some(mime)));
+            assert_eq!(drag.target_mime(), None, "{mime:?} must not be stored");
+        }
+        let mut drag = WaylandDragSource::new();
+        assert!(drag.on_target(Some("text/plain")));
+        assert_eq!(drag.target_mime(), Some("text/plain"));
     }
 }

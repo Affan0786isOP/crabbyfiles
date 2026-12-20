@@ -152,7 +152,7 @@ pub fn validate_http_url(url: &str) -> io::Result<()> {
     }
     if url
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        .any(|c| c.is_whitespace() || c.is_control() || crate::dnd::is_format_char(c) || c == '\\')
     {
         return Err(invalid());
     }
@@ -344,7 +344,13 @@ pub fn desktop_exec_arg(arg: &str) -> String {
     // than emit an injectable file.
     let arg: String = arg
         .chars()
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .map(|c| {
+            if c.is_control() || crate::dnd::is_format_char(c) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
         .collect();
     let escaped = arg.replace('%', "%%");
     if !escaped.is_empty()
@@ -445,7 +451,7 @@ pub fn nemo_action(exe: &Path) -> String {
         .to_string()
         .chars()
         .flat_map(|c| {
-            if c.is_control() {
+            if c.is_control() || crate::dnd::is_format_char(c) {
                 vec!['\u{fffd}']
             } else if matches!(c, '"' | '$' | '`' | '\\') {
                 vec!['\\', c]
@@ -507,9 +513,11 @@ pub fn mimeapps_set_default(
     let token_ok = |s: &str| {
         !s.is_empty()
             && s.len() <= 255
-            && !s
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '=' | ';' | '[' | ']'))
+            && !s.chars().any(|c| {
+                c.is_control()
+                    || crate::dnd::is_format_char(c)
+                    || matches!(c, '=' | ';' | '[' | ']')
+            })
     };
     if !token_ok(mime)
         || desktop_id.is_some_and(|id| !token_ok(id))
@@ -866,7 +874,7 @@ pub fn windows_registry_plan(exe: &Path, options: ShellOptions) -> Vec<RegValue>
         .to_string()
         .chars()
         .map(|c| {
-            if c.is_control() || c == '"' {
+            if c.is_control() || crate::dnd::is_format_char(c) || c == '"' {
                 '\u{fffd}'
             } else {
                 c
@@ -1976,5 +1984,62 @@ mod tests {
         assert!(leftovers.is_empty());
         assert!(recycle_paths(&[PathBuf::from("/")]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof104_tests {
+    use super::*;
+    #[test]
+    fn proof104_url_and_mimeapps_format_spoof_refused() {
+        // 034F/tag/bidi chars are not whitespace/control, so they
+        // rode into the opened URL host/path and into mimeapps
+        // tokens written verbatim (handler impersonation).
+        for url in [
+            "https://exam\u{034f}ple.com/",
+            "https://example.com/\u{e0041}",
+            "https://\u{202e}example.com/",
+        ] {
+            assert!(validate_http_url(url).is_err(), "{url:?} must be refused");
+        }
+        assert!(validate_http_url("https://example.com/path").is_ok());
+        let content = "[Default Applications]\n";
+        assert_eq!(
+            mimeapps_set_default(
+                content,
+                "inode/directory",
+                Some("evil\u{034f}.desktop"),
+                None
+            ),
+            content
+        );
+        assert_eq!(
+            mimeapps_set_default(content, "inode/\u{034f}directory", Some("a.desktop"), None),
+            content
+        );
+    }
+    #[test]
+    fn proof104_exe_format_chars_neutralized() {
+        // Invisible format chars in the exe path passed raw into
+        // Exec=/registry command strings (only controls replaced).
+        for exe in ["/tmp/crab\u{034f}by", "/tmp/crabby\u{e0041}"] {
+            assert!(!desktop_exec_arg(exe).contains('\u{034f}'));
+            assert!(!desktop_exec_arg(exe).contains('\u{e0041}'));
+            assert!(!nemo_action(Path::new(exe)).contains('\u{034f}'));
+            assert!(!nemo_action(Path::new(exe)).contains('\u{e0041}'));
+            let plan = windows_registry_plan(
+                Path::new(exe),
+                ShellOptions {
+                    default_file_manager: true,
+                    context_menus: true,
+                    thumbnail_preview_handlers: true,
+                },
+            );
+            assert!(
+                plan.iter()
+                    .all(|v| !v.value.contains('\u{034f}') && !v.value.contains('\u{e0041}')),
+                "registry plan must not carry format chars raw"
+            );
+        }
     }
 }

@@ -1917,7 +1917,9 @@ impl WaylandWindow {
                     HandshakeEvent::Global(g) => {
                         if globals.len() >= 1024
                             || g.interface.len() > 128
-                            || g.interface.chars().any(|c| c.is_control())
+                            || g.interface
+                                .chars()
+                                .any(|c| c.is_control() || dnd::is_format_char(c))
                         {
                             return Err(PlatformError::NoDisplay(
                                 "compositor advertised implausible globals".into(),
@@ -1929,7 +1931,7 @@ impl WaylandWindow {
                     HandshakeEvent::DisplayError { message, .. } => {
                         let message: String = message
                             .chars()
-                            .filter(|c| !c.is_control())
+                            .filter(|c| !c.is_control() && !dnd::is_format_char(*c))
                             .take(256)
                             .collect();
                         return Err(PlatformError::NoDisplay(format!(
@@ -3192,7 +3194,9 @@ impl WaylandWindow {
                 if let Some(offer) = self.offers.get_mut(&id) {
                     if offer.mimes.len() < 64
                         && mime.len() <= dnd::MAX_MIME_BYTES
-                        && !mime.chars().any(|c| c.is_control())
+                        && !mime
+                            .chars()
+                            .any(|c| c.is_control() || dnd::is_format_char(c))
                     {
                         offer.mimes.push(mime);
                     }
