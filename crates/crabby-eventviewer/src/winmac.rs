@@ -138,12 +138,14 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
 pub fn xml_unescape(s: &str) -> String {
     fn bad_char(c: char) -> bool {
         c.is_control() && !matches!(c, '\t' | '\n' | '\r')
-            || matches!(
-                c,
-                '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
-            )
+            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{fffe}' | '\u{ffff}')
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -762,5 +764,24 @@ mod proof55_tests {
         assert_eq!(mac_log_level("Fault "), Level::Warn);
         assert_eq!(mac_log_level("Info"), Level::Info);
         assert_eq!(mac_log_level("Default"), Level::Info);
+    }
+}
+
+#[cfg(test)]
+mod proof103_tests {
+    use super::*;
+    #[test]
+    fn proof103_xml_numeric_entity_canonical_format_set() {
+        for ent in [
+            "&#x34f;",
+            "&#x180b;",
+            "&#x115f;",
+            "&#xfffc;",
+            "&#xe0001;",
+            "&#x2028;",
+        ] {
+            let out = xml_unescape(&format!("a{ent}b"));
+            assert_eq!(out, "a\u{fffd}b", "{ent} -> {out:?}");
+        }
     }
 }

@@ -810,7 +810,14 @@ pub fn reported_problem_code(d: &Device) -> Option<u32> {
     // spelling, and format chars anywhere refuse the value.
     if raw.chars().any(|c| {
         c.is_control()
-            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fffc}')
+            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
     }) {
         return None;
     }
@@ -1243,8 +1250,25 @@ impl DriverDate {
     /// driver-date spelling), or `D Mon YYYY` / `Mon D, YYYY`.
     /// Ambiguous or invalid dates are `None`.
     pub fn parse(raw: &str) -> Option<DriverDate> {
-        let t = raw.trim();
-        if t.is_empty() || t.chars().any(|c| c.is_control()) {
+        // ASCII padding only: Unicode trim/split would silently
+        // repair NBSP/format-padded spellings enumeration never
+        // emits, and format chars anywhere refuse the value
+        // (canonical extended set, proof103).
+        let t = raw.trim_matches(|c| c == ' ' || c == '\t');
+        if t.is_empty()
+            || t.chars().any(|c| {
+                c.is_control()
+                    || (c.is_whitespace() && !matches!(c, ' ' | '\t'))
+                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
+            })
+        {
             return None;
         }
         // Numeric forms with canonical zero-padded fields and
@@ -1300,7 +1324,10 @@ impl DriverDate {
             ("dec", "december"),
         ];
         let cleaned = t.replace(',', " ");
-        let toks: Vec<&str> = cleaned.split_whitespace().collect();
+        let toks: Vec<&str> = cleaned
+            .split(|c| c == ' ' || c == '\t')
+            .filter(|s| !s.is_empty())
+            .collect();
         if toks.len() == 3 {
             let month_of = |s: &str| {
                 let s = s.to_ascii_lowercase();
@@ -2725,5 +2752,37 @@ mod proof55_tests {
         let bare = DriverVersion::parse("1.2.3").unwrap();
         assert!(a < b);
         assert_ne!(a, bare);
+    }
+}
+
+#[cfg(test)]
+mod proof103_tests {
+    use super::*;
+    #[test]
+    fn proof103_problem_code_and_date_format_spoof_refused() {
+        let mut d = Device {
+            id: "pci:9".into(),
+            name: "NIC".into(),
+            category: Category::Network,
+            status: Status::Unknown,
+            manufacturer: None,
+            driver: None,
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: vec![("Problem code".into(), "28\u{e0001}".into())],
+        };
+        assert_eq!(reported_problem_code(&d), None);
+        d.properties[0].1 = "\u{1bca0}28".into();
+        assert_eq!(reported_problem_code(&d), None);
+        for bad in [
+            "15 Jan\u{034f} 2024",
+            "\u{00a0}2024-01-15",
+            "2024-01-15\u{2028}",
+            "Jan 15, 2024\u{e0100}",
+        ] {
+            assert_eq!(DriverDate::parse(bad), None, "{bad:?}");
+        }
+        assert!(DriverDate::parse("2024-01-15").is_some());
     }
 }

@@ -1744,9 +1744,9 @@ pub fn validate_label(filesystem: Option<&str>, label: &str) -> Result<String, S
     }
     if label
         .chars()
-        .any(|c| c.is_control() || c == '/' || c == '\\')
+        .any(|c| c.is_control() || c == '/' || c == '\\' || is_format_spoof(c))
     {
-        return Err("label contains control or path characters".into());
+        return Err("label contains control, format, or path characters".into());
     }
     let max_bytes = match filesystem.map(|f| f.to_ascii_lowercase()).as_deref() {
         Some("vfat" | "fat" | "fat32" | "exfat") => 11,
@@ -2499,6 +2499,21 @@ pub const AUDIT_CAP: usize = 512;
 /// Per-field audit string cap (chars).
 pub const AUDIT_FIELD_CAP: usize = 512;
 
+/// Canonical extended invisible/format set (proof103): labels and
+/// partition names are identities a human reads back, so a
+/// format-spoof spelling must refuse, not ride through an
+/// is_control-only check.
+pub(crate) fn is_format_spoof(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
+}
+
 /// Strip control/bidi-override chars and cap length for untrusted
 /// strings (device names, audit fields, partition names, ...).
 #[allow(dead_code)]
@@ -2513,7 +2528,7 @@ pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
                         | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
                         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                        | '\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
                         | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
                         | '\u{e0100}'..='\u{e01ef}'
                 )
@@ -3785,5 +3800,21 @@ mod proof90_tests {
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!(m[0].source, "/dev/sdb1");
         assert!(!m[0].read_only);
+    }
+}
+
+#[cfg(test)]
+mod proof103_tests {
+    use super::*;
+    #[test]
+    fn proof103_validate_label_format_spoof_refused() {
+        for c in ['\u{034f}', '\u{202e}', '\u{180b}', '\u{fffc}', '\u{e0001}'] {
+            assert!(
+                validate_label(Some("ext4"), &format!("DATA{c}")).is_err(),
+                "U+{:04X}",
+                c as u32
+            );
+        }
+        assert!(validate_label(Some("ext4"), "DATA").is_ok());
     }
 }
