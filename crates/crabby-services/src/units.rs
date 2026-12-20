@@ -1128,6 +1128,7 @@ mod tests {
         assert_eq!(unescape_instance("dev-sda\\x2d1"), "dev-sda-1");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn user_dirs_precedence_and_relative_ignored() {
         let dirs = user_unit_dirs(

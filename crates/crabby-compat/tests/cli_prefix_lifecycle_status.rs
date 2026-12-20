@@ -80,7 +80,7 @@ impl Fixture {
             &self.registry,
             format!(
                 "# crabby-compat prefix registry v1\nP\t{id}\tGame\t{}\twine\twin64\t-\t{}\t-\n",
-                path.to_string_lossy(),
+                path.to_string_lossy().replace('\\', "\\\\"),
                 now_unix()
             ),
         )

@@ -4333,8 +4333,16 @@ mod tests {
                 "{rows:?}"
             );
         }
+        // The proof plants a symlink to refuse; only Unix can
+        // plant one unprivileged, so elsewhere the count is 0.
+        #[cfg(unix)]
         assert!(
             rows.iter().any(|r| r.contains("symlink refused=1")),
+            "{rows:?}"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            rows.iter().any(|r| r.contains("symlink refused=0")),
             "{rows:?}"
         );
         assert!(rows.iter().any(|r| r.contains("rescan (+")), "{rows:?}");

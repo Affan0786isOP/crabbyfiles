@@ -216,7 +216,10 @@ pub fn resolve_socket(
     let display = display.map(str::trim).filter(|d| !d.is_empty());
     let display = display.unwrap_or("wayland-0");
     let path = Path::new(display);
-    if path.is_absolute() {
+    // Rooted, not is_absolute: a Wayland socket path is a Unix
+    // path (/run/user/...) even when this code is compiled for
+    // a host where that spelling has no drive letter.
+    if path.has_root() {
         let runtime = runtime_dir.ok_or_else(|| {
             format!(
                 "WAYLAND_DISPLAY {display:?} is absolute but XDG_RUNTIME_DIR \
@@ -232,7 +235,7 @@ pub fn resolve_socket(
         }
         return Ok(path.to_path_buf());
     }
-    if display.contains('/') || display == "." || display == ".." {
+    if display.contains(['/', '\\']) || display == "." || display == ".." {
         return Err(format!(
             "WAYLAND_DISPLAY {display:?} is not a plain socket name"
         ));

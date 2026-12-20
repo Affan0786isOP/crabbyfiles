@@ -883,9 +883,9 @@ game=other|Other|other.exe|integrated|60||
             "{notes:?}"
         );
         assert!(
-            notes
-                .iter()
-                .any(|n| n.contains("/home/tester/.local/share/crabby/compat/proton-stable")),
+            notes.iter().any(|n| n
+                .replace('\\', "/")
+                .contains("/home/tester/.local/share/crabby/compat/proton-stable")),
             "{notes:?}"
         );
         // Per-game wine assignment resolves over the global layer.

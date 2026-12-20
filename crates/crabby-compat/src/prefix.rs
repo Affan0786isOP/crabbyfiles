@@ -613,7 +613,7 @@ impl PrefixRegistry {
                 .count()
                 < 2;
         if path_text.is_empty()
-            || !(prefix.path.is_absolute() || windows_drive)
+            || !(prefix.path.has_root() || windows_drive)
             || prefix.path.parent().is_none()
             || windows_shallow
         {
@@ -2160,6 +2160,7 @@ mod tests {
         assert_eq!(report.bytes_removed, u64::MAX);
     }
 
+    #[cfg(unix)]
     #[test]
     fn drive_mapping_plan_validates_against_real_mappings() {
         let home = fixture_dir("prefix-drive");

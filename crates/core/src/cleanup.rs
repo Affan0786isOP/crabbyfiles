@@ -523,7 +523,16 @@ impl CleanupExecution {
 pub fn is_protected_path(path: &Path) -> bool {
     let comps: Vec<String> = path
         .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .map(|c| {
+            let text = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+            // RootDir spells itself "\\" on Windows; the
+            // system-tree table anchors at "/".
+            if text == "\\" {
+                "/".to_string()
+            } else {
+                text
+            }
+        })
         .collect();
     // Root ("/", "C:\") or a bare drive.
     if comps.len() <= 1 {

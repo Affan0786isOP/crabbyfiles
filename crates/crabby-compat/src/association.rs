@@ -1016,7 +1016,11 @@ mod tests {
             Some(DESKTOP_ID)
         );
         let entry = std::fs::read_to_string(config.join("applications").join(DESKTOP_ID)).unwrap();
-        assert!(entry.contains(&format!("Exec=\"{}\" open %f", exec.display())));
+        assert!(entry.contains(&format!(
+            "Exec=\"{}\" open %f",
+            // Desktop-entry quoting escapes backslashes.
+            exec.display().to_string().replace('\\', "\\\\")
+        )));
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -291,7 +291,10 @@ mod tests {
         );
         let rendered = status.render();
         assert!(rendered.starts_with("prefix: test-prefix (Test Prefix)\n"));
-        assert!(rendered.contains(&format!("path: {}\n", root.display())));
+        assert!(rendered.contains(&format!(
+            "path: {}\n",
+            root.display().to_string().replace('\\', "\\\\")
+        )));
         assert!(rendered.contains(
             "registered: kind=Wine prefix arch=win64 runtime=wine-test \
              created_unix=123 last_used_unix=456\n"
