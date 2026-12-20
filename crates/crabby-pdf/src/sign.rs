@@ -931,7 +931,20 @@ fn parse_der_time(tlv: &Tlv) -> Option<i64> {
         field(&rest[6..8])?,
         field(&rest[8..10])?,
     );
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+    // Real calendar dates only: days_from_civil normalises
+    // overflow, so Feb 31 / Apr 31 / Feb 29 in a non-leap
+    // year would read back as a fabricated March/May date.
+    // A leap second (s=60) likewise rolls into the next
+    // minute; refuse it rather than invent that minute.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if d == 0 || d > days_in_month || h > 23 || mi > 59 || s > 59 {
         return None;
     }
     Some(days_from_civil(year, mo, d) * 86_400 + h as i64 * 3600 + mi as i64 * 60 + s as i64)
@@ -2227,5 +2240,39 @@ mod tests {
             let reports = verify_pdf_signatures(pdf).unwrap();
             assert!(reports.is_empty(), "{}: {reports:?}", String::from_utf8_lossy(pdf));
         }
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    fn der(tag: u8, text: &str) -> Tlv<'static> {
+        // Leak the content so the Tlv can borrow it in tests.
+        let content: &'static [u8] = Box::leak(text.as_bytes().to_vec().into_boxed_slice());
+        Tlv {
+            tag,
+            content,
+            raw: content,
+        }
+    }
+
+    #[test]
+    fn proof27_der_time_rejects_impossible_calendar_dates() {
+        // days_from_civil normalises overflow: Feb 31 used to
+        // read back as a fabricated March signing time.
+        for bad in [
+            "260231120000Z", // Feb 31
+            "230229120000Z", // Feb 29, 2023 not a leap year
+            "260431120000Z", // Apr 31
+            "260101120060Z", // leap second on an ordinary day
+        ] {
+            assert_eq!(parse_der_time(&der(0x17, bad)), None, "{bad}");
+        }
+        assert_eq!(
+            parse_der_time(&der(0x18, "20240229120000Z")),
+            parse_der_time(&der(0x17, "240229120000Z"))
+        );
+        assert!(parse_der_time(&der(0x18, "20240229120000Z")).is_some());
     }
 }
