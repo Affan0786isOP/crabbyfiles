@@ -117,11 +117,22 @@ impl UsageHistory {
             .fold(0.0f64, |acc, v| (acc + v).min(1e15))
     }
 
+    /// Wall-clock time covered by the retained points: latest
+    /// minus earliest timestamp. Points stay in arrival order,
+    /// and a wall-clock step backwards can put the earliest
+    /// sample anywhere in the ring, so the ends are not enough.
+    /// Computed over the stored points (bounded by
+    /// `MAX_HISTORY_POINTS`) rather than tracked incrementally:
+    /// evicting the current minimum or maximum would need this
+    /// same scan, and `points` is public, so a cached bound
+    /// could go stale.
     pub fn span_secs(&self) -> i64 {
-        match (self.points.front(), self.points.back()) {
-            (Some(a), Some(b)) => b.at_unix.saturating_sub(a.at_unix).max(0),
-            _ => 0,
-        }
+        let mut times = self.points.iter().map(|p| p.at_unix);
+        let Some(first) = times.next() else {
+            return 0;
+        };
+        let (lo, hi) = times.fold((first, first), |(lo, hi), t| (lo.min(t), hi.max(t)));
+        hi.saturating_sub(lo)
     }
 
     /// Record one refresh. `dt_secs` is the real interval the
@@ -1131,16 +1142,38 @@ mod tests {
         // Every sample is credited once for its real interval.
         assert_eq!(h.apps["a"].samples, 4);
         assert_eq!(h.apps["a"].cpu_secs, 4.0);
-        // Span is last-minus-first arrival, clamped at zero.
-        assert_eq!(h.span_secs(), 20);
+        // Span is latest minus earliest timestamp (#783): the 90
+        // that arrived third counts, so 120 - 90, not 120 - 100.
+        assert_eq!(h.span_secs(), 30);
         // first_seen is the first arrival; last_seen follows the
         // latest arrival even when its clock went backwards.
         let mut skewed = UsageHistory::default();
         assert!(skewed.ingest(&rows, 1.0, 1.0, 1.0, 200, 1.0));
         assert!(skewed.ingest(&rows, 1.0, 1.0, 1.0, 150, 1.0));
-        assert_eq!(skewed.span_secs(), 0, "backwards span is 0, never negative");
+        // Backwards order still covers 150..200 of wall time
+        // (#783); the old front/back reading clamped this to 0.
+        assert_eq!(skewed.span_secs(), 50, "backwards span is max - min");
         let a = &skewed.apps["a"];
         assert_eq!((a.first_seen_unix, a.last_seen_unix), (200, 150));
+    }
+
+    #[test]
+    fn history_span_after_backwards_clock_is_max_minus_min() {
+        // #783: a wall-clock step backwards puts the earliest
+        // sample in the middle of the ring, so the span must be
+        // measured from the earliest to the latest timestamp,
+        // not from the first to the last arrival.
+        let mut h = UsageHistory::default();
+        let rows = [row(1, "a", 100.0, 1, None)];
+        for at in [100, 200, 50, 150] {
+            assert!(h.ingest(&rows, 1.0, 1.0, 1.0, at, 1.0));
+        }
+        // Arrival order, crediting and gap accounting unchanged.
+        let times: Vec<i64> = h.points.iter().map(|p| p.at_unix).collect();
+        assert_eq!(times, [100, 200, 50, 150]);
+        assert_eq!(h.apps["a"].cpu_secs, 4.0);
+        assert_eq!((h.gap_count, h.gap_secs), (0, 0.0));
+        assert_eq!(h.span_secs(), 200 - 50);
     }
 
     #[test]
