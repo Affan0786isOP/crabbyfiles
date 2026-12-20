@@ -20,11 +20,19 @@ pub type Fields = Vec<(String, String)>;
 const MAX_FIELD_CHARS: usize = 512;
 
 fn push(fields: &mut Fields, label: &str, value: String) {
+    // EXIF strings are attacker-controlled text shown in the
+    // UI and agent reports: strip controls and bidi overrides
+    // (as ICC profile names already are) so a camera-make tag
+    // cannot forge log lines or reorder surrounding text.
     let value: String = value
         .trim()
         .trim_matches('\0')
         .trim()
         .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
         .take(MAX_FIELD_CHARS)
         .collect();
     if !value.is_empty() && !fields.iter().any(|(l, _)| l == label) {
@@ -70,7 +78,7 @@ pub fn format_name(data: &[u8]) -> &'static str {
 }
 
 pub fn human_bytes(n: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB"];
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB", "PB"];
     let mut v = n as f64;
     let mut u = 0;
     while v >= 1024.0 && u < UNITS.len() - 1 {
@@ -86,6 +94,14 @@ pub fn human_bytes(n: u64) -> String {
 
 /// Locate the TIFF blob inside a container, if one is present.
 fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
+    // Exactly one EXIF block, in the header area: a second
+    // APP1/eXIf/EXIF (or one interleaved between progressive
+    // scans / appended after EOI, which strip removes and the
+    // audit reports) makes which block describes the photo
+    // ambiguous — first-wins hid a GPS block behind a clean
+    // first block. Ambiguity reads as no EXIF, never as the
+    // convenient half.
+    let mut found: Option<&[u8]> = None;
     if data.starts_with(&[0xFF, 0xD8]) {
         // JPEG segments until SOS/EOI.
         let mut pos = 2usize;
@@ -101,7 +117,44 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
                 marker_at += 1;
             }
             let marker = *data.get(marker_at)?;
-            if marker == 0xDA || marker == 0xD9 || marker == 0x00 {
+            if marker == 0xDA {
+                // Scan entropy data for interleaved segments:
+                // an EXIF APP1 between scans is a second (or
+                // smuggled) block, not header metadata.
+                let len_at = marker_at + 1;
+                let len = u16::from_be_bytes([*data.get(len_at)?, *data.get(len_at + 1)?]) as usize;
+                if len < 2 {
+                    return None;
+                }
+                let mut i = len_at + len;
+                loop {
+                    if i + 1 >= data.len() {
+                        return found;
+                    }
+                    if data[i] == 0xFF && !matches!(data[i + 1], 0x00 | 0xD0..=0xD7) {
+                        if data[i + 1] == 0xFF {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += if data[i] == 0xFF { 2 } else { 1 };
+                }
+                pos = i;
+                continue;
+            }
+            if marker == 0xD9 {
+                // Anything EXIF-shaped after EOI is appended
+                // data; if a header block also exists the two
+                // conflict, and alone it is not this image's
+                // metadata.
+                let tail = &data[marker_at + 1..];
+                if tail.windows(6).any(|w| w == b"Exif\0\0") {
+                    return None;
+                }
+                return found;
+            }
+            if marker == 0x00 {
                 return None;
             }
             if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
@@ -115,7 +168,10 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
             }
             let segment = data.get(len_at + 2..len_at + len)?;
             if marker == 0xE1 && segment.starts_with(b"Exif\0\0") {
-                return Some(&segment[6..]);
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(&segment[6..]);
             }
             pos = len_at + len;
         }
@@ -131,20 +187,37 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
                 *data.get(pos + 3)?,
             ]) as usize;
             let kind = data.get(pos + 4..pos + 8)?;
-            let body = data.get(pos + 8..pos + 8 + len)?;
+            let body = data.get(pos.checked_add(8)?..pos.checked_add(8)?.checked_add(len)?)?;
             if kind == b"eXIf" {
-                return Some(body);
+                if found.is_some() || pos == 8 {
+                    return None;
+                }
+                // A CRC-corrupt eXIf is not metadata to report.
+                let stored =
+                    u32::from_be_bytes(data.get(pos + 8 + len..pos + 12 + len)?.try_into().ok()?);
+                if crate::hostile::crc32(&data[pos + 4..pos + 8 + len]) != stored {
+                    return None;
+                }
+                found = Some(body);
             }
             if kind == b"IEND" {
-                return None;
+                return found;
             }
-            pos += 12 + len;
+            pos = pos.checked_add(12)?.checked_add(len)?;
         }
     }
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        // WebP chunks: type(4) len-le(4) data padded to even.
+        // WebP chunks: type(4) len-le(4) data padded to even,
+        // bounded by the RIFF size (an EXIF chunk appended
+        // past it is not part of this image).
+        let riff_len = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+        let end = if riff_len == 0 {
+            data.len()
+        } else {
+            8usize.checked_add(riff_len)?.min(data.len())
+        };
         let mut pos = 12usize;
-        loop {
+        while pos + 8 <= end {
             let kind = data.get(pos..pos + 4)?;
             let len = u32::from_le_bytes([
                 *data.get(pos + 4)?,
@@ -152,12 +225,19 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
                 *data.get(pos + 6)?,
                 *data.get(pos + 7)?,
             ]) as usize;
-            let body = data.get(pos + 8..pos + 8 + len)?;
-            if kind == b"EXIF" {
-                return Some(body);
+            let body = data.get(pos.checked_add(8)?..pos.checked_add(8)?.checked_add(len)?)?;
+            if pos + 8 + len > end {
+                return None;
             }
-            pos += 8 + len + (len % 2);
+            if kind == b"EXIF" {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(body);
+            }
+            pos = pos.checked_add(8 + len + (len % 2))?;
         }
+        return found;
     }
     if data.starts_with(b"II*\0")
         || data.starts_with(b"MM\0*")
@@ -215,17 +295,21 @@ impl<'a> Tiff<'a> {
             le,
             big: false,
         };
+        // The IFD must lie inside the blob, past the header:
+        // a forged BigTIFF IFD offset near usize::MAX made
+        // entries() overflow its address arithmetic (panic in
+        // debug, wrap in release) instead of reading as absent.
         match probe.u16(2)? {
             42 => {
                 let ifd0 = probe.u32(4)? as usize;
-                Some((probe, ifd0))
+                (8..blob.len()).contains(&ifd0).then_some((probe, ifd0))
             }
             43 => {
-                if probe.u16(4)? != 8 {
+                if probe.u16(4)? != 8 || probe.u16(6)? != 0 {
                     return None;
                 }
                 let ifd0 = usize::try_from(probe.u64(8)?).ok()?;
-                Some((
+                (16..blob.len()).contains(&ifd0).then_some((
                     Tiff {
                         data: blob,
                         le,
@@ -285,35 +369,43 @@ impl<'a> Tiff<'a> {
         if count < 1 {
             return None;
         }
+        // Read through value_bytes, not the raw field: when
+        // count*unit exceeds the inline field the field holds
+        // an *offset*, and reading it as the value reported
+        // the pointer's low bytes as ISO/orientation/etc.
+        let bytes = self.value_bytes(entry, ty, count)?;
+        let sub = Tiff {
+            data: bytes,
+            le: self.le,
+            big: false,
+        };
         // Signed types: a negative value is not a huge
         // unsigned one (ISO -1 must not report as 4294967295,
         // orientation -6 must not truncate into a valid tag).
-        let field = self.field_at(entry);
         match ty {
-            1 => self.data.get(field).map(|b| *b as u32),
-            6 => self
-                .data
-                .get(field)
+            1 => bytes.first().map(|b| *b as u32),
+            6 => bytes
+                .first()
                 .map(|b| *b as i8)
                 .filter(|v| *v >= 0)
                 .map(|v| v as u32),
-            3 => self.u16(field).map(|v| v as u32),
-            8 => self
-                .u16(field)
+            3 => sub.u16(0).map(|v| v as u32),
+            8 => sub
+                .u16(0)
                 .map(|v| v as i16)
                 .filter(|v| *v >= 0)
                 .map(|v| v as u32),
-            4 => self.u32(field),
-            9 => self
-                .u32(field)
+            4 => sub.u32(0),
+            9 => sub
+                .u32(0)
                 .map(|v| v as i32)
                 .filter(|v| *v >= 0)
                 .map(|v| v as u32),
             // BigTIFF LONG8/SLONG8 (sub-IFD pointers): only
             // values that fit u32 are usable offsets/counts.
-            16 => self.u64(field).and_then(|v| u32::try_from(v).ok()),
-            17 => self
-                .u64(field)
+            16 => sub.u64(0).and_then(|v| u32::try_from(v).ok()),
+            17 => sub
+                .u64(0)
                 .map(|v| v as i64)
                 .filter(|v| *v >= 0)
                 .and_then(|v| u32::try_from(v).ok()),
@@ -385,10 +477,15 @@ impl<'a> Tiff<'a> {
     }
     fn entries(&self, ifd: usize) -> Vec<(u16, u16, u64, usize)> {
         let mut out = Vec::new();
+        if ifd >= self.data.len() {
+            return out;
+        }
         if self.big {
             if let Some(n) = self.u64(ifd) {
                 for i in 0..(n as usize).min(512) {
-                    let e = ifd + 8 + i * 20;
+                    let Some(e) = ifd.checked_add(8 + i * 20) else {
+                        break;
+                    };
                     if let (Some(tag), Some(ty), Some(count)) =
                         (self.u16(e), self.u16(e + 2), self.u64(e + 4))
                     {
@@ -398,7 +495,9 @@ impl<'a> Tiff<'a> {
             }
         } else if let Some(n) = self.u16(ifd) {
             for i in 0..(n as usize).min(512) {
-                let e = ifd + 2 + i * 12;
+                let Some(e) = ifd.checked_add(2 + i * 12) else {
+                    break;
+                };
                 if let (Some(tag), Some(ty), Some(count)) =
                     (self.u16(e), self.u16(e + 2), self.u32(e + 4))
                 {
@@ -411,7 +510,9 @@ impl<'a> Tiff<'a> {
 }
 
 fn shutter(v: f64) -> String {
-    if v <= 0.0 {
+    // Absurd rationals (1e-300 s, 1e300 s) formatted into
+    // "1/9223372036854775807 s" are fabricated precision.
+    if !(v > 0.0) || !(1.0 / 100_000.0..=3600.0).contains(&v) {
         String::new()
     } else if v < 1.0 {
         format!("1/{} s", (1.0 / v).round() as i64)
@@ -425,6 +526,57 @@ fn trim_num(v: f64) -> String {
         format!("{}", v.round() as i64)
     } else {
         format!("{v:.1}")
+    }
+}
+
+/// A stated EXIF datetime must be a real calendar moment:
+/// "9999:99:99 99:99:99" reported as Taken/Modified is a
+/// false claim, not a tolerant read.
+fn valid_exif_datetime(s: &str) -> bool {
+    let b = s.trim().trim_matches('\0').trim().as_bytes();
+    if b.len() != 19
+        || b[4] != b':'
+        || b[7] != b':'
+        || b[10] != b' '
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return false;
+    }
+    let num = |at: usize, n: usize| -> Option<u32> {
+        let mut v = 0u32;
+        for &c in &b[at..at + n] {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            v = v * 10 + (c - b'0') as u32;
+        }
+        Some(v)
+    };
+    let (Some(year), Some(month), Some(day), Some(hh), Some(mm), Some(ss)) = (
+        num(0, 4),
+        num(5, 2),
+        num(8, 2),
+        num(11, 2),
+        num(14, 2),
+        num(17, 2),
+    ) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year >= 1 && (1..=days).contains(&day) && hh < 24 && mm < 60 && ss <= 60
+}
+
+fn push_datetime(fields: &mut Fields, label: &str, value: String) {
+    if valid_exif_datetime(&value) {
+        push(fields, label, value);
     }
 }
 
@@ -542,7 +694,7 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                 "Software",
                 t.ascii(e, ty, count).unwrap_or_default(),
             ),
-            0x0132 => push(
+            0x0132 => push_datetime(
                 &mut fields,
                 "Modified",
                 t.ascii(e, ty, count).unwrap_or_default(),
@@ -564,32 +716,48 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
             }
             0x829D => {
                 if let Some(v) = t.rational(e, ty, count) {
-                    if v > 0.0 {
+                    if (0.5..=256.0).contains(&v) {
                         push(&mut fields, "Aperture", format!("f/{}", trim_num(v)));
                     }
                 }
             }
             0x8827 => {
                 if let Some(v) = t.long(e, ty, count) {
-                    push(&mut fields, "ISO", v.to_string());
+                    if (1..=10_000_000).contains(&v) {
+                        push(&mut fields, "ISO", v.to_string());
+                    }
                 }
             }
             0x920A => {
                 if let Some(v) = t.rational(e, ty, count) {
-                    if v > 0.0 {
+                    if (1.0..=10_000.0).contains(&v) {
                         push(&mut fields, "Focal length", format!("{} mm", trim_num(v)));
                     }
                 }
             }
-            0x8769 => exif_ifd = t.long(e, ty, count).map(|v| v as usize),
-            0x8825 => gps_ifd = t.long(e, ty, count).map(|v| v as usize),
+            0x8769 => {
+                // Duplicate pointer tags: last-wins would let
+                // entry order choose the shooting data.
+                exif_ifd = if exif_ifd.is_some() {
+                    Some(usize::MAX)
+                } else {
+                    t.long(e, ty, count).map(|v| v as usize)
+                }
+            }
+            0x8825 => {
+                gps_ifd = if gps_ifd.is_some() {
+                    Some(usize::MAX)
+                } else {
+                    t.long(e, ty, count).map(|v| v as usize)
+                }
+            }
             _ => {}
         }
     }
     if let Some(ifd) = exif_ifd {
         for (tag, ty, count, e) in t.entries(ifd) {
             match tag {
-                0x9003 => push(
+                0x9003 => push_datetime(
                     &mut fields,
                     "Taken",
                     t.ascii(e, ty, count).unwrap_or_default(),
@@ -608,7 +776,9 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                 }
                 0x8827 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        push(&mut fields, "ISO", v.to_string());
+                        if (1..=10_000_000).contains(&v) {
+                            push(&mut fields, "ISO", v.to_string());
+                        }
                     }
                 }
                 0x920A => {
@@ -632,12 +802,16 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                 ),
                 0xA002 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        push(&mut fields, "EXIF width", v.to_string());
+                        if v > 0 {
+                            push(&mut fields, "EXIF width", v.to_string());
+                        }
                     }
                 }
                 0xA003 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        push(&mut fields, "EXIF height", v.to_string());
+                        if v > 0 {
+                            push(&mut fields, "EXIF height", v.to_string());
+                        }
                     }
                 }
                 0x9209 => {
@@ -719,9 +893,12 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
             }
         }
         if let Some(a) = alt {
-            // GPSAltitudeRef 1 = below sea level.
-            let a = if alt_ref == Some(1) { -a.abs() } else { a };
-            push(&mut fields, "Altitude", format!("{} m", trim_num(a)));
+            // GPSAltitudeRef: 0 above, 1 below sea level;
+            // anything else makes the sign unknowable.
+            if matches!(alt_ref, None | Some(0) | Some(1)) && a.abs() <= 100_000.0 {
+                let a = if alt_ref == Some(1) { -a.abs() } else { a };
+                push(&mut fields, "Altitude", format!("{} m", trim_num(a)));
+            }
         }
     }
     fields
@@ -880,10 +1057,16 @@ mod tests {
         let jpeg = exif_jpeg();
         let tiff = &jpeg[12..jpeg.len() - 2];
         let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
-        png.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
-        png.extend_from_slice(b"eXIf");
-        png.extend_from_slice(tiff);
-        png.extend_from_slice(&[0, 0, 0, 0]); // CRC ignored by parser
+        let mut chunk = |png: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]| {
+            png.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            png.extend_from_slice(kind);
+            png.extend_from_slice(body);
+            let crc = crate::hostile::crc32(&[kind.as_slice(), body].concat());
+            png.extend_from_slice(&crc.to_be_bytes());
+        };
+        chunk(&mut png, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+        chunk(&mut png, b"eXIf", tiff);
+        chunk(&mut png, b"IEND", &[]);
         let fields = parse_exif_fields(&png);
         assert!(fields.iter().any(|(l, v)| l == "ISO" && v == "400"));
     }
