@@ -350,7 +350,12 @@ fn esc(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
 }
-fn unesc(s: &str) -> String {
+/// Strict inverse of [`esc`]: only `\\`/`\t`/`\n`/`\r`
+/// decode. A foreign escape (`\q`, trailing backslash) is
+/// not an audit line this writer produced; preserving it
+/// would let the hash chain verify over text that was
+/// never the recorded field, so callers refuse the log.
+fn unesc(s: &str) -> Option<String> {
     let mut out = String::new();
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -360,17 +365,13 @@ fn unesc(s: &str) -> String {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('\\') => out.push('\\'),
-                Some(o) => {
-                    out.push('\\');
-                    out.push(o);
-                }
-                None => out.push('\\'),
+                _ => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
 }
 /// Strict u64: digits only, no sign, no leading zeros.
 fn parse_u64_strict(s: &str) -> Option<u64> {
@@ -453,7 +454,7 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
             if dropped != anchor_seq {
                 return Err("audit checkpoint dropped/anchor mismatch".into());
             }
-            anchor_hash = unesc(f[2]);
+            anchor_hash = unesc(f[2]).ok_or("non-canonical escape in checkpoint anchor hash")?;
             if anchor_hash.is_empty() || anchor_hash.chars().count() > 128 {
                 return Err("bad checkpoint anchor hash".into());
             }
@@ -469,14 +470,14 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
         // Oversized fields are refused, not silently truncated
         // (truncation would also break the hash chain confusingly).
         let field = |raw: &str| -> Result<String, String> {
-            let v = unesc(raw);
+            let v = unesc(raw).ok_or("non-canonical escape in audit field")?;
             if v.chars().count() > crate::AUDIT_FIELD_CAP {
                 return Err("audit field exceeds cap".into());
             }
             Ok(v)
         };
         let hash_field = |raw: &str| -> Result<String, String> {
-            let v = unesc(raw);
+            let v = unesc(raw).ok_or("non-canonical escape in audit hash field")?;
             if v.is_empty() || v.chars().count() > 128 {
                 return Err("bad audit hash field".into());
             }
@@ -1038,5 +1039,19 @@ mod tests {
         let p = Prefs::from_text(&text);
         assert_eq!(p.theme, "glass");
         assert_eq!(p.profile, Profile::All);
+    }
+
+    #[test]
+    fn proof32_audit_noncanonical_escapes_refuse() {
+        // \q / trailing backslash are not escapes esc() emits;
+        // preserving them lets a foreign audit line verify
+        // against a hash computed over rewritten text.
+        for bad in [
+            "1\t1\ta\\qctor\tact\ttgt\tok\tdet\tgenesis\th1",
+            "1\t1\tactor\\\tact\ttgt\tok\tdet\tgenesis\th1",
+            "#checkpoint\t0\t0\tgen\\qesis",
+        ] {
+            assert!(audit_from_text_checkpoint(bad).is_err(), "{bad:?}");
+        }
     }
 }

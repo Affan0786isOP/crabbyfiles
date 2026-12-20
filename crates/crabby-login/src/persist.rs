@@ -245,7 +245,7 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// format characters (bidi overrides, zero-width, word joiner
 /// and friends are name-spoofing kit, not identifier text).
 fn clean_value(raw: &str) -> Option<String> {
-    let value = unesc(raw);
+    let value = unesc(raw)?;
     let hostile = |c: char| {
         c.is_control()
             || matches!(
@@ -285,10 +285,26 @@ fn esc(s: &str) -> String {
         .replace('\t', "%09")
         .replace('\n', "%0A")
 }
-fn unesc(s: &str) -> String {
-    s.replace("%0A", "\n")
-        .replace("%09", "\t")
-        .replace("%25", "%")
+/// Strict inverse of [`esc`]: only `%25`/`%09`/`%0A` decode.
+/// `%2F`, lowercase `%0a`, `%zz`, or a stray `%` is not a
+/// value this writer produced; preserving/decoding it would
+/// remember a user/session identity nobody signed in with.
+fn unesc(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match (chars.next(), chars.next()) {
+                (Some('2'), Some('5')) => out.push('%'),
+                (Some('0'), Some('9')) => out.push('\t'),
+                (Some('0'), Some('A')) => out.push('\n'),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
 }
 fn flag(b: bool) -> &'static str {
     if b {
@@ -680,5 +696,16 @@ mod hostile_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
         assert_eq!(GreeterPrefs::load_from(&path), GreeterPrefs::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof32_noncanonical_percent_escapes_rejected() {
+        for raw in ["bad%2Fname", "bad%0aname", "bad%zzname", "trail%", "bad%2"] {
+            let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{raw}\n"));
+            assert_eq!(prefs.last_user, None, "{raw}");
+        }
+        // Canonical %25 still decodes.
+        let prefs = GreeterPrefs::deserialize("crabby-greeter\t1\nuser\t100%25sure\n");
+        assert_eq!(prefs.last_user.as_deref(), Some("100%sure"));
     }
 }

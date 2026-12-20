@@ -861,7 +861,11 @@ fn validate_privacy_text(state: &PersistedState, text: &str) -> Result<(), Strin
 /// removed by the refused writer; the error names the file
 /// so an operator can clear a proven-stale lock by hand.
 /// The holder removes its own lock on drop, success or not.
-struct SaveLock(PathBuf);
+struct SaveLock {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+}
 
 impl SaveLock {
     fn acquire(dir: &Path) -> Result<Self, String> {
@@ -877,7 +881,16 @@ impl SaveLock {
         match opts.open(&path) {
             Ok(mut file) => {
                 let _ = writeln!(file, "pid {}", std::process::id());
-                Ok(Self(path))
+                #[cfg(unix)]
+                let identity = {
+                    use std::os::unix::fs::MetadataExt;
+                    file.metadata().ok().map(|m| (m.dev(), m.ino()))
+                };
+                Ok(Self {
+                    path,
+                    #[cfg(unix)]
+                    identity,
+                })
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
                 "security state save lock {} already exists (another writer, or a stale lock from a crashed save); refusing to overwrite state until it is cleared",
@@ -893,7 +906,22 @@ impl SaveLock {
 
 impl Drop for SaveLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        // Remove only the lock we created: if an operator
+        // cleared it and another writer acquired its own at
+        // the same path, deleting by path would strip that
+        // writer's exclusion mid-save.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ours = match (self.identity, std::fs::metadata(&self.path)) {
+                (Some((dev, ino)), Ok(m)) => m.dev() == dev && m.ino() == ino,
+                _ => false,
+            };
+            if !ours {
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -1575,6 +1603,26 @@ mod hostile_tests {
         state.save(&dir).unwrap();
         assert!(!dir.join(".save.lock").exists(), "own lock removed");
         assert_eq!(PersistedState::load(&dir).unwrap().audit.entries().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof32_save_lock_drop_never_removes_replaced_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-security-proof32-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = SaveLock::acquire(&dir).unwrap();
+        // Operator clears our lock and another writer acquires
+        // its own at the same path: our drop must not delete
+        // the other writer's lock.
+        std::fs::remove_file(dir.join(".save.lock")).unwrap();
+        std::fs::write(dir.join(".save.lock"), "pid other\n").unwrap();
+        drop(lock);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".save.lock")).unwrap(),
+            "pid other\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

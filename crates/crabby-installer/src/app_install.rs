@@ -1354,7 +1354,12 @@ fn esc(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn unesc(s: &str) -> String {
+/// Strict inverse of [`esc`]: only the escapes `esc` emits
+/// (`\\`, `\t`, `\n`) decode. Anything else (`\q`, `\r`,
+/// trailing backslash) is a journal/manifest this engine did
+/// not write; rewriting it would make rollback/uninstall act
+/// on a path the record never named, so callers refuse whole.
+fn unesc(s: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -1362,14 +1367,14 @@ fn unesc(s: &str) -> String {
             match chars.next() {
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+                Some('\\') => out.push('\\'),
+                _ => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -1871,7 +1876,9 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
             ["mkdir", p] => {
-                let p = PathBuf::from(unesc(p));
+                let p = PathBuf::from(
+                    unesc(p).ok_or_else(|| refuse("non-canonical escape in mkdir path"))?,
+                );
                 if !contained_in(dest, &p) {
                     return Err(refuse("mkdir outside install root"));
                 }
@@ -1881,7 +1888,9 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
                 entries.push(JournalEntry::CreatedDir(p));
             }
             ["file", rel, backup] => {
-                let rel = PathBuf::from(unesc(rel));
+                let rel = PathBuf::from(
+                    unesc(rel).ok_or_else(|| refuse("non-canonical escape in file path"))?,
+                );
                 if !valid_rel(&rel) {
                     return Err(refuse("unsafe file path"));
                 }
@@ -1891,7 +1900,10 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
                 let backup = if *backup == "-" {
                     None
                 } else {
-                    let b = PathBuf::from(unesc(backup));
+                    let b = PathBuf::from(
+                        unesc(backup)
+                            .ok_or_else(|| refuse("non-canonical escape in backup path"))?,
+                    );
                     if !valid_backup(&b) {
                         return Err(refuse("backup outside bookkeeping backup dir"));
                     }
@@ -1903,8 +1915,12 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
                 entries.push(JournalEntry::InstalledFile { rel, backup });
             }
             ["swept", rel, backup] => {
-                let rel = PathBuf::from(unesc(rel));
-                let backup = PathBuf::from(unesc(backup));
+                let rel = PathBuf::from(
+                    unesc(rel).ok_or_else(|| refuse("non-canonical escape in file path"))?,
+                );
+                let backup = PathBuf::from(
+                    unesc(backup).ok_or_else(|| refuse("non-canonical escape in backup path"))?,
+                );
                 if !valid_rel(&rel) {
                     return Err(refuse("unsafe swept path"));
                 }
@@ -2153,31 +2169,35 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
                 if !seen_scalars.insert("app") {
                     return Err(corrupt("duplicate app line"));
                 }
-                m.app_name = unesc(v)
+                m.app_name = unesc(v).ok_or_else(|| corrupt("non-canonical escape in app name"))?
             }
             ["version", v] => {
                 if !seen_scalars.insert("version") {
                     return Err(corrupt("duplicate version line"));
                 }
-                m.version = unesc(v)
+                m.version = unesc(v).ok_or_else(|| corrupt("non-canonical escape in version"))?
             }
             ["app-id", v] => {
                 if !seen_scalars.insert("app-id") {
                     return Err(corrupt("duplicate app-id line"));
                 }
-                m.app_id = unesc(v)
+                m.app_id = unesc(v).ok_or_else(|| corrupt("non-canonical escape in app-id"))?
             }
             ["components", v] => {
                 if !seen_scalars.insert("components") {
                     return Err(corrupt("duplicate components line"));
                 }
-                m.components = split_list(&unesc(v));
+                m.components = split_list(
+                    &unesc(v).ok_or_else(|| corrupt("non-canonical escape in components"))?,
+                );
                 if has_duplicate(&m.components) {
                     return Err(corrupt("duplicate component"));
                 }
             }
             ["file", rel, hash, size] => {
-                let rel = PathBuf::from(unesc(rel));
+                let rel = PathBuf::from(
+                    unesc(rel).ok_or_else(|| corrupt("non-canonical escape in file path"))?,
+                );
                 if !safe_rel_path(&rel)
                     || rel
                         .components()
@@ -2213,12 +2233,16 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
                     size,
                 });
             }
-            ["planned", v] => m.planned_reversals.push(unesc(v)),
+            ["planned", v] => m
+                .planned_reversals
+                .push(unesc(v).ok_or_else(|| corrupt("non-canonical escape in planned reversal"))?),
             ["shortcut-dir", v] => {
                 if m.shortcut_dir.is_some() {
                     return Err(corrupt("duplicate shortcut-dir"));
                 }
-                let dir = PathBuf::from(unesc(v));
+                let dir = PathBuf::from(
+                    unesc(v).ok_or_else(|| corrupt("non-canonical escape in shortcut-dir"))?,
+                );
                 if !dir.is_absolute()
                     || dir
                         .components()
@@ -2229,7 +2253,9 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
                 m.shortcut_dir = Some(dir);
             }
             ["shortcut-file", v] => {
-                let f = PathBuf::from(unesc(v));
+                let f = PathBuf::from(
+                    unesc(v).ok_or_else(|| corrupt("non-canonical escape in shortcut-file"))?,
+                );
                 let name_ok = f.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
                     n.strip_suffix(".desktop").is_some_and(|stem| {
                         !stem.is_empty() && !stem.chars().any(|c| c.is_control())
@@ -3143,6 +3169,31 @@ mod tests {
                 .replace('\\', "\\\\")
         ))
         .is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proof32_noncanonical_escapes_refuse_journal_and_manifest() {
+        let base = temp_dir("proof32esc");
+        let dst = base.join("app");
+        let meta = dst.join(META_DIR);
+        fs::create_dir_all(&meta).unwrap();
+        // \q was silently rewritten to q: rollback/uninstall
+        // would act on a path the journal never named.
+        for journal in [
+            "# crabby install journal v1\nfile\tbad\\qname.txt\t-\n",
+            "# crabby install journal v1\nfile\ttrail\\\t-\n",
+            "# crabby install journal v1\nmkdir\tbad\\rdir\n",
+        ] {
+            fs::write(meta.join(JOURNAL_FILE), journal).unwrap();
+            assert!(read_journal(&dst).is_err(), "{journal:?}");
+        }
+        let hash = "a".repeat(64);
+        let manifest = format!(
+            "# crabby uninstall manifest v1\napp\tCrabby\\qFiles\nversion\t1\napp-id\t{APP_ID}\ncomponents\tcore\nfile\tcrabbyfiles\t{hash}\t7\n"
+        );
+        fs::write(meta.join(MANIFEST_FILE), manifest).unwrap();
+        assert!(read_uninstall_manifest(&dst).is_err());
         let _ = fs::remove_dir_all(&base);
     }
 }

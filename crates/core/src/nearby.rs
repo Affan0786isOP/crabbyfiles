@@ -350,14 +350,47 @@ pub struct TrustStore {
 }
 
 fn escape_field(s: &str) -> String {
+    // Char-wise: byte-wise `b as char` corrupted every
+    // non-ASCII name (é -> Ã©) on save.
     let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'%' | b'\t' | b'\n' | b'\r' => out.push_str(&format!("%{b:02X}")),
-            _ => out.push(b as char),
+    for c in s.chars() {
+        match c {
+            '%' | '\t' | '\n' | '\r' => out.push_str(&format!("%{:02X}", c as u32)),
+            _ => out.push(c),
         }
     }
     out
+}
+/// Strict inverse of [`escape_field`] for the trust store:
+/// only the canonical codes it emits (`%25`/`%09`/`%0A`/`%0D`)
+/// decode. `%2F`, lowercase `%0a`, or a stray `%` is a line
+/// this writer did not produce; decoding it would rewrite a
+/// trusted device's name/platform identity.
+fn unescape_field_strict(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match (chars.next(), chars.next()) {
+                (Some('2'), Some('5')) => out.push('%'),
+                (Some('0'), Some('9')) => out.push('\t'),
+                (Some('0'), Some('A')) => out.push('\n'),
+                (Some('0'), Some('D')) => out.push('\r'),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+/// Canonical u64 as written: digits, no sign/leading zeros.
+fn parse_u64_canonical(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 fn unescape_field(s: &str) -> String {
     let bytes = s.as_bytes();
@@ -398,7 +431,12 @@ impl TrustStore {
         let Ok(text) = fs::read_to_string(path) else {
             return Ok(store);
         };
-        for line in text.lines().skip(1) {
+        let mut lines = text.lines();
+        // A foreign/absent header mints no trusted devices.
+        if lines.next() != Some("crabby-trusted-devices v1") {
+            return Ok(store);
+        }
+        for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
             if fields.len() != 6 {
                 continue;
@@ -406,13 +444,36 @@ impl TrustStore {
             let Some(public_key) = parse_hex32(fields[0]) else {
                 continue;
             };
+            // Exactly as written: 0/1 auto-accept, canonical
+            // timestamps, canonical escapes, one row per key
+            // (a duplicate would shadow in assess()).
+            let auto_accept = match fields[1] {
+                "0" => false,
+                "1" => true,
+                _ => continue,
+            };
+            let (Some(first_seen_unix), Some(last_seen_unix)) = (
+                parse_u64_canonical(fields[2]),
+                parse_u64_canonical(fields[3]),
+            ) else {
+                continue;
+            };
+            let (Some(name), Some(platform)) = (
+                unescape_field_strict(fields[4]),
+                unescape_field_strict(fields[5]),
+            ) else {
+                continue;
+            };
+            if store.devices.iter().any(|d| d.public_key == public_key) {
+                continue;
+            }
             store.devices.push(TrustedDevice {
                 public_key,
-                auto_accept: fields[1] == "1",
-                first_seen_unix: fields[2].parse().unwrap_or(0),
-                last_seen_unix: fields[3].parse().unwrap_or(0),
-                name: unescape_field(fields[4]),
-                platform: unescape_field(fields[5]),
+                auto_accept,
+                first_seen_unix,
+                last_seen_unix,
+                name,
+                platform,
             });
         }
         Ok(store)
@@ -3518,5 +3579,44 @@ mod tests {
         assert!(!dst.join("big.bin").exists(), "partial output left behind");
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn proof32_trust_store_canonical_escapes_and_utf8() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-nearby-proof32-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trusted.tsv");
+        let key = "ab".repeat(32);
+        // Non-canonical escapes (%2F, lowercase), bad header,
+        // non-0/1 auto-accept, non-canonical timestamps and
+        // duplicate keys must not mint trusted devices.
+        for text in [
+            format!("crabby-trusted-devices v1\n{key}\t1\t1\t2\tbad%2Fname\tlinux\n"),
+            format!("crabby-trusted-devices v1\n{key}\t1\t1\t2\tbad%0aname\tlinux\n"),
+            format!("foreign header\n{key}\t1\t1\t2\tname\tlinux\n"),
+            format!("crabby-trusted-devices v1\n{key}\tyes\t1\t2\tname\tlinux\n"),
+            format!("crabby-trusted-devices v1\n{key}\t1\t+1\t2\tname\tlinux\n"),
+        ] {
+            fs::write(&path, &text).unwrap();
+            assert!(
+                TrustStore::load(&path).unwrap().devices().is_empty(),
+                "{text:?}"
+            );
+        }
+        fs::write(&path, format!("crabby-trusted-devices v1\n{key}\t1\t1\t2\tfirst\tlinux\n{key}\t0\t1\t2\tsecond\tlinux\n")).unwrap();
+        let store = TrustStore::load(&path).unwrap();
+        assert_eq!(store.devices().len(), 1);
+        assert_eq!(store.devices()[0].name, "first");
+        // Non-ASCII names survive save/load byte-exact.
+        let mut store = TrustStore::load(&path).unwrap();
+        store.devices[0].name = "café-☕".into();
+        store.save().unwrap();
+        assert_eq!(
+            TrustStore::load(&path).unwrap().devices()[0].name,
+            "café-☕"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
