@@ -343,18 +343,43 @@ fn json_escape(s: &str) -> String {
             c if (c as u32) < 0x20
                 || matches!(
                     c,
-                    '\u{007f}'
-                        | '\u{00ad}'
+                    '\u{007f}' | '\u{00ad}'
+                        | '\u{034f}'
                         | '\u{061c}'
-                        | '\u{180e}'
+                        | '\u{115f}'
+                        | '\u{1160}'
+                        | '\u{17b4}'
+                        | '\u{17b5}'
+                        | '\u{180b}'..='\u{180f}'
                         | '\u{200b}'..='\u{200f}'
                         | '\u{2028}'..='\u{202e}'
                         | '\u{2060}'..='\u{206f}'
+                        | '\u{2800}'
+                        | '\u{3164}'
                         | '\u{fe00}'..='\u{fe0f}'
                         | '\u{feff}'
+                        | '\u{ffa0}'
+                        | '\u{fff9}'..='\u{fffc}'
+                        | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{1d173}'..='\u{1d17a}'
+                        | '\u{e0000}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}'
                 ) =>
             {
-                out.push_str(&format!("\\u{:04x}", c as u32))
+                // Astral format chars need a surrogate pair:
+                // a bare \u1bca0 would parse back as U+1BCA
+                // plus '0', corrupting the stored field.
+                let u = c as u32;
+                if u > 0xffff {
+                    let v = u - 0x10000;
+                    out.push_str(&format!(
+                        "\\u{:04x}\\u{:04x}",
+                        0xd800 + (v >> 10),
+                        0xdc00 + (v & 0x3ff)
+                    ));
+                } else {
+                    out.push_str(&format!("\\u{u:04x}"));
+                }
             }
             c => out.push(c),
         }
@@ -597,13 +622,26 @@ fn valid_identity(value: &str) -> bool {
                 || matches!(
                     c,
                     '\u{00ad}'
+                        | '\u{034f}'
                         | '\u{061c}'
-                        | '\u{180e}'
+                        | '\u{115f}'
+                        | '\u{1160}'
+                        | '\u{17b4}'
+                        | '\u{17b5}'
+                        | '\u{180b}'..='\u{180f}'
                         | '\u{200b}'..='\u{200f}'
                         | '\u{2028}'..='\u{202e}'
                         | '\u{2060}'..='\u{206f}'
+                        | '\u{2800}'
+                        | '\u{3164}'
                         | '\u{fe00}'..='\u{fe0f}'
                         | '\u{feff}'
+                        | '\u{ffa0}'
+                        | '\u{fff9}'..='\u{fffc}'
+                        | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{1d173}'..='\u{1d17a}'
+                        | '\u{e0000}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}'
                 )
         })
 }
@@ -2855,5 +2893,40 @@ mod tests {
         assert_eq!(log.head().seq, 0);
         assert_eq!(log.append(record("files.list", "ok")).unwrap().seq, 1);
         log.verify().unwrap();
+    }
+    #[test]
+    fn proof99_canonical_extended_format_set_identity_and_escape() {
+        // Canonical extended set members the narrow list missed:
+        // each must refuse an identity and be escaped (not raw)
+        // in the stored line, astral ones as surrogate pairs so
+        // the strict parser round-trips the exact detail.
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0001}',
+            '\u{e0041}',
+            '\u{e0100}',
+        ] {
+            assert!(!valid_identity(&format!("agent{c}x")), "U+{:04X}", c as u32);
+            let detail = format!("a{c}b");
+            let line = format!("{{\"detail\":\"{}\"}}", json_escape(&detail));
+            assert!(!line.contains(c), "U+{:04X} raw in {line}", c as u32);
+            let fields = parse_flat_object(&line).expect("escaped line parses");
+            match &fields[0].1 {
+                JsonValue::Str(s) => assert_eq!(s, &detail, "U+{:04X}", c as u32),
+                JsonValue::Int(_) => panic!("detail parsed as int"),
+            }
+        }
     }
 }
