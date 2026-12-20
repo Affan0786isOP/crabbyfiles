@@ -150,22 +150,42 @@ impl<const N: usize> Scheduler<N> {
         if priority >= PRIORITY_LEVELS {
             return Err(SchedError::InvalidPriority);
         }
-        // Reuse empty or exited slots: exited tasks must not
-        // permanently exhaust the table.
-        for (i, slot) in self.tasks.iter_mut().enumerate() {
-            if slot.is_none() || slot.as_ref().is_some_and(|t| t.state == TaskState::Exited) {
-                *slot = Some(Task {
-                    name,
-                    state: TaskState::Ready,
-                    base_priority: priority,
-                    effective_priority: priority,
-                    slice_remaining: Task::quantum(priority),
-                    ..Task::EMPTY
-                });
-                return Ok(i);
-            }
+        // Prefer a never-used slot; reuse an exited slot only
+        // when none is fresh. TaskIds are bare slot indices,
+        // so immediate reuse makes a stale id held by the
+        // shell name the new task (wake/kill ABA) while fresh
+        // slots sit empty. Exited slots are still recycled
+        // eventually: they must not permanently exhaust the
+        // table.
+        let chosen = self
+            .tasks
+            .iter()
+            .position(|slot| slot.is_none())
+            .or_else(|| {
+                self.tasks
+                    .iter()
+                    .position(|slot| slot.as_ref().is_some_and(|t| t.state == TaskState::Exited))
+            });
+        let Some(i) = chosen else {
+            return Err(SchedError::TableFull);
+        };
+        if self.last_picked == Some(i) {
+            // Round-robin must not skip the new task because
+            // its slot was the last one picked in a prior life.
+            self.last_picked = None;
         }
-        Err(SchedError::TableFull)
+        if self.current == Some(i) {
+            self.current = None;
+        }
+        self.tasks[i] = Some(Task {
+            name,
+            state: TaskState::Ready,
+            base_priority: priority,
+            effective_priority: priority,
+            slice_remaining: Task::quantum(priority),
+            ..Task::EMPTY
+        });
+        Ok(i)
     }
 
     /// Bootstrap: declare `id` the currently running task (the
@@ -809,5 +829,31 @@ mod proof3_tests {
         assert_eq!(t.state, TaskState::Ready);
         assert!(!t.sleep_forever, "stale sleep_forever after wake");
         assert_eq!(t.sleep_until_tick, 0);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_spawn_prefers_fresh_slot_over_exited_reuse() {
+        // TaskIds are bare slot indices: immediately reusing an
+        // exited task's slot makes a stale id held by the shell
+        // name the new task (wake/kill ABA) even while fresh
+        // slots sit empty, and last_picked then points at the
+        // new task so round-robin skips it first.
+        let mut s = Scheduler::<8>::new();
+        let a = s.spawn("a", 2).unwrap();
+        assert_eq!(s.pick_next(), Some(a));
+        assert_eq!(s.exit_current().unwrap(), None);
+        let c = s.spawn("c", 2).unwrap();
+        let d = s.spawn("d", 2).unwrap();
+        assert_ne!(
+            c, a,
+            "fresh slots exist; exited slot must not be reused yet"
+        );
+        assert_eq!(s.pick_next(), Some(c));
+        assert_eq!(s.yield_current(), Some(d));
     }
 }

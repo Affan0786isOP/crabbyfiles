@@ -1193,7 +1193,7 @@ impl PersonalityKernel {
             return Err(KernelError::InvalidArgument);
         }
         if self.is_registered(binding) {
-            let id = self
+            let obj = self
                 .objects
                 .iter()
                 .flatten()
@@ -1202,9 +1202,15 @@ impl PersonalityKernel {
                         && o.owner_pid == binding.pid
                         && o.owner == binding.personality
                 })
-                .map(|o| o.id)
                 .ok_or(KernelError::NotFound)?;
-            return Ok(KernelObjectId(id));
+            // An exited binding is dead: reporting success
+            // would leave the caller with a binding every
+            // dispatch refuses as UnknownProcess. Pids are
+            // never recycled here; register a fresh binding.
+            if obj.exit_code.is_some() {
+                return Err(KernelError::AlreadyExists);
+            }
+            return Ok(KernelObjectId(obj.id));
         }
         // Preflight both tables: claiming the process slot and
         // then failing to allocate its object would leave a
@@ -1350,9 +1356,11 @@ impl PersonalityKernel {
     }
 
     fn has_grant_slot(&self) -> bool {
-        self.grants
-            .iter()
-            .any(|g| g.is_none() || (!g.unwrap().live && g.unwrap().generation < u32::MAX))
+        self.grants.iter().any(|g| {
+            g.is_none()
+                || ((!g.unwrap().live || self.object(g.unwrap().object).is_none())
+                    && g.unwrap().generation < u32::MAX)
+        })
     }
     fn has_handle_slot(&self) -> bool {
         self.handles.iter().any(|h| h.is_none())
@@ -1424,7 +1432,17 @@ impl PersonalityKernel {
                 // A slot whose generation would wrap is retired,
                 // not reused: wrapping to 1 could resurrect the
                 // slot's first token if fields happen to match.
-                Some(grant) if !grant.live && grant.generation < u32::MAX && chosen.is_none() => {
+                // A grant whose object is gone (undo-removed
+                // file, reaped process) is dead authority:
+                // reclaim its slot the same way, or create/
+                // remove cycles leak the table. Object ids are
+                // never reused, so it can never name a live
+                // object again.
+                Some(grant)
+                    if (!grant.live || self.object(grant.object).is_none())
+                        && grant.generation < u32::MAX
+                        && chosen.is_none() =>
+                {
                     chosen = Some(i)
                 }
                 _ => {}
@@ -1501,6 +1519,12 @@ impl PersonalityKernel {
         if obj.kind != ObjectKind::Process {
             return Err(KernelError::WrongKind);
         }
+        // The first exit code is the one a waiter collects;
+        // a second mark must not rewrite history (e.g. a
+        // fault exit later papered over with success).
+        if obj.exit_code.is_some() {
+            return Err(KernelError::AlreadyExists);
+        }
         obj.exit_code = Some(code);
         Ok(())
     }
@@ -1567,20 +1591,18 @@ impl PersonalityKernel {
         rights: Rights,
         sink: &mut dyn AuditSink,
     ) -> Result<CapabilityToken, KernelError> {
+        // Audit attribution comes from the validated grant,
+        // never from the presented token: a forged token
+        // could otherwise attribute its denied attempt to
+        // any object id it chose.
+        let audit_object = self.validate(binding, token).ok().map(|g| g.object);
         let result = self.attenuate_inner(binding, token, rights);
         let outcome = if result.is_ok() {
             AuditOutcome::Allowed
         } else {
             AuditOutcome::Denied
         };
-        self.audit(
-            sink,
-            binding,
-            "attenuate",
-            Some(token.object),
-            outcome,
-            false,
-        );
+        self.audit(sink, binding, "attenuate", audit_object, outcome, false);
         result
     }
 
@@ -1594,6 +1616,12 @@ impl PersonalityKernel {
             return Err(KernelError::UnknownProcess);
         }
         let grant = self.validate(binding, token)?;
+        // An orphaned grant (object undo-removed/reaped) is
+        // dead authority: attenuation must not mint fresh
+        // tokens naming a nonexistent object.
+        if self.object(grant.object).is_none() {
+            return Err(KernelError::NotFound);
+        }
         if !rights.is_known() || rights == Rights::NONE || !rights.is_subset_of(grant.rights) {
             return Err(KernelError::AccessDenied);
         }
@@ -1644,6 +1672,7 @@ impl PersonalityKernel {
         rights: Rights,
         sink: &mut dyn AuditSink,
     ) -> Result<CapabilityToken, KernelError> {
+        let audit_object = self.validate(binding, token).ok().map(|g| g.object);
         let result = (|| {
             if !self.is_live_binding(binding) || !self.is_live_binding(recipient) {
                 return Err(KernelError::UnknownProcess);
@@ -1663,14 +1692,7 @@ impl PersonalityKernel {
         } else {
             AuditOutcome::Denied
         };
-        self.audit(
-            sink,
-            binding,
-            "delegate",
-            Some(token.object),
-            outcome,
-            false,
-        );
+        self.audit(sink, binding, "delegate", audit_object, outcome, false);
         result
     }
 
@@ -2154,7 +2176,25 @@ impl PersonalityKernel {
                 };
                 self.audit_object = Some(object_id);
                 let rights = access.rights().union(Rights::QUERY);
-                let capability = self.install_grant(binding, object_id, rights)?;
+                // Dedupe: the capability survives Close by
+                // design, so minting a fresh identical grant
+                // per Open leaked one slot per open/close
+                // cycle. An identical live grant returns its
+                // existing token instead.
+                let capability = match self.grants.iter().enumerate().find(|(_, g)| {
+                    g.is_some_and(|g| {
+                        g.live
+                            && g.object == object_id
+                            && g.rights == rights
+                            && g.pid == binding.pid
+                            && g.personality == binding.personality
+                    })
+                }) {
+                    Some((i, Some(g))) => {
+                        self.token_for(i as u16, g.generation, object_id, rights, binding)
+                    }
+                    _ => self.install_grant(binding, object_id, rights)?,
+                };
                 let handle = self.install_handle(binding, object_id)?;
                 let mut out = DispatchOutcome::value(handle.raw as i64);
                 out.capability = Some(capability);
@@ -2232,6 +2272,10 @@ impl PersonalityKernel {
                 }) {
                     *slot = None;
                 }
+                // The capability itself survives close (it is
+                // authority over the object, not the handle);
+                // Open dedupes identical grants so repeated
+                // open/close cycles cannot leak slots.
                 Ok(DispatchOutcome::value(0))
             }
             CommonRequest::Spawn { image } => {
@@ -2342,7 +2386,23 @@ impl PersonalityKernel {
                         // Wait reaps: binding, process object,
                         // and the child's handles/grants are
                         // freed, so spawn/exit/wait cycles do
-                        // not exhaust the fixed tables.
+                        // not exhaust the fixed tables. The
+                        // parent's wait handle and presented
+                        // WAIT grant are released too — leaving
+                        // them live leaked both tables per cycle
+                        // despite the reap. Reaping is a
+                        // mutation and audits as one.
+                        self.audit_mutating = true;
+                        if let Some(slot) = self.handles.iter_mut().find(|h| {
+                            matches!(h, Some(e) if e.pid == binding.pid
+                                && e.personality == binding.personality
+                                && e.raw == handle.raw)
+                        }) {
+                            *slot = None;
+                        }
+                        if let Some(t) = token {
+                            self.revoke(t);
+                        }
                         for p in self.processes.iter_mut() {
                             if *p == Some(child) {
                                 *p = None;
@@ -4020,5 +4080,185 @@ mod proof11_tests {
         assert_ne!(composed.seq, second.undo.unwrap().seq);
         assert!(kernel.undo(LINUX, composed, &mut sink).is_ok());
         assert!(kernel.object(file_cap.object().0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    const LINUX: ProcessBinding = ProcessBinding::new(10, Personality::Linux);
+    const DIR_RIGHTS: Rights =
+        Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::CREATE.0 | Rights::SPAWN.0);
+
+    fn setup() -> (PersonalityKernel, CapabilityToken) {
+        let mut kernel = PersonalityKernel::new(0x5EED);
+        kernel.register_process(LINUX).unwrap();
+        let root = kernel
+            .register_object(ObjectKind::Directory, None, Personality::Native, true)
+            .unwrap();
+        let cap = kernel.mint_capability(LINUX, root, DIR_RIGHTS).unwrap();
+        (kernel, cap)
+    }
+
+    fn open_notes(kernel: &mut PersonalityKernel, cap: CapabilityToken) -> DispatchOutcome {
+        kernel
+            .dispatch(
+                LINUX,
+                Some(cap),
+                CommonRequest::Open {
+                    name: normalize_posix_path(b"notes.txt").unwrap(),
+                    access: AccessMode::ReadWrite,
+                    create: true,
+                    create_exclusive: false,
+                    truncate: false,
+                },
+                &mut NullAuditSink,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn proof12_open_close_cycles_do_not_leak_grants() {
+        // The capability survives Close by design, but Open
+        // minted a fresh identical grant every time and
+        // userland has no revoke door: after MAX_GRANTS
+        // open/close cycles the table was full of duplicate
+        // authority and Open failed TableFull. Create/remove
+        // cycles leaked the same way through grants orphaned
+        // by the removed object.
+        let (mut kernel, cap) = setup();
+        for _ in 0..(MAX_GRANTS * 3) {
+            let opened = open_notes(&mut kernel, cap);
+            kernel
+                .dispatch(
+                    LINUX,
+                    opened.capability,
+                    CommonRequest::Close {
+                        handle: opened.handle.unwrap(),
+                    },
+                    &mut NullAuditSink,
+                )
+                .unwrap();
+        }
+        for _ in 0..(MAX_GRANTS * 3) {
+            let opened = kernel
+                .dispatch(
+                    LINUX,
+                    Some(cap),
+                    CommonRequest::Open {
+                        name: normalize_posix_path(b"temp.txt").unwrap(),
+                        access: AccessMode::ReadWrite,
+                        create: true,
+                        create_exclusive: true,
+                        truncate: false,
+                    },
+                    &mut NullAuditSink,
+                )
+                .unwrap();
+            kernel
+                .dispatch(
+                    LINUX,
+                    opened.capability,
+                    CommonRequest::Close {
+                        handle: opened.handle.unwrap(),
+                    },
+                    &mut NullAuditSink,
+                )
+                .unwrap();
+            kernel
+                .undo(LINUX, opened.undo.unwrap(), &mut NullAuditSink)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn proof12_spawn_wait_cycles_do_not_leak_parent_handle_or_grant() {
+        // Wait reaped the child but left the parent's wait
+        // handle and WAIT grant live: spawn/wait cycles
+        // exhausted the fixed tables despite the reap.
+        let (mut kernel, cap) = setup();
+        open_notes(&mut kernel, cap);
+        for _ in 0..(MAX_HANDLES * 2) {
+            let spawned = kernel
+                .dispatch(
+                    LINUX,
+                    Some(cap),
+                    CommonRequest::Spawn {
+                        image: normalize_posix_path(b"notes.txt").unwrap(),
+                    },
+                    &mut NullAuditSink,
+                )
+                .unwrap();
+            let child = ProcessBinding::new(spawned.value as u32, Personality::Linux);
+            kernel
+                .dispatch(
+                    child,
+                    None,
+                    CommonRequest::Exit { code: 7 },
+                    &mut NullAuditSink,
+                )
+                .unwrap();
+            let waited = kernel
+                .dispatch(
+                    LINUX,
+                    spawned.capability,
+                    CommonRequest::Wait {
+                        handle: spawned.handle.unwrap(),
+                    },
+                    &mut NullAuditSink,
+                )
+                .unwrap();
+            assert_eq!(waited.value, 7);
+            assert!(kernel.last_audit().unwrap().mutating);
+        }
+    }
+
+    #[test]
+    fn proof12_forged_token_audit_names_no_object() {
+        // Attenuate/delegate audited token.object verbatim: a
+        // forged token could attribute a denied attempt to any
+        // object id it chose.
+        let (mut kernel, cap) = setup();
+        let forged = CapabilityToken::from_raw_parts(
+            0,
+            1,
+            0xDEAD,
+            Rights::READ.0,
+            LINUX.pid,
+            Personality::Linux,
+            0,
+        );
+        assert!(kernel.attenuate(LINUX, forged, Rights::READ).is_err());
+        assert_eq!(kernel.last_audit().unwrap().object, None);
+        let other = ProcessBinding::new(11, Personality::Linux);
+        kernel.register_process(other).unwrap();
+        assert!(kernel
+            .delegate(LINUX, forged, other, Rights::READ, &mut NullAuditSink)
+            .is_err());
+        assert_eq!(kernel.last_audit().unwrap().object, None);
+        // A genuine token still attributes to its real object.
+        assert!(kernel.attenuate(LINUX, cap, Rights::READ).is_ok());
+        assert_eq!(kernel.last_audit().unwrap().object, Some(cap.object()));
+    }
+
+    #[test]
+    fn proof12_exit_code_is_immutable_and_dead_binding_not_reregistered() {
+        let (mut kernel, _cap) = setup();
+        let proc = kernel
+            .objects
+            .iter()
+            .flatten()
+            .find(|o| o.kind == ObjectKind::Process && o.owner_pid == LINUX.pid)
+            .map(|o| KernelObjectId(o.id))
+            .unwrap();
+        kernel.mark_process_exited(proc, 3).unwrap();
+        // A second mark must not rewrite the code a waiter
+        // will collect.
+        assert!(kernel.mark_process_exited(proc, 0).is_err());
+        assert_eq!(kernel.object(proc.0).unwrap().exit_code, Some(3));
+        // Re-registering the exited binding reported success
+        // while every dispatch for it stayed UnknownProcess.
+        assert!(kernel.register_process(LINUX).is_err());
     }
 }

@@ -496,15 +496,23 @@ pub fn password_strength(pw: &str) -> u8 {
     if pw.is_empty() {
         return 0;
     }
-    const COMMON: [&str; 6] = [
-        "password",
-        "12345678",
-        "qwerty123",
-        "letmein1",
-        "crabby123",
-        "changeme",
+    // Common-derived, not just common-exact: "Password1!" and
+    // "password1234" are the first guesses in any dictionary
+    // run, however many character classes they tick. A repeated
+    // unit ("aaaaaaaaaaaa", "abcabcabcabc") likewise earns no
+    // length credit. Both cap at 1, below the autologin gate.
+    let lower = pw.to_ascii_lowercase();
+    const COMMON: [&str; 8] = [
+        "password", "123456", "qwerty", "letmein", "crabby", "changeme", "iloveyou", "welcome",
     ];
-    if COMMON.contains(&pw.to_ascii_lowercase().as_str()) {
+    if COMMON.iter().any(|c| lower.contains(c)) {
+        return 1;
+    }
+    let chars: Vec<char> = pw.chars().collect();
+    let repeated = (1..=4).any(|unit| {
+        chars.len() > unit && chars.iter().enumerate().all(|(i, c)| *c == chars[i % unit])
+    });
+    if repeated {
         return 1;
     }
     let classes = [
@@ -1797,6 +1805,17 @@ mod tests {
         assert_eq!(password_strength("password"), 1);
         assert!(password_strength("correct-horse-9") >= 2);
         assert_eq!(password_strength("Tr0ub4dor&3xtra"), 4);
+        // Length/classes alone must not launder a repeated or
+        // common-derived password into autologin-ready strength.
+        for weak in [
+            "aaaaaaaaaaaa",
+            "abcabcabcabc",
+            "password1234",
+            "Password1!",
+            "qwerty123456",
+        ] {
+            assert!(password_strength(weak) < 2, "{weak}");
+        }
 
         let mut u = UserAccount::default();
         assert!(!u.errors().is_empty());

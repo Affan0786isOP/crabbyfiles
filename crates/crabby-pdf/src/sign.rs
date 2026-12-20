@@ -1005,30 +1005,84 @@ const SIGNATURE_OBJECT_WINDOW: usize = 4 * 1024 * 1024;
 /// dictionary as an unsigned document. Comparison is
 /// allocation-free unless the token actually contains `#`.
 fn find_name_token(data: &[u8], from: usize, name: &str) -> Option<(usize, usize)> {
+    // Lexical scan, not substring search: a `/ByteRange` or
+    // `/Contents` mentioned inside a literal string, a hex
+    // string or a comment is content, not a signature
+    // dictionary, and must not fabricate a report for an
+    // unsigned document (the dict-level primitive in
+    // crate::scan skips the same constructs).
     let mut i = from;
     while i < data.len() {
-        if data[i] != b'/' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        i += 1;
-        let name_start = i;
-        while i < data.len()
-            && !data[i].is_ascii_whitespace()
-            && !matches!(
-                data[i],
-                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-            )
-        {
-            i += 1;
-        }
-        let token = &data[name_start..i];
-        if token == name.as_bytes()
-            || (token.contains(&b'#')
-                && crate::scan::unescape_name(&String::from_utf8_lossy(token)) == name)
-        {
-            return Some((start, i));
+        match data[i] {
+            b'%' => {
+                while i < data.len() && !matches!(data[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                // Literal string: balanced parens, backslash
+                // escapes the next byte. Unterminated runs to
+                // the end of the buffer.
+                i += 1;
+                let mut depth = 1usize;
+                while i < data.len() && depth > 0 {
+                    match data[i] {
+                        b'\\' => i = (i + 2).min(data.len()),
+                        b'(' => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        b')' => {
+                            depth -= 1;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'<' if data.get(i + 1) == Some(&b'<') => i += 2,
+            b'<' => {
+                while i < data.len() && data[i] != b'>' {
+                    i += 1;
+                }
+                i = (i + 1).min(data.len());
+            }
+            b'/' => {
+                let start = i;
+                i += 1;
+                let name_start = i;
+                while i < data.len()
+                    && !data[i].is_ascii_whitespace()
+                    && !matches!(
+                        data[i],
+                        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+                    )
+                {
+                    i += 1;
+                }
+                let token = &data[name_start..i];
+                if token == name.as_bytes()
+                    || (token.contains(&b'#')
+                        && crate::scan::unescape_name(&String::from_utf8_lossy(token)) == name)
+                {
+                    return Some((start, i));
+                }
+            }
+            b's' if data[i..].starts_with(b"stream")
+                && matches!(data.get(i + 6), Some(b'\n') | Some(b'\r'))
+                && (i == 0 || data[i - 1].is_ascii_whitespace() || data[i - 1] == b'>') =>
+            {
+                // Stream payload is not dictionary text (an
+                // embedded file's own /ByteRange is not this
+                // document's signature), and binary payload
+                // must not be lexed as strings/comments that
+                // could swallow a later real dictionary.
+                match find_subslice(&data[i + 6..], b"endstream") {
+                    Some(rel) => i += 6 + rel + "endstream".len(),
+                    None => return None,
+                }
+            }
+            _ => i += 1,
         }
     }
     None
@@ -2148,5 +2202,30 @@ mod tests {
         let reports = verify_pdf_signatures(pdf).unwrap();
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert_eq!(reports[0].byte_range, [0, 10, 20, 30]);
+    }
+
+    #[test]
+    fn proof12_byte_range_inside_string_or_comment_is_not_a_signature() {
+        // /ByteRange + /Contents mentioned inside a literal
+        // string (metadata, annotation text) or a comment is
+        // content, not a signature dictionary: the raw token
+        // scan fabricated a signature report for an unsigned
+        // document. Escaped/nested parens included.
+        for pdf in [
+            &b"%PDF-1.7\n1 0 obj\n<< /Title (/ByteRange [0 1 2 3] /Contents <00>) >>\nendobj\n%%EOF\n"[..],
+            b"%PDF-1.7\n1 0 obj\n<< /Title (a \\(nested\\) /ByteRange [0 1 2 3] /Contents <00>) >>\nendobj\n%%EOF\n",
+            b"%PDF-1.7\n% /ByteRange [0 1 2 3] /Contents <00>\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n",
+            // Hex-string content spelling the tokens in hex is
+            // not reachable as raw text, but a /Contents value
+            // inside a string must not pair with a real
+            // /ByteRange either.
+            b"%PDF-1.7\n1 0 obj\n<< /Type /Sig /ByteRange [0 1 2 3] /Note (/Contents <00>) >>\nendobj\n%%EOF\n",
+            // Stream payload (e.g. an embedded file) is not
+            // this document's signature dictionary either.
+            b"%PDF-1.7\n1 0 obj\n<< /Length 44 >>\nstream\n/ByteRange [0 1 2 3] /Contents <00>\nendstream\nendobj\n%%EOF\n",
+        ] {
+            let reports = verify_pdf_signatures(pdf).unwrap();
+            assert!(reports.is_empty(), "{}: {reports:?}", String::from_utf8_lossy(pdf));
+        }
     }
 }
