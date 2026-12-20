@@ -47,6 +47,20 @@ version (currently 0.2.0, pre-release; packaging prep on
   `\'x` escape is followed by a multi-byte UTF-8 character (it
   sliced mid-char); reachable from a hostile TNEF RTF body.
 
+### Media subtitle/lyrics parser mutation sweep (#758)
+- SRT/WebVTT/ASS and LRC parsers gain every-byte truncation
+  sweeps (cuts inside multibyte chars) and seeded byte-flip
+  sweeps with invariant checks (finite, in-range, sorted,
+  capped cues/lines; lookup never panics).
+- Defined outcomes asserted for end<start and zero-span cues,
+  the one-week stamp bound, out-of-range/negative LRC stamps,
+  clamped offsets, overlapping cues/duplicate stamps, and
+  10k-cue/10k-line files (bounded by the existing caps).
+- Fix: `parse_lrc` stopped scanning at 4000 raw lines, so the
+  truncation notice under-reported dropped lines (10k-line
+  sheet said "2000 dropped", 8000 were). It now scans every
+  line and the count is exact.
+
 ### Explorer file-operations safety (2026-12-20, chief lane1)
 - Parallel copy/move now routes files through the partial-file +
   rename-over path (never writes through a destination symlink,
