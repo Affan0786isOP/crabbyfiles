@@ -64,7 +64,15 @@ fn clean_name(name: &str) -> String {
         .take(128)
         .map(|c| {
             if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}' | '\u{fff9}'..='\u{fffc}' | '\u{feff}')
+                || matches!(c,
+                '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}')
             {
                 ' '
             } else {
@@ -695,5 +703,32 @@ mod proof82_tests {
         probe.seed_state(&mut state);
         assert_eq!(state.brightness, 100);
         assert_eq!(state.battery.unwrap().percent, 100);
+    }
+
+    #[test]
+    fn proof101_probe_canonical_extended_format_set() {
+        for c in [
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{2028}',
+            '\u{206a}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e0100}',
+        ] {
+            assert!(
+                !clean_name(&format!("a{c}b")).contains(c),
+                "U+{:04X}",
+                c as u32
+            );
+        }
     }
 }
