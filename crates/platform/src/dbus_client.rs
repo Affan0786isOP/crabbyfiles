@@ -711,7 +711,9 @@ impl Connection {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            self.stream.set_read_timeout(Some(remaining))?;
+            // >=1ms: zero timeval is EINVAL on macOS.
+            self.stream
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Err(ClientError::Closed),
                 Ok(n) => self.buf.extend_from_slice(&chunk[..n]),

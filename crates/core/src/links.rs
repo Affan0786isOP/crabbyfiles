@@ -334,7 +334,17 @@ fn stored_target_text(target: &Path, link_path: &Path, style: TargetStyle) -> Pa
         TargetStyle::Relative => {
             let dir = link_path.parent().unwrap_or_else(|| Path::new("."));
             let abs_target = absolute_preserving_final(target);
-            relative_target(dir, &abs_target).unwrap_or(abs_target)
+            // Compare like with like: abs_target's parent is
+            // canonicalized (8.3 aliases and symlinks resolved),
+            // so the link's directory must be too, or a
+            // `RUNNER~1` vs `runneradmin` spelling mismatch
+            // produces a walk-to-the-root relative target.
+            // The real directory is also where a relative
+            // target actually resolves from.
+            let real_dir = fs::canonicalize(dir)
+                .map(de_verbatim)
+                .unwrap_or_else(|_| dir.to_path_buf());
+            relative_target(&real_dir, &abs_target).unwrap_or(abs_target)
         }
     }
 }
@@ -1880,7 +1890,10 @@ mod tests {
             &self.0
         }
         fn write(&self, rel: &str, contents: &[u8]) -> PathBuf {
-            let p = self.0.join(rel);
+            // Join per component so the returned path carries
+            // native separators (`docs/report.txt` as one
+            // component keeps its `/` on Windows).
+            let p = rel.split('/').fold(self.0.clone(), |p, c| p.join(c));
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent).unwrap();
             }
@@ -1888,7 +1901,7 @@ mod tests {
             p
         }
         fn mkdir(&self, rel: &str) -> PathBuf {
-            let p = self.0.join(rel);
+            let p = rel.split('/').fold(self.0.clone(), |p, c| p.join(c));
             fs::create_dir_all(&p).unwrap();
             p
         }

@@ -452,10 +452,9 @@ mod tests {
     impl Fixture {
         fn new(name: &str) -> Self {
             let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-            let dir = std::env::temp_dir().join(format!(
-                "crabby-vm-shared-test-{}-{name}-{n}",
-                std::process::id()
-            ));
+            // Short prefix: macOS SUN_LEN is 104, temp prefix ~49.
+            let dir =
+                std::env::temp_dir().join(format!("cb-vmsh-{}-{name}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self {
