@@ -622,7 +622,10 @@ mod tests {
 
         let status = render_vm_disk_status(&report);
         assert!(status.contains("win-apps"), "{status}");
-        assert!(status.contains(&disk.display().to_string()), "{status}");
+        assert!(
+            status.contains(&disk.display().to_string().replace('\\', "\\\\")),
+            "{status}"
+        );
         assert!(status.contains("state: ready"), "{status}");
         assert!(status.contains("size on disk: 262144 bytes"), "{status}");
         assert!(status.contains("64 GiB"), "{status}");

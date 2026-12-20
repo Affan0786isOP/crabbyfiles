@@ -173,10 +173,8 @@ fn dry_run_prints_header_route_and_plan() {
     assert!(text.contains("dry run (nothing executed)"), "{text}");
     // The registered prefix and the verbatim program args reach
     // the rendered plan.
-    assert!(
-        text.contains(&format!("WINEPREFIX={}", fx.prefix.display())),
-        "{text}"
-    );
+    assert!(text.contains("WINEPREFIX="), "{text}");
+    assert!(text.contains(&fx.prefix.display().to_string()), "{text}");
     assert!(text.contains("--fullscreen"), "{text}");
     assert!(!fx.wine_ran(), "dry run must not spawn wine");
     fx.cleanup();

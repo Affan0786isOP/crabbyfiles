@@ -274,28 +274,40 @@ mod tests {
 
     #[test]
     fn default_store_path_absolute_bases_only_no_cwd() {
-        assert_eq!(
-            default_store_path_from(
-                Some(PathBuf::from("/tmp/crabby-notify-env.crabby")),
-                None,
-                None
-            ),
-            Some(PathBuf::from("/tmp/crabby-notify-env.crabby"))
+        #[cfg(not(windows))]
+        let (env_path, xdg, home) = ("/tmp/crabby-notify-env.crabby", "/xdg-data", "/home/u");
+        #[cfg(windows)]
+        let (env_path, xdg, home) = (
+            r"C:\tmp\crabby-notify-env.crabby",
+            r"C:\xdg-data",
+            r"C:\home\u",
         );
         assert_eq!(
-            default_store_path_from(None, Some(PathBuf::from("/xdg-data")), None),
-            Some(PathBuf::from("/xdg-data/crabby/notifications.crabby"))
+            default_store_path_from(Some(PathBuf::from(env_path)), None, None),
+            Some(PathBuf::from(env_path))
+        );
+        assert_eq!(
+            default_store_path_from(None, Some(PathBuf::from(xdg)), None),
+            Some(
+                PathBuf::from(xdg)
+                    .join("crabby")
+                    .join("notifications.crabby")
+            )
         );
         // Relative XDG ignored; absolute HOME used.
         assert_eq!(
             default_store_path_from(
                 None,
                 Some(PathBuf::from("relative")),
-                Some(PathBuf::from("/home/u"))
+                Some(PathBuf::from(home))
             ),
-            Some(PathBuf::from(
-                "/home/u/.local/share/crabby/notifications.crabby"
-            ))
+            Some(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("crabby")
+                    .join("notifications.crabby")
+            )
         );
         // No absolute base: None, never a cwd-relative path.
         assert_eq!(

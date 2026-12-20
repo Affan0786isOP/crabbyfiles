@@ -2219,6 +2219,14 @@ fn is_system_path(path: &Path) -> bool {
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
+    // Canonicalized Windows paths arrive verbatim-prefixed
+    // (\\\\?\\C:\\Users\\...): that is a local drive path, not
+    // the UNC form the // check below refuses. The verbatim
+    // UNC spelling (\\\\?\\UNC\\server\\share) stays refused.
+    if s.starts_with("//?/unc/") {
+        return true;
+    }
+    let s = s.strip_prefix("//?/").unwrap_or(&s).to_string();
     // Any drive's \Windows root (SystemRoot is usually C:, but
     // not always).
     if s.len() >= 10
@@ -2246,7 +2254,9 @@ fn is_system_path(path: &Path) -> bool {
         .collect();
     // Only rooted paths can be system paths; a relative
     // `usr/bin/ls` under the user's folder is not `/usr`.
-    if !path.is_absolute() {
+    // Rooted, not is_absolute: on Windows `/proc/1/mem` is
+    // rooted but drive-less, and it must still be refused.
+    if !path.has_root() && !s.starts_with('/') {
         return false;
     }
     SYSTEM_ROOTS
@@ -5578,12 +5588,16 @@ mod hostile_tests {
     #[test]
     fn quarantine_registry_rejects_duplicate_stored_and_bad_header() {
         let mut store = QuarantineStore::new();
+        #[cfg(not(windows))]
+        let (orig, stored) = ("/tmp/x", "/q/a.quarantined");
+        #[cfg(windows)]
+        let (orig, stored) = (r"C:\tmp\x", r"C:\q\a.quarantined");
         let hash = FileHash {
-            path: PathBuf::from("/tmp/x"),
+            path: PathBuf::from(orig),
             size: 3,
             sha256: "a".repeat(64),
         };
-        let id = store.record(&hash, Some(PathBuf::from("/q/a.quarantined")), "test");
+        let id = store.record(&hash, Some(PathBuf::from(stored)), "test");
         assert!(id > 0);
         let text = store.serialize();
         assert!(QuarantineStore::parse(&text).is_ok());

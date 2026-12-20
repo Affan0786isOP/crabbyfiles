@@ -3127,13 +3127,19 @@ mod tests {
             let o = outcomes.iter().find(|o| o.id == id).unwrap();
             assert_eq!(o.status, "unavailable", "{id}: {}", o.detail);
         }
-        // /proc probes are real on this Linux host.
+        // /proc probes are real on a Linux host; elsewhere the
+        // probe must honestly report unavailable, never healthy.
         let kernel = outcomes
             .iter()
             .find(|o| o.id == "proc:kernel-release")
             .unwrap();
-        assert_eq!(kernel.status, "available");
-        assert!(!kernel.detail.is_empty());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(kernel.status, "available");
+            assert!(!kernel.detail.is_empty());
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(kernel.status, "unavailable");
         // Command probes: fixed argv only; available/degraded/unavailable honestly.
         for id in ["command:lpstat", "command:systemctl"] {
             let o = outcomes.iter().find(|o| o.id == id).unwrap();

@@ -300,6 +300,10 @@ mod tests {
     #[test]
     fn resolve_path_absolute_only() {
         let os = |s: &str| Some(std::ffi::OsString::from(s));
+        #[cfg(not(windows))]
+        let (abs, home) = ("/abs/prefs.txt", "/home/u");
+        #[cfg(windows)]
+        let (abs, home) = (r"C:\abs\prefs.txt", r"C:\home\u");
         // Relative override and relative HOME are ignored, never
         // resolved under the session cwd.
         assert_eq!(
@@ -307,14 +311,18 @@ mod tests {
             None
         );
         assert_eq!(
-            Prefs::resolve_path(os("/abs/prefs.txt"), None, None),
-            Some(PathBuf::from("/abs/prefs.txt"))
+            Prefs::resolve_path(os(abs), None, None),
+            Some(PathBuf::from(abs))
         );
         assert_eq!(
-            Prefs::resolve_path(None, os("relstate"), os("/home/u")),
-            Some(PathBuf::from(
-                "/home/u/.local/state/crabby-recovery/prefs.txt"
-            ))
+            Prefs::resolve_path(None, os("relstate"), os(home)),
+            Some(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("state")
+                    .join("crabby-recovery")
+                    .join("prefs.txt")
+            )
         );
     }
 

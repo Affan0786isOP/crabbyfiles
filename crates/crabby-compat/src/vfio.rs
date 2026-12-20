@@ -1517,6 +1517,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn already_vfio_and_driverless_devices() {
         let g = vec![IommuGroup {
@@ -1611,6 +1612,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn probe_sysfs_fixture() {
         let root = fixture_dir("vfio");
@@ -1640,6 +1642,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn probe_hostile_attr_files_do_not_hang_or_load() {
         // A fifo or oversized planted attr under the sysfs root
@@ -1681,6 +1684,7 @@ mod tests {
         dev
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn probe_fail_closed_on_incomplete_picture() {
         // Out-of-range vendor (would truncate as u16), class
@@ -1862,6 +1866,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn executor_prepare_restore_and_hostile_refusals() {
         use crate::detection::testutil::make_exe;

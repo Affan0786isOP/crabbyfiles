@@ -301,11 +301,27 @@ pub fn suggested_link_name(target: &Path, shortcut_file: bool) -> String {
 /// resolved but a symlinked final component preserved, so a
 /// link to a link stays a link to that link (chains are a
 /// feature, not something creation silently collapses).
+/// Strip the Windows verbatim prefix canonicalize() returns
+/// (`\\\\?\\C:\\...` -> `C:\\...`, `\\\\?\\UNC\\srv\\share` ->
+/// `\\\\srv\\share`). Verbatim spelling defeats prefix/relative
+/// computation against ordinary paths and leaks into stored
+/// symlink targets; the plain spelling names the same place.
+fn de_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        return PathBuf::from(format!("\\\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 fn absolute_preserving_final(target: &Path) -> PathBuf {
     let abs = lexical_absolute(target);
     if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
         if let Ok(real_parent) = fs::canonicalize(parent) {
-            return real_parent.join(name);
+            return de_verbatim(real_parent).join(name);
         }
     }
     abs
@@ -1122,12 +1138,47 @@ fn validate_shortcut_field(field: &str, value: &str) -> LinkResult<()> {
 /// Percent-encode a path for a `file://` URL (RFC 3986
 /// unreserved + `/` kept; everything else `%XX`).
 pub fn file_url_for_path(path: &Path) -> String {
-    let abs = lexical_absolute(path);
-    let text = abs.to_string_lossy();
-    let mut out = String::from("file://");
+    // Windows shapes: C:\\a b -> file:///C:/a%20b, UNC
+    // \\\\srv\\share -> file://srv/share. A rooted Unix path
+    // (/home/...) stays itself even on a Windows host instead
+    // of being buried under the cwd. Anything else is made
+    // lexically absolute first.
+    let raw = path.to_string_lossy().into_owned();
+    let normalized = if let Some(rest) = raw.strip_prefix("\\\\") {
+        // UNC: authority form, no leading slash of its own.
+        return format!(
+            "file://{}",
+            percent_encode_url_path(&rest.replace('\\', "/"))
+        );
+    } else if raw.len() >= 3
+        && raw.as_bytes()[0].is_ascii_alphabetic()
+        && raw.as_bytes()[1] == b':'
+        && matches!(raw.as_bytes()[2], b'\\' | b'/')
+    {
+        format!("/{}", raw.replace('\\', "/"))
+    } else if raw.starts_with('/') {
+        raw
+    } else {
+        let abs = lexical_absolute(path);
+        let text = abs.to_string_lossy().into_owned();
+        if text.len() >= 3
+            && text.as_bytes()[0].is_ascii_alphabetic()
+            && text.as_bytes()[1] == b':'
+            && matches!(text.as_bytes()[2], b'\\' | b'/')
+        {
+            format!("/{}", text.replace('\\', "/"))
+        } else {
+            text.replace('\\', "/")
+        }
+    };
+    format!("file://{}", percent_encode_url_path(&normalized))
+}
+
+fn percent_encode_url_path(text: &str) -> String {
+    let mut out = String::new();
     for byte in text.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
                 out.push(byte as char)
             }
             _ => out.push_str(&format!("%{byte:02X}")),
@@ -1173,6 +1224,20 @@ pub fn path_from_file_url(url: &str) -> LinkResult<PathBuf> {
     if text.chars().any(|c| c.is_control()) {
         return Err(LinkError::Refused(format!(
             "file URL decodes to control characters: {url}"
+        )));
+    }
+    // /C:/... is a Windows drive path in URL form.
+    let b = text.as_bytes();
+    if b.len() >= 4
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && (b[2] == b':' || b[2] == b'|')
+        && b[3] == b'/'
+    {
+        return Ok(PathBuf::from(format!(
+            "{}:{}",
+            b[1] as char,
+            text[3..].replace('/', "\\")
         )));
     }
     Ok(PathBuf::from(text))

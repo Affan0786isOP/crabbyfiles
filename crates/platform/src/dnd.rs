@@ -219,7 +219,7 @@ fn percent_encode_path(s: &str) -> String {
     let mut out = String::new();
     for &b in s.as_bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
                 out.push(b as char)
             }
             _ => out.push_str(&format!("%{b:02X}")),
@@ -264,15 +264,53 @@ pub fn parse_uri_list(data: &str) -> Vec<PathBuf> {
                 && rest.as_bytes()[9] == b'/'
             {
                 &rest[9..]
+            } else if cfg!(windows) {
+                // file://server/share is a UNC path on Windows.
+                match rest.split_once('/') {
+                    Some((host, tail)) if !host.is_empty() => {
+                        if let Some(decoded) = percent_decode(&format!("{host}/{tail}")) {
+                            if decoded.len() <= MAX_DROP_PATH_BYTES {
+                                out.push(PathBuf::from(format!(
+                                    "\\\\{}",
+                                    decoded.replace('/', "\\")
+                                )));
+                            }
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                }
             } else {
                 continue; // remote host
             };
             if let Some(decoded) = percent_decode(path) {
                 if decoded.starts_with('/') && decoded.len() <= MAX_DROP_PATH_BYTES {
-                    out.push(PathBuf::from(decoded));
+                    // /C:/... is a Windows drive path in URI form.
+                    let b = decoded.as_bytes();
+                    if b.len() >= 4
+                        && b[1].is_ascii_alphabetic()
+                        && (b[2] == b':' || b[2] == b'|')
+                        && b[3] == b'/'
+                    {
+                        out.push(PathBuf::from(format!(
+                            "{}:{}",
+                            b[1] as char,
+                            decoded[3..].replace('/', "\\")
+                        )));
+                    } else {
+                        out.push(PathBuf::from(decoded));
+                    }
                 }
             }
-        } else if line.starts_with('/') && !line.chars().any(|c| c.is_control()) {
+        } else if (line.starts_with('/')
+            || (cfg!(windows)
+                && (line.starts_with("\\\\")
+                    || (line.len() >= 3
+                        && line.as_bytes()[0].is_ascii_alphabetic()
+                        && line.as_bytes()[1] == b':'
+                        && matches!(line.as_bytes()[2], b'\\' | b'/')))))
+            && !line.chars().any(|c| c.is_control())
+        {
             out.push(PathBuf::from(line)); // plain path fallback (text/plain)
         }
     }
@@ -291,12 +329,26 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> String {
         if !p.is_absolute() || text.contains('\0') || text.len() > MAX_DROP_PATH_BYTES {
             continue;
         }
-        let encoded = percent_encode_path(&text);
-        if out.len() + encoded.len() + 9 > MAX_URI_LIST_BYTES {
+        // Windows shapes: C:\\a b -> file:///C:/a%20b and
+        // \\\\srv\\share -> file://srv/share. Percent-encoding the
+        // raw text would bury the drive colon/backslashes as
+        // %3A/%5C and no receiver could read it back.
+        let uri_path = if let Some(rest) = text.strip_prefix("\\\\") {
+            percent_encode_path(&rest.replace('\\', "/"))
+        } else if text.len() >= 3
+            && text.as_bytes()[0].is_ascii_alphabetic()
+            && text.as_bytes()[1] == b':'
+            && matches!(text.as_bytes()[2], b'\\' | b'/')
+        {
+            format!("/{}", percent_encode_path(&text.replace('\\', "/")))
+        } else {
+            percent_encode_path(&text)
+        };
+        if out.len() + uri_path.len() + 9 > MAX_URI_LIST_BYTES {
             break;
         }
         out.push_str("file://");
-        out.push_str(&encoded);
+        out.push_str(&uri_path);
         out.push_str("\r\n");
     }
     out
@@ -614,9 +666,15 @@ mod tests {
 
     #[test]
     fn uri_list_round_trip() {
+        #[cfg(not(windows))]
         let paths = vec![
             PathBuf::from("/home/user/My Documents/report #1.pdf"),
             PathBuf::from("/tmp/a+b.txt"),
+        ];
+        #[cfg(windows)]
+        let paths = vec![
+            PathBuf::from(r"C:\Users\user\My Documents\report #1.pdf"),
+            PathBuf::from(r"C:\tmp\a+b.txt"),
         ];
         let encoded = encode_uri_list(&paths);
         assert!(encoded.contains("%20") && encoded.contains("%23"));
@@ -836,8 +894,12 @@ mod tests {
         let many = "file:///tmp/a\r\n".repeat(MAX_DROP_PATHS + 50);
         assert_eq!(parse_uri_list(&many).len(), MAX_DROP_PATHS);
         // Encode skips relative paths (would read as remote host).
-        let encoded = encode_uri_list(&[PathBuf::from("relative/x"), PathBuf::from("/tmp/ok")]);
-        assert_eq!(parse_uri_list(&encoded), vec![PathBuf::from("/tmp/ok")]);
+        #[cfg(not(windows))]
+        let ok = PathBuf::from("/tmp/ok");
+        #[cfg(windows)]
+        let ok = PathBuf::from(r"C:\tmp\ok");
+        let encoded = encode_uri_list(&[PathBuf::from("relative/x"), ok.clone()]);
+        assert_eq!(parse_uri_list(&encoded), vec![ok]);
         assert!(accepts_type("Text/Plain; charset=utf-8"));
         assert!(!accepts_type("text/html"));
     }
