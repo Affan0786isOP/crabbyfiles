@@ -144,7 +144,14 @@ impl<A> PasswordPrompt<A> {
         let mut count = self.char_count();
         let total = text.chars().count();
         for (idx, ch) in text.chars().enumerate() {
-            if ch.is_control() {
+            // Bidi/format spoofing chars are invisible in
+            // the masked field yet change the submitted
+            // bytes: drop and count them like controls.
+            let spoofing_format = matches!(ch,
+        '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
+        | '\u{feff}');
+            if ch.is_control() || spoofing_format {
                 self.dropped_input = self.dropped_input.saturating_add(1);
                 continue;
             }
@@ -401,5 +408,18 @@ mod proof24_tests {
         // A fresh attempt starts with a clean count.
         let _ = p.take_password();
         assert_eq!(p.dropped_input(), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_bidi_format_input_dropped_and_counted() {
+        let mut p = PasswordPrompt::new((), "t", "d");
+        p.push_str("ab\u{202e}cd");
+        assert_eq!(p.char_count(), 4);
+        assert_eq!(p.dropped_input(), 1);
+        assert_eq!(p.take_password(), b"abcd");
     }
 }

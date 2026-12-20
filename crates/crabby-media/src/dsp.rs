@@ -131,7 +131,9 @@ pub struct Equalizer {
 }
 impl Equalizer {
     pub fn new(sample_rate: u32, channels: usize, gains_db: [f32; 5], enabled: bool) -> Self {
-        let ch = channels.clamp(1, 8);
+        // 64 matches the decoder channel cap: clamping to 8
+        // aliased channels 8+ onto channels 0.. biquad state.
+        let ch = channels.clamp(1, 64);
         Self {
             bands: (0..ch)
                 .map(|_| {
@@ -217,13 +219,19 @@ pub fn normalize_gain(peak: f32, rms: f32, target_dbfs: f32, preamp_db: f32) -> 
     // Forged peak < rms: cap against at least rms, or the
     // gain pushes the signal far past the -1 dBFS promise.
     let peak_cap_db = -1.0 - 20.0 * peak.max(rms).log10();
-    let gain_db = want_db.min(peak_cap_db).clamp(-12.0, 12.0);
+    // The +/-12 dB limit bounds normalization, but the
+    // peak cap is a safety promise: it wins over the floor
+    // when the signal is already far past full scale.
+    let gain_db = want_db.clamp(-12.0, 12.0).min(peak_cap_db);
     10f32.powf(gain_db / 20.0)
 }
 
 /// Sleep-timer fade gain: 1.0 until the last `fade_secs`,
 /// then linear to 0 at expiry.
 pub fn sleep_fade_gain(remaining_secs: f64, fade_secs: f64) -> f32 {
+    if remaining_secs == f64::INFINITY {
+        return 1.0; // no expiry in sight is not silence
+    }
     if !remaining_secs.is_finite() || remaining_secs <= 0.0 {
         return 0.0;
     }
@@ -396,5 +404,33 @@ mod proof24_tests {
         // rms, or the gain clips far past the -1 dBFS promise.
         let g = normalize_gain(0.01, 1.0, -14.0, 0.0);
         assert!(g <= 1.0, "gain {g} pushes rms past full scale");
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_normalize_peak_cap_beats_gain_floor() {
+        // Peak/rms far past full scale: the -12 dB gain floor
+        // must not defeat the -1 dBFS peak promise.
+        let g = normalize_gain(10.0, 10.0, -14.0, 0.0);
+        assert!(10.0 * g <= 0.892, "gain {g} leaves peak past -1 dBFS");
+        assert_eq!(sleep_fade_gain(f64::INFINITY, 30.0), 1.0);
+    }
+    #[test]
+    fn proof30_eq_channels_above_eight_not_aliased() {
+        // Impulse on channel 8 of 16 only: channel 0 must
+        // stay silent (no shared biquad state).
+        let mut pcm = vec![0.0f32; 16 * 64];
+        for frame in 0..64 {
+            pcm[frame * 16 + 8] = 0.5;
+        }
+        Equalizer::new(48_000, 16, [12.0, 0.0, 0.0, 0.0, 0.0], true).process_interleaved(&mut pcm);
+        assert!(
+            pcm.iter().step_by(16).all(|s| *s == 0.0),
+            "ch0 contaminated"
+        );
+        assert!(pcm.iter().skip(8).step_by(16).any(|s| *s != 0.0));
     }
 }
