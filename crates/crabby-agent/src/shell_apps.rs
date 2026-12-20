@@ -222,7 +222,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "consistency_state"
                 | "perfbudget_state"
                 | "guestsession_state"
-                | "hostexec_state" | "hostlegs2_state" | "hostlegs3_state" | "hostlegs4_state" | "hostlegs5_state" | "hostlegs6_state" | "hostlegs7_state" | "hostlegs8_state"
+                | "hostexec_state" | "hostlegs2_state" | "hostlegs3_state" | "hostlegs4_state" | "hostlegs5_state" | "hostlegs6_state" | "hostlegs7_state" | "hostlegs8_state" | "hostlegs9_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -308,7 +308,7 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                         | "staterepair_apply"
                         | "consistency_apply"
                         | "perfbudget_apply"
-                        | "guestsession_apply" | "hostexec_assess" | "hostlegs2_assess" | "hostlegs3_assess" | "hostlegs4_assess" | "hostlegs5_assess" | "hostlegs6_assess" | "hostlegs7_assess" | "hostlegs8_assess"
+                        | "guestsession_apply" | "hostexec_assess" | "hostlegs2_assess" | "hostlegs3_assess" | "hostlegs4_assess" | "hostlegs5_assess" | "hostlegs6_assess" | "hostlegs7_assess" | "hostlegs8_assess" | "hostlegs9_assess"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1671,10 +1671,11 @@ impl SemanticApp for ShellApp {
                     | "hostlegs5_state"
                     | "hostlegs6_state"
                     | "hostlegs7_state"
-                    | "hostlegs8_state" => (false, schema(&[])),
+                    | "hostlegs8_state"
+                    | "hostlegs9_state" => (false, schema(&[])),
                     "hostexec_assess" | "hostlegs2_assess" | "hostlegs3_assess"
                     | "hostlegs4_assess" | "hostlegs5_assess" | "hostlegs6_assess"
-                    | "hostlegs7_assess" | "hostlegs8_assess" => {
+                    | "hostlegs7_assess" | "hostlegs8_assess" | "hostlegs9_assess" => {
                         (true, schema(&[("op", "string", true)]))
                     }
                     "sound_apply"
@@ -4794,6 +4795,23 @@ impl SemanticApp for ShellApp {
                     "rows",
                     Json::Arr(rows.into_iter().map(Json::s).collect()),
                 )]), "assess only: indexer-query/D-Bus-signal/Wayland-DnD/WASM-SIMD/IPP-template/logind-session/accessibility-hyperlink/kiosk-multi execution is host-confirmed only; nothing ran")
+            }
+            "hostlegs9_state" => {
+                let rows = self.api.hostlegs9_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs9_assess" => {
+                let rows = self
+                    .api
+                    .hostlegs9_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: indexer-scale/D-Bus-fd/Wayland-output/WASM-vector/IPP-progress/logind-users/accessibility-action/kiosk-watchdog execution is host-confirmed only; nothing ran")
             }
             other => Err(unknown("shell", other)),
         }

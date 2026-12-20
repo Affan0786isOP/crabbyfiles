@@ -2093,6 +2093,62 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell host next6-depth legs, chief/shell-next36)
+
+Audit of base 26c5c57e (shell-next35 next5-depth legs
+landed; remaining depth was indexer scale/compaction/GC/
+integrity, D-Bus fd-passing/correlation/signatures,
+Wayland output/fractional-scale/presentation/tablet-touch,
+WASM SIMD depth/relaxed-simd/memory64/annotations, IPP
+job progress/supplies/negotiation/events, logind users/
+linger/seat/idle, AT-SPI actions/state-diff/text-boundaries/
+magnification and kiosk watchdog/IME-learning/swipe/audit):
+all eight next6-depth candidates built in the new
+`host_next6` module, no substitution, no new dependency
+(own-code wire subsets keep the pure-Rust audited-dep
+policy), existing panels not rebuilt. One honest
+substitution inside leg 1: the 5000-document corpus is
+deterministically generated in scope (labelled generated,
+segment summaries 0600) rather than 5000 files written to
+disk; no user files are read either way. Executed vs
+modelled/fixture per leg:
+
+| Leg | Executed for real | Modelled / fixture / owed |
+|---|---|---|
+| Indexer scale | generated 5000 docs (live=4750 after 250 tombstones, postings=82250), 200 AND queries measured (p50/p95/p99 microseconds reported per run, total-hits=67020), compaction policy 8 segments -> 1, tombstone GC excluded=250, integrity hash chain verified + tamper detected, summary 0600; names hashed, queries never logged | real-home corpus at scale, on-disk segment format interop and live inotify-to-index wiring owed |
+| D-Bus fd | fd fixture parse (field 9 count=2, indices [0,1], over-cap and index-beyond-count refused), signature validator (valid 8/8, invalid refused 10/10), serial correlation (matched/duplicate-or-unknown/expired counted, dup serial refused), fake-bus multi-call roundtrip scoped (3 calls, 3 replies correlated, Peer.Ping allowlist); SCM_RIGHTS never sent/received, no live fd, never a live bus | live session bus absent on this VM; real fd passing over SCM_RIGHTS and method calls against a real service owed (refusal stays); names redacted |
+| Wayland output | wl_output modes (preferred 2560x1440@144Hz picked, rotated effective size, invalid refused), fractional scale (2560px@180/120 -> 1707 logical, over-scale refused), presentation-time buckets (presented=3 discarded=1), tablet/touch counts (pressure buckets, max-touch=2, dup/over-pressure refused), fake-compositor roundtrip (10 frames) scoped; coordinates/serials never stored | live compositor absent on this VM; real wl_output/fractional-scale/presentation/tablet/touch proof owed |
+| Extension WASM vector | f32x4 splat/add/mul/extract lane0=7, i16x8 splat/add/extract lane3=123, v128 store/load lane5=7 over bounded 64KiB memory, relaxed-simd + memory64 + third-party refusals distinct/pre-opcode, custom annotations parsed (2 sections, name-section hash only), audit 0600; first-party checksum allowlist only | third-party extension execution under sandbox enforcement with cryptographic signature verification owed; FNV-1a checksum, no crypto claim; relaxed-simd/memory64/full SIMD proposals not implemented |
+| IPP progress | job progress polling loopback (3 Get-Job-Attributes polls, processing 3/10 -> 7/10 -> completed 10/10, percent=100 terminal), supply levels (low=1 empty=1 unknown=1, over-range refused), media/copies negotiation (2 substitutions named, exact request 0), subscription events parsed fixture (2 events), mutating ops refused 2/2, non-loopback refused | real CUPS/printer proof owed; polling/events fixture+fake-server only, nothing prints/cancels/subscribes |
+| Session logind users | user/session enumeration fixture (3 users, names redacted to len+hash, file 0600), linger model (kept-by-linger vs stops-at-logout), seat multi-session (3 sessions, 1 active, switch assessed not executed, dup/unknown refused), idle schedule assessment (lock in 600s, threshold-reached suspend assessed, unknown action refused) | real logind enumeration/linger/seats/VT switching/idle actions and display-manager lock/unlock owed; no power/lock/switch execution exists |
+| AT-SPI action | action/keybinding model (4 actions, 1 keybinding conflict, unknown action + bad index refused, fixture performs counted), state-change diff (added=2 removed=1 changed-nodes=3), text boundaries (words/lines/sentences by offsets only), magnification tracking (2x visible 960x540, clamped origins, zoom refused); contents never stored | real AT-SPI registry/screen-reader proof owed; fixture-executed, no real action invoked |
+| Kiosk watchdog/IME | watchdog policy in scoped registry (threshold 3, restarts decided=2, cap escalation=1, backoff 20s, token refusal; nothing launched/killed), IME learning refusal (2 requests refused, candidate lengths only, nothing retained), OSK swipe lengths model (path/direction counts only), session audit verification (4 lines verified, tamper detected, 0600 counts-only) | real kiosk lockdown, live IME engine, OSK surface, watchdog process control and physical exit gesture owed |
+
+Safety: scoped dirs only (absolute, no parent
+components, symlinks refused), fixed allowlists,
+caps/timeouts, network limited to the 127.0.0.1
+ephemeral fake IPP server and scoped Unix sockets,
+counts-only journal/agent forms, no credential/unlock/
+power/print/extension-execute verb or CLI op exists
+(asserted in tests). Card buttons run the legs (Scale /
+D-Bus FD / Wayland output / WASM vector / IPP progress /
+Users/seat / A11y actions / Kiosk watchdog; chrome i18n
+en/es/fr/de/ar). Agent verbs `hostlegs9_state`
+(sensitive, counts/journal tails) and `hostlegs9_assess`
+(host-confirmation-only, plan/assess only). Catalog 861
+to 863 measured from the pin test. Remaining shell
+backlog: real-host proof of every leg in TESTING_BACKLOG
+(real-home indexer scale + live inotify, live session-bus
+fd passing/calls, compositor output/scale/presentation/
+tablet/touch, CUPS/IPP progress/supplies/events, logind
+enumeration/linger/seat-switch/idle/display-manager lock,
+AT-SPI registry/screen reader, kiosk lockdown + IME
+engine + OSK + watchdog process control, extension
+runtime with cryptographic verification and fuller WASM
+proposals). No live enforcement beyond the
+scoped/generated/fixture/loopback/fake-socket execution
+above is claimed.
+
 ## Closed 2026-12-19 (Shell host next5-depth legs, chief/shell-next35)
 
 Audit of base 5fb65371 (shell-next34 next4-depth legs

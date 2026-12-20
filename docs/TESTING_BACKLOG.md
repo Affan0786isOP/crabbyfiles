@@ -2522,6 +2522,80 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell host next6-depth legs indexer-scale/D-Bus-fd/Wayland-output/WASM-vector/IPP-progress/logind-users/a11y-action/kiosk-watchdog (2026-12-19, chief/shell-next36)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered host_next 53 passed
+      (incl. 8 new shell_next36 tests: indexer scale
+      5000/4750/250 compaction/GC/integrity + 0600; D-Bus
+      fd fixture/signature validator/correlation +
+      fake-bus multi-call roundtrip; Wayland output/
+      fractional-scale/presentation/touch +
+      fake-compositor roundtrip; WASM f32x4=7/i16x8=123/
+      v128-memory exact results, relaxed-simd/memory64/
+      third-party refusals, annotations, audit 0600; IPP
+      progress model/supplies/negotiation + loopback
+      polling to 100%; logind users/linger/seat/idle +
+      enumeration 0600; AT-SPI action/diff/boundaries/
+      magnifier; kiosk watchdog/IME-refusal/swipe/audit
+      0600 + agent assess9 plan-only with execute-shaped
+      ops refused); shell bin 36 passed; crabby-agent
+      shell 11 + catalog_pin 1 passed (catalog pin
+      measured 863 = 861 + 2 from the pin test failure
+      output left: 863, then updated and re-run green);
+      i18n parity 0 errors (40 pre-existing unused-key
+      warnings). Re-runs disclosed: lib host_next first
+      run 51 passed / 2 failed (test word count 7 vs
+      actual 8; i32.const 100 needed two-byte signed LEB),
+      fixed and re-run 53/53; catalog_pin first run failed
+      at the old 861 pin by design (measurement), re-run
+      1/1 after the pin update. CLI smoke in an isolated
+      HOME only: indexer scale + scale-counts, dbus fd,
+      wayland output, wasm vector, ipp progress, session
+      users, a11y action, kiosk watchdog all exit 0 with
+      executed rows; assess *-plan sampled exit 0, assess
+      ipp-cancel/poweroff exit 1, indexer bogus/kiosk exit
+      exit 2 usage; summary/audit/enumeration/registry/
+      session-audit/journal files 0600. What was really
+      executed: everything above inside isolated test
+      HOME / explicitly scoped state dirs, scoped
+      fake-bus/fake-compositor Unix sockets, and the
+      127.0.0.1 ephemeral fake IPP server; what is
+      modelled/fixture: see CORE_SUITE_GAPS shell-next36
+      table (generated corpus labelled, no session bus/
+      compositor/CUPS/AT-SPI service on this VM, no
+      SCM_RIGHTS, no third-party code, no power/print/
+      compositor/session/kiosk execution). 24 screenshots
+      (hostnext6 indexer-scale/dbus-fd/wayland-output/
+      wasm-vector/ipp-progress/logind-users/a11y-action/
+      kiosk-watchdog x Light/Dark/Glass, real executor
+      results from an isolated HOME via
+      CRABBY_HOSTEXEC_CARD) read visually (8 samples
+      across themes incl. Glass; opaque Glass, no
+      overlap/tofu beyond the card renderer's standard
+      row/button ellipsis); gallery header == refs ==
+      disk == 2580 (2565 ### headings, 15 pre-existing
+      grouped entries untouched, no missing/unindexed/
+      duplicate refs). Pre-existing warnings documented,
+      not chased: unused variables in host_exec/host_next3,
+      one bin unreachable-pattern warning; calculator
+      failure pre-existing per bundle brief, not in scope.
+- [ ] Real-host proof owed (shell-next36 legs): indexer
+      scale/compaction/GC over a real-home corpus with
+      live inotify wiring and on-disk segment interop;
+      live session-bus SCM_RIGHTS fd passing and method
+      calls; real compositor wl_output modes/transforms,
+      fractional scale, presentation-time, tablet/touch;
+      third-party WASM under sandbox enforcement with
+      cryptographic verification (relaxed-simd/memory64/
+      full SIMD proposals unimplemented); real CUPS job
+      progress/supplies/subscription events; real logind
+      enumeration/linger/seat VT switching/idle actions/
+      display-manager lock; real AT-SPI registry/screen
+      reader; real kiosk lockdown + IME engine + OSK +
+      watchdog process control + exit gesture. No live
+      enforcement beyond scoped/generated/fixture/
+      loopback/fake-socket execution is claimed.
+
 ## Shell host next5-depth legs indexer-query/D-Bus-signal/Wayland-DnD/WASM-SIMD/IPP-template/logind-session/a11y-hyperlink/kiosk-multi (2026-12-19, chief/shell-next35)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered host_next 45 passed

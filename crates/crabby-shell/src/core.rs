@@ -1521,6 +1521,14 @@ pub const CHROME_KEYS: &[&str] = &[
     "class_logind",
     "hyperlink_a11y",
     "multi_kiosk",
+    "scale_index",
+    "fd_dbus",
+    "output_wayland",
+    "vector_wasm",
+    "progress_ipp",
+    "users_logind",
+    "action_a11y",
+    "watchdog_kiosk",
     "add_tile",
     "remove_tile",
     "reset",
@@ -1707,6 +1715,14 @@ const EN: &[(&str, &str)] = &[
     ("class_logind", "Session class"),
     ("hyperlink_a11y", "A11y links"),
     ("multi_kiosk", "Kiosk multi"),
+    ("scale_index", "Scale"),
+    ("fd_dbus", "D-Bus FD"),
+    ("output_wayland", "Wayland output"),
+    ("vector_wasm", "WASM vector"),
+    ("progress_ipp", "IPP progress"),
+    ("users_logind", "Users/seat"),
+    ("action_a11y", "A11y actions"),
+    ("watchdog_kiosk", "Kiosk watchdog"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1907,6 +1923,14 @@ const FR: &[(&str, &str)] = &[
     ("class_logind", "Classe session"),
     ("hyperlink_a11y", "Liens accès"),
     ("multi_kiosk", "Kiosque multi"),
+    ("scale_index", "Échelle"),
+    ("fd_dbus", "D-Bus FD"),
+    ("output_wayland", "Wayland sortie"),
+    ("vector_wasm", "WASM vecteur"),
+    ("progress_ipp", "IPP progression"),
+    ("users_logind", "Utilisateurs"),
+    ("action_a11y", "Actions accès"),
+    ("watchdog_kiosk", "Kiosque surveillance"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -2104,6 +2128,14 @@ const ES: &[(&str, &str)] = &[
     ("class_logind", "Clase sesión"),
     ("hyperlink_a11y", "Enlaces acceso"),
     ("multi_kiosk", "Quiosco multi"),
+    ("scale_index", "Escala"),
+    ("fd_dbus", "D-Bus FD"),
+    ("output_wayland", "Wayland salida"),
+    ("vector_wasm", "WASM vector"),
+    ("progress_ipp", "IPP progreso"),
+    ("users_logind", "Usuarios"),
+    ("action_a11y", "Acciones acceso"),
+    ("watchdog_kiosk", "Quiosco vigilancia"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -2302,6 +2334,14 @@ const DE: &[(&str, &str)] = &[
     ("class_logind", "Sitzungsklasse"),
     ("hyperlink_a11y", "A11y-Links"),
     ("multi_kiosk", "Kiosk-Multi"),
+    ("scale_index", "Skalierung"),
+    ("fd_dbus", "D-Bus-FD"),
+    ("output_wayland", "Wayland-Ausgabe"),
+    ("vector_wasm", "WASM-Vektor"),
+    ("progress_ipp", "IPP-Fortschritt"),
+    ("users_logind", "Benutzer/Sitz"),
+    ("action_a11y", "A11y-Aktionen"),
+    ("watchdog_kiosk", "Kiosk-Watchdog"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -2474,6 +2514,14 @@ const AR: &[(&str, &str)] = &[
     ("class_logind", "فئة الجلسة"),
     ("hyperlink_a11y", "روابط الوصول"),
     ("multi_kiosk", "كشك متعدد"),
+    ("scale_index", "المقياس"),
+    ("fd_dbus", "واصفات D-Bus"),
+    ("output_wayland", "إخراج Wayland"),
+    ("vector_wasm", "متجه WASM"),
+    ("progress_ipp", "تقدم IPP"),
+    ("users_logind", "المستخدمون"),
+    ("action_a11y", "إجراءات الوصول"),
+    ("watchdog_kiosk", "مراقبة الكشك"),
 ];
 
 // ---------- shell accessibility tree ----------

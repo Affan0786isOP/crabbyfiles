@@ -7,6 +7,72 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell host next6-depth legs: indexer scale/D-Bus fd/Wayland output/WASM vector/IPP progress/logind users/a11y action/kiosk watchdog (2026-12-19)
+- **Eighth depth layer** over the shell-next28..35 host
+  legs (new `host_next6` module, all eight next6-depth
+  candidates built, no substitution, no new dependency):
+  indexer scale depth (generated 5000-document scoped
+  corpus, labelled generated, no user files read;
+  inverted-index AND queries with measured latency
+  percentiles over 200 queries, segment compaction policy
+  execution 8->1, tombstone GC of 250 docs, integrity
+  audit hash chain with tamper detection; summary 0600);
+  D-Bus depth (fd-passing fixture model: header field 9
+  count + body indices parsed, SCM_RIGHTS never
+  sent/received and no live fd exists; serial/reply
+  correlation model with duplicate/unknown/expired
+  counting; fake-bus multi-call roundtrip over a scoped
+  Unix socket; recursive signature validator depth; names
+  redacted, no mutating live call); Wayland depth
+  (wl_output mode/transform model with preferred-mode
+  pick and rotated effective size, fractional-scale
+  120ths model, presentation-time feedback buckets,
+  tablet/touch counts-only models, fake-compositor depth
+  roundtrip over a scoped Unix socket); extension runtime
+  depth 7 (SIMD depth executed: f32x4 splat/add/mul/
+  extract lane0=7, i16x8 splat/add/extract lane3=123,
+  v128 store/load over bounded 64KiB linear memory;
+  relaxed-simd and memory64 refusal depth; custom
+  annotations parse with name-section hash only; audit
+  0600; first-party checksum allowlist only, third-party
+  refused before any opcode); IPP depth (job progress
+  polling against a loopback fake server, 3 read-only
+  Get-Job-Attributes polls to completed 10/10, supply
+  levels model with low/empty/unknown counting,
+  media/copies negotiation with named substitutions,
+  subscription event parse fixture; encoder refuses
+  mutating ops and non-loopback URIs, nothing
+  prints/cancels/subscribes); logind depth (user/session
+  enumeration fixture with names redacted to len+hash,
+  linger model, seat multi-session model with
+  switch assessment only, idle action schedule
+  assessment only; no power/lock/switch execution);
+  AT-SPI depth (action/keybinding models with conflict
+  counting, state-change diff execution over a fixture
+  tree, text boundary model by offsets only,
+  magnification tracking with viewport clamping;
+  fixture-executed, contents never stored); kiosk/IME
+  depth (watchdog/restart policy execution in a scoped
+  registry with backoff and restart cap, decisions
+  recorded and nothing launched/killed, IME candidate
+  learning refusal model with nothing retained, OSK swipe
+  model by path lengths only, session audit verification
+  execution with tamper detection, 0600 counts-only).
+  Card buttons (Scale / D-Bus FD / Wayland output / WASM
+  vector / IPP progress / Users/seat / A11y actions /
+  Kiosk watchdog; chrome i18n en/es/fr/de/ar), CLI
+  `surfaces hostexec indexer scale|scale-counts | dbus fd
+  | wayland output | wasm vector | ipp progress | session
+  users | a11y action | kiosk watchdog`, agent verbs
+  `hostlegs9_state` (sensitive, counts/journal tails) and
+  `hostlegs9_assess` (host-confirmation-only, plan/assess
+  only; no credential/unlock/power/print/extension-execute
+  verb or CLI op exists). Catalog 861 to 863 measured
+  from the pin test. 24 screenshots (hostnext6 x
+  Light/Dark/Glass). No live enforcement beyond
+  scoped/generated/fixture/loopback/fake-socket execution
+  is claimed; real-host proof owed per TESTING_BACKLOG.
+
 ### Shell host next5-depth legs: indexer query/D-Bus signal/Wayland DnD/WASM SIMD/IPP template/logind session/a11y hyperlink/kiosk multi (2026-12-19)
 - **Seventh depth layer** over the shell-next28..34 host
   legs (new `host_next5` module, all eight next5-depth

@@ -20,6 +20,7 @@ pub mod host_next2;
 pub mod host_next3;
 pub mod host_next4;
 pub mod host_next5;
+pub mod host_next6;
 pub mod idle_actuators;
 pub mod idle_watcher;
 pub mod layer_taskbar;
