@@ -291,7 +291,13 @@ impl Color {
                     return None;
                 }
                 // Hue angle units: deg (default), grad, rad, turn.
+                // Hue is an angle, never a percentage: `num`
+                // strips a trailing '%', so refuse it here rather
+                // than reading `120%` as 120 degrees.
                 let hue_raw = parts[0].trim();
+                if hue_raw.contains('%') {
+                    return None;
+                }
                 let h = if let Some(v) = hue_raw.strip_suffix("turn") {
                     num(v)? * 360.0
                 } else if let Some(v) = hue_raw.strip_suffix("grad") {
@@ -301,6 +307,12 @@ impl Color {
                 } else {
                     num(hue_raw.strip_suffix("deg").unwrap_or(hue_raw))?
                 };
+                // A finite angle whose unit conversion overflows
+                // must refuse, not fall through from_hsl's
+                // non-finite fallback to hue 0 (red).
+                if !h.is_finite() {
+                    return None;
+                }
                 // Saturation/lightness are percentages in CSS.
                 if !parts[1].trim().ends_with('%') || !parts[2].trim().ends_with('%') {
                     return None;

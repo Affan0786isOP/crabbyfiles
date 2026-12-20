@@ -10056,10 +10056,7 @@ impl SemanticApp for CalendarApp {
                         .api
                         .plan_series_split(&event_id, split_at, &new_id, &edit, now)
                         .map_err(classify)?;
-                    let mut fields = match plan_json(&plan) {
-                        Json::Obj(fields) => fields,
-                        _ => Default::default(),
-                    };
+                    let mut fields = plan_json(&plan).into_obj().unwrap_or_default();
                     fields.insert(
                         "note".to_string(),
                         Json::s(
@@ -10072,10 +10069,7 @@ impl SemanticApp for CalendarApp {
                         .api
                         .split_series(&event_id, split_at, &new_id, edit, confirmed, now)
                         .map_err(classify)?;
-                    let mut fields = match plan_json(&split.plan) {
-                        Json::Obj(fields) => fields,
-                        _ => Default::default(),
-                    };
+                    let mut fields = plan_json(&split.plan).into_obj().unwrap_or_default();
                     fields.insert("new_series_uid".to_string(), Json::s(&split.new_series_uid));
                     ok_mutated(
                         Json::Obj(fields),
